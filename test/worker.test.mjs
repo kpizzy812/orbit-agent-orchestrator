@@ -26,7 +26,7 @@ test('Claude subagent events update status without leaking helper text into the 
   const withoutWebSearch = claude.buildArgs({ prompt: 'task', disallowedTools: ['WebSearch'] });
   assert.equal(withoutWebSearch[withoutWebSearch.indexOf('--disallowedTools') + 1], 'WebSearch');
   assert.ok(withoutWebSearch.includes('--dangerously-skip-permissions'));
-  const configured = claude.buildArgs({ prompt: 'task', bridgePath: '/opt/agy-bot/scripts/agent-bridge.mjs' });
+  const configured = claude.buildArgs({ prompt: 'task', bridgePath: '/opt/orbit/scripts/agent-bridge.mjs' });
   assert.match(configured[configured.indexOf('--mcp-config') + 1], /agent-bridge\.mjs/);
   const acc = { streamed: '', subagents: new Map() };
   const feed = (event) => claude.parseLine(JSON.stringify(event), acc);

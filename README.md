@@ -137,7 +137,7 @@ test/           node:test suites (no network needed)
 
 4. **Say hi.** Open a private chat with your bot and send `/setup`, then `/projects`. Anyone who is not `OWNER_ID` is ignored.
 
-Run it as a service: copy [`deploy/agy-bot.service`](deploy/agy-bot.service) to `~/.config/systemd/user/orbit.service`, adjust `WorkingDirectory`, then `systemctl --user enable --now orbit` (and `loginctl enable-linger $USER` so it survives logout).
+Run it as a service: copy [`deploy/orbit-bot.service`](deploy/orbit-bot.service) to `~/.config/systemd/user/orbit.service`, adjust `WorkingDirectory`, then `systemctl --user enable --now orbit` (and `loginctl enable-linger $USER` so it survives logout).
 
 Docker: `docker compose up -d` builds [`deploy/Dockerfile`](deploy/Dockerfile) and mounts `.env`, `data/` and a home directory for agent logins. No ports are published.
 

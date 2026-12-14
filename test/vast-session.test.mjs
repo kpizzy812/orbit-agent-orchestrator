@@ -17,7 +17,7 @@ test('Vast session starts only a named preset and waits for a model answer', asy
   assert.equal(ready.gpu, 'RTX');
   assert.deepEqual(calls, [
     ['budget', 5],
-    ['systemctl', 'start', 'agy-vast@coder.service'],
+    ['systemctl', 'start', 'orbit-vast@coder.service'],
     ['warmup'],
   ]);
 });
@@ -33,8 +33,8 @@ test('Vast session reports startup failure and stops the unit', async () => {
   });
   await assert.rejects(session.start('eco'), /vLLM crashed/);
   assert.deepEqual(calls, [
-    ['systemctl', 'start', 'agy-vast@eco.service'],
-    ['systemctl', 'stop', 'agy-vast@eco.service'],
+    ['systemctl', 'start', 'orbit-vast@eco.service'],
+    ['systemctl', 'stop', 'orbit-vast@eco.service'],
   ]);
 });
 

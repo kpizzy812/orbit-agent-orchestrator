@@ -59,7 +59,7 @@ async function defaultWarmup() {
 async function defaultActiveUnit() {
   for (const preset of VALID_PRESETS) {
     try {
-      await execFileAsync('systemctl', ['is-active', '--quiet', `agy-vast@${preset}.service`]);
+      await execFileAsync('systemctl', ['is-active', '--quiet', `orbit-vast@${preset}.service`]);
       return preset;
     } catch {}
   }
@@ -80,7 +80,7 @@ export function createVastSession({
   }
   async function stop(preset) {
     validate(preset);
-    await exec('systemctl', ['stop', `agy-vast@${preset}.service`]);
+    await exec('systemctl', ['stop', `orbit-vast@${preset}.service`]);
   }
   async function start(preset, { signal, budgetUsd = 10 } = {}) {
     validate(preset);
@@ -89,7 +89,7 @@ export function createVastSession({
     if (active && active !== preset) throw new Error(t('Vast {active} is already running. Stop it first.', { active }));
     if (!active) {
       await configureBudget(budgetUsd);
-      await exec('systemctl', ['start', `agy-vast@${preset}.service`]);
+      await exec('systemctl', ['start', `orbit-vast@${preset}.service`]);
     }
     const deadline = Date.now() + timeoutMs;
     try {

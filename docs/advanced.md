@@ -39,9 +39,9 @@ One bot and one Telegram token: each regular user gets a separate process under 
 
 **Network protection:** before starting workers, the gateway applies per-UID `nftables` rules (blocking loopback, private and link-local ranges, and the host's own addresses; the exception is DNS at `127.0.0.53:53`). If the rules cannot be installed, the gateway does not start. Root and `nft` are required. The rules persist after the gateway stops: this is deliberate fail-closed behavior, and the UID of a deleted user stays on the block list until an administrator cleans it up manually. This is **not** a full network sandbox: publicly reachable internal services, new host addresses, unix sockets and other networks must be checked separately. If a CLI uses a local proxy for authorization, the blocked localhost will require a different sign-in method. Check access under each UID before onboarding colleagues.
 
-1. Place a clean copy of the repository in `/opt/agy-bot` (the directory and files are readable by regular Linux users; **do not copy your personal `.env`, `data/` or keys there**). Adjust the path in `deploy/agy-gateway.service` if the location differs.
+1. Place a clean copy of the repository in `/opt/orbit` (the directory and files are readable by regular Linux users; **do not copy your personal `.env`, `data/` or keys there**). Adjust the path in `deploy/orbit-gateway.service` if the location differs.
 2. Create `/etc/agy-bot` with mode `0700` and the file `/etc/agy-bot/users.json` containing `[]` with mode `0600` (owned by root). Create `/etc/agy-bot/gateway.env` with `BOT_TOKEN`, `AGY_INVITER_ID` and, if needed, the checklist address (see the [example](../deploy/gateway.env.example)), with mode `0600`. Do not forward CLI keys in Telegram and do not add them to the gateway config.
-3. First stop the personal instance that uses the same token; then install `deploy/agy-gateway.service` as `/etc/systemd/system/agy-gateway.service`, run `systemctl daemon-reload` and `systemctl enable --now agy-gateway`. At this stage the gateway only answers `/id`, `/setup` and `/start` from clients that have not been added yet, and runs no tasks for anyone.
+3. First stop the personal instance that uses the same token; then install `deploy/orbit-gateway.service` as `/etc/systemd/system/orbit-gateway.service`, run `systemctl daemon-reload` and `systemctl enable --now orbit-gateway`. At this stage the gateway only answers `/id`, `/setup` and `/start` from clients that have not been added yet, and runs no tasks for anyone.
 4. Invitations can be sent by the owner of the ID in `AGY_INVITER_ID` (without creating a root worker) or by a trusted root administrator. Each person gets their Telegram ID by sending `/id` to the bot in a private chat. The trusted administrator sends `/invite <Telegram-ID>` to the bot **in a private chat**: the gateway creates a separate Linux user with a private `HOME` and `HOME/projects`, applies network protection for that UID and grants access without a restart. Do not give these system users `sudo`, Docker access or access to other privileged services.
 5. Install the CLI agents users may use (in the shared PATH, not only in the administrator's home folder) and the GitHub CLI `gh`. The invited person sends `/start` in a private chat, chooses a subscription and signs in to the CLI through the bot. For private repositories they open `/git`, enter a one-time code on the GitHub site and use their own GitHub account; no password or token is sent in Telegram. Start with 2-3 trusted colleagues and check access under each UID.
 
@@ -61,7 +61,7 @@ In `users.json` add the entry `{ "telegramId": <the same ID>, "uid": 0, "gid": 0
 
 The gateway keeps the Telegram offset in `/var/lib/agy-bot-gateway/offset.json` across restarts. This is not a transactional queue: if a crash happens in the middle of a run, a task may run twice or fail to finish. Do not entrust the pilot bot with irreversible operations without manual review.
 
-Verification: the administrator checks `systemctl status agy-gateway`, a colleague sends `/start` to the bot **in a private chat**, picks their project via `/projects` and tries a test task. Make sure they see only their own projects and history, and that another user cannot read their files. Do not give the agent access to corporate repositories until you have verified the environment permissions and CLI authorization for each person.
+Verification: the administrator checks `systemctl status orbit-gateway`, a colleague sends `/start` to the bot **in a private chat**, picks their project via `/projects` and tries a test task. Make sure they see only their own projects and history, and that another user cannot read their files. Do not give the agent access to corporate repositories until you have verified the environment permissions and CLI authorization for each person.
 
 In shared mode, `tmux` notifications through `src/bot/notify-hook.mjs` are not connected yet: the hook is designed for a personal instance. The bot's interactive commands and its session history work inside each user's own account.
 
@@ -76,11 +76,11 @@ Repositories are not listed in the Vast settings: the current `PROJECTS_DIR`, pr
 Server installation (by the administrator, after reviewing the code):
 
 ```bash
-python3 -m venv /opt/agy-bot/.venv-vast
-/opt/agy-bot/.venv-vast/bin/pip install -r /opt/agy-bot/src/vast/proxy/requirements.txt
+python3 -m venv /opt/orbit/.venv-vast
+/opt/orbit/.venv-vast/bin/pip install -r /opt/orbit/src/vast/proxy/requirements.txt
 install -m 600 deploy/vast.env.example /etc/agy-bot/vast.env
 # Fill in VAST_API_KEY in /etc/agy-bot/vast.env without sending it to Telegram.
-install -m 644 deploy/agy-vast@.service /etc/systemd/system/agy-vast@.service
+install -m 644 deploy/orbit-vast@.service /etc/systemd/system/orbit-vast@.service
 systemctl daemon-reload
 ```
 

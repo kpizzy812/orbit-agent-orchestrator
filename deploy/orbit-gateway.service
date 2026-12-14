@@ -6,10 +6,10 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/opt/agy-bot
+WorkingDirectory=/opt/orbit
 EnvironmentFile=/etc/agy-bot/gateway.env
 Environment=AGY_USERS_FILE=/etc/agy-bot/users.json
-ExecStart=/usr/bin/node /opt/agy-bot/src/gateway/gateway.mjs
+ExecStart=/usr/bin/node /opt/orbit/src/gateway/gateway.mjs
 ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always
 RestartSec=3

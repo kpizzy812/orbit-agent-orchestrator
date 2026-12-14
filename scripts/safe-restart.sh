@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Trigger a fast restart of agy-gateway.
+# Trigger a fast restart of orbit-gateway.
 # Active agent jobs are interrupted, kept in state.json and resumed in the same conversation right
 # after restart (set AGY_DRAIN_TIMEOUT_MS to let them finish for up to that long first).
 
-UNIT="${AGY_GATEWAY_UNIT:-agy-gateway.service}"
+UNIT="${AGY_GATEWAY_UNIT:-orbit-gateway.service}"
 WAIT=0
 if [[ "${1:-}" == "--wait" ]]; then
   WAIT=1

@@ -493,7 +493,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     name: t('Vast · open model'),
     shortName: 'vast',
     supportsImage: false,
-    installHint: t('Set up agy-vast@.service and Claude Code on the server'),
+    installHint: t('Set up orbit-vast@.service and Claude Code on the server'),
     supportsEffort: false,
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });

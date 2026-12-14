@@ -1,0 +1,46 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security problem? Do not file it here, see SECURITY.md (Security → Report a vulnerability).
+        Never paste tokens, `.env` contents, chat IDs or private paths.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, what you got.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: "1. /projects → demo\n2. send ...\n3. see ..."
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Mode
+      options: [Self-hosted, Docker, Multi-user gateway, Hosted runner]
+    validations:
+      required: true
+  - type: dropdown
+    id: agent
+    attributes:
+      label: Agent
+      multiple: true
+      options: [claude, codex, gemini, agy, other]
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      placeholder: "commit abc1234, Node 24.x, codex 0.x, Ubuntu 24.04"
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of npm run doctor (redact anything private)
+      render: text

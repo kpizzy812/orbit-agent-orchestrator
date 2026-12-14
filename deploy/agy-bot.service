@@ -1,0 +1,19 @@
+# User unit. Install under ~/.config/systemd/user/ as orbit.service.
+[Unit]
+Description=Orbit personal Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/orbit
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+ExecStart=/usr/bin/env node src/bot/bot.mjs
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

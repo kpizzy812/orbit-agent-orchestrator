@@ -1,0 +1,6 @@
+{
+  "name": "orbit-agent-orchestrator",
+  "title": "ORBIT — Agent Orchestrator",
+  "description": "Telegram orchestrator for CLI coding agents (Claude Code, Codex, Gemini CLI, Antigravity) on a server you control",
+  "owner": "kpizzy812"
+}

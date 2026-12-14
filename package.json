@@ -1,0 +1,57 @@
+{
+  "name": "orbit-agent-orchestrator",
+  "version": "1.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Telegram orchestrator for CLI coding agents (Claude Code, Codex, Gemini CLI, Antigravity) on a server you control",
+  "keywords": [
+    "telegram-bot",
+    "ai-agents",
+    "coding-agents",
+    "orchestrator",
+    "claude-code",
+    "codex",
+    "gemini-cli",
+    "antigravity",
+    "self-hosted",
+    "vps",
+    "tmux",
+    "llm"
+  ],
+  "license": "MIT",
+  "main": "src/bot/bot.mjs",
+  "bin": {
+    "orbit-setup": "scripts/setup.mjs",
+    "orbit-runner": "runner/orbit-runner.mjs"
+  },
+  "files": [
+    "src/",
+    "runner/",
+    "scripts/",
+    "docs/",
+    "deploy/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node src/bot/bot.mjs",
+    "start:gateway": "node src/gateway/gateway.mjs",
+    "check": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs",
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/setup.mjs doctor",
+    "privacy": "node scripts/privacy-lint.mjs",
+    "export:public": "node scripts/export-public.mjs"
+  },
+  "engines": {
+    "node": ">=22.13"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kpizzy812/orbit-agent-orchestrator.git"
+  },
+  "homepage": "https://github.com/kpizzy812/orbit-agent-orchestrator#readme",
+  "bugs": {
+    "url": "https://github.com/kpizzy812/orbit-agent-orchestrator/issues"
+  }
+}

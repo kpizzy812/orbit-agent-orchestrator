@@ -1,0 +1,22 @@
+# Personal text bot. Supply a private .env file, not Docker environment secrets.
+services:
+  orbit:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile
+    user: "${ORBIT_UID:-1000}:${ORBIT_GID:-1000}"
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - type: bind
+        source: ./.env
+        target: /opt/orbit/.env
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./data:/opt/orbit/data
+      - ./tmp:/opt/orbit/tmp
+      - ${ORBIT_HOME:-./data/container-home}:/home/node

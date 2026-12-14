@@ -1,0 +1,33 @@
+// CLI adapter for providers without dynamic MCP support. No credentials in argv.
+import net from 'node:net';
+import { validateDelegateEffort, validateDelegateModel } from '../src/agents/agents.mjs';
+const { AGY_FILE_SOCKET: socket, AGY_FILE_TOKEN: token } = process.env;
+if (!socket || !token || process.env.AGY_AGENT_BRIDGE_DEPTH === '1') throw Error('No active task');
+let input = '';
+for await (const chunk of process.stdin.setEncoding('utf8')) {
+  input += chunk;
+  if (input.length > 210000) throw Error('Input too long');
+}
+const orchestra = JSON.parse(input);
+if (input.length > 16000 && orchestra.action !== 'publish_post') throw Error('Input too long');
+if (Object.hasOwn(orchestra,'approval') && (!['send','delegate'].includes(orchestra.action) ||
+    typeof orchestra.approval !== 'string' || !orchestra.approval.trim() || orchestra.approval.length > 240)) throw Error('Invalid approval');
+if (Object.hasOwn(orchestra,'effort')) {
+  if (orchestra.action !== 'delegate') throw Error('effort requires delegate');
+  validateDelegateEffort(orchestra.agent,orchestra.effort);
+}
+if (Object.hasOwn(orchestra,'model')) {
+  if (orchestra.action !== 'delegate') throw Error('model requires delegate');
+  validateDelegateModel(orchestra.model);
+}
+if (orchestra.action === 'publish_post' && (!orchestra.text?.trim() ||
+    Object.keys(orchestra).some(k=>!['action','mode','text','channel','photo','format'].includes(k)))) throw Error('Expected publish_post with Rich text, mode?, channel?, photo?, format?');
+const nonce = process.argv[2];
+const request = JSON.stringify({ token:nonce ? `${token}.${nonce}` : token, orchestra });
+const conn = net.createConnection(socket, () => conn.end(request));
+conn.setTimeout(15000, () => conn.destroy(new Error('Timeout')));
+let output = '';
+for await (const chunk of conn.setEncoding('utf8')) output += chunk;
+const result = JSON.parse(output);
+console.log(JSON.stringify(result));
+if (!result.ok) process.exitCode = 1;

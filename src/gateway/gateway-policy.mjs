@@ -1,0 +1,51 @@
+// Gateway requests are not trusted merely because they arrived over IPC:
+// a worker executes arbitrary code for its owner, so every request is scoped here.
+const CHAT_METHODS = new Set([
+  'sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'deleteMessage',
+  'sendDocument', 'sendPhoto', 'getChat',
+]);
+const ADMIN_TOPIC_METHODS = new Set([
+  'createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic',
+]);
+
+export function authorizeWorkerRequest(userId, method, payload, allowedFiles, allowedCallbacks, allowedPaths, adminChats = null) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  if (method === 'getMe') return !!adminChats && Object.keys(payload).length === 0;
+  if (CHAT_METHODS.has(method) || ADMIN_TOPIC_METHODS.has(method)) {
+    if ('inline_message_id' in payload || 'business_connection_id' in payload || 'direct_messages_topic_id' in payload) return false;
+    const chatId = payload.chat_id;
+    if (!Number.isSafeInteger(chatId)) return false;
+    if (ADMIN_TOPIC_METHODS.has(method)) return adminChats?.has(chatId) === true;
+    if (chatId !== userId && !(adminChats?.has(chatId))) return false;
+    if (payload.message_thread_id != null && !adminChats?.has(chatId)) return false;
+    // A reply may quote a message from ANOTHER chat (Bot API 7.0 external_reply): that would leak other users' chats.
+    const reply = payload.reply_parameters;
+    if (reply != null && (typeof reply !== 'object' || Array.isArray(reply) || (reply.chat_id != null && reply.chat_id !== chatId))) return false;
+    return true;
+  }
+  if (method === 'answerCallbackQuery') {
+    return typeof payload.callback_query_id === 'string' && allowedCallbacks.has(payload.callback_query_id);
+  }
+  if (method === 'getFile') return typeof payload.file_id === 'string' && allowedFiles.has(payload.file_id);
+  if (method === 'downloadFile') return typeof payload.file_path === 'string' && allowedPaths.has(payload.file_path);
+  return false;
+}
+
+export function collectFileIds(message) {
+  const ids = [];
+  for (const file of [...(message.photo || []), message.voice, message.audio, message.document]) {
+    if (typeof file?.file_id === 'string') ids.push(file.file_id);
+  }
+  return ids;
+}
+
+export function recoveryEntries(state, admin) {
+  return [
+    ...(state.orchestra?.enabled ? [{ active: { chatId: state.orchestra.chatId } }] : []),
+    ...Object.values(state.deploymentWatches || {}).map(w => ({ active: { chatId: w.chatId } })),
+    ...Object.values(state.jobs || {}).filter((entry) => entry?.active || entry?.queued?.length),
+    ...Object.values(state.loops || {}).map((loop) => ({ active: { chatId: loop.chatId } })),
+    ...(admin && state.vastSession?.phase === 'starting'
+      ? [{ active: { chatId: state.vastSession.chatId } }] : []),
+  ];
+}

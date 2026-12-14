@@ -1,0 +1,8 @@
+# Build context for deploy/Dockerfile.gateway. The bundle stage also excludes these when packing.
+.git
+**/.env*
+**/*.env
+data
+tmp
+**/node_modules
+**/__pycache__

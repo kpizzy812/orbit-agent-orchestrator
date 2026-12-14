@@ -1,0 +1,37 @@
+# Hosted Orbit gateway: runner hub + runner HTTP + Telegram transport for hosted tenants
+# (src/hosted/runner-gateway.mjs). Build it from the PUBLIC repository: the same tree is packed into
+# /app.tar.gz and handed to every runner the installer sets up, so it must be the published code.
+#   docker build -f deploy/Dockerfile.gateway -t orbit-gateway .
+# Runtime config is environment only (deploy/gateway-hosted.env.example); state lives in /data.
+
+FROM node:24-bookworm-slim AS bundle
+WORKDIR /src
+COPY . .
+# Refuse a private checkout: its non-English overlays and owner notes must never reach users.
+RUN if [ -e docs/public ] || [ -e docs/ru ] || [ -e src/locales/ru ]; then \
+      echo "deploy/Dockerfile.gateway must be built from the public export, not the private repository" >&2; exit 1; fi \
+ && test -f src/bot/bot.mjs -a -f runner/orbit-runner.mjs -a -f scripts/install-runner.sh \
+ && tar --sort=name --mtime='2026-01-01 00:00Z' --owner=0 --group=0 --numeric-owner \
+      --exclude=./.git --exclude='./.env*' --exclude='*.env' --exclude=./data --exclude=./tmp --exclude=./node_modules \
+      -cf - . | gzip -n -9 > /orbit-app.tar.gz
+
+FROM node:24-bookworm-slim
+WORKDIR /opt/orbit
+COPY package.json ./
+COPY src/ ./src/
+COPY runner/ ./runner/
+COPY scripts/install-runner.sh ./scripts/install-runner.sh
+COPY --from=bundle /orbit-app.tar.gz ./app.tar.gz
+# /data must exist and belong to the runtime user before a fresh named volume is mounted over it,
+# so the volume inherits the ownership. The directory holds token hashes: keep it private.
+RUN chmod -R a+rX /opt/orbit && mkdir -m 700 /data && chown node:node /data
+USER node
+ENV NODE_ENV=production \
+    RUNNER_HOST=0.0.0.0 \
+    RUNNER_PORT=8791 \
+    RUNNER_DATA_DIR=/data \
+    RUNNER_APP_BUNDLE=/opt/orbit/app.tar.gz
+EXPOSE 8791
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["node", "-e", "fetch('http://127.0.0.1:'+(process.env.RUNNER_PORT||8791)+'/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+CMD ["node", "src/hosted/runner-gateway.mjs"]

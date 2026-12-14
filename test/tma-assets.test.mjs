@@ -1,0 +1,207 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { voiceLink } from '../src/voice/voice-link.mjs';
+import { createTmaServer } from '../src/miniapp/tma-server.mjs';
+
+function build(t, change = '') {
+  const dir = mkdtempSync(path.join(tmpdir(), 'tma-static-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  for (const file of readdirSync('src/miniapp/web').filter(f=>/\.(html|css|js)$/.test(f))) {
+    writeFileSync(path.join(dir,file), readFileSync(path.join('src/miniapp/web',file),'utf8') + (file === 'microphone.js' ? change : ''));
+  }
+  mkdirSync(path.join(dir,'locales'));
+  for (const file of existsSync('src/miniapp/web/locales') ? readdirSync('src/miniapp/web/locales') : []) writeFileSync(path.join(dir,'locales',file), readFileSync(path.join('src/miniapp/web/locales',file),'utf8'));
+  execFileSync('sh',[path.resolve('src/miniapp/web/build-assets.sh')],{cwd:dir});
+  const [hash] = readdirSync(path.join(dir,'assets'));
+  assert.match(hash,/^[a-f0-9]{64}$/);
+  return {dir,hash};
+}
+
+test('all TMA entrypoints and nested modules share a content-addressed path',t=>{
+  const {dir,hash} = build(t);
+  assert.equal(build(t).hash,hash);
+  assert.notEqual(build(t,'\n// nested change').hash,hash);
+  const base = `assets/${hash}`;
+  for (const entry of ['index.html','call.html']) {
+    const html = readFileSync(path.join(dir,entry),'utf8');
+    assert.equal(html,readFileSync(path.join(dir,base,entry),'utf8'));
+    assert.ok(html.includes(`/${base}/app.css`));
+    assert.ok(html.includes(`/${base}/${entry==='call.html'?'call':'app'}.js`));
+  }
+  for (const file of readdirSync(path.join(dir,base)).filter(f=>f.endsWith('.js'))) {
+    const source = readFileSync(path.join(dir,base,file),'utf8');
+    for (const [,specifier] of source.matchAll(/from ['"]([^'"]+)['"]/g)) {
+      assert.equal(path.posix.dirname(path.posix.resolve('/',base,specifier)),`/${base}`);
+      assert.ok(readFileSync(path.join(dir,base,specifier)).length);
+    }
+  }
+});
+
+test('voice deep link stays open during session refresh on narrow and wide layouts', {skip:!process.env.TMA_TEST_PLAYWRIGHT}, async t=>{
+  const { chromium, devices } = await import(process.env.TMA_TEST_PLAYWRIGHT);
+  const {dir} = build(t);
+  const server = createTmaServer({webDir:dir,api:{},botToken:'test',ownerId:1});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const browser = await chromium.launch({executablePath:process.env.TMA_TEST_CHROME});
+  t.after(()=>browser.close());
+  const launch = new URL(voiceLink({url:'https://example.invalid/',owner:1,chatId:1}).web_app.url);
+  assert.equal(launch.searchParams.get('voice'),'1');
+  for (const [query,width,delay] of [[launch.search.slice(1),390,0],['voice=1',390,350],['startapp=voice',1024,0],['tgWebAppStartParam=voice',1024,350]]) {
+    const page = await browser.newPage(width === 390 && !delay ? devices['iPhone 13'] : {viewport:{width,height:800}});
+    page.setDefaultTimeout(4000);
+    await page.addInitScript(() => {
+      window.messages = [];
+      const track = window.micTrack = {stop(){ this.stopped = true; }};
+      navigator.mediaDevices.getUserMedia = async () => ({getTracks:()=>[track], getAudioTracks:()=>[track]});
+      window.RTCPeerConnection = class {
+        iceGatheringState = 'complete';
+        addTransceiver() {}
+        createDataChannel() {
+          return window.channel = {send:data=>messages.push(JSON.parse(data)), close(){}};
+        }
+        async createOffer() { return {type:'offer',sdp:'test'}; }
+        async setLocalDescription(desc) { this.localDescription = desc; }
+        async setRemoteDescription() { channel.onopen(); }
+        close() {}
+      };
+    });
+    await page.route('https://telegram.org/**',r=>r.fulfill({contentType:'text/javascript',body:`window.Telegram={WebApp:{initData:'test',ready(){},expand(){},onEvent(){},BackButton:{onClick(){},show(){},hide(){}}}}`}));
+    const session = {project:'demo',agent:'agy',id:'s',title:'Test',projectLabel:'Demo',agentShort:'agy'};
+    await page.route('**/api/**',async r=>{
+      if (r.request().url().endsWith('/orchestra') && r.request().method()==='POST') {
+        return r.fulfill({json:{ok:true,event:{target:'orchestrator',turn:'test-header',done:true,text:'🎤 How are you?\n**All** *done*.'}}});
+      }
+      if (r.request().url().endsWith('/rtc')) return r.fulfill({json:{type:'answer',sdp:'test'}});
+      if (r.request().url().endsWith('/sessions')) await new Promise(resolve=>setTimeout(resolve,delay));
+      await r.fulfill({json:{ok:true,sessions:[session],current:{...session,conv:'s'},enabled:true,rtc:true,fish:!delay,fishStreet:!delay,serverSpeech:true,token:'test',events:[]}});
+    });
+    await page.goto(`http://127.0.0.1:${server.address().port}/?${query}`);
+    await page.waitForSelector('#sheet.on .voice');
+    await page.waitForSelector('#sessions .srow');
+    assert.equal(await page.locator('#sheet.on .voice .participants select').inputValue(),'orchestrator');
+    assert.ok(await page.locator('#sheet.on .voice .toggle').isVisible());
+    async function checkLayout(screen) {
+      const settings = page.locator('.voice-settings');
+      assert.equal(await settings.isVisible(),false);
+      await page.waitForFunction(()=>document.querySelector('.voice .rtc')?.hidden === false);
+      assert.equal(await page.isVisible('.fish-notice'), !delay);
+      const ratio=await page.locator('.voice .transcript').evaluate(el=>el.clientHeight/window.innerHeight);
+      assert.ok(ratio>=.70, `${screen}: ${ratio}`);
+      t.diagnostic(`${screen} ${width}px: ${(ratio*100).toFixed(1)}% chat`);
+      await page.click('.settings-toggle');
+      assert.ok(await settings.isVisible());
+      assert.equal(await page.inputValue('.silence-ms'),screen === 'Browser' ? '2200' : '1500');
+      assert.equal(await page.inputValue('.neural'), delay ? 'dmitri' : screen === 'Browser' ? 'fish-street' : 'fish');
+      assert.equal(await page.locator('.neural option[value="fish"]').count(), delay ? 0 : 1);
+      assert.equal(await page.locator('.neural option[value="fish-street"]').count(), delay ? 0 : 1);
+      if (!delay) assert.match(await page.textContent('.provider'), /sent to Fish Audio.*local Piper/);
+      for (const selector of ['.radio input','.keep-alive input','.rtc input']) assert.ok(await page.isChecked(selector));
+      assert.ok(await page.isVisible('.radio input'));
+      assert.ok(await page.isVisible('.no-barge input'));
+      assert.equal(await page.isChecked('.no-barge input'), false);
+      await page.click('.settings-done');
+      assert.equal(await settings.isVisible(),false);
+    }
+    await checkLayout('TMA');
+    if (!delay) {
+      await page.click('.voice .toggle');
+      await page.waitForFunction(()=>messages.length > 0);
+      await page.click('.settings-toggle');
+      for (const silenceMs of [900,1500,2200]) {
+        await page.selectOption('.silence-ms',String(silenceMs));
+        assert.deepEqual(await page.evaluate(()=>messages.at(-1)),{type:'vad',silenceMs});
+      }
+      await page.selectOption('.neural','fish-street');
+      await page.click('.settings-done');
+      assert.ok(await page.isVisible('.fish-notice'));
+      assert.equal(await page.evaluate(()=>messages.at(-1).voice),'fish-street');
+      assert.equal(await page.evaluate(()=>JSON.parse(localStorage['voice.playback']).neural),'fish-street');
+      const mute = page.locator('.voice .controls .mute');
+      for (const muted of [true,false]) {
+        if (width === 390) await mute.tap(); else await mute.click();
+        assert.equal(await mute.getAttribute('aria-pressed'),String(muted));
+        assert.equal(await page.isVisible('.mute-badge'),muted);
+        assert.deepEqual(await page.evaluate(()=>[micTrack.enabled,!!micTrack.stopped,messages.at(-1)]),[!muted,false,{type:'mute',muted}]);
+        await page.evaluate(text=>channel.onmessage({data:JSON.stringify({type:'transcript',text})}),muted ? 'Do not send' : 'Uh so...');
+        assert.equal(await page.locator('.voice .outgoing').count(),0);
+        if (muted && process.env.TMA_SCREENSHOTS) await page.screenshot({path:path.join(process.env.TMA_SCREENSHOTS,`mute-${width}.png`),scale:'css'});
+      }
+      await page.click('.voice .stop');
+      await page.evaluate(()=>{ messages.length=0; });
+    }
+    if (width === 390 && !delay) {
+      await page.fill('.voice form input','Test');
+      await page.click('.voice form button');
+      await page.waitForSelector('.voice .transcript > div:not(.outgoing)');
+      const answer=await page.textContent('.voice .transcript > div:not(.outgoing)');
+      assert.match(answer,/All done\./);
+      assert.doesNotMatch(answer,/🎤|How are you|\*/);
+      await page.click('.voice .toggle');
+      await page.waitForFunction(()=>messages.length > 0);
+      assert.deepEqual(await page.evaluate(()=>messages[0]), {type:'barge',enabled:true});
+      assert.deepEqual(await page.evaluate(()=>messages[1]), {type:'vad',silenceMs:2200});
+      async function checkPhase(root, phase, label) {
+        await page.evaluate(phase=>channel.onmessage({data:JSON.stringify({type:'phase',phase})}),phase);
+        const state = page.locator(`${root} .state`);
+        assert.equal(await state.textContent(),label);
+        assert.equal(await state.evaluate(el=>getComputedStyle(el,'::before').animationName),'voice-pulse');
+      }
+      await checkPhase('#sheet','recognizing','Recognizing…');
+      await checkPhase('#sheet','thinking','Thinking…');
+      await page.click('.voice .collapse');
+      await page.waitForSelector('.voice-mini');
+      assert.equal(await page.textContent('.voice-mini .state'),'Thinking…');
+      await checkPhase('.voice-mini','synthesizing','Synthesizing…');
+      await checkPhase('.voice-mini','speaking','Speaking…');
+      await page.evaluate(()=>channel.onmessage({data:JSON.stringify({type:'speaking'})}));
+      assert.equal(await page.textContent('.voice-mini .state'),'Paused…');
+      await checkPhase('.voice-mini','speaking','Speaking…');
+      assert.equal(await page.evaluate(()=>messages.some(m=>m.type==='interrupt')),false);
+      await page.click('.voice-mini .open');
+      await page.evaluate(()=>{
+        for (const event of [{type:'phase',phase:'thinking'},{type:'transcript',text:'Question'},{type:'phase',phase:'listening'}]) {
+          channel.onmessage({data:JSON.stringify(event)});
+        }
+      });
+      assert.equal(await page.textContent('#sheet .voice .state'),'Thinking…');
+      assert.equal(await page.evaluate(()=>messages.filter(m=>m.type==='interrupt').length),1);
+      await page.click('#sheet .interrupt');
+      assert.equal(await page.textContent('#sheet .voice .state'),'Listening…');
+      assert.equal(await page.evaluate(()=>messages.filter(m=>m.type==='interrupt').length),2);
+      await page.click('#sheet .voice .stop');
+    }
+    if (!delay) {
+      const base = `http://127.0.0.1:${server.address().port}/call.html#${'a'.repeat(43)}`;
+      await page.goto(base);
+      await page.waitForSelector('#call .transcript');
+      await checkLayout('Browser');
+      await page.click('.settings-toggle');
+      await page.selectOption('.neural', 'irina');
+      await page.selectOption('.speed', '1.25');
+      assert.equal(await page.isVisible('.fish-notice'), false);
+      await page.check('.no-barge input');
+      for (const selector of ['.radio input','.keep-alive input','.rtc input']) await page.uncheck(selector);
+      assert.equal(await page.isVisible('.radio input'),false);
+      assert.equal(await page.isVisible('.no-barge input'),false);
+      // Changing only the fragment does not reload the call page.
+      await page.goto('about:blank');
+      await page.goto(base);
+      await page.waitForSelector('#call .settings-toggle');
+      await page.click('.settings-toggle');
+      await page.waitForSelector('.rtc input');
+      for (const selector of ['.radio input','.keep-alive input','.rtc input']) assert.equal(await page.isChecked(selector),false);
+      await page.check('.rtc input');
+      assert.ok(await page.isChecked('.no-barge input'));
+      assert.equal(await page.inputValue('.neural'), 'irina');
+      assert.equal(await page.inputValue('.speed'), '1.25');
+      await page.selectOption('.neural', 'fish');
+      assert.ok(await page.isVisible('.fish-notice'));
+    }
+    await page.close();
+  }
+});

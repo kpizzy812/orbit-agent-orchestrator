@@ -1,0 +1,130 @@
+import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { t } from '../i18n.mjs';
+
+const assert = (ok, reason) => { if (!ok) throw new Error(reason); };
+
+// Only trusted configuration can authorize a destination, never the request or saved approval.
+export function configuredPostChannel(value = process.env.TELEGRAM_POST_CHANNEL) {
+  const channel = typeof value === 'string' ? value.trim() : '';
+  return /^(?:@[a-z][a-z0-9_]{3,31}|-100\d+)$/i.test(channel) ? channel : null;
+}
+
+function publicationChannel(value) {
+  const channel = configuredPostChannel(value);
+  assert(channel, t('Publishing is disabled: set TELEGRAM_POST_CHANNEL (@username or a -100… channel ID). Preview is available.'));
+  return channel;
+}
+
+const coverTag = '<img src="tg://photo?id=cover"/>';
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+
+export function validatePost(text, format = 'html') {
+  assert(['html','markdown'].includes(format), t('Post format: html or markdown.'));
+  assert(typeof text === 'string' && text.trim(), t('The post text must not be empty.'));
+  assert(Array.from(text).length <= 32768, t('The Rich Message is longer than 32768 characters. Shorten the post.'));
+}
+
+function withCover(text, format, photo) {
+  const marker = format === 'html' ? /<img\s+[^>]*?\bsrc\s*=\s*["']tg:\/\/photo\?id=cover["'][^>]*>/i
+    : /!\[[^\]\n]*\]\(tg:\/\/photo\?id=cover\)/;
+  if (!photo) {
+    assert(!marker.test(text), t('For a cover, specify photo.'));
+    return text;
+  }
+  if (marker.test(text)) return text;
+  return (format === 'html' ? coverTag : '![](tg://photo?id=cover)') + '\n' + text;
+}
+
+function banner(root, file) {
+  assert(typeof file === 'string' && path.isAbsolute(file), t('Give an absolute path to a photo in the project.'));
+  const real = fs.realpathSync(file);
+  const rel = path.relative(fs.realpathSync(root), real);
+  assert(!rel.startsWith('..') && !path.isAbsolute(rel) && rel.split(path.sep).length > 1 &&
+    !rel.split(path.sep).some(p => p.startsWith('.')), t('The photo must be inside the project.'));
+  const fd = fs.openSync(real, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const st = fs.fstatSync(fd);
+    assert(st.isFile() && st.size > 0 && st.size <= 10*1024*1024, t('The photo must be up to 10 MB.'));
+    const bytes = fs.readFileSync(fd);
+    const png = bytes.subarray(0,8).toString('hex') === '89504e470d0a1a0a';
+    assert(png || bytes.subarray(0,3).toString('hex') === 'ffd8ff', t('Only PNG and JPEG are supported.'));
+    return {bytes, filename:png ? 'banner.png' : 'banner.jpg'};
+  } finally { fs.closeSync(fd); }
+}
+
+// Keep only a digest in approval state; never read the original project path
+// again after preview. Both worker and gateway can reconstruct the exact upload.
+function snapshot(dir, bytes) {
+  const folder = path.join(dir,'post-covers');
+  fs.mkdirSync(folder,{recursive:true,mode:0o700});
+  const hash = digest(bytes);
+  const file = path.join(folder,hash);
+  if (!fs.existsSync(file)) fs.writeFileSync(file,bytes,{flag:'wx',mode:0o600});
+  else fs.utimesSync(file,new Date(),new Date());
+  // Approval TTL is one day. Retain a margin for in-flight delivery.
+  for (const name of fs.readdirSync(folder)) {
+    if (!/^[a-f0-9]{64}$/.test(name)) continue;
+    const old = path.join(folder,name);
+    if (Date.now()-fs.lstatSync(old).mtimeMs > 2*86400000) fs.unlinkSync(old);
+  }
+  return hash;
+}
+
+function postPayload(chat_id, text, format, cover) {
+  validatePost(text,format);
+  const rich_message = {[format]:text};
+  if (cover) rich_message.media = [{id:'cover',media:{type:'photo',media:'attach://cover'}}];
+  return {method:'sendRichMessage',body:{chat_id,rich_message,...(cover ? {cover:cover.toString('base64')} : {})}};
+}
+
+export function richForm({chat_id,message_thread_id,rich_message,cover}) {
+  assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
+  const bytes = Buffer.from(cover,'base64');
+  assert(bytes.length && bytes.length <= 10*1024*1024, 'Invalid cover size');
+  const png = bytes.subarray(0,8).toString('hex') === '89504e470d0a1a0a';
+  assert(png || bytes.subarray(0,3).toString('hex') === 'ffd8ff', 'Invalid image');
+  const form = new FormData();
+  form.set('chat_id',String(chat_id));
+  if (message_thread_id) form.set('message_thread_id',String(message_thread_id));
+  form.set('rich_message',JSON.stringify(rich_message));
+  form.set('cover',new Blob([bytes],{type:png ? 'image/png' : 'image/jpeg'}),png ? 'cover.png' : 'cover.jpg');
+  return form;
+}
+
+export function approvedPost(a, owner, generation, dir, channel, now=Date.now()) {
+  const destination = publicationChannel(channel);
+  assert(a?.kind === 'post' && a.status === 'publishing' && a.owner === owner && generation && a.generation === generation &&
+    a.expiresAt > now && a.approvedAt != null && a.channel === destination && a.previewId, t('There is no valid publication approval.'));
+  // Never reinterpret a pre-upgrade preview as an approved Rich Message.
+  assert(a.format && !a.photoId, t('A new Rich preview is required.'));
+  let cover;
+  if (a.coverHash) {
+    assert(/^[a-f0-9]{64}$/.test(a.coverHash),'Invalid snapshot');
+    cover = fs.readFileSync(path.join(dir,'post-covers',a.coverHash));
+    assert(digest(cover) === a.coverHash, t('The cover has changed.'));
+  }
+  return postPayload(destination,a.text,a.format,cover);
+}
+
+export async function preparePost(args, {root,dir,owner,send,canPublish,route,channel:configuredChannel}) {
+  const {photo,channel,format='html',mode = channel ? 'channel' : 'preview'} = args;
+  assert(['preview','channel'].includes(mode), t('Choose preview or channel.'));
+  const publish = mode === 'channel';
+  const destination = publish ? publicationChannel(configuredChannel) : null;
+  if (publish) {
+    assert(canPublish, t('Publishing is available to the administrator only.'));
+    assert(channel === destination, t('Specify the channel set in TELEGRAM_POST_CHANNEL.'));
+  }
+  if (photo !== undefined) assert(typeof photo === 'string' && photo.trim(), t('Give the photo path.'));
+  validatePost(args.text,format);
+  const text = withCover(args.text,format,photo);
+  const cover = photo ? banner(root,photo).bytes : null;
+  const preview = postPayload(route?.chatId ?? owner,text,format,cover);
+  if (route?.threadId > 1) preview.body.message_thread_id = route.threadId;
+  const message = await send(preview.method,preview.body);
+  assert(message?.message_id, t('Could not save the preview.'));
+  const coverHash = publish && cover ? snapshot(dir,cover) : undefined;
+  return {kind:'post',text,format,channel:destination,previewId:message.message_id,coverHash};
+}

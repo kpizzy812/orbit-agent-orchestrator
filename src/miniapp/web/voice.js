@@ -1,0 +1,955 @@
+import { icon, orb } from './orbit.js';
+import { replayButton, stopReplay } from './replay.js';
+import { isFishVoice, rtcClient, rtcSupported, rtcVoice } from './rtc.js';
+import { microphone } from './microphone.js';
+import { isSpeechNoise, sentenceEnd, speechText } from './speech.js';
+import { t, data as i18nData } from './i18n.js';
+
+const moderator = 'orchestrator';
+const endpoint = '/api/orchestra';
+const normalize = text => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+export function validTargets(targets, names) {
+  return targets.length >= 1 && targets.length <= 4 && new Set(targets).size === targets.length
+    && targets.every(id => id && names.has(id));
+}
+
+// The first snapshot is a watermark, not a backlog to read aloud.
+export function eventReader(skip = () => {}) {
+  let cursor;
+  return (events, targets) => {
+    const fresh = [];
+    const initial = cursor === undefined;
+    cursor ??= -Infinity;
+    for (const event of [...events].sort((a, b) => a.seq - b.seq)) {
+      if (event.seq <= cursor) continue;
+      cursor = event.seq;
+      if (!initial && (targets.includes(event.target) || (targets.length > 1 && event.target === moderator))) fresh.push(event);
+      else skip(event);
+    }
+    return fresh;
+  };
+}
+
+// Parts of one utterance cut by the recorder's length limit are sent as a single
+// message. Only a part flagged `more` is held; anything else goes out at once.
+export function utteranceJoiner(send, holdMs = 30000, incomplete = () => {}) {
+  let parts = [], timer, gap = false;
+  const finish = timedOut => {
+    clearTimeout(timer);
+    const text = parts.join(' '), bad = gap || (timedOut && text);
+    parts = [];
+    gap = false;
+    // A lost middle part or a vanished continuation: never send the rest as a whole request.
+    if (bad) incomplete();
+    else if (text) send(text);
+  };
+  return {
+    push(text, more, lost = false, cont = false) {
+      // The tail of an utterance whose head is gone (timeout, reset, hang-up) is never a request alone.
+      if (cont && !parts.length && !gap) return;
+      if (text) parts.push(text);
+      if (lost) gap = true;
+      if (more && (parts.length || gap)) { clearTimeout(timer); timer = setTimeout(() => finish(true), holdMs); }
+      else finish(false);
+    },
+    reset() { clearTimeout(timer); parts = []; gap = false; },
+  };
+}
+
+export async function readStream(api, signal, receive) {
+  const stream = await api(`${endpoint}/stream`, undefined, { stream:true, signal });
+  const reader = stream.getReader(), decoder = new TextDecoder();
+  let buffer = '';
+  try {
+    while (!signal.aborted) {
+      const { value, done } = await reader.read();
+      if (done || signal.aborted) break;
+      const frames = (buffer + decoder.decode(value, { stream:true })).split(/\r?\n\r?\n/);
+      buffer = frames.pop();
+      for (const frame of frames) {
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
+        if (!data) continue;
+        let event;
+        try { event = JSON.parse(data); } catch { continue; }
+        if (typeof event?.target === 'string' && typeof event.turn === 'string' && event.turn &&
+            typeof event.text === 'string' && typeof event.done === 'boolean') receive(event);
+      }
+    }
+  } finally { reader.releaseLock(); }
+}
+
+// A polled final and the live stream share one transcript row and speech cursor.
+export function turnReader(append, say, announce = () => true, webRtc = () => false, wait = () => {}) {
+  const turns = new Map();
+  let latest;
+  function update({ target, turn, seq, text, done, requestId, silentVoice, waiting }, name, slot) {
+    if (requestId && requestId !== latest) return;
+    // A queue hint is a status line only: no transcript row, no speech.
+    if (waiting === true) { if (name) wait(true); return; }
+    if (text && name) wait(false);
+    const key = JSON.stringify([target, String(turn ?? seq)]);
+    let state = turns.get(key);
+    if (state?.done) return;
+    if (!state) {
+      if (turns.size >= 256) turns.delete(turns.keys().next().value);
+      state = { text:'', offset:0, requestId };
+      turns.set(key, state);
+    }
+    if (!name) { turns.set(key, { done:true }); return; }
+    if (silentVoice === true && webRtc()) state.muted = true;
+    text = speechText(text, {partial:!done});
+    // Some providers replay the complete first sentence before continuing
+    // a cumulative update. Only collapse a previously observed, complete
+    // prefix within this turn, never identical answers from different turns.
+    const prefix = state.text.length >= 12 && /[.!?…][»”"]*$/u.test(state.text) &&
+      text.startsWith(state.text) && text.slice(state.text.length).trimStart().startsWith(state.text)
+      ? state.text : state.prefix;
+    if (prefix && text.startsWith(prefix)) {
+      const tail = text.slice(prefix.length).trimStart();
+      if (tail.startsWith(prefix)) text = tail;
+    }
+    if (!done && text.length <= state.text.length) return;
+    // A silent final (e.g. [QUIET]) must not flush an earlier unfinished draft.
+    // Never replay a spoken prefix when the final answer has been rewritten.
+    if (!text.startsWith(state.text.slice(0, state.offset))) state.muted = true;
+    state.text = text;
+    if (done) turns.set(key, { done:true });
+    if (!text) return;
+    state.render ??= append(name);
+    state.render(text);
+    if (state.muted) return;
+    while (state.offset < text.length) {
+      const rest = text.slice(state.offset);
+      let end = sentenceEnd(rest, done) || (done ? rest.length : 0);
+      if ((!end || end > 160) && rest.length > 160) {
+        end = rest.lastIndexOf(' ', 160) + 1 || 160;
+        if (/[\uD800-\uDBFF]/.test(rest[end - 1])) end--;
+      }
+      if (!end) break;
+      const phrase = rest.slice(0, end).trim();
+      state.offset += end;
+      if (!phrase || /^[.!?…»”"]+$/u.test(phrase)) continue;
+      if (!state.started && phrase.length >= 12 && /[.!?…][»”"]*$/u.test(phrase)) state.prefix = phrase;
+      say((state.started || !announce() ? '' : `${name.split(' · ')[0]}. `) + phrase, slot);
+      state.started = true;
+    }
+  }
+  function interrupt() {
+    for (const state of turns.values()) {
+      state.muted = true;
+      if (!state.done && state.requestId && state.requestId === latest) state.render?.remove?.();
+    }
+  }
+  function reset() {
+    for (const key of turns.keys()) turns.set(key, { done:true });
+  }
+  return { update, interrupt, reset, select(id) { latest = id; } };
+}
+
+const speechLang = () => i18nData('voice.speechLang', 'en-US');
+const localVoices = synth => synth?.getVoices().filter(v => v.lang.toLowerCase().split(/[-_]/)[0] === speechLang().split('-')[0].toLowerCase()) || [];
+const voiceId = v => v.voiceURI || v.name;
+
+export function speech(browser, send, status, api, onInterrupt, hidden = () => false) {
+  const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
+  const synth = browser.speechSynthesis;
+  const canSpeak = !!(synth && browser.SpeechSynthesisUtterance);
+  let active = false, listener, timer, current, echo = '', echoUntil = 0;
+  const queue = [];
+  const supportsRtc = !!api && rtcSupported(browser);
+  let useRtc = false, rtc, neuralVoice, radio, bargeEnabled = true, silenceMs = 1500;
+  let rtcPhase = 'listening', awaitingReply = false, capturing = false, issue = '';
+  const phases = {
+    recognizing:t('Recognizing…'), thinking:t('Thinking…'), synthesizing:t('Synthesizing…'),
+    speaking:t('Speaking…'), paused:t('Paused…'),
+  };
+  function showPhase(phase) {
+    // The interrupt sent with a new request can acknowledge with listening
+    // before the first reply audio job. A manual interrupt has no pending reply.
+    if (phase === 'listening' && awaitingReply) phase = 'thinking';
+    if (phase === 'synthesizing' || phase === 'speaking') awaitingReply = false;
+    if (issue) status(issue);
+    else if (phase === 'listening') status(idle());
+    else if (typeof phase === 'string' && Object.hasOwn(phases, phase)) status(phases[phase], phase);
+    else return;
+    rtcPhase = phase;
+  }
+  let server = false, muted = false, paused = false, preferred = '', rate = 1;
+  const idle = () => muted ? t('Microphone is off') : capturing ? t('Listening…') : t('Turning on the microphone…');
+  const failure = message => hidden() ? pause() : stop(message);
+  const playback = () => current || Date.now() < echoUntil ? echo : '';
+  const joiner = utteranceJoiner(text => send(text), 30000, () => {
+    // One short request, spoken only while the call is live; nothing from the fragments is sent.
+    if (!active || paused) return;
+    status(t('Did not catch the whole phrase · please repeat'));
+    if (canSpeak || rtc) { queue.push({ text:t('I did not catch the whole phrase. Please repeat.') }); next(); }
+  });
+  const capture = () => microphone(browser, api, (text, recordedEcho, more, lost, cont) => {
+    const words = normalize(text);
+    joiner.push(words && !isSpeechNoise(text) && !recordedEcho.includes(` ${words} `) ? text : '', more, lost, cont);
+  }, interrupt, status, failure, playback, pause, () => { capturing = true; }, () => silenceMs);
+  function interrupt(forReply = false, audioOnly = false) {
+    awaitingReply = !!rtc && forReply === true;
+    if (!audioOnly) onInterrupt?.();
+    queue.length = 0;
+    rtc?.interrupt();
+    if (rtc?.open) showPhase('listening');
+    if (!current) return;
+    current = null;
+    echoUntil = Date.now() + 900;
+    synth.cancel();
+    status(idle());
+  }
+  function detach() {
+    capturing = false;
+    issue = '';
+    clearTimeout(timer);
+    rtc?.close();
+    rtc = null;
+    const old = listener;
+    listener = null;
+    joiner.reset();
+    try { old?.abort(); } catch { /* Already ended or failed to start. */ }
+  }
+  function pause(message) {
+    if (!active || paused) return;
+    paused = true;
+    detach();
+    interrupt();
+    status(t('{message} · tap “Resume”', { message: typeof message === 'string' ? message : t('Pause') }));
+  }
+  function stop(message = t('Microphone is off')) {
+    active = paused = muted = false;
+    detach();
+    interrupt();
+    status(Recognition || server || useRtc ? message : t('Recognition is unavailable. Use text.'));
+  }
+  function syncRadio() {
+    if (radio !== undefined) rtc?.radio(radio.enabled, radio.targets, rate, neuralVoice);
+  }
+  function startRtc() {
+    rtcPhase = 'listening';
+    issue = t('Connecting WebRTC…');
+    status(issue);
+    rtc = rtcClient(browser, api, {
+      voice:neuralVoice,
+      bargeEnabled,
+      ready(problem) {
+        if (silenceMs !== 1500 && !rtc.vad(silenceMs)) return;
+        capturing = true;
+        issue = problem;
+        showPhase('listening'); next(); syncRadio();
+      },
+      availability(problem) {
+        issue = problem;
+        showPhase(rtcPhase);
+      },
+      transcript(text) { if (!isSpeechNoise(text)) send(text); },
+      phase:showPhase,
+      failed(error) {
+        rtc = null;
+        awaitingReply = false;
+        capturing = false;
+        issue = '';
+        if (hidden()) return pause();
+        if (error?.name === 'TrackEnded') return pause(t('Microphone unavailable'));
+        if (error?.name === 'ConnectionLost') return pause(t('Connection lost'));
+        if (error?.name === 'NotAllowedError') return stop(t('No microphone permission. You can type instead.'));
+        if (!server && !Recognition) return pause(t('Could not connect'));
+        useRtc = false;
+        status(t('WebRTC unavailable · {state}', { state: idle() }));
+        listen();
+        next(); // Only phrases not yet handed to the channel remain queued.
+      },
+    });
+    rtc.mute(muted);
+    rtc.start();
+  }
+  function listen() {
+    if (!active || muted || paused) return;
+    if (hidden()) return pause(); // Never reacquire a microphone in the background.
+    if (server) {
+      listener = capture();
+      listener.start();
+      return;
+    }
+    try {
+      const rec = listener = new Recognition();
+      rec.onstart = () => {
+        if (listener !== rec) return;
+        capturing = true;
+        if (!current) status(idle());
+      };
+      rec.lang = speechLang();
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = e => {
+        if (rec !== listener) return;
+        const finals = [];
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const result = e.results[i];
+          const text = result[0].transcript.trim();
+          const words = normalize(text);
+          if (!words || isSpeechNoise(text) || playback().includes(` ${words} `)) continue;
+          interrupt();
+          if (result.isFinal) finals.push(text);
+        }
+        if (finals.length) send(finals.join(' '));
+      };
+      rec.onerror = e => {
+        if (listener !== rec || e.error === 'no-speech') return;
+        failure(['not-allowed', 'service-not-allowed'].includes(e.error)
+          ? t('No microphone permission. You can type instead.') : t('Recognition is unavailable. You can type instead.'));
+      };
+      rec.onend = () => {
+        if (listener !== rec) return;
+        listener = null;
+        capturing = false;
+        if (!current) status(idle());
+        if (hidden()) return pause();
+        timer = setTimeout(listen, 200);
+      };
+      rec.start();
+    } catch { stop(t('Could not turn on the microphone. You can type instead.')); }
+  }
+  function next() {
+    if (current || !queue.length || !active || paused) return;
+    if (rtc) {
+      while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice)) queue.shift();
+      return;
+    }
+    if (!canSpeak) { queue.length = 0; return; }
+    const { text, slot } = queue.shift();
+    const line = new browser.SpeechSynthesisUtterance(text);
+    const voices = localVoices(synth);
+    line.lang = speechLang();
+    if (voices.length) line.voice = voices.find(v => voiceId(v) === preferred) || voices[slot % voices.length];
+    line.rate = rate;
+    line.pitch = [1, .85, 1.15, .95, 1.25][slot];
+    echo = `${playback().trimEnd()} ${normalize(text)} `.slice(-600);
+    current = line;
+    line.onend = () => {
+      if (line !== current) return;
+      current = null;
+      echoUntil = Date.now() + 900;
+      status(idle());
+      next();
+    };
+    line.onerror = () => { if (line === current) failure(t('Speech error. The reply is available as text.')); };
+    status(muted ? t('Speaking · microphone is off') : t('Speaking · you can interrupt'));
+    synth.speak(line);
+  }
+  return {
+    silence() { interrupt(false, true); },
+    get supported() { return !!Recognition || server || useRtc; },
+    get canSpeak() { return canSpeak || useRtc; },
+    supportsRtc,
+    get rtcEnabled() { return useRtc; },
+    setSilence(ms) { silenceMs = ms; rtc?.vad(ms); },
+    barge(enabled) { bargeEnabled = enabled; rtc?.barge(enabled); },
+    useRtc(enabled) {
+      if (!active) useRtc = supportsRtc && enabled === true;
+    },
+    useServer(enabled) {
+      if (!active) server = Boolean(enabled && api && capture().supported);
+      return server;
+    },
+    get active() { return active; },
+    get muted() { return muted; },
+    get listening() { return active && capturing && !issue && !paused && !muted; },
+    get paused() { return paused; },
+    configure(id, speed, neural) { preferred = id; rate = speed; neuralVoice = neural; syncRadio(); },
+    radio(enabled, targets) {
+      radio = { enabled:enabled === true && targets.length === 1 && targets[0] === moderator, targets };
+      syncRadio();
+    },
+    start() {
+      if ((active && !paused) || hidden() || (!Recognition && !server && !useRtc)) return;
+      active = true;
+      paused = false;
+      if (useRtc) return startRtc();
+      status(idle());
+      listen();
+    },
+    toggleMute() {
+      if (!active || paused || hidden()) return;
+      muted = !muted;
+      if (rtc) {
+        rtc.mute(muted);
+        if (rtc && !rtc.open) showPhase(rtcPhase);
+        return;
+      }
+      if (muted) detach();
+      status(current ? (muted ? t('Speaking · microphone is off') : t('Speaking · you can interrupt')) : idle());
+      if (!muted) listen();
+    },
+    stop, interrupt, pause,
+    say(text, slot) {
+      if (!active || paused || (!canSpeak && !rtc)) return;
+      // Keep utterances short for mobile synthesis engines.
+      for (const part of speechText(text).match(/[\s\S]{1,180}(?:\s|$)|[\s\S]{1,180}/gu) || []) queue.push({ text: part, slot });
+      next();
+    },
+  };
+}
+
+function setupPlayback(panel, voice, controls) {
+  const synth = window.speechSynthesis;
+  const picker = panel.querySelector('.speaker'), speed = panel.querySelector('.speed');
+  const key = 'voice.playback';
+  let saved;
+  try { saved = JSON.parse(window.localStorage.getItem(key)); } catch { /* Private WebView */ }
+  let id = saved?.id || '';
+  const neural = panel.querySelector('.neural');
+  let choice = saved?.neural, fishAvailable = false;
+  neural.value = rtcVoice(choice, fishAvailable);
+  for (const rate of [.75, 1, 1.15, 1.25, 1.5, 1.75, 2]) speed.add(new Option(`${rate}×`, String(rate)));
+  speed.value = String(saved?.rate || 1);
+  if (!speed.value) speed.value = '1';
+  function refresh() {
+    picker.replaceChildren(new Option(t('Auto · by participants'), ''));
+    for (const v of localVoices(synth)) picker.add(new Option(v.name, voiceId(v)));
+    picker.value = id;
+    if (!picker.value) picker.value = '';
+    voice.configure(id, Number(speed.value), neural.value);
+  }
+  picker.onchange = neural.onchange = speed.onchange = event => {
+    if (event.target === neural) choice = neural.value;
+    id = picker.value;
+    const rate = Number(speed.value);
+    voice.configure(id, rate, neural.value);
+    try { window.localStorage.setItem(key, JSON.stringify({ id, rate, neural:choice })); } catch { /* Session only */ }
+    controls();
+  };
+  refresh();
+  synth?.addEventListener?.('voiceschanged', refresh);
+  return {
+    setFish(available, street) {
+      if (available === fishAvailable) return;
+      fishAvailable = available;
+      if (available) {
+        neural.add(new Option('Orbit Custom · Fish', 'fish'), 0);
+        if (street) neural.add(new Option('English Street · Fish', 'fish-street'), 1);
+      } else {
+        for (const option of [...neural.options]) if (isFishVoice(option.value)) option.remove();
+      }
+      neural.value = rtcVoice(!street && choice === 'fish-street' ? null : choice, available);
+      voice.configure(id, Number(speed.value), neural.value);
+    },
+    dispose() { synth?.removeEventListener?.('voiceschanged', refresh); },
+  };
+}
+
+export function mountVoice(body, api, initial, tg, reopen) {
+  const panel = document.createElement('div');
+  panel.className = 'voice';
+  panel.dataset.background = t('background');
+  panel.innerHTML = `
+    <header class="call-bar">
+      <button class="collapse" aria-label="${t('Minimize call')}">${icon('collapse')}</button>
+      <button class="home" title="${t('To the Orchestrator')}" aria-label="${t('To the Orchestrator')}">${icon('orbit')}</button>
+      <div class="call-title"><small></small><strong>${t('Orchestrator')}</strong></div>
+      <button class="external" hidden title="${t('Open in browser')}" aria-label="${t('Open in browser')}">${icon('external')}</button>
+      <button class="add" title="${t('Add participant')}" aria-label="${t('Add participant')}">${icon('add')}</button>
+      <button class="settings-toggle" aria-expanded="false" aria-label="${t('Settings')}" title="${t('Settings')}">${icon('settings')}</button>
+    </header>
+    <div class="connection" role="status">${t('Connecting…')}</div>
+    <div class="play-error" role="alert" hidden></div>
+    <section class="voice-settings" hidden>
+    <b>${t('Settings')}</b>
+    <div class="participants"></div>
+    <small class="meeting"></small>
+    <label class="background rtc" hidden><input type="checkbox" autocomplete="off"><span>${t('WebRTC · two-way audio')}<small>${t('The microphone streams to the server continuously until turned off. On failure it falls back to the regular mode.')}</small></span></label>
+    <small class="provider"></small>
+    <div class="playback soul-setting" hidden>
+      <label>${t('Orchestrator style · Telegram, calls and Siri')}<select class="soul-mode">
+        <option value="work">${t('Cofounder')}</option><option value="chill">${t('Chill')}</option>
+      </select></label>
+      <small role="status"></small>
+    </div>
+    <div class="playback">
+      <div><label>${t('Voice')}<select class="speaker"></select></label><label hidden>${t('Voice for calls and replay')}<select class="neural"><option value="dmitri">${t('Dmitri · Piper')}</option><option value="irina">${t('Irina · Piper')}</option></select></label><label>${t('Speed')}<select class="speed"></select></label></div>
+      <label class="pause-setting">${t('Pause at the end of a phrase')}
+        <select class="silence-ms" autocomplete="off">
+          <option value="900">${t('Fast · 0.9 s')}</option>
+          <option value="1500" selected>${t('Comfortable · 1.5 s')}</option>
+          <option value="2200">${t('Long thoughts · 2.2 s')}</option>
+        </select>
+      </label>
+    </div>
+    <label class="background keep-alive"><input type="checkbox" autocomplete="off"><span>${t('Keep the call going in the background')}<small>${t('The microphone and phrase sending stay on as long as the OS allows.')}</small></span></label>
+    <label class="background radio" hidden><input type="checkbox" autocomplete="off"><span>${t('Walkie-talkie')}<small>${t('Speak important orchestrator messages during the call.')}</small></span></label>
+    <small>${t('After you start, speech is sent for recognition automatically. Use headphones to avoid echo.')}</small>
+    <button class="settings-done">${t('Done')}</button>
+    </section>
+    <div class="transcript" role="log" aria-label="${t('Conversation')}">
+      <figure class="visual"><div class="halo">${orb()}<span class="mute-badge">${icon('muted')}</span></div><figcaption><span class="state" role="status"></span><span class="repeat-status" role="status">${t('Replaying · microphone is off')}</span></figcaption></figure>
+    </div>
+    <div class="voice-dock">
+      <div class="modes">
+        <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
+        <label class="background no-barge" hidden>${t('Do not interrupt')}<input type="checkbox" role="switch" autocomplete="off"></label>
+      </div>
+      <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
+      <form autocomplete="off"><input aria-label="${t('Your message')}" placeholder="${t('Type a message')}" required><button aria-label="${t('Send')}">${icon('send')}</button></form>
+      <small class="fish-notice" hidden>${t('Text to speak is sent to Fish Audio')}</small>
+    </div>`;
+  body.append(panel);
+  const find = selector => panel.querySelector(selector);
+  const participants = find('.participants'), log = find('.transcript'), input = find('form input');
+  const toggle = find('.toggle'), add = find('.add'), interrupt = find('.interrupt');
+  const connection = find('.connection'), visual = find('.visual');
+  const choice = find('.voice-choice');
+  let replaying = false, errorTimer;
+  function holdPlayback() {
+    if (!voice.active || voice.paused) return;
+    replaying = true;
+    const restore = !voice.muted;
+    panel.classList.add('replaying');
+    if (restore) voice.toggleMute();
+    voice.silence();
+    voice.radio(false, targets);
+    controls();
+    return () => {
+      replaying = false;
+      panel.classList.remove('replaying');
+      if (!voice.active || disposed) return;
+      voice.radio(radioChoice.checked, targets);
+      if (restore && voice.muted) voice.toggleMute();
+      controls();
+    };
+  }
+  function playbackOptions() {
+    return { voice:find('.neural').value, rate:Number(find('.speed').value), hold:holdPlayback,
+      error(message) {
+        const alert = find('.play-error');
+        alert.hidden = false;
+        alert.textContent = message;
+        clearTimeout(errorTimer);
+        errorTimer = setTimeout(() => { alert.hidden = true; }, 3500);
+      } };
+  }
+  let targets = [initial || ''], names = new Map(), ready = false, disposed = false, timer, generation = 0;
+  let controller, retry, callId, requestId, seq = 0;
+  function interruptTurn() {
+    turns.interrupt();
+    if (!requestId) return;
+    requestId = null;
+    turns.select(null);
+    api(`${endpoint}/interrupt`, {callId,target:targets[0],seq}).catch(()=>{});
+  }
+  function endCall() {
+    if (!callId) return;
+    const id = callId;
+    callId = null;
+    api(`${endpoint}/end`, {callId:id}, {keepalive:true}).catch(()=>{});
+  }
+  const turns = turnReader(append, (text, slot) => !replaying && voice.say(text, slot), () => targets.length > 1, () => voice.rtcEnabled,
+    busy => { connection.textContent = busy ? t('Session is busy, the reply will come shortly') : ''; });
+  const watermark = () => eventReader(event => turns.update(event, null));
+  let read = watermark();
+  const mini = document.createElement('div');
+  mini.className = 'voice voice-mini';
+  mini.innerHTML = `<div class="state" role="status"></div><div class="controls">
+    <button class="mute"></button><button class="stop">${t('Stop')}</button><button class="open">${t('Open')}</button></div>`;
+  const noBarge = find('.no-barge input');
+  const background = find('.keep-alive input');
+  const rtcChoice = find('.rtc input'), radioChoice = find('.radio input');
+  let serverSpeech = false;
+  const settings = find('.voice-settings');
+  const gear = find('.settings-toggle');
+  function showSettings(open) {
+    settings.hidden = !open;
+    gear.setAttribute('aria-expanded', String(open));
+    if (!open) log.scrollTop = log.scrollHeight;
+  }
+  choice.onclick = () => showSettings(true);
+  gear.onclick = () => showSettings(settings.hidden);
+  find('.settings-done').onclick = () => showSettings(false);
+  find('.collapse').onclick = () => document.getElementById('sheet-close')?.click();
+  function preference(key) {
+    try { return localStorage.getItem('voice.' + key) !== 'false'; } catch { return true; }
+  }
+  function remember(key, value) {
+    try { localStorage.setItem('voice.' + key, String(value)); } catch { /* private browsing */ }
+  }
+  background.checked = preference('background');
+  radioChoice.checked = preference('radio');
+  let preferRtc = preference('rtc');
+  let minimized = false, deactivated = tg?.isActive === false;
+  const hidden = () => document.hidden || deactivated;
+  const voice = speech(window, text => {
+    if (!hidden() || background.checked) send(text);
+  }, (message, phase = '') => {
+    if (!voice.active || voice.paused) { endCall(); if (replaying) stopReplay(); }
+    if (disposed) return;
+    for (const root of [panel, mini]) {
+      const state = root.querySelector('.state');
+      state.dataset.phase = phase || (message.startsWith(t('Listening')) ? 'listening' : message.startsWith(t('Speaking')) ? 'speaking' : '');
+      state.textContent = message;
+    }
+    if (!voice.active && minimized) dispose();
+    else controls();
+  }, api, interruptTurn, hidden);
+  const playback = setupPlayback(panel, voice, controls);
+  const silence = find('.silence-ms');
+  try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }
+  if (!silence.value) silence.value = '1500';
+  voice.setSilence(Number(silence.value));
+  silence.onchange = () => {
+    remember('silenceMs', silence.value);
+    voice.setSilence(Number(silence.value));
+  };
+  noBarge.checked = !preference('barge');
+  voice.barge(!noBarge.checked);
+  noBarge.onchange = () => {
+    remember('barge', !noBarge.checked);
+    voice.barge(!noBarge.checked);
+  };
+  radioChoice.onchange = () => {
+    remember('radio', radioChoice.checked);
+    if (!replaying) voice.radio(radioChoice.checked, targets);
+  };
+  rtcChoice.onchange = () => {
+    preferRtc = rtcChoice.checked;
+    remember('rtc', preferRtc);
+    voice.useRtc(!find('.rtc').hidden && rtcChoice.checked);
+    find('.state').textContent = voice.supported ? t('Microphone is off') : t('Recognition is unavailable. Use text.');
+    controls();
+  };
+  function controls() {
+    const valid = ready && validTargets(targets, names);
+    find('.pause-setting').hidden = !voice.rtcEnabled && !serverSpeech;
+    find('.no-barge').hidden = !voice.rtcEnabled;
+    find('.radio').hidden = !voice.rtcEnabled || targets.length !== 1 || targets[0] !== moderator;
+    const notice = find('.fish-notice');
+    const neural = find('.neural');
+    notice.hidden = !isFishVoice(neural.value);
+    choice.textContent = `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
+    rtcChoice.disabled = voice.active;
+    rtcChoice.checked = voice.rtcEnabled;
+    find('.speaker').parentElement.hidden = voice.rtcEnabled || !voice.canSpeak;
+    neural.parentElement.hidden = false;
+    find('.provider').textContent = !notice.hidden ? t('The text to speak is sent to Fish Audio. You can choose local Piper in the settings.')
+      : voice.rtcEnabled ? t('WebRTC · server-side recognition and speech.')
+      : serverSpeech ? t('Microphone → Groq Whisper. Phrases are sent after a pause.') : '';
+    toggle.hidden = voice.active && !voice.paused;
+    toggle.disabled = !valid || !voice.supported || hidden();
+    const startText = voice.paused ? t('Resume') : t('Start call');
+    const backgroundText = background.checked ? t(' · microphone in background') : '';
+    if (toggle.textContent !== startText + backgroundText) {
+      toggle.innerHTML = icon('mic') + startText + `<span>${backgroundText}</span>`;
+    }
+    panel.classList.toggle('mic-off', voice.active && voice.muted && !voice.paused);
+    panel.classList.toggle('listening', voice.listening);
+    panel.classList.toggle('in-background', background.checked && voice.listening);
+    for (const root of [panel, mini]) {
+      const mute = root.querySelector('.mute');
+      mute.hidden = !voice.active || (voice.paused && root === panel);
+      mute.disabled = hidden() || (voice.paused && !valid);
+      const mode = voice.paused ? 'resume' : voice.muted ? 'muted' : 'mic';
+      if (mute.dataset.mode !== mode) {
+        mute.dataset.mode = mode;
+        mute.innerHTML = mode === 'resume' ? t('Resume') : icon(mode);
+      }
+      mute.classList.toggle('off', voice.muted);
+      mute.classList.toggle('pending', !voice.paused && !voice.muted && !voice.listening);
+      mute.title = replaying ? t('Stop replay') : voice.paused ? t('Resume') : voice.muted ? t('Turn on the microphone') : t('Turn off the microphone');
+      mute.setAttribute('aria-label', mute.title);
+      if (voice.paused || replaying) mute.removeAttribute('aria-pressed');
+      else mute.setAttribute('aria-pressed', String(voice.muted));
+      root.querySelector('.stop').hidden = !voice.active;
+    }
+    interrupt.hidden = !voice.active || voice.paused || !voice.canSpeak;
+    find('form button').disabled = !valid;
+    add.disabled = !valid || targets.length >= Math.min(4, names.size);
+  }
+  function change(ids) {
+    generation++;
+    disconnect();
+    clearTimeout(timer);
+    turns.reset();
+    read = watermark();
+    ready = false;
+    voice.stop();
+    targets = ids;
+    log.replaceChildren(visual);
+    input.value = '';
+    render();
+    poll();
+  }
+  function render() {
+    const leader = targets.length === 1 && targets[0] === moderator;
+    panel.classList.toggle('leader', leader);
+    find('.home').disabled = leader;
+    find('.call-title small').textContent = leader ? t('Main console') : t('To the Orchestrator');
+    find('.call-title strong').textContent = targets.length > 1 ? t('Meeting · {n}', { n: targets.length }) : names.get(targets[0]) || t('Choose a session');
+    participants.replaceChildren();
+    targets.forEach((id, i) => {
+      const row = document.createElement('div');
+      const select = document.createElement('select');
+      select.setAttribute('aria-label', t('Participant {n}', { n: i + 1 }));
+      if (!names.has(id)) select.add(new Option(t('Choose a session'), ''));
+      for (const [key, name] of names) {
+        if (key === id || !targets.includes(key)) select.add(new Option(name, key));
+      }
+      select.value = names.has(id) ? id : '';
+      select.onchange = () => change(targets.map((v, j) => i === j ? select.value : v));
+      row.append(select);
+      if (targets.length > 1) {
+        const remove = document.createElement('button');
+        remove.textContent = '×';
+        remove.setAttribute('aria-label', t('Remove participant {n}', { n: i + 1 }));
+        remove.onclick = () => change(targets.filter(v => v !== id));
+        row.append(remove);
+      }
+      participants.append(row);
+    });
+    find('.meeting').textContent = targets.length > 1 ? t('Meeting · the moderator will receive the replies for a summary.') : '';
+    controls();
+  }
+  function append(name, text) {
+    const item = document.createElement('div');
+    if (name === t('Me')) item.className = 'outgoing';
+    const author = document.createElement('strong');
+    author.textContent = name;
+    const content = document.createTextNode(text || '');
+    const head = document.createElement('header');
+    head.append(author, replayButton(api, () => content.data, playbackOptions));
+    item.append(head, content);
+    log.append(item);
+    if (log.childElementCount > 61) visual.nextElementSibling.remove();
+    log.scrollTop = log.scrollHeight;
+    const render = value => {
+      content.data = value;
+      log.scrollTop = log.scrollHeight;
+    };
+    render.remove = () => item.remove();
+    return render;
+  }
+  async function send(text) {
+    if (!ready || disposed || !text || !validTargets(targets, names)) return;
+    const turn = generation;
+    stopReplay();
+    voice.interrupt(true);
+    const latest = ++seq;
+    requestId = callId && targets.length === 1 ? window.crypto.randomUUID() : null;
+    turns.select(requestId);
+    append(t('Me'), text);
+    try {
+      const result = await api(endpoint, { targets, text, callId, seq:latest, requestId });
+      if (!result.ok) throw new Error();
+      if (result.event && !disposed && generation === turn && seq === latest) deliver(result.event);
+    } catch {
+      if (disposed || generation !== turn || seq !== latest) return;
+      voice.stop();
+      append(t('Error'), t('Sending was not confirmed. Check the session before retrying.'));
+      if (!input.value) input.value = text;
+    }
+  }
+  function deliver(event) {
+    const { target } = event;
+    const selected = validTargets(targets, names) && (targets.includes(target) || (targets.length > 1 && target === moderator));
+    turns.update(event, selected ? names.get(target) : null, target === moderator ? 0 : targets.indexOf(target) + 1);
+  }
+  function disconnect() {
+    clearTimeout(retry);
+    retry = null;
+    controller?.abort();
+    controller = null;
+  }
+  async function connect() {
+    retry = null;
+    if (!ready || disposed || controller || !window.AbortController) return;
+    controller = new AbortController();
+    const { signal } = controller;
+    try { await readStream(api, signal, deliver); }
+    catch { /* Polling continues independently. */ }
+    if (!signal.aborted) {
+      disconnect();
+      retry = setTimeout(connect, 5000);
+    }
+  }
+  const mode = find('.soul-mode');
+  const modeStatus = find('.soul-setting small');
+  let savedMode, modeRevision = 0;
+  mode.onchange = async () => {
+    mode.disabled = true;
+    modeStatus.textContent = t('Saving…');
+    try {
+      const result = await api(`${endpoint}/mode`, {mode:mode.value});
+      if (result.soulMode !== mode.value) throw Error();
+      savedMode = result.soulMode;
+      modeStatus.textContent = t('Saved');
+    } catch {
+      mode.value = savedMode;
+      modeStatus.textContent = t('Could not save the style');
+    } finally {
+      modeRevision++;
+      mode.disabled = false;
+    }
+  };
+  let pollFailures = 0;
+  async function poll() {
+    const epoch = generation;
+    try {
+      const revision = modeRevision;
+      const data = await api(endpoint);
+      if (disposed || epoch !== generation) return;
+      if (data.enabled === undefined) throw new Error();
+      if (!data.enabled) {
+        disconnect();
+        ready = false;
+        voice.stop();
+        connection.textContent = t('The orchestrator is disabled. Reopen the panel after it is enabled.');
+        return;
+      }
+      pollFailures = 0;
+      const updated = new Map([[moderator, t('Orchestrator')]]);
+      for (const s of data.sessions) updated.set(s.id, `${s.title || s.id} · ${s.project} / ${s.agent}${s.running ? t(' · working') : ''}`);
+      const available = data.rtc === true && voice.supportsRtc;
+      if (available && !voice.active) voice.useRtc(preferRtc);
+      if (!mode.disabled && revision === modeRevision && ['work','chill'].includes(data.soulMode)) {
+        find('.soul-setting').hidden = false;
+        mode.value = savedMode = data.soulMode;
+      }
+      playback.setFish(data.fish === true, data.fishStreet === true);
+      find('.rtc').hidden = !available;
+      if (find('.rtc').hidden && voice.rtcEnabled) {
+        voice.stop();
+        voice.useRtc(false);
+        if (disposed) return;
+      }
+      serverSpeech = voice.useServer(data.serverSpeech);
+      if (!ready && !voice.active && voice.supported) find('.state').textContent = t('Microphone is off');
+      ready = true;
+      connection.textContent = '';
+      if (updated.size !== names.size || [...updated].some(([key, value]) => names.get(key) !== value)) {
+        names = updated;
+        if (voice.active && targets.some(id => !names.has(id))) voice.stop(t('The session is unavailable. Choose another.'));
+        render();
+      }
+      if (disposed) return;
+      controls();
+      if (!controller && !retry) connect();
+      for (const event of read(data.events, targets)) deliver({ ...event, done:true });
+    } catch (error) {
+      if (disposed || epoch !== generation) return;
+      // A missed HTTP snapshot does not imply the media connection has died.
+      if (error?.status === 401 || ++pollFailures >= 3 || !voice.active) {
+        ready = false;
+        if (error?.status === 401) voice.stop(t('Session ended'));
+        else if (voice.active) voice.pause(t('No connection'));
+        else controls();
+      }
+      connection.textContent = t('No connection to the orchestrator. Retrying…');
+    }
+    if (!disposed) timer = setTimeout(poll, ready ? 2000 : 5000);
+  }
+  const external = find('.external');
+  let handoff, expires = 0;
+  external.hidden = !tg?.openLink;
+  external.onclick = async () => {
+    if (handoff && Date.now() < expires) {
+      voice.stop();
+      tg.openLink(handoff, { try_instant_view:false });
+      handoff = null;
+      external.innerHTML = icon('external');
+      return;
+    }
+    external.disabled = true;
+    try {
+      const { ticket } = await api('/api/orchestra/ticket', {});
+      if (!ticket || disposed) throw Error();
+      handoff = new URL(`./call.html#${ticket}`, import.meta.url).href;
+      expires = Date.now()+55000;
+      external.textContent = t('Go ↗');
+    } catch { external.textContent = t('Retry ↗'); }
+    finally { external.disabled = false; }
+  };
+  function home() {
+    if (targets.length === 1 && targets[0] === moderator) return;
+    showSettings(false);
+    change([moderator]);
+  }
+  find('.home').onclick = home;
+  panel.addEventListener('click', event => {
+    if (event.target.closest('button, label')) {
+      try { tg?.HapticFeedback?.impactOccurred('light'); } catch {}
+    }
+  });
+  add.onclick = () => { showSettings(true); change([...targets, '']); };
+  toggle.onclick = () => {
+    if (!disposed && ready && validTargets(targets, names)) {
+      stopReplay();
+      callId ||= window.crypto?.randomUUID?.();
+      voice.radio(radioChoice.checked, targets);
+      voice.start();
+    }
+  };
+  for (const root of [panel, mini]) {
+    root.querySelector('.mute').onclick = () => {
+      if (replaying) { stopReplay(); return; }
+      if (voice.paused) toggle.onclick(); else voice.toggleMute();
+    };
+    root.querySelector('.stop').onclick = () => voice.stop();
+  }
+  mini.querySelector('.open').onclick = reopen;
+  interrupt.onclick = () => { stopReplay(); voice.interrupt(); };
+  find('form').onsubmit = e => {
+    e.preventDefault();
+    const text = input.value.trim();
+    input.value = '';
+    send(text);
+  };
+  find('.state').textContent = !voice.supported ? t('Recognition is unavailable. Use text.') : !voice.canSpeak ? t('No speech output · replies will appear as text.') : t('Microphone is off');
+  controls();
+  poll();
+  function visibility() {
+    if (hidden() && !background.checked) { stopReplay(); voice.pause(); }
+    controls();
+  }
+  const deactivate = () => { deactivated = true; visibility(); };
+  const activate = () => { deactivated = false; visibility(); };
+  background.onchange = () => { remember('background', background.checked); visibility(); };
+  document.addEventListener('visibilitychange', visibility);
+  window.addEventListener('pagehide', voice.pause);
+  tg?.onEvent?.('deactivated', deactivate);
+  tg?.onEvent?.('activated', activate);
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    stopReplay();
+    clearTimeout(errorTimer);
+    disconnect();
+    clearTimeout(timer);
+    voice.stop();
+    document.removeEventListener('visibilitychange', visibility);
+    window.removeEventListener('pagehide', voice.pause);
+    tg?.offEvent?.('deactivated', deactivate);
+    tg?.offEvent?.('activated', activate);
+    playback?.dispose();
+    mini.remove();
+    panel.remove();
+  }
+  return {
+    home, holdPlayback,
+    get active() { return voice.active; },
+    minimize() {
+      if (disposed || !voice.active || minimized) return;
+      showSettings(false);
+      minimized = true;
+      panel.remove();
+      document.body.append(mini);
+    },
+    restore(body) {
+      if (disposed) return;
+      minimized = false;
+      mini.remove();
+      body.append(panel);
+      log.scrollTop = log.scrollHeight;
+    },
+    dispose,
+  };
+}

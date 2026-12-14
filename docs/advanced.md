@@ -1,0 +1,126 @@
+# Orbit: advanced features
+
+[Quick start](../README.md) · Paths in commands are relative to the repository root.
+
+## Supported agents
+Switch in one tap with `/agent` (or `ag -a <agent>` in the terminal):
+- **Antigravity (`agy`)**: text, voice messages (native), images, files, model and effort selection, and picking up chats and history from `tmux`/your computer
+- **Claude Code (`claude`)**: text, images, voice messages (transcribed automatically via `agy`/`gemini`), model selection
+- **Codex CLI (`codex`)**: text, images (`--image`), voice messages (transcribed automatically via `agy`/`gemini`), model selection
+- **Codex via the Claude Code MCP bridge**: a separate experimental feature. It is off for new users and becomes available only after Claude Code is set up and signed in and the risks are confirmed in a private chat: `/agent` → "Codex in Claude Code". Claude may pass Codex requests and project data to another service, separate charges may apply, and image generation writes PNG files. A trusted root administrator keeps the previous "on" state when Claude Code is configured. Choosing `/agent codex` directly does not depend on this switch.
+- **Gemini CLI (`gemini`)**: text, voice messages (native), images, files, model selection
+- **Any custom CLI**: through the optional `agents.custom.json` file
+
+## Features
+- **Personal mode:** access only for `OWNER_ID` (a group is also supported, but its members can see the replies). **Shared mode:** access only for the listed Telegram IDs, each with a separate Linux user and a private chat.
+- **Parallel work and Topics (Forum; personal mode only):**
+  - Create a private group with Topics enabled, add the bot as an admin with the "Manage topics" right, and send `/sync`. The bot creates a separate topic for each project.
+  - Each topic keeps its own project, agent, model and chat. Tasks in different topics (and in different projects in the private chat) run **in parallel**.
+  - **Hybrid parallel work on a single project:**
+    - A quick parallel run right in the same topic: the **`🔀 Parallel here`** button (while the agent is busy) or the **`/bg <task>`** command. Each session has its own live status and a `#xxxx` tag, and you can continue it with a plain **Reply** to the agent's answer.
+    - A longer, separate branch: the **`⚡ Temporary topic`** button (or `/parallel`). At the bottom of replies and in the menu there are **`🔒 Close topic`** and **`🗑 Delete topic`** buttons (`/close`, `/deltopic`); the conversation history stays available in `/chats` and `/history`.
+  - If two parallel tasks run in the same folder, the bot warns the user and reminds the agent to use a separate `git worktree`.
+- **📖 Session history (`/history`):** paged view of `👤 You` / `🤖 Agent` messages (including chats started on your computer in `tmux`), plus an export of the full history to a `.md` file
+- **⚡ Interrupt on the fly:** the `⚡ Interrupt now` button (or `/steer <text>` / `>> <text>`) interrupts the current step and immediately sends a new instruction to the same chat
+- **🎛 Model and effort selection (`/model`):** a live list of models from `agy models` plus presets for `claude`/`codex`/`gemini`
+- **🔗 Shared chats with `tmux`/your computer (`/chats`):** reads the Antigravity CLI `conversation_summaries.db` database
+- **📝 `/diff` and `!command`:** instant `git status`/`git diff` (and a `.diff` file export), plus bash commands such as `!git log -5` that spend no tokens
+- **📊 `/usage`:** token statistics (input / output / thinking / cache) per chat, per day and per week
+- Forwarding of agent slash commands (`/plan`, `/compact`, `/goal`, `/boost`, `/btw`)
+- Voice messages, photos/screenshots and documents
+- Push notifications in Telegram when a reply finishes in `tmux` (`src/bot/notify-hook.mjs` + `~/.gemini/config/hooks.json`)
+- Interactive `tmux` launcher `scripts/ag`
+
+## Shared bot for a team (pilot)
+
+[Isolation and Mini App](tenant-security.md) · [Client management and doctor](tenant-cli.md)
+
+One bot and one Telegram token: each regular user gets a separate process under **their own unprivileged Linux UID**, with a private `HOME`, projects and history. The gateway is the only process that reads Telegram updates; the token is never passed to regular users. Only **private chats** work for them (`chat.id === Telegram user ID`). An optional **trusted administrator** can keep their previous root environment, sessions and group topics when moving from a personal bot (see below). A root administrator has access to all environments and to the token on disk; this is not end-to-end encryption.
+
+**Network protection:** before starting workers, the gateway applies per-UID `nftables` rules (blocking loopback, private and link-local ranges, and the host's own addresses; the exception is DNS at `127.0.0.53:53`). If the rules cannot be installed, the gateway does not start. Root and `nft` are required. The rules persist after the gateway stops: this is deliberate fail-closed behavior, and the UID of a deleted user stays on the block list until an administrator cleans it up manually. This is **not** a full network sandbox: publicly reachable internal services, new host addresses, unix sockets and other networks must be checked separately. If a CLI uses a local proxy for authorization, the blocked localhost will require a different sign-in method. Check access under each UID before onboarding colleagues.
+
+1. Place a clean copy of the repository in `/opt/agy-bot` (the directory and files are readable by regular Linux users; **do not copy your personal `.env`, `data/` or keys there**). Adjust the path in `deploy/agy-gateway.service` if the location differs.
+2. Create `/etc/agy-bot` with mode `0700` and the file `/etc/agy-bot/users.json` containing `[]` with mode `0600` (owned by root). Create `/etc/agy-bot/gateway.env` with `BOT_TOKEN`, `AGY_INVITER_ID` and, if needed, the checklist address (see the [example](../deploy/gateway.env.example)), with mode `0600`. Do not forward CLI keys in Telegram and do not add them to the gateway config.
+3. First stop the personal instance that uses the same token; then install `deploy/agy-gateway.service` as `/etc/systemd/system/agy-gateway.service`, run `systemctl daemon-reload` and `systemctl enable --now agy-gateway`. At this stage the gateway only answers `/id`, `/setup` and `/start` from clients that have not been added yet, and runs no tasks for anyone.
+4. Invitations can be sent by the owner of the ID in `AGY_INVITER_ID` (without creating a root worker) or by a trusted root administrator. Each person gets their Telegram ID by sending `/id` to the bot in a private chat. The trusted administrator sends `/invite <Telegram-ID>` to the bot **in a private chat**: the gateway creates a separate Linux user with a private `HOME` and `HOME/projects`, applies network protection for that UID and grants access without a restart. Do not give these system users `sudo`, Docker access or access to other privileged services.
+5. Install the CLI agents users may use (in the shared PATH, not only in the administrator's home folder) and the GitHub CLI `gh`. The invited person sends `/start` in a private chat, chooses a subscription and signs in to the CLI through the bot. For private repositories they open `/git`, enter a one-time code on the GitHub site and use their own GitHub account; no password or token is sent in Telegram. Start with 2-3 trusted colleagues and check access under each UID.
+
+### Keep the administrator's current root session when migrating
+
+This is an optional mode for an existing privileged account, not for clients. **Before starting the gateway**, prepare private (0700) system HOME for UID 0 and a `projects/` directory inside it. Create a private data directory (0700) and a settings file (0600) inside that HOME, or use the ones you already have. Add to `gateway.env`:
+
+```text
+AGY_ADMIN_ID=<administrator's personal Telegram ID>
+AGY_ADMIN_DATA_DIR=<absolute path to the data directory>
+AGY_ADMIN_ENV_FILE=<absolute path to the administrator's settings file>
+```
+
+For publishing, set `TELEGRAM_POST_CHANNEL` in `gateway.env` itself. Publishing is disabled by default.
+
+In `users.json` add the entry `{ "telegramId": <the same ID>, "uid": 0, "gid": 0, "home": "<system HOME of UID 0>", "admin": true }`. This exception is available only for the ID in `AGY_ADMIN_ID`, and only for the root account with the system home directory of UID 0; the previous projects, `state.json`, history, CLI context and topics stay in place. Do not add colleagues this way: the root worker is a trusted administrator and is **not isolated** from their data. The gateway token and the old `.env` must stay inaccessible to regular UIDs. When switching over, do not run the old and new pollers at the same time.
+
+The gateway keeps the Telegram offset in `/var/lib/agy-bot-gateway/offset.json` across restarts. This is not a transactional queue: if a crash happens in the middle of a run, a task may run twice or fail to finish. Do not entrust the pilot bot with irreversible operations without manual review.
+
+Verification: the administrator checks `systemctl status agy-gateway`, a colleague sends `/start` to the bot **in a private chat**, picks their project via `/projects` and tries a test task. Make sure they see only their own projects and history, and that another user cannot read their files. Do not give the agent access to corporate repositories until you have verified the environment permissions and CLI authorization for each person.
+
+In shared mode, `tmux` notifications through `src/bot/notify-hook.mjs` are not connected yet: the hook is designed for a personal instance. The bot's interactive commands and its session history work inside each user's own account.
+
+**Important:** the root gateway and the system administrator remain trusted. Isolation does not protect users from a malicious administrator or from a compromise of the gateway itself. Publishing the repository does not by itself enable this mode: installing it on a server is a separate action.
+
+## Open model on Vast (trusted administrator only)
+
+In a private chat or topic: `/vast coder 10`, `/vast eco 5` or `/vast max 20` (the number is the spending limit in USD; $10 if omitted). The bot rents a GPU in the background and sends a message to the same chat after the model has actually answered. After that, the current chat automatically selects the `vast` agent; subsequent messages run in the already selected project folder and its own session history. `/vast status` shows the state and spending, `/vast stop` ends the rental. Only one preset runs at a time for the whole bot. The chosen spending limit and the service cap of 3 hours apply.
+
+Repositories are not listed in the Vast settings: the current `PROJECTS_DIR`, project and topic worktree are used. For new development, choose a shared directory or create a folder via "➕ Project", then ask the agent to clone the given Git repository or create a new one through the `gh` already configured on the server.
+
+Server installation (by the administrator, after reviewing the code):
+
+```bash
+python3 -m venv /opt/agy-bot/.venv-vast
+/opt/agy-bot/.venv-vast/bin/pip install -r /opt/agy-bot/src/vast/proxy/requirements.txt
+install -m 600 deploy/vast.env.example /etc/agy-bot/vast.env
+# Fill in VAST_API_KEY in /etc/agy-bot/vast.env without sending it to Telegram.
+install -m 644 deploy/agy-vast@.service /etc/systemd/system/agy-vast@.service
+systemctl daemon-reload
+```
+
+The service is not enabled at boot: the bot starts it only on command. `ExecStopPost` removes only the instance labeled `agy-vast-<preset>`; a local Workbench with other labels is not affected. When the gateway restarts, the wait for readiness is resumed from the saved state; the running model stays in a separate systemd service.
+
+## Telegram Mini App
+
+Set `TMA_URL` (public HTTPS, reverse-proxied to `127.0.0.1:${TMA_PORT:-8787}`) in `.env` and restart the bot.
+The bot sets the chat menu button and adds "✨ Open app" to `/menu`.
+The app (`src/miniapp/web/`, no build step) shows the current chat, lets you send messages, stop a run, switch
+chats/projects/agents, and renders markdown and code blocks. API access is owner-only (Telegram `initData` HMAC).
+Replies are still mirrored to the Telegram chat.
+
+Orbit pins the orchestrator above project sessions. The orbit icon in a project returns to it without
+starting the microphone. The theme button overrides the Telegram palette (dark outside Telegram).
+Message replay synthesizes the displayed text, not the original microphone recording. The voice and
+speed come from call settings. Fish Audio sends cleaned text off-device; choose Dmitri or Irina for
+local Piper (`RTC_PYTHON`, `RTC_ESPEAK`, `RTC_PIPER_DIR`). Replay does not silently change providers.
+The authenticated replay route takes at most 1,200 characters per segment, up to 24 requests/minute
+per bot, with two simultaneous syntheses and a five-minute, 16 MiB in-memory audio cache.
+
+For the browser smoke test, set `TMA_TEST_PLAYWRIGHT` to the Playwright module path and supply the
+three local Piper variables above. `node --test test/orbit.test.mjs` uses signed test data and a
+simulated Telegram host. Set `ORBIT_PREVIEW_DIR` to an existing directory to save the screenshots.
+
+## Worktrees
+
+Branch workspaces created by the bot live in `~/.local/share/agy/worktrees/<project>/` (override with
+`AGY_WORKTREES_DIR` in the service environment), not in `PROJECTS_DIR`. Linked worktrees and `*-archive-*` folders inside `PROJECTS_DIR`
+are hidden from the project and session lists. A background janitor (at start, then every 30 min) removes a
+managed worktree when it is unreferenced and idle for 6 h, or when its branch is merged into `origin`'s default
+branch and idle for 24 h. Removal is refused if there are uncommitted or untracked files, or ignored files that are
+not regenerable caches (e.g. `.env`); `node_modules`, `.next`, `dist`, `*.tsbuildinfo` and similar never block it.
+In the Mini App, tap the branch chip in the chat header to switch or create a branch.
+
+### Keeping agents from littering worktrees
+
+- Claude-based agents get a system-prompt rule (other agents get it on the first prompt of a new chat), the native
+  `EnterWorktree` tool is disabled, and a `PreToolUse` hook (`scripts/worktree-guard.mjs`) rejects `git worktree add`
+  outside `AGY_WORKTREES_DIR` (exported to agents).
+- As a safety net the janitor also removes worktrees agents made on their own (e.g. `PROJECTS_DIR/<name>-x`,
+  `.claude/worktrees`) when they are clean, every commit is already on a remote, no process runs inside them and they
+  have been idle for 48 h. New wizard installations disable this last step (`AGY_FOREIGN_WORKTREE_SWEEP=0`).

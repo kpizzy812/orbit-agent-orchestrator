@@ -1,0 +1,704 @@
+import { randomBytes } from 'node:crypto';
+import { t } from '../i18n.mjs';
+import { createMemory } from './memory-core.mjs';
+import { createScheduler } from './orchestra-scheduler.mjs';
+import { createOrchestra } from './orchestra.mjs';
+import { safeReason } from './orchestra-approvals.mjs';
+import { createTopicWorktree } from '../agents/git-workspaces.mjs';
+import { turnEffort } from '../voice/voice-turn.mjs';
+
+// Translate a stable session address back into the bot's existing job/queue model.
+export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null,
+  isolate = (base, project) => createTopicWorktree(base, null, project), log = entry => console.error(JSON.stringify(entry)) }) {
+  const memory = createMemory(dir);
+  const scheduler = createScheduler(dir);
+  const agents = () => registry.list().filter(a => a.resolvedBin && (trusted || a.id !== 'vast')).map(a => a.id);
+  const leadKey = 'orchestra:leader';
+  // Each live call gets its own lane and CLI session: voice never waits behind
+  // the leader's text or background queue and never writes to the leader convId.
+  const callPrefix = 'orchestra:call:';
+  const callSessions = new Map(), endedCalls = new Set();
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, projects:listProjects, getProjectDir, submit,
+    stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
+  const s = state.orchestra;
+  const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
+  const topicAt = (chat, thread) => state.contexts[`${chat}:${thread}`];
+  const open = c => c && c.threadId > 1 && !c.closed && !c.deleted;
+  const leaderId = id => Boolean(id && (id === s.convId || s.leaderIds?.includes(id)));
+  const current = task => !task.orchestra || task.orchestra.generation === s.generation;
+
+  function checkLocation(chatId, threadId) {
+    if (chatId !== s.chatId && chatId !== owner) throw Error(t('The session is in another chat.'));
+    if (!threadId) return;
+    const topic = topicAt(chatId, threadId);
+    if (!topic || topic.deleted) throw Error(t('The topic was deleted. To restore it: /orchestrator on.'));
+    if (!open(topic)) throw Error(t('The topic is closed. To restore it: /orchestrator on.'));
+  }
+
+  function sessions() {
+    const out = new Map();
+    const blocked = new Set();
+    const visible = new Set(['_root', ...listProjects()]);
+    const available = new Set(agents());
+    function add(id, project, agent, fields) {
+      if (!id || id === 'orchestrator' || leaderId(id) || !visible.has(project) || !available.has(agent)) return;
+      const old = out.get(id);
+      // A bare conversation ID must never combine one project's identity with another's queue.
+      if (old && (old.project !== project || old.agent !== agent)) return blocked.add(id);
+      out.set(id, { id, project, agent, running:false, ...old, ...fields });
+    }
+    for (const [key, history] of Object.entries(state.history)) {
+      const split = key.lastIndexOf(':');
+      for (const item of history) add(item.id, key.slice(0,split), key.slice(split+1), { title:item.title, workdir:item.workdir, updatedAt:item.updatedAt });
+    }
+    for (const c of Object.values(state.contexts)) {
+      if (c.chatId !== s.chatId || !c.convId || here(c)) continue;
+      if (!open(c)) {
+        blocked.add(c.convId);
+        continue;
+      }
+      add(c.convId, c.projectKey, c.agentId, { ctx:c, workdir:c.workdir || getProjectDir(c.projectKey), model:c.models?.[c.agentId], effort:c.efforts?.[c.agentId] });
+    }
+    for (const [key, job] of Object.entries(state.jobs)) {
+      if (key === leadKey) continue;
+      const live = activeJobs.get(key);
+      const queued = job.queued || [];
+      for (const task of [job.active, ...queued]) {
+        if (!task || task.orchestra?.leader) continue;
+        const running = task === job.active;
+        const id = (running && live?.convId) || task.explicitConvId || task.orchestra?.target || `new:${task.id}`;
+        if (!current(task) || (task.chatId !== owner && task.chatId !== s.chatId) ||
+            (task.threadId && !open(topicAt(task.chatId, task.threadId)))) {
+          blocked.add(id);
+          continue;
+        }
+        const previous = out.get(id);
+        if (previous?.jobKey && previous.jobKey !== key) blocked.add(id);
+        if (previous?.running) continue;
+        add(id, task.projectKey, task.agentId, {
+          running, jobKey:key, queued:queued.length, action:running ? live?.latestAction : undefined,
+          title:task.displayTitle?.slice(0,80) || previous?.title, workdir:task.workdir,
+          chatId:task.chatId, threadId:task.threadId,
+          ...(task.orchestra?.model ? { model:task.orchestra.model } : {}), ...(task.orchestra?.effort ? { effort:task.orchestra.effort } : {}),
+        });
+      }
+    }
+    return [...out.values()].filter(x => !blocked.has(x.id)).sort((a,b) => Number(b.running)-Number(a.running));
+  }
+
+  function checkQueue(key) {
+    if (activeJobs.get(key)?.stopped) throw Error(t('The task is being stopped. Try again later.'));
+    if (state.jobs[key]?.queued?.length >= 12) throw Error(t('The queue is full.'));
+  }
+
+  function workspaceBusy(key, workdir) {
+    for (const [other, live] of activeJobs) {
+      if (other !== key && !live.task?.orchestra?.leader && live.cwd === workdir) return true;
+    }
+    // runTaskBody persists starting jobs before registering the child process.
+    return Object.entries(state.jobs).some(([other, { active }]) =>
+      other !== key && !activeJobs.has(other) && active && !active.orchestra?.leader && active.workdir === workdir);
+  }
+
+  function workerTopic(dest) {
+    // Preserve the actual queue address and exact session bindings. Never
+    // use the leader topic as a catch-all for history or new delegations.
+    if (dest.jobKey && !here(dest)) return dest;
+    if (dest.ctx && !here(dest.ctx)) return dest.ctx;
+    const topics = Object.values(state.contexts).filter(c => c.chatId === s.chatId &&
+      !here(c) && open(c) && !c.isTemp && c.projectKey === dest.project);
+    const matches = topics.filter(c => c.agentId === dest.agent);
+    if (matches.length === 1) return matches[0];
+    if (topics.length === 1) return topics[0];
+    return { chatId: owner, threadId: 0 };
+  }
+
+  async function submit(dest, text, meta) {
+    checkLocation(s.chatId, s.threadId);
+    if (meta.deliveryId && Object.values(state.jobs).some(j => [j.active,...(j.queued || [])].some(t => t && current(t) && t.orchestra?.deliveryId === meta.deliveryId))) return { queued:true };
+    const lane = meta.leader && meta.voice && meta.callId && !meta.meeting && !meta.automatic &&
+      !meta.from && !meta.workerNotice && !meta.shortcutId && !meta.deliveryId && !meta.ownerApproval;
+    if (lane) {
+      if (endedCalls.has(meta.callId)) throw Error(t('The call has ended.'));
+      meta = { ...meta, callLane:true };
+      // A retried request is one instruction, not two.
+      if (meta.requestId && Object.entries(state.jobs).some(([k,j]) => k.startsWith(callPrefix) &&
+          [j.active,...(j.queued || [])].some(t => t?.orchestra?.requestId === meta.requestId))) return { queued:true, duplicate:true };
+    }
+    const conv = lane ? null : meta.leader ? s.convId : dest.id?.startsWith('new:') ? null : dest.id;
+    const topic = meta.leader ? s : workerTopic(dest);
+    const delivery = topic.threadId ? topicDeepLink(topic.chatId, topic.threadId) || t('Topic #{id}', { id: topic.threadId })
+      : topic.chatId === owner ? t('Private chat with the bot') : t('General topic');
+    if (topic !== s) checkLocation(topic.chatId, topic.threadId);
+    const ctx = getCtx(topic.chatId, topic.threadId);
+    if (meta.voiceWorker && (registry.getExact?.(dest.agent)?.claudeFramework ||
+        /claude|sonnet|haiku|opus|fable/i.test(meta.model || ctx.models?.[dest.agent] || ''))) {
+      throw Error(t('This session needs a different executor.'));
+    }
+    if (client && meta.leader) dest = { ...dest, project:meta.returnProject ?? ctx.projectKey };
+    let workdir = dest.workdir || getProjectDir(dest.project);
+    let key = lane ? callPrefix + meta.callId : meta.leader ? leadKey : dest.jobKey || (dest.ctx ? getJobKey(ctx) : `orchestra:${conv || dest.project + ':' + dest.agent}`);
+    checkQueue(key);
+    if (meta.automatic && !meta.leader && workspaceBusy(key, workdir)) {
+      // A new delegated session may run beside the busy one in its own git worktree.
+      let isolated = null;
+      if (!conv && !dest.jobKey && !dest.ctx && !dest.workdir) {
+        try { isolated = isolate(workdir, dest.project); }
+        catch (error) { log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)}); }
+      }
+      if (!isolated) throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
+      workdir = isolated;
+      key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
+      log({event:'orchestra.worktree', project:dest.project, workdir});
+    }
+    const result = await enqueueTask(ctx, {
+      prompt:text, displayTitle:meta.automatic ? `↪ ${meta.from || t('Orchestrator')}` : text.slice(0,100),
+      jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
+      workdirOverride:workdir, preserveMainConv:true, quiet:true,
+      orchestra:{ ...meta, target:dest.id, delivery },
+    });
+    return meta.from === 'orchestrator' ? { ...result, delivery } : result;
+  }
+
+  function initLeader(meta, id) {
+    if (!bus.enabled() || !meta?.leader || !id || meta.generation !== s.generation) return;
+    if (meta.callLane) {
+      if (!endedCalls.has(meta.callId)) {
+        callSessions.delete(meta.callId);
+        callSessions.set(meta.callId, id);
+        if (callSessions.size > 64) callSessions.delete(callSessions.keys().next().value);
+      }
+      return;
+    }
+    s.convId = id;
+    s.leaderIds = [...new Set([...(s.leaderIds || []), id])].slice(-100);
+    save();
+  }
+
+  async function finish(task, convId, answer, ok) {
+    // persistJob copies the queue array, but shares its task objects with the live queue.
+    // Bind every waiting message, not just the first one shifted by runTaskBody.
+    const pending = `new:${task.id}`;
+    for (const next of state.jobs[task.jobKey]?.queued || []) {
+      if (next.orchestra?.target !== pending) continue;
+      if (convId) next.explicitConvId = convId;
+      else next.orchestra.generation = null; // skip instead of silently starting an unrelated session
+    }
+    if (task.orchestra?.leader && convId && !s.leaderIds?.includes(convId)) initLeader(task.orchestra, convId);
+    return bus.finish(task, convId, answer, ok);
+  }
+
+  function prepare(ctx, data) {
+    if (data.orchestra) return data;
+    const id = data.explicitConvId;
+    const reply = data.jobKeyOverride === leadKey || leaderId(id);
+    if (reply && (!bus.enabled() || !here(ctx) || (id && id !== s.convId))) throw Error(t('This orchestrator dialog is no longer active.'));
+    if (!reply && (!bus.enabled() || !here(ctx) || !ctx.isTopic || data.jobKeyOverride || id || data.parallelInTopic || data.projectKeyOverride || data.agentIdOverride)) return data;
+    checkLocation(ctx.chatId, ctx.threadId);
+    checkQueue(leadKey);
+    if (!agents().includes(s.agent)) throw Error(t('The orchestrator agent is unavailable.'));
+    const project = client ? data.projectKeyOverride || ctx.projectKey : '_root';
+    return { ...data, orchestra:{ generation:s.generation, leader:true, target:'orchestrator' },
+      jobKeyOverride:leadKey, projectKeyOverride:project, agentIdOverride:s.agent,
+      workdirOverride:getProjectDir(project), explicitConvId:s.convId || null,
+      preserveMainConv:true, parallelInTopic:false };
+  }
+
+  function disable() {
+    screens.clear();
+    bus.disable();
+    stopJob(leadKey, true);
+    for (const key of Object.keys(state.jobs)) if (key.startsWith(callPrefix)) stopJob(key, true);
+    callSessions.clear();
+  }
+
+  // Hang-up: queued turns never start; a turn already running finishes its tool
+  // work silently (nothing is aborted mid-tool) and its session is forgotten.
+  function endCall(id) {
+    if (!id) return;
+    endedCalls.add(id);
+    if (endedCalls.size > 128) endedCalls.delete(endedCalls.values().next().value);
+    callSessions.delete(id);
+    const job = state.jobs[callPrefix + id];
+    if (!job) return;
+    for (const task of [job.active, ...(job.queued || [])]) if (task?.orchestra) task.orchestra.superseded = true;
+    save();
+  }
+
+  function configure(location) {
+    if (!agents().includes(location.agent)) throw Error(t('The orchestrator agent is unavailable.'));
+    const changed = s.enabled && (!here(location) || s.agent !== location.agent);
+    if (changed && !here(location)) s.peers = 'off';
+    const previous = s.generation;
+    bus.configure(location);
+    if (previous !== s.generation) screens.clear();
+    if (changed) {
+      stopJob(leadKey, true);
+      for (const key of Object.keys(state.jobs)) if (key.startsWith(callPrefix)) stopJob(key, true);
+      callSessions.clear();
+    }
+  }
+
+  function location() {
+    if (!s.threadId) return t('private chat');
+    const c = topicAt(s.chatId, s.threadId);
+    if (!open(c)) return `${c?.closed ? t('topic closed') : t('topic deleted')} — /orchestrator on`;
+    return topicDeepLink(s.chatId, s.threadId) || t('topic #{id}', { id: s.threadId });
+  }
+
+  function status() {
+    if (!bus.enabled()) return t('The orchestrator is off. To start it: /orchestrator on.');
+    const job = state.jobs[leadKey];
+    return t(`Orchestrator on · {agent} · {location}
+Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agent: s.agent, location: location(), state: job?.active ? t('working') : t('idle'), queue: job?.queued?.length || 0, peers: s.peers, timers: scheduler.list().length });
+  }
+
+  function topicPages() {
+    const list = Object.values(state.contexts).filter(c => c.chatId === s.chatId && open(c))
+      .sort((a,b) => Number(here(b))-Number(here(a)) || a.threadId-b.threadId);
+    if (!list.length) return [t('No active topics in the connected chat.')];
+    const counts = new Map();
+    for (const job of Object.values(state.jobs)) {
+      for (const task of [job.active, ...(job.queued || [])]) {
+        if (!task || task.chatId !== s.chatId || !current(task)) continue;
+        const count = counts.get(task.threadId) || { running:0, queued:0 };
+        if (task === job.active) count.running++; else count.queued++;
+        counts.set(task.threadId, count);
+      }
+    }
+    const pages = [];
+    let page = t('Active topics: {count}', { count: list.length });
+    for (const c of list) {
+      const count = counts.get(c.threadId);
+      const name = here(c) ? t('Orchestrator · {agent}', { agent: s.agent }) : `${c.title || c.projectKey} · ${c.projectKey} · ${c.agentId}`;
+      const line = `${name.replace(/\s+/g,' ').slice(0,240)}${count ? ' · ' + t('running: {running}, queue: {queued}', { running: count.running, queued: count.queued }) : ''}\n${topicDeepLink(c.chatId,c.threadId) || `#${c.threadId}`}`;
+      if (page.length + line.length > 3998) { pages.push(page); page = ''; }
+      page += (page ? '\n\n' : '') + line;
+    }
+    return [...pages, page];
+  }
+
+  const html = text => String(text).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+  const peerLabels = () => ({ off: t('Off'), project: t('Within the project'), all: t('All projects') });
+  const isLeader = ctx => Boolean(bus.enabled() && here(ctx) && validSource(ctx));
+  const validSource = ctx => !ctx.threadId || open(topicAt(ctx.chatId, ctx.threadId));
+  const connected = () => !s.threadId || open(topicAt(s.chatId, s.threadId));
+  const payload = (text, rows = []) => ({ text, reply_markup:{ inline_keyboard:rows } });
+
+  // Only accept actions actually offered on this screen. Keep callback_data short
+  // even for long agent names, and expire old confirmations on navigation/restart.
+  const screens = new Map();
+  function keyboard(ctx) {
+    const token = randomBytes(12).toString('base64url');
+    const actions = new Map();
+    screens.set(token, { chatId:ctx.chatId, threadId:ctx.threadId, generation:s.generation, agent:s.agent, peers:s.peers, connected:!!connected(), actions });
+    if (screens.size > 512) screens.delete(screens.keys().next().value);
+    return (text, action, value) => {
+      const data = `orch:${token}:${actions.size}`;
+      actions.set(data, { action, value });
+      return { text, callback_data:data };
+    };
+  }
+
+
+  // Leader-only model/effort, stored per leader agent. Never touches topic/DM contexts used by workers,
+  // and never touches the leader conversation. It applies to the next leader launch, not to a running one.
+  const leaderAgent = () => registry.list().find(a => a.id === s.agent);
+  function leaderChoices() {
+    const agent = leaderAgent();
+    if (!agent) return { models:[], levels:[] };
+    let list = [];
+    try { list = agent.listModels ? agent.listModels(agent.resolvedBin) || [] : []; } catch { list = []; }
+    const preferred = list.length > 12
+      ? list.filter(m => /neon-(high|xhigh|medium)|flash-(high|medium)|opus-5-5-(high|medium)|sonnet-5-5-(high|medium)|gpt-oss/i.test(m.id)).slice(0,12) : list;
+    const models = (preferred.length ? preferred : list.slice(0,12)).filter(m => m?.id);
+    const levels = agent.supportsEffort ? (agent.effortLevels || ['low','medium','high','xhigh']) : [];
+    return { agent, models, levels };
+  }
+  // Missing: inherit the launch context. Null: explicitly leave the choice to the CLI.
+  const leaderPick = () => ({ model:s.leaderModels?.[s.agent], effort:s.leaderEfforts?.[s.agent] });
+  const resolvePick = (pick, inherited) => pick === undefined ? inherited || null : pick;
+  function setLeader(patch) {
+    for (const [field, value] of Object.entries(patch)) {
+      const key = field === 'model' ? 'leaderModels' : 'leaderEfforts';
+      (s[key] ||= {})[s.agent] = value;
+    }
+    save();
+  }
+  function launch(task, agent, ctx) {
+    const meta = task.orchestra;
+    // Voice and workers bypass leader preferences. turnEffort still applies the existing per-turn rules.
+    const lead = meta?.leader && !meta.voice && task.agentId === s.agent && meta.generation === s.generation ? leaderPick() : {};
+    const model = meta?.model || resolvePick(lead.model, ctx.models?.[agent.id]);
+    return { model, effort:turnEffort(agent, task, resolvePick(lead.effort, ctx.efforts?.[agent.id])) };
+  }
+  function modelPage(ctx) {
+    const button = keyboard(ctx);
+    const { agent, models, levels } = leaderChoices();
+    const cur = leaderPick();
+    // The menu can be opened from another topic or DM; show the context the leader actually runs in.
+    const leaderCtx = getCtx(s.chatId, s.threadId);
+    const describe = (pick, inherited) => `${html(resolvePick(pick, inherited) || t('CLI default'))}${pick === undefined ? ' ' + t('(inherited)') : ''}`;
+    const rows = [[button((cur.model === null ? '✅ ' : '') + t('Model: CLI default'), 'lmodel', null)],
+      ...models.map(m => [button(`${cur.model === m.id ? '✅ ' : ''}${m.label || m.id}`, 'lmodel', m.id)])];
+    if (levels.length) rows.push([null, ...levels].map(l => button(`${cur.effort === l ? '✅ ' : ''}${l ?? 'Auto (CLI)'}`, 'leffort', l)));
+    rows.push([button(t('♻️ Reset both to CLI defaults'), 'lreset')], [button(t('‹ Back'), 'menu')]);
+    return payload(t(`🎛 Leader model · {agent}
+Model: {model}
+Effort: {effort}
+
+Applies to the leader's next text run (including /o and timers); a reply already in progress does not change. The leader dialog, voice runs and executors are not affected.`, { agent: html(agent?.name || s.agent), model: describe(cur.model, leaderCtx.models?.[s.agent]), effort: levels.length ? describe(cur.effort, leaderCtx.efforts?.[s.agent]) : t('not supported') }), rows);
+  }
+
+  function setPeers(value) {
+    if (s.peers !== value) screens.clear();
+    s.peers = value;
+    save();
+  }
+
+  function buttons(ctx) {
+    if (!isLeader(ctx)) return [];
+    const voice = voiceButton(ctx.chatId);
+    return [[{text:t('🧠 Orchestrator'),callback_data:'orch:open'}, ...(voice ? [voice] : [])]];
+  }
+
+  function menu(ctx, forum = false) {
+    const privateChat = ctx.chatId === owner;
+    if (!validSource(ctx) || (!privateChat && ctx.chatId !== s.chatId && !(forum && !bus.enabled()))) {
+      return payload(t('The menu is unavailable in this chat or topic.'));
+    }
+    const button = keyboard(ctx);
+    if (!bus.enabled()) return payload(html(status()) + (privateChat ? '' : '\n' + t('Turn it on only in a closed forum: it opens access to the owner\'s sessions.')),
+      [[button(t('▶️ Turn on'), 'on')]]);
+    const rows = [];
+    if (connected()) {
+      const voice = voiceButton(ctx.chatId);
+      if (voice) rows.push([voice]);
+      if (here(ctx) || privateChat) rows.push([{text:t('🔐 Approvals ({count})', { count: bus.approvals.pending().length }),callback_data:'orch:requests:0'}]);
+      rows.push([button(t('🤖 Agent'), 'agents'), button(t('🎛 Model'), 'model'), button(t('🔗 Agent link'), 'peers')],
+        [button(t('⏱ Timers'), 'timers', 0), button(t('📚 Topics'), 'topics', 0), button(t('🧠 Memory'), 'memory', 1)]);
+    }
+    rows.push([button(t('🔄 Refresh status'), 'menu'), button(t('⏹ Stop'), 'stop')]);
+    return payload(`${html(status())}\n${isLeader(ctx) && ctx.threadId ? t('Write right in this topic.') : t('Send a task: <code>/o question</code>')}`, rows);
+  }
+
+  function sendView(ctx, { text, reply_markup }) {
+    return tgSend(ctx.chatId, ctx.threadId, text, { parse_mode:'HTML', reply_markup });
+  }
+
+  function sendMenu(ctx, forum = false) {
+    return sendView(ctx, menu(ctx, forum));
+  }
+
+  function memoryPage(ctx, tab, number, change) {
+    const button = keyboard(ctx);
+    const view = memory.review('@orchestrator', tab, number, change);
+    const {page, pages, pending, revision} = view;
+    const reviewing = tab === 'curate';
+    const rows = [[button(t('Active'), 'memory', 1), button(t('To review ({count})', { count: pending }), 'curate', 1)]];
+    const action = (label, op, item) => button(label, 'moderate', {tab,page,op,id:item.id,revision:item.revision});
+    for (const item of view.rows) {
+      rows.push(item.pending ? [action(`✅ #${item.id}`, 'approve', item), action(`❌ #${item.id}`, 'reject', item)]
+        : [action(item.pinned ? t('Unpin 📌 #{id}', { id: item.id }) : `📌 #${item.id}`, item.pinned ? 'unpin' : 'pin', item)]);
+    }
+    const nav = [];
+    if (page > 1) nav.push(button(t('← Earlier'), tab, page-1));
+    if (page < pages) nav.push(button(t('Next →'), tab, page+1));
+    if (nav.length) rows.push(nav);
+    if (reviewing && pending) rows.push([button(t('✅ Accept all'), 'confirmAll', {tab,page,op:'all',revision,pending})]);
+    rows.push([button(t('‹ Orchestrator'), 'menu')]);
+    const lines = view.rows.map(item => html(item.text));
+    return payload([t('<b>Orchestrator memory · {tab}</b> · {page}/{pages}', { tab: reviewing ? t('To review') : t('Active'), page, pages }),
+      view.notice, lines.join('\n\n') || t('No entries.')].filter(Boolean).join('\n\n'), rows);
+  }
+
+  function approvalCard(a, page = null) {
+    const labels = {pending:t('Awaiting a decision'), approved:t('Confirmed'), rejected:t('Rejected'), failed:t('Not sent. Create a new request.'), expired:t('Expired'),cancelled:t('Cancelled')};
+    const lines = [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
+      t('Project: <code>{project}</code> · {agent}', { project: html(a.project), agent: html(a.agent) }),
+      t('Session: <code>{session}</code>', { session: html(a.target || t('new')) }),
+      t('<b>Action:</b> {summary}', { summary: html(a.summary) }), t(`Full task:
+<pre>{text}</pre>`, { text: html(a.text) })];
+    if (a.kind === 'post') {
+      const result = {publishing:t('Sending started, the status is being confirmed'),published:t('Published'),failed:t('Publishing was not confirmed. Check the channel before retrying.')};
+      lines.splice(0,lines.length, `🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}`,
+        `<b>${html(a.summary)}</b>`, t('Full preview in the orchestrator chat: #{id}{photo}.', { id: a.previewId, photo: a.coverHash || a.photoId ? ' · ' + t('with photo') : '' }),
+        `<pre>${html(a.text.slice(0,2600))}</pre>${a.text.length > 2600 ? '… ' + t('(excerpt)') : ''}`);
+      if (a.publishedId) {
+        const target = a.channel.startsWith('-100') ? `c/${a.channel.slice(4)}` : a.channel.slice(1);
+        lines.push(`https://t.me/${target}/${a.publishedId}`);
+      }
+    }
+    if (a.error) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(a.error)}`);
+    const rows = [];
+    if (a.status === 'pending') {
+      lines.push(t('Until {date}', { date: new Date(a.expiresAt).toISOString() }));
+      const suffix = page == null ? '' : `:${page}`;
+      rows.push([{text:t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
+        {text:t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
+    }
+    return payload(lines.join('\n'),rows);
+  }
+  function approvalList(index = 0, message) {
+    const list = bus.approvals.pending();
+    if (message?.id) for (const other of list) {
+      if (other.views) other.views = other.views.filter(v => v.chatId !== message.chatId || v.id !== message.id);
+    }
+    const page = Math.max(0, Math.min(index,list.length-1));
+    const a = list[page];
+    const view = a ? approvalCard(a,page) : payload(t('🔐 No pending approvals.'));
+    if (a) {
+      view.text = t(`🔐 Approvals · {page}/{total}
+{text}`, { page: page+1, total: list.length, text: view.text });
+      if (message?.id) {
+        a.views = [...(a.views || []),message].slice(-8);
+        save();
+      }
+    }
+    const row = [];
+    if (page) row.push({text:t('← Earlier'),callback_data:`orch:requests:${page-1}`});
+    row.push({text:t('‹ Menu'),callback_data:'orch:requests:back'});
+    if (page+1 < list.length) row.push({text:t('Next →'),callback_data:`orch:requests:${page+1}`});
+    view.reply_markup.inline_keyboard.push(row);
+    return view;
+  }
+  async function updateCard(a) {
+    if (!editApproval) return;
+    const card = approvalCard(a);
+    const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
+    await Promise.allSettled(copies.filter(v=>v.id).map(v=>editApproval(v.chatId,v.id,card)));
+  }
+  async function notifyApproval(a) {
+    const view = approvalCard(a);
+    notifyVoice?.(a.kind === 'post' ? t('The publication is waiting for your confirmation.') : t('There is a new approval. Check the card in Telegram.'));
+    return tgSend(a.chatId,a.threadId,view.text,{parse_mode:'HTML',reply_markup:view.reply_markup});
+  }
+  async function callback(ctx, data, editOrSend, actor, messageId) {
+    if (!data?.startsWith('orch:')) return false;
+    // The footer belongs to a transcript message, never an editable menu.
+    if (data === 'orch:open') {
+      if (actor !== owner || !isLeader(ctx)) return false;
+      return sendMenu(ctx);
+    }
+    const requests = /^orch:requests:(back|\d{1,2})$/.exec(data);
+    const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
+    if (requests || vote) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) ||
+          !(here(ctx) || ctx.chatId === owner)) return false;
+      const message = {chatId:ctx.chatId,id:messageId};
+      if (requests?.[1] === 'back') {
+        for (const a of bus.approvals.pending()) if (a.views) a.views = a.views.filter(v => v.chatId !== ctx.chatId || v.id !== messageId);
+        save();
+        return editOrSend(menu(ctx));
+      }
+      if (requests) return editOrSend(approvalList(Number(requests[1]),message));
+      let decided;
+      try { decided = await bus.approvals.decide(vote[2],vote[1]==='yes',actor); }
+      catch (error) {
+        console.error(JSON.stringify({event:'orchestra.approval.decide', id:vote[2], error:safeReason(error)}));
+        return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
+      }
+      const {record:a,changed} = decided;
+      if (!a) return editOrSend(payload(t('The request is unavailable.')));
+      const card = approvalCard(a);
+      if (changed && editApproval) {
+        const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
+        await Promise.allSettled(copies.filter(v=>v.id && !(v.chatId===ctx.chatId && v.id===messageId))
+          .map(v=>editApproval(v.chatId,v.id,card)));
+      }
+      if (vote[3] && changed && a.status !== 'pending' && bus.approvals.pending().length) {
+        const next = approvalList(Number(vote[3]),message);
+        next.text = `${card.text.split('\n')[0]}\n\n${next.text}`;
+        return editOrSend(next);
+      }
+      return editOrSend(card);
+    }
+    const token = data.split(':')[1];
+    const screen = screens.get(token);
+    const choice = screen?.actions.get(data);
+    const stale = () => tgSend(ctx.chatId,ctx.threadId,t('The button is outdated. Open /orchestrator again.'));
+    if (!choice || starting || screen.chatId !== ctx.chatId || screen.threadId !== ctx.threadId ||
+        screen.generation !== s.generation || screen.agent !== s.agent || screen.peers !== s.peers || screen.connected !== !!connected() || !validSource(ctx)) return stale();
+    screens.delete(token);
+    const { action, value } = choice;
+    if (action === 'on' && !bus.enabled()) return command(ctx, '/orchestrator', 'on', ctx.chatId !== owner);
+    if (!bus.enabled() || (ctx.chatId !== owner && ctx.chatId !== s.chatId)) return stale();
+    const home = () => editOrSend(menu(ctx));
+    if (action === 'menu') return home();
+    if (action === 'disable') {
+      disable();
+      return editOrSend(payload(t('The orchestrator and timers are off. Executors that are already running were not stopped.')));
+    }
+    if (connected() && (action === 'memory' || action === 'curate')) return editOrSend(memoryPage(ctx, action, value));
+    if (connected() && action === 'moderate') return editOrSend(memoryPage(ctx, value.tab, value.page, value));
+    const button = keyboard(ctx);
+    const show = (text, rows = []) => editOrSend(payload(text, [...rows, [button(t('‹ Back'), 'menu')]]));
+    if (action === 'stop') return show(t('Stop the leader, clear its queue and delete all timers? Executors will keep working.'),
+      [[button(t('Yes, stop'), 'disable')]]);
+    if (!connected()) return stale();
+    if (action === 'agents') return show(t(`Pick the leader. Changing the agent resets the leader's current dialog and queue.`),
+      agents().map(id => [button(`${id === s.agent ? '✓ ' : ''}${id}`, 'agent', id)]));
+    if (action === 'agent') {
+      if (!agents().includes(value)) return stale();
+      configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+      return home();
+    }
+    if (action === 'model') return editOrSend(modelPage(ctx));
+    if (action === 'lmodel' || action === 'leffort' || action === 'lreset') {
+      setLeader(action === 'lreset' ? { model:null, effort:null } : { [action === 'lmodel' ? 'model' : 'effort']:value });
+      return editOrSend(modelPage(ctx));
+    }
+    if (action === 'peers') return show(t('Link between executors (peers)'), Object.entries(peerLabels()).map(([id, label]) =>
+      [button(`${id === s.peers ? '✓ ' : ''}${label}`, 'peer', id)]));
+    if (action === 'peer' || action === 'allow') {
+      const levels = Object.keys(peerLabels());
+      if (action === 'peer' && levels.indexOf(value) > levels.indexOf(s.peers)) {
+        return show(t('Allow executors to see other sessions and send them messages {scope}?', { scope: value === 'all' ? t('in all projects') : t('within its own project') }),
+          [[button(t('Yes, allow'), 'allow', value)]]);
+      }
+      setPeers(value);
+      return home();
+    }
+    const nav = (first, more) => {
+      const row = [];
+      if (value > first) row.push(button(t('← Earlier'), action, value - 1));
+      if (more) row.push(button(t('Next →'), action, value + 1));
+      return row.length ? [row] : [];
+    };
+    if (action === 'topics') {
+      const pages = topicPages();
+      return show(html(pages[value] || pages[0]), nav(0, value + 1 < pages.length));
+    }
+    if (action === 'confirmAll') return editOrSend(payload(
+      t('Accept all entries on all pages of the orchestrator memory ({count})?', { count: value.pending }),
+      [[button(t('✅ Yes, accept all'), 'moderate', value)], [button(t('‹ Back'), 'curate', value.page)]]));
+    if (action === 'timers') {
+      const timers = scheduler.list();
+      const page = timers.slice(value * 3, value * 3 + 3);
+      const lines = page.map((r,i) => `${i+1}. ${r.event || new Date(r.nextAt).toISOString()} · ${r.reason}`);
+      const rows = page.map((r,i) => [button(t('Cancel #{number}', { number: i+1 }), 'cancel', r.id)]);
+      return show(html(lines.join('\n\n') || t('No timers.')), [...rows, ...nav(0, timers.length > (value+1)*3)]);
+    }
+    if (action === 'cancel') return show(scheduler.cancel(value) ? t('The timer was cancelled.') : t('The timer is no longer available.'),
+      [[button(t('⏱ Timers'), 'timers', 0)]]);
+    return stale();
+  }
+
+  let starting = null;
+  let connection;
+  async function enable(ctx, forum, send) {
+    const token = starting = { chatId:ctx.chatId };
+    try {
+      const { chatId } = ctx;
+      const sameChat = chatId === s.chatId;
+      const agent = sameChat && agents().includes(s.agent) ? s.agent : ctx.agentId;
+      if (!agents().includes(agent)) return send(t('First pick an installed agent via /agent.'));
+      const existing = forum && sameChat && topicAt(chatId, s.threadId);
+      let id = open(existing) ? existing.threadId : 0;
+      for (;;) {
+        if (forum && !id) id = (await createProjectTopic(chatId, client ? ctx.projectKey : '_root', t('🧠 Orchestrator'), { agentId:agent, silent:true })).threadId;
+        if (starting !== token) return;
+        if (forum && !(id > 1)) throw Error(t('Could not create the topic.'));
+        try {
+          await tgSend(chatId, id, t(`🧠 Orchestrator · {agent}. {hint} Access to the owner's sessions is on. /orchestrator — controls.`, { agent, hint: id ? t('Write right here.') : t('Write /o and a question.') }));
+          break;
+        } catch (error) {
+          if (!existing || id !== existing.threadId || !/message thread not found|topic[_ ](?:closed|deleted)|thread[_ ]not[_ ]found/i.test(error.message)) throw error;
+          existing.closed = true;
+          save();
+          id = 0;
+        }
+      }
+      if (starting !== token) return;
+      if (id && !open(topicAt(chatId, id))) throw Error(t('The topic is no longer available. Repeat /orchestrator on.'));
+      configure({ chatId, threadId:id, agent });
+      await sendMenu({ chatId, threadId:id });
+      if (id && ctx.threadId !== id && bus.enabled() && here({ chatId, threadId:id })) await sendMenu(ctx);
+    } finally {
+      if (starting === token) starting = null;
+    }
+  }
+
+  async function command(ctx, cmd, arg = '', forum = false) {
+    const { chatId, threadId } = ctx;
+    const send = text => tgSend(chatId, threadId, String(text).slice(0,4000));
+    const privateChat = chatId === owner;
+    arg = arg.trim();
+    try {
+      if (cmd === '/memory') {
+        if (!privateChat && (!bus.enabled() || chatId !== s.chatId)) return send(t('Memory is available in a private chat or the connected forum.'));
+        const project = bus.enabled() && here(ctx) && ctx.isTopic ? '@orchestrator' : ctx.projectKey;
+        return send(memory.command(project, arg));
+      }
+      if (cmd === '/orchestrator' && arg === 'on') {
+        if (!privateChat && !forum) return send(t('A private chat or a forum is required.'));
+        if (starting) return send(t('The orchestrator is already connecting.'));
+        connection = enable(ctx, forum && !privateChat, send);
+        return await connection;
+      }
+      // Telegram updates can overlap while createForumTopic/sendMessage is in flight.
+      if (starting && !(cmd === '/orchestrator' && arg === 'off')) await connection;
+      if (!bus.enabled() && forum && cmd === '/orchestrator' && (!arg || arg === 'status')) return sendMenu(ctx, true);
+      if (!privateChat && chatId !== s.chatId && !(arg === 'off' && starting?.chatId === chatId)) return send(t(`Closed forums only: /orchestrator on will open access to the owner's projects here.`));
+      if (cmd === '/orchestrator' && arg === 'off') {
+        starting = null;
+        disable();
+        return send(t('The orchestrator and timers are off. Executors that are already running were not stopped.'));
+      }
+      if (cmd === '/orchestrator' && (!arg || arg === 'status')) return sendMenu(ctx);
+      if (cmd === '/model' || cmd === '/models') return isLeader(ctx) ? sendView(ctx, modelPage(ctx)) : undefined;
+      if (!bus.enabled()) return send(status());
+      if (cmd === '/o') {
+        if (!arg) return send(t('Usage: /o question'));
+        const result = await bus.dispatch(bus.leader(), arg);
+        if (result?.queued || !here(ctx)) await send(t('{state} · {location}', { state: result?.queued ? t('Queued') : t('Handed over'), location: location() }));
+        return result;
+      }
+      if (cmd !== '/orchestrator') return;
+      if (arg === 'approvals') {
+        if (!here(ctx) && !privateChat) return send(t('Open approvals in the orchestrator topic or in the private chat.'));
+        const a = bus.approvals.pending()[0];
+        const view = approvalList();
+        const message = await tgSend(chatId,threadId,view.text,{parse_mode:'HTML',reply_markup:view.reply_markup});
+        if (a && message?.message_id && a.status === 'pending') {
+          a.views = [...(a.views || []),{chatId,id:message.message_id}].slice(-8);
+          save();
+        }
+        return;
+      }
+      if (arg === 'topics') {
+        for (const page of topicPages()) await send(page);
+        return;
+      }
+      const [action, value, extra] = arg.split(/\s+/);
+      if (action === 'peers') {
+        if (extra || !['off','project','all'].includes(value)) return send(t('Executor link: {peers}. /orchestrator peers off|project|all', { peers: s.peers }));
+        setPeers(value);
+        return send(t('Executor link: {peers}', { peers: s.peers }));
+      }
+      if (action === 'agent') {
+        if (extra || !agents().includes(value)) return send(t('Leader: {agent}. /orchestrator agent {agents}', { agent: s.agent, agents: agents().join('|') }));
+        checkLocation(s.chatId, s.threadId);
+        configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+        return send(status());
+      }
+      if (arg === 'timers') return send(scheduler.list().map(r => `${r.id} · ${r.event || new Date(r.nextAt).toISOString()} · ${r.reason}`).join('\n') || t('No timers.'));
+      if (arg.startsWith('cancel ')) return send(scheduler.cancel(arg.slice(7)) ? t('Cancelled.') : t('Not found.'));
+      if (arg === 'audit') return send(s.audit.slice(-20).map(e => `${new Date(e.at).toISOString()} ${e.action} ${e.from} → ${e.to}`).join('\n') || t('No deliveries.'));
+      const review = /^memory\s+curate(?:\s+(\d+))?$/i.exec(arg);
+      if (review && connected()) {
+        const view = memoryPage(ctx, 'curate', review[1]);
+        return tgSend(chatId, threadId, view.text, {parse_mode:'HTML', reply_markup:view.reply_markup});
+      }
+      if (arg.startsWith('memory ')) return send(memory.command('@orchestrator', arg.slice(7)));
+      return send(t(`{status}
+/o question
+/orchestrator status | topics | on | off
+/orchestrator agent {agents}
+/orchestrator peers off|project|all
+/orchestrator timers | cancel ID | audit | memory list`, { status: status(), agents: agents().join('|') }));
+    } catch (error) { return send(`⚠️ ${error.message}`); }
+  }
+  return { ...bus, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
+}

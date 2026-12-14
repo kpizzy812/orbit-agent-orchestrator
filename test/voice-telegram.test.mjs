@@ -1,0 +1,102 @@
+import vm from 'node:vm';
+import { randomBytes } from 'node:crypto';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createStt } from '../src/voice/voice-stt.mjs';
+import { t as translate } from '../src/i18n.mjs';
+import { transcribeTelegramVoice } from '../src/voice/voice-telegram.mjs';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgvoice-'));
+const file = (name, size = 2400) => { const f = path.join(dir, name); fs.writeFileSync(f, Buffer.alloc(size)); return f; };
+const ok = (body) => async () => ({ ok: true, json: async () => body });
+
+test('OGG/Opus voice is transcribed through the configured STT', async () => {
+  let seen;
+  const stt = createStt(' fake ', async (url, o) => { assert.equal(o.headers.authorization, 'Bearer fake'); seen = o.body.get('file'); return ok({ text: 'Hello world', duration: 3 })(); });
+  assert.deepEqual(await transcribeTelegramVoice(file('a.ogg'), stt), { text: 'Hello world' });
+  assert.equal(seen.type, 'audio/ogg');
+});
+
+test('missing key, unsupported type, empty answer and HTTP failure give a reason', async () => {
+  const f = file('b.ogg');
+  assert.match((await transcribeTelegramVoice(f, createStt(null))).error, /disabled/);
+  assert.deepEqual(await transcribeTelegramVoice(file('c.mp3'), createStt('k')), { text: null, error: null });
+  assert.match((await transcribeTelegramVoice(f, createStt('k', ok({ text: '  ', duration: 2 })))).error, /not recognized/);
+  assert.match((await transcribeTelegramVoice(f, createStt('k', async () => { throw new Error('timeout'); }))).error, /Could not recognize/);
+});
+
+test('size and text limits are reported, not truncated', async () => {
+  const big = await transcribeTelegramVoice(file('d.ogg', 512001), createStt('k', ok({ text: 'x' })));
+  assert.equal(big.final, true);
+  const long = await transcribeTelegramVoice(file('e.ogg'), createStt('k', ok({ text: 'words '.repeat(900), duration: 9 })));
+  assert.equal(long.final, true); assert.match(long.error, /4000/);
+  const edge = await transcribeTelegramVoice(file('f.ogg', 512000), createStt('k', ok({ text: 'words '.repeat(660), duration: 9 })));
+  assert.ok(edge.text && !edge.final);
+});
+
+test('call path still truncates silently-bounded as before', async () => {
+  const r = await createStt('k', ok({ text: 'words '.repeat(900), duration: 9 }))({ headers: { 'content-type': 'audio/ogg' }, async *[Symbol.asyncIterator]() { yield Buffer.alloc(2400); } });
+  assert.equal(r.text.length, 4000);
+});
+
+// Run the actual handler, topic transfer and transcription blocks without booting the bot.
+const source = fs.readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+function block(start, end) {
+  const i = source.indexOf(start), j = source.indexOf(end, i);
+  assert.ok(i >= 0 && j > i, start);
+  return source.slice(i, j);
+}
+const worker = new vm.Script(`(async () => {
+  ${block('const TRUSTED_OWNER =', ';')};
+  ${block('async function downloadTelegramFile', 'function recordUsage')}
+  await (async () => { ${block('// Voice / audio', '// Photo')} })();
+  const task = queue.shift();
+  ${block('await enqueueTask(newCtx, {', '});')}});
+  return (async task => {
+    const { audioPath, caption } = task;
+    let prompt = task.prompt;
+    ${block('let transcriptPrefix =', 'if (task.resumeAfterRestart && convId)')}
+    return prompt;
+  })(queue.shift());
+})()`);
+
+for (const [label, admin, sender, key, allowed] of [
+  ['admin owner', true, 42, 'fake', true],
+  ['ordinary worker', false, 42, 'fake', false],
+  ['wrong sender', true, 43, 'fake', false],
+  ['string sender', true, '42', 'fake', false],
+  ['no key', true, 42, '', false],
+]) test(`queued Telegram voice: ${label}`, async () => {
+  const queue = [], uploads = [];
+  let fallbacks = 0;
+  const prompt = await worker.runInNewContext({
+    t: translate, queue, fs, path, Buffer, randomBytes, TMP_DIR: dir, cleanupOldTmp() {},
+    WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42, ENV: { STT_API_KEY: key },
+    msg: { voice: { file_id: 'id' }, from: { id: sender }, caption: '  details  ' },
+    ctx: {}, newCtx: {}, isForumChat: false, agent: { supportsAudio: false },
+    tg: async () => ({ file_path: 'voice/file.bin' }),
+    gatewayCall: async () => Buffer.alloc(2400).toString('base64'),
+    mediaParallelOpts: cleanCaption => ({ cleanCaption }),
+    enqueueTask: (_, task) => {
+      assert.equal(path.extname(task.audioPath), '.ogg');
+      queue.push(JSON.parse(JSON.stringify(task)));
+    },
+    transcribeTelegramVoice,
+    transcribeVoice: createStt('fake', async (_, opts) => {
+      uploads.push(opts.body.get('file').type);
+      return ok({ text: 'Hello world', duration: 3 })();
+    }),
+    transcribeAudioViaFallback: async () => { fallbacks++; return 'fallback'; },
+  });
+  assert.deepEqual(uploads, allowed ? ['audio/ogg'] : []);
+  assert.equal(fallbacks, allowed ? 0 : 1);
+  assert.equal(prompt, `${allowed ? 'Hello world' : 'fallback'}\n\nAddition: details`);
+});
+
+test('unexpected STT errors stay private', async () => {
+  const result = await transcribeTelegramVoice(file('private.ogg'), async () => { throw Error('secret'); });
+  assert.doesNotMatch(result.error, /secret/);
+});

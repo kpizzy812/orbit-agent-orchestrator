@@ -1,0 +1,5235 @@
+#!/usr/bin/env node
+import { APP_ROOT, WEB_DIR } from '../paths.mjs';
+import { loadEnv, validOwner, validToken } from '../config.mjs';
+import { t, data as langData } from '../i18n.mjs';
+import fs from 'node:fs';
+import { readiness, readinessText } from './readiness.mjs';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { formatMarkdownToHtml } from './telegram-format.mjs';
+import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
+import { createVoiceStream } from '../voice/voice-stream.mjs';
+import { validFishVoiceId, createFishTts, shortcutSpeech } from '../voice/fish-tts.mjs';
+import { signVoicePost } from '../voice/voice-approval.mjs';
+import { createJarvis } from '../voice/jarvis.mjs';
+import { createShortcutTts } from '../voice/jarvis-tts.mjs';
+import { createReplay } from '../voice/voice-replay.mjs';
+import { createRtc } from '../voice/voice-rtc.mjs';
+import { voiceLink } from '../voice/voice-link.mjs';
+import { createVoiceQueue, placeVoiceTask } from '../voice/voice-queue.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, recordQuotaHold, quotaMessage, recordQuotaPause } from './quota-pause.mjs';
+import { workerDrainSummary } from './restart-summary.mjs';
+import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
+import { createVoiceAgy } from '../voice/voice-agy.mjs';
+import { createVoiceBrain, voiceConfig } from '../voice/voice-brain.mjs';
+import { createVoiceDialog } from '../voice/voice-dialog.mjs';
+import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
+import { createStt } from '../voice/voice-stt.mjs';
+import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
+import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
+import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createAgentRegistry, findBinary, isClaudeConfigured, SEARCH_PATH } from '../agents/agents.mjs';
+import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../vast/vast-session.mjs';
+import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
+import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
+import { createTmaServer } from '../miniapp/tma-server.mjs';
+import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
+import {
+  listExternalAgyChats,
+  loadTranscript,
+  appendLocalTranscript,
+  renderHistoryPage,
+  renderHistoryMarkdown,
+} from './history.mjs';
+
+const BOT_DIR = APP_ROOT;
+const WORKER_MODE = process.env.AGY_WORKER_MODE === '1';
+const ADMIN_MODE = WORKER_MODE && process.env.AGY_ADMIN_MODE === '1' && process.getuid?.() === 0;
+const CLIENT = WORKER_MODE && !ADMIN_MODE;
+if (CLIENT) process.umask(0o077);
+const HOME = process.env.HOME || os.homedir();
+const DATA_DIR = ADMIN_MODE ? process.env.AGY_BOT_DATA_DIR :
+  WORKER_MODE ? path.join(HOME, '.local', 'share', 'agy-bot') : path.join(BOT_DIR, 'data');
+const TMP_DIR = WORKER_MODE ? path.join(DATA_DIR, 'tmp') : path.join(BOT_DIR, 'tmp');
+if (ADMIN_MODE && (!DATA_DIR || !path.isAbsolute(DATA_DIR) || !path.isAbsolute(process.env.AGY_ADMIN_ENV_FILE || ''))) {
+  throw new Error('Admin worker requires absolute data and env paths');
+}
+const STATE_PATH = path.join(DATA_DIR, 'state.json');
+
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
+
+// Only the trusted root admin worker may reuse the personal bot's credentials.
+const personalEnv = ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
+  WORKER_MODE ? {} : loadEnv(path.join(BOT_DIR, '.env'));
+const ENV = { ...personalEnv, ...process.env };
+// The default SOUL locale is read from process.env when the orchestrator starts.
+if (ENV.ORBIT_LANG) process.env.ORBIT_LANG = ENV.ORBIT_LANG;
+// Do not pass speech credentials to CLI processes or their tools.
+delete process.env.FISH_API_KEY;
+
+function hasCcSwitchRoute() {
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.claude', 'settings.json'), 'utf8'));
+    const baseUrl = new URL(settings.env?.ANTHROPIC_BASE_URL);
+    return ['127.0.0.1', 'localhost'].includes(baseUrl.hostname);
+  } catch {
+    return false;
+  }
+}
+
+function hasClaudeSessionFile(convId) {
+  const base = path.join(HOME, '.claude', 'projects');
+  try {
+    for (const entry of fs.readdirSync(base)) {
+      if (fs.existsSync(path.join(base, entry, `${convId}.jsonl`))) return true;
+    }
+  } catch {}
+  return false;
+}
+
+// Env passed to spawned agent CLIs. Forwards the Claude Code subscription token from .env;
+// when it is set, ANTHROPIC_API_KEY is dropped so the subscription (not API billing) is used.
+function worktreeRules() {
+  const root = worktreesRoot();
+  return t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
+}
+
+function agentEnv(extra = {}, agentId = '') {
+  const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ...extra };
+  for (const key of ['CODEX_BIN','CLAUDE_BIN','AGY_BIN']) if (ENV[key]) e[key] = ENV[key];
+  if (ENV.TELEGRAM_POST_CHANNEL) e.TELEGRAM_POST_CHANNEL = ENV.TELEGRAM_POST_CHANNEL;
+  delete e.BOT_TOKEN;
+  delete e.STT_API_KEY;
+  delete e.OWNER_ID;
+  const codexProxyUrl = (ENV.CODEX_CLAUDE_PROXY_URL || '').trim();
+  if (agentId === 'codex' && codexProxyUrl) {
+    delete e.CLAUDE_CODE_OAUTH_TOKEN;
+    delete e.ANTHROPIC_API_KEY;
+    e.ANTHROPIC_BASE_URL = codexProxyUrl;
+    e.ANTHROPIC_AUTH_TOKEN = 'PROXY_MANAGED';
+    e.CLAUDE_CODE_AUTO_MODE_SERVER = '0';
+    e.AGY_CODEX_BRIDGE_ENABLED = state.codexBridgeEnabled ? '1' : '0';
+    return e;
+  }
+  const ccSwitchRoute = !codexProxyUrl && hasCcSwitchRoute();
+  if (ccSwitchRoute) {
+    delete e.CLAUDE_CODE_OAUTH_TOKEN;
+    delete e.ANTHROPIC_API_KEY;
+    delete e.ANTHROPIC_AUTH_TOKEN;
+    delete e.ANTHROPIC_BASE_URL;
+  } else if (ENV.CLAUDE_CODE_OAUTH_TOKEN) {
+    e.CLAUDE_CODE_OAUTH_TOKEN = ENV.CLAUDE_CODE_OAUTH_TOKEN;
+    delete e.ANTHROPIC_API_KEY;
+  }
+  if (WORKER_MODE && !ADMIN_MODE) {
+    const credentials = loadEnv(path.join(DATA_DIR, 'credentials.env'));
+    if (agentId === 'claude' && !ccSwitchRoute && credentials.CLAUDE_CODE_OAUTH_TOKEN) {
+      e.CLAUDE_CODE_OAUTH_TOKEN = credentials.CLAUDE_CODE_OAUTH_TOKEN;
+      delete e.ANTHROPIC_API_KEY;
+    }
+    if (agentId === 'gemini' && credentials.GEMINI_API_KEY) e.GEMINI_API_KEY = credentials.GEMINI_API_KEY;
+  }
+  e.AGY_CODEX_BRIDGE_ENABLED = state.codexBridgeEnabled ? '1' : '0';
+  return agentId === 'vast' ? vastAgentEnv(e) : e;
+}
+const BOT_TOKEN = ENV.BOT_TOKEN;
+const OWNER_ID = Number(ENV.OWNER_ID);
+const PROJECTS_DIR = ENV.PROJECTS_DIR || path.join(HOME, 'projects');
+const DEFAULT_AGENT = ENV.DEFAULT_AGENT || 'agy';
+const TRUSTED_OWNER = ADMIN_MODE || (!WORKER_MODE && process.getuid?.() === 0 && HOME === os.userInfo().homedir);
+let codexBridgePromptedAt = 0;
+
+if ((!WORKER_MODE && !validToken(BOT_TOKEN)) || !validOwner(ENV.OWNER_ID)) {
+  console.error(t('Orbit: check BOT_TOKEN and OWNER_ID. First install: npm run setup. Diagnostics: npm run doctor.'));
+  process.exit(1);
+}
+
+const registry = createAgentRegistry(ENV, BOT_DIR);
+const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
+const FILE_BASE = `https://api.telegram.org/file/bot${BOT_TOKEN}`;
+const AGENT_FILE_SOCKET = path.join(DATA_DIR, 'agent-files.sock');
+const agentFileRoutes = new Map();
+const warmAgy = createVoiceAgy();
+process.once('exit', warmAgy.shutdown);
+const execFileAsync = promisify(execFile);
+
+function sendAgentFiles(chatId, threadId, files) {
+  return (async () => {
+    const results = [];
+    for (const file of files) {
+      const bytes = fs.readFileSync(file.path);
+      const isImage = /\.(png|jpe?g|webp)$/i.test(file.path) && bytes.length <= 9 * 1024 * 1024;
+      const method = isImage ? 'sendPhoto' : 'sendDocument';
+      const form = new FormData();
+      form.append('chat_id', String(chatId));
+      if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+      if (file.caption) form.append('caption', file.caption.slice(0, 900));
+      form.append(isImage ? 'photo' : 'document', new Blob([bytes], { type: isImage ? 'image/*' : 'application/octet-stream' }), path.basename(file.path));
+      const data = WORKER_MODE
+        ? await gatewayCall(method, { chat_id: chatId, message_thread_id: threadId || undefined,
+          caption: file.caption?.slice(0, 900), filename: path.basename(file.path), bytes: bytes.toString('base64') })
+        : await (await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form })).json();
+      if (!data.ok) throw new Error(`Telegram ${method} failed: ${data.description || 'unknown error'}`);
+      results.push(path.basename(file.path));
+    }
+    return results;
+  })();
+}
+
+function startAgentFileSocket() {
+  try { fs.rmSync(AGENT_FILE_SOCKET, { force: true }); } catch {}
+  const server = net.createServer({ allowHalfOpen: true }, (conn) => {
+    let raw = '', overflow = false;
+    conn.setEncoding('utf8');
+    conn.on('data', (chunk) => {
+      if (overflow) return;
+      raw += chunk;
+      if (raw.length > 210000) { overflow = true; conn.end(JSON.stringify({ ok: false, error: 'Request too large.' })); }
+    });
+    conn.on('end', async () => {
+      try {
+        if (overflow) return;
+        const req = JSON.parse(raw);
+        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post') throw Error('Request too large.');
+        const supplied = Buffer.from(String(req.token || ''));
+        const route = agentFileRoutes.get(String(req.token || ''));
+        if (!route || supplied.length !== route.token.length || !timingSafeEqual(supplied, Buffer.from(route.token))) throw new Error('No active Telegram route for this agent task.');
+        if (route.shortcutId && (!req.orchestra || !jarvis.waiting(route.shortcutId))) throw Error('Siri session unavailable');
+        if (req.orchestra) {
+          const result = await orchestra.tool(route, req.orchestra);
+          conn.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
+        if (req.watch) {
+          const watch = await registerDeploymentWatch(route, req.watch);
+          conn.end(JSON.stringify({ ok: true, watch }));
+          return;
+        }
+        if (!Array.isArray(req.files) || req.files.length < 1 || req.files.length > 10) throw new Error('Send between 1 and 10 files per call.');
+        const safe = req.files.map((f) => {
+          if (!f || typeof f.path !== 'string' || !path.isAbsolute(f.path)) throw new Error('Each file path must be absolute.');
+          const resolved = fs.realpathSync(f.path);
+          if (resolved !== PROJECTS_DIR && !resolved.startsWith(PROJECTS_DIR + path.sep)) throw new Error('Files must stay under PROJECTS_DIR.');
+          if (secretLookingFile(resolved)) throw new Error('Refusing to send a secret-looking file (.env, keys, credentials).');
+          const st = fs.statSync(resolved);
+          if (!st.isFile() || st.size < 1 || st.size > 45 * 1024 * 1024) throw new Error('Each file must be a non-empty regular file smaller than 45 MB.');
+          return { path: resolved, caption: typeof f.caption === 'string' ? f.caption : '' };
+        });
+        const names = await sendAgentFiles(route.chatId, route.threadId, safe);
+        conn.end(JSON.stringify({ ok: true, sent: names }));
+      } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
+    });
+  });
+  server.on('error', (err) => console.error('Agent file socket error:', err.message));
+  server.listen(AGENT_FILE_SOCKET, () => fs.chmodSync(AGENT_FILE_SOCKET, 0o600));
+}
+startAgentFileSocket();
+
+function defaultProjectKey() {
+  const requested = ENV.DEFAULT_PROJECT;
+  return requested && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}$/.test(requested) &&
+    fs.existsSync(path.join(PROJECTS_DIR, requested)) ? requested : '_root';
+}
+
+function defaultState() {
+  return {
+    currentProject: defaultProjectKey(),
+    currentAgent: DEFAULT_AGENT,
+    models: {},
+    efforts: {},
+    conversations: {},
+    history: {},
+    contexts: {},
+    msgRoutes: {},
+    usage: { byConv: {}, byDay: {} },
+    tmuxNotify: true,
+    pendingAction: {},
+    workspaceDirs: {},
+    jobs: {},
+    deploymentWatches: {},
+    loops: {},
+    codexBridgeEnabled: TRUSTED_OWNER,
+    vastSession: null,
+    onboarding: WORKER_MODE && !ADMIN_MODE ? { step: 'subscription' } : { step: 'done' },
+  };
+}
+
+function migrateState(parsed) {
+  const next = { ...defaultState(), ...parsed };
+  const newConvs = {};
+  for (const [k, v] of Object.entries(next.conversations || {})) {
+    newConvs[k.includes(':') ? k : `${k}:agy`] = v;
+  }
+  next.conversations = newConvs;
+
+  const newHist = {};
+  for (const [k, v] of Object.entries(next.history || {})) {
+    newHist[k.includes(':') ? k : `${k}:agy`] = v;
+  }
+  next.history = newHist;
+  if (!next.models) next.models = {};
+  if (!next.efforts) next.efforts = {};
+  if (!next.contexts) next.contexts = {};
+  if (!next.msgRoutes) next.msgRoutes = {};
+  if (!next.pendingAction) next.pendingAction = {};
+  if (!next.workspaceDirs) next.workspaceDirs = {};
+  if (!parsed.onboarding) next.onboarding = { step: 'done' };
+  if (!next.jobs) next.jobs = {};
+  if (!next.deploymentWatches) next.deploymentWatches = {};
+  if (!next.loops) next.loops = {};
+  next.codexBridgeEnabled = next.codexBridgeEnabled === true;
+  if (!next.usage) next.usage = { byConv: {}, byDay: {} };
+  if (!next.usage.byConv) next.usage.byConv = {};
+  if (!next.usage.byDay) next.usage.byDay = {};
+  return next;
+}
+
+function loadState() {
+  try {
+    return migrateState(JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')));
+  } catch {
+    return defaultState();
+  }
+}
+
+function saveState(s) {
+  const tmp = STATE_PATH + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, STATE_PATH);
+}
+
+let state = loadState();
+const vastService = createVastSession();
+const vastCoordinator = createVastCoordinator({
+  read: () => state.vastSession,
+  write: (next) => { state.vastSession = next; saveState(state); },
+  service: vastService,
+  notify: (chatId, threadId, message) => tgSend(chatId, threadId, message),
+  select: (chatId, threadId) => {
+    const ctx = getCtx(chatId, threadId);
+    if (!ctx.isTopic || !ctx.raw.closed) setCtxAgent(ctx, 'vast');
+  },
+});
+if (['device', 'agy_launch', 'agy_code', 'agy_wait'].includes(state.onboarding.step)) state.onboarding.step = 'auth';
+saveState(state);
+
+// --- Context & Topic helpers ---
+function getThreadId(msg) {
+  if (!msg) return 0;
+  if (msg.is_topic_message && msg.message_thread_id && msg.message_thread_id > 1) {
+    return msg.message_thread_id;
+  }
+  return 0;
+}
+
+function makeCtxKey(chatId, threadId) {
+  return `${chatId}:${threadId || 0}`;
+}
+
+function isTopicCtx(threadId) {
+  return Boolean(threadId && threadId > 1);
+}
+
+function getCtx(chatId, threadId) {
+  const key = makeCtxKey(chatId, threadId);
+  if (isTopicCtx(threadId)) {
+    if (!state.contexts[key]) {
+      state.contexts[key] = {
+        chatId,
+        threadId,
+        projectKey: defaultProjectKey(),
+        agentId: DEFAULT_AGENT,
+        convId: null,
+        models: {},
+        efforts: {},
+      };
+      saveState(state);
+    }
+    const c = state.contexts[key];
+    if (!c.models) c.models = {};
+    if (!c.efforts) c.efforts = {};
+    return { key, isTopic: true, chatId, threadId, ...c, raw: c };
+  }
+  // DM or General topic uses global default context
+  const projectKey = state.currentProject || defaultProjectKey();
+  const agentId = state.currentAgent || DEFAULT_AGENT;
+  const sk = `${projectKey}:${agentId}`;
+  return {
+    key,
+    isTopic: false,
+    chatId,
+    threadId: 0,
+    projectKey,
+    agentId,
+    convId: state.conversations[sk] || null,
+    models: state.models,
+    efforts: state.efforts,
+    raw: null,
+  };
+}
+
+function getCtxWorkdir(ctx) {
+  const base = getProjectDir(ctx.projectKey);
+  const saved = ctx.isTopic ? ctx.raw.workdir : state.workspaceDirs[`${ctx.key}:${ctx.projectKey}`];
+  return registeredWorktree(base, saved) || base;
+}
+
+function setCtxWorkdir(ctx, dir, owned = false) {
+  const resolved = registeredWorktree(getProjectDir(ctx.projectKey), dir);
+  if (!resolved) throw new Error(t('The folder is not registered as a project worktree.'));
+  if (ctx.isTopic) {
+    ctx.raw.workdir = resolved;
+    if (owned) (ctx.raw.ownedWorktrees ||= []).push({ projectKey: ctx.projectKey, dir: resolved });
+  } else state.workspaceDirs[`${ctx.key}:${ctx.projectKey}`] = resolved;
+  saveState(state);
+}
+
+function workspaceMenuPayload(ctx) {
+  const base = getProjectDir(ctx.projectKey);
+  const trees = worktreeList(base).slice(0, 20);
+  if (!trees.length) return { text: t('🌿 This is not a Git repository.'), reply_markup: { inline_keyboard: [[{ text: t('⬅️ Menu'), callback_data: 'menu' }]] } };
+  const selected = getCtxWorkdir(ctx);
+  const branches = localBranches(base).filter((name) => !trees.some((tree) => tree.branch === name)).slice(0, 20);
+  const rows = trees.map((tree, i) => [{ text: `${tree.dir === selected ? '✅' : '🌿'} ${tree.branch.slice(0, 45)}`, callback_data: `ws:${i}` }]);
+  branches.forEach((name, i) => rows.push([{ text: t('↗️ {name} (create worktree)', { name: name.slice(0, 45) }), callback_data: `wsbranch:${i}` }]));
+  rows.push([{ text: t('➕ New branch + worktree'), callback_data: 'ws_new' }]);
+  rows.push([{ text: t('⬅️ Menu'), callback_data: 'menu' }]);
+  return {
+    text: t('🌿 <b>Branch and working folder</b> · {label}\nCurrent: <code>{branch}</code>\nFolder: <code>{folder}</code>\n\nYour choice affects new tasks. Agents that are already running keep working in their own folders.', { label: escapeHtml(getProjectLabel(ctx.projectKey)), branch: escapeHtml(branchName(selected)), folder: escapeHtml(selected) }),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function setCtxProject(ctx, projectKey) {
+  if (ctx.isTopic) {
+    ctx.raw.projectKey = projectKey;
+    ctx.raw.convId = null;
+    ctx.raw.workdir = null;
+  } else {
+    state.currentProject = projectKey;
+  }
+  saveState(state);
+}
+
+function setCtxAgent(ctx, agentId) {
+  if (ctx.isTopic) {
+    ctx.raw.agentId = agentId;
+    ctx.raw.convId = null;
+  } else {
+    state.currentAgent = agentId;
+  }
+  saveState(state);
+}
+
+function setCtxConv(ctx, convId) {
+  if (ctx.isTopic) {
+    ctx.raw.convId = convId || null;
+  } else {
+    const sk = `${ctx.projectKey}:${ctx.agentId}`;
+    if (convId) state.conversations[sk] = convId;
+    else delete state.conversations[sk];
+  }
+  saveState(state);
+}
+
+function setCtxModel(ctx, agentId, modelId) {
+  const bag = ctx.isTopic ? ctx.raw.models : state.models;
+  if (modelId) bag[agentId] = modelId;
+  else delete bag[agentId];
+  saveState(state);
+}
+
+function setCtxEffort(ctx, agentId, level) {
+  const bag = ctx.isTopic ? ctx.raw.efforts : state.efforts;
+  if (level) bag[agentId] = level;
+  else delete bag[agentId];
+  saveState(state);
+}
+
+function getJobKey(ctx) {
+  const workdir = getCtxWorkdir(ctx);
+  if (ctx.isTopic) return `topic:${ctx.chatId}:${ctx.threadId}:${workdir}`;
+  return `dm:${ctx.chatId}:${ctx.projectKey}:${ctx.agentId}:${workdir}`;
+}
+
+function listProjects() {
+  try {
+    return fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && !d.name.startsWith('.')
+        && !/(^|-)(worktree-)?archive-\d{6,}$/.test(d.name)
+        && !isLinkedWorktreeDir(path.join(PROJECTS_DIR, d.name)))
+      .map((d) => d.name)
+      .sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+// Client mode never runs agents in the shared projects root or in a vanished folder.
+const clientMode = () => WORKER_MODE && !ADMIN_MODE;
+function clientNeedsProject(projectKey) {
+  return clientMode() && (!projectKey || projectKey === '_root' || !listProjects().includes(projectKey));
+}
+
+// Explains the next step instead of launching; never creates or selects a project by itself.
+async function clientProjectGate(ctx, requested = {}) {
+  if (!clientNeedsProject(requested.projectKeyOverride || ctx.projectKey)) return false;
+  const none = listProjects().length === 0;
+  await tgSend(ctx.chatId, ctx.threadId, none
+    ? t('📂 You need a first project first: you don\'t have any project folders yet. The request was not started. Create a project with the button below and send your request again.')
+    : t('📂 Pick a project first: requests are not run in the shared folder. The request was not started. Pick a project with the button below and send your request again.'), {
+    reply_markup: { inline_keyboard: [
+      ...(none ? [] : [[{ text: t('📂 Pick a project'), callback_data: 'projects' }]]),
+      [{ text: t('➕ Create project'), callback_data: 'new_project' }],
+    ] },
+  }).catch(() => null);
+  return true;
+}
+
+function getProjectDir(projectKey) {
+  if (!projectKey || projectKey === '_root') return PROJECTS_DIR;
+  const full = path.join(PROJECTS_DIR, projectKey);
+  if (CLIENT && (path.dirname(full) !== PROJECTS_DIR || path.basename(full) !== projectKey ||
+      !fs.lstatSync(full, {throwIfNoEntry:false})?.isDirectory())) throw Error(t('Project unavailable'));
+  return fs.existsSync(full) ? full : PROJECTS_DIR;
+}
+
+function getProjectLabel(projectKey) {
+  return !projectKey || projectKey === '_root' ? t('General (projects)') : projectKey;
+}
+
+function fmtTokens(n) {
+  const v = Number(n || 0);
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(2)}M`;
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`;
+  return String(v);
+}
+
+function threadExtra(threadId) {
+  return isTopicCtx(threadId) ? { message_thread_id: threadId } : {};
+}
+
+let telegramBackoffUntil = 0;
+
+async function tg(method, body = {}) {
+  for (let attempt = 0; attempt < 6; attempt++) {
+    const delay = telegramBackoffUntil - Date.now();
+    if (method !== 'answerCallbackQuery' && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    let data;
+    if (WORKER_MODE) {
+      data = await gatewayCall(method, body);
+    } else {
+      const res = await fetch(`${API_BASE}/${method}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      data = await res.json();
+    }
+    if (data.ok) return data.result;
+    const retryAfter = Number(data.parameters?.retry_after);
+    if (data.error_code === 429 && attempt < 5 && retryAfter > 0 && retryAfter <= 180) {
+      telegramBackoffUntil = Math.max(telegramBackoffUntil, Date.now() + retryAfter * 1000 + 300);
+      continue;
+    }
+    const err = new Error(`TG ${method} failed: ${data.description || 'unknown error'}`);
+    err.tgData = data;
+    throw err;
+  }
+}
+
+async function tgSend(chatId, threadId, text, extra = {}) {
+  return tg('sendMessage', {
+    chat_id: chatId,
+    ...threadExtra(threadId),
+    text,
+    ...extra,
+  });
+}
+
+async function tgSendDocument(chatId, threadId, filename, content, caption = '') {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+  if (caption) form.append('caption', caption.slice(0, 1000));
+  form.append('document', new Blob([content], { type: 'text/plain;charset=utf-8' }), filename);
+  const data = WORKER_MODE
+    ? await gatewayCall('sendDocument', { chat_id: chatId, message_thread_id: threadId || undefined,
+      caption: caption.slice(0, 1000), filename, bytes: Buffer.from(content).toString('base64') })
+    : await (await fetch(`${API_BASE}/sendDocument`, { method: 'POST', body: form })).json();
+  if (!data.ok) throw new Error(`TG sendDocument failed: ${data.description || res.status}`);
+  return data.result;
+}
+
+const ONBOARD_AGENTS = ['agy', 'claude', 'codex', 'gemini'];
+const ONBOARD_KEYS = { claude: 'CLAUDE_CODE_OAUTH_TOKEN', gemini: 'GEMINI_API_KEY' };
+let authSession = null;
+
+function agyLoggedIn(agent) {
+  try {
+    const output = execFileSync(agent.resolvedBin, ['models'], {
+      cwd: HOME, env: agentEnv({}, 'agy'), encoding: 'utf8', timeout: 8000,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return /^[a-z0-9._-]+\t+\S+/im.test(output);
+  } catch { return false; }
+}
+
+function codexLoggedIn(agent) {
+  try {
+    execFileSync(agent.resolvedBin, ['login', 'status'], {
+      cwd: HOME, env: agentEnv({}, 'codex'), timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return true;
+  } catch { return false; }
+}
+
+function startCodexLogin(chatId, agent) {
+  const child = spawn(agent.resolvedBin, ['login', '--device-auth'], {
+    cwd: HOME, env: agentEnv({}, 'codex'), stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const session = { provider: 'codex', child, output: '', sent: '', timer: null };
+  authSession = session;
+  const publish = () => {
+    if (authSession !== session) return;
+    const text = session.output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim();
+    if (text && text !== session.sent) {
+      session.sent = text;
+      tgSend(chatId, 0, `Codex: ${text.slice(-3000)}`).catch(() => {});
+    }
+  };
+  const collect = (chunk) => {
+    session.output = (session.output + chunk.toString('utf8')).slice(-5000);
+    clearTimeout(session.timer);
+    session.timer = setTimeout(publish, 500);
+  };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  child.on('error', () => {});
+  child.on('close', (code) => {
+    clearTimeout(session.timer);
+    if (authSession !== session) return;
+    publish();
+    authSession = null;
+    state.onboarding = { ...state.onboarding, step: 'auth', authenticated: code === 0 };
+    saveState(state);
+    tgSend(chatId, 0, code === 0
+      ? t('Codex sign-in finished. Press "Check and start".')
+      : t('Codex sign-in did not finish. Check the message above and try again.'),
+    { reply_markup: onboardingPayload().reply_markup }).catch(() => {});
+  });
+  session.timeout = setTimeout(() => child.kill('SIGTERM'), 10 * 60 * 1000);
+  child.on('close', () => clearTimeout(session.timeout));
+}
+
+function startAgyLogin(chatId, agent) {
+  const quotedBin = `'${agent.resolvedBin.replaceAll("'", "'\\''")}'`;
+  const child = spawn('/usr/bin/script', ['-q', '-f', '-e', '-E', 'never', '-c', `exec ${quotedBin}`, '/dev/null'], {
+    cwd: HOME, env: agentEnv({ TERM: 'xterm', BROWSER: '/bin/false' }, 'agy'),
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  const session = { provider: 'agy', child, output: '', selected: false, urlSent: false };
+  authSession = session;
+  const collect = (chunk) => {
+    if (authSession !== session) return;
+    session.output = (session.output + chunk.toString('utf8')).slice(-20000);
+    const visible = session.output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
+    if (!session.selected && /Select login method:/i.test(visible) && /1\.\s*Google OAuth/i.test(visible)) {
+      session.selected = true;
+      child.stdin.write('\r');
+    }
+    if (session.urlSent) return;
+    if (!/paste the authorization code below/i.test(visible)) return;
+    const links = [...session.output.matchAll(/\x1b\]8;;(https:\/\/[^\s\x07\x1b]+)(?:\x07|\x1b\\)/g)];
+    if (!links.length) return;
+    const url = links.at(-1)[1];
+    session.urlSent = true;
+    if (url.length > 3000) {
+      tgSend(chatId, 0, t('The sign-in link is too long for the chat. Cancel the sign-in and try again.')).catch(() => {});
+      return;
+    }
+    state.onboarding.step = 'agy_code';
+    saveState(state);
+    tgSend(chatId, 0, t('Open the link received directly from agy:\n{url}\n\nIf the browser asks for a confirmation code, finish signing in there. If it returns an authorization code or a redirect URL with code=, send it here as a separate message - the bot will delete the message right away.', { url }),
+    { disable_web_page_preview: true, reply_markup: onboardingPayload().reply_markup }).catch(() => {});
+  };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  child.on('error', () => {});
+  child.on('close', () => {
+    clearTimeout(session.timeout);
+    if (authSession !== session) return;
+    authSession = null;
+    const success = agyLoggedIn(agent);
+    state.onboarding.step = 'auth';
+    saveState(state);
+    tgSend(chatId, 0, success
+      ? t('Antigravity sign-in confirmed. Press "Check and start".')
+      : t('Antigravity sign-in was interrupted. Start it again or pick another agent.'),
+    { reply_markup: onboardingPayload().reply_markup }).catch(() => {});
+  });
+  session.timeout = setTimeout(() => child.kill('SIGTERM'), 10 * 60 * 1000);
+}
+
+function stopOnboardingLogin() {
+  if (!authSession) return;
+  const { child } = authSession;
+  authSession = null;
+  child.kill('SIGTERM');
+}
+
+let gitAuthSession = null;
+
+function githubEnvironment() {
+  const env = agentEnv({ BROWSER: '/bin/true', GIT_TERMINAL_PROMPT: '0' });
+  delete env.GH_TOKEN;
+  delete env.GITHUB_TOKEN;
+  delete env.GH_ENTERPRISE_TOKEN;
+  delete env.GITHUB_ENTERPRISE_TOKEN;
+  delete env.GIT_ASKPASS;
+  return env;
+}
+
+function githubStatus(gh) {
+  try {
+    execFileSync(gh, ['auth', 'status', '--hostname', 'github.com'], {
+      cwd: HOME, env: githubEnvironment(), timeout: 8000, stdio: 'ignore',
+    });
+    return true;
+  } catch { return false; }
+}
+
+function stopGitLogin() {
+  if (!gitAuthSession) return;
+  const session = gitAuthSession;
+  gitAuthSession = null;
+  clearTimeout(session.timeout);
+  try { process.kill(-session.child.pid, 'SIGTERM'); } catch {}
+}
+
+function startGitLogin(chatId, gh) {
+  const quoted = `'${gh.replaceAll("'", "'\\''")}'`;
+  const child = spawn('/usr/bin/script', ['-q', '-f', '-e', '-E', 'never', '-c',
+    `exec ${quoted} auth login --web --git-protocol https --skip-ssh-key`, '/dev/null'], {
+    cwd: HOME, env: githubEnvironment(), stdio: ['pipe', 'pipe', 'pipe'], detached: true,
+  });
+  const session = { child, output: '', sent: false, accepted: false, timeout: null };
+  gitAuthSession = session;
+  const collect = (chunk) => {
+    if (gitAuthSession !== session) return;
+    session.output = (session.output + chunk.toString('utf8')).slice(-6000);
+    const text = session.output.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
+    const code = text.match(/one-time code:\s*([a-z0-9]{4}-[a-z0-9]{4})\b/i)?.[1];
+    const url = text.match(/https:\/\/github\.com\/login\/device\b[^\s<>"']*/i)?.[0];
+    if (code && url && !session.sent) {
+      session.sent = true;
+      tgSend(chatId, 0, t('Open the link issued by GitHub CLI: {url}\nEnter the one-time code: <code>{code}</code>\n\nThe code is entered on the website; do not send your password or token to Telegram.', { url, code: escapeHtml(code) }), {
+        parse_mode: 'HTML', disable_web_page_preview: true,
+        reply_markup: { inline_keyboard: [[{ text: t('Cancel sign-in'), callback_data: 'git:cancel' }]] },
+      }).catch(() => {});
+    }
+    if (!session.accepted && /press enter to open/i.test(text)) {
+      session.accepted = true;
+      child.stdin.write('\r');
+    }
+  };
+  child.stdout.on('data', collect);
+  child.stderr.on('data', collect);
+  child.on('error', () => {});
+  child.on('close', (code) => {
+    clearTimeout(session.timeout);
+    if (gitAuthSession !== session) return;
+    gitAuthSession = null;
+    if (code !== 0 || !session.sent || !githubStatus(gh)) {
+      tgSend(chatId, 0, t('GitHub sign-in did not finish. Run /git and try again.')).catch(() => {});
+      return;
+    }
+    try {
+      execFileSync(gh, ['auth', 'setup-git', '--hostname', 'github.com'], {
+        cwd: HOME, env: githubEnvironment(), timeout: 8000, stdio: 'ignore',
+      });
+      const pending = state.pendingAction[makeCtxKey(chatId, 0)];
+      if (pending?.type === 'new_project') {
+        showProjectRepositories(chatId, 0, { key: makeCtxKey(chatId, 0) }, (payload) =>
+          tgSend(chatId, 0, payload.text, { parse_mode: 'HTML', reply_markup: payload.reply_markup })).catch(() => {});
+      } else {
+        tgSend(chatId, 0, t('GitHub is connected for your server account. Git clone/pull/push now use your access; permissions for specific repositories are set in GitHub.')).catch(() => {});
+      }
+    } catch {
+      tgSend(chatId, 0, t('GitHub sign-in succeeded, but the Git credential helper could not be configured. Ask the administrator to check the log and run /git again.')).catch(() => {});
+    }
+  });
+  session.timeout = setTimeout(() => {
+    if (gitAuthSession !== session) return;
+    stopGitLogin();
+    tgSend(chatId, 0, t('The sign-in timed out. Run /git to try again.')).catch(() => {});
+  }, 10 * 60 * 1000);
+}
+
+async function projectRepositories(gh) {
+  const { stdout } = await execFileAsync(gh, ['api', '--paginate', '--jq', '.[].full_name', 'user/repos?per_page=100&sort=updated'], {
+    cwd: HOME, env: githubEnvironment(), timeout: 30000, maxBuffer: 2 * 1024 * 1024,
+  });
+  return stdout.trim().split('\n').filter((name) =>
+    /^[a-zA-Z0-9][a-zA-Z0-9_.-]*\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name));
+}
+
+function projectRepositoryPayload(pending, page = 0) {
+  const offset = page * 10;
+  const rows = pending.repositories.slice(offset, offset + 10).map((name, index) => [{
+    text: name.slice(0, 60), callback_data: `project_repo:${pending.nonce}:${offset + index}`,
+  }]);
+  const pages = [];
+  if (page > 0) pages.push({ text: '⬅️', callback_data: `project_page:${pending.nonce}:${page - 1}` });
+  if (offset + 10 < pending.repositories.length) pages.push({ text: '➡️', callback_data: `project_page:${pending.nonce}:${page + 1}` });
+  if (pages.length) rows.push(pages);
+  rows.push([{ text: t('📁 Empty project'), callback_data: 'project_empty' }]);
+  rows.push([{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]);
+  return { text: t('<b>Choose a GitHub repository</b> ({count} available). The bot clones it into a separate folder{topic}.', { count: pending.repositories.length, topic: pending.isForumChat ? t(' and creates a topic') : '' }),
+    reply_markup: { inline_keyboard: rows } };
+}
+
+async function showProjectRepositories(chatId, threadId, ctx, editOrSend) {
+  const gh = findBinary('gh', ENV.GH_BIN);
+  const pending = state.pendingAction[ctx.key];
+  if (!pending || pending.type !== 'new_project') return;
+  if (!gh) {
+    await editOrSend({ text: t('GitHub CLI is not installed on the server. Ask the administrator to install gh or create an empty project.'),
+      reply_markup: { inline_keyboard: [[{ text: t('📁 Empty project'), callback_data: 'project_empty' }], [{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]] } });
+    return;
+  }
+  if (!githubStatus(gh)) {
+    const canLogin = WORKER_MODE && chatId === OWNER_ID && !threadId;
+    const hint = canLogin ? t('Sign in through the browser with a one-time code, and your repositories will appear here.') :
+      !WORKER_MODE ? t('Connect GitHub CLI for the server account and repeat the project creation.') :
+        t('To connect, send /git in a private chat with the bot, then repeat the project creation.');
+    await editOrSend({ text: t('GitHub is not connected yet. {hint}', { hint }),
+      reply_markup: { inline_keyboard: [
+        ...(canLogin ? [[{ text: t('🔐 Connect GitHub'), callback_data: 'git:login' }]] : []),
+        [{ text: t('🔄 Check again'), callback_data: 'project_refresh' }],
+        [{ text: t('📁 Empty project'), callback_data: 'project_empty' }],
+        [{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }],
+      ] } });
+    return;
+  }
+  try {
+    const repositories = await projectRepositories(gh);
+    if (state.pendingAction[ctx.key] !== pending) return;
+    pending.repositories = repositories;
+    pending.nonce = randomBytes(4).toString('hex');
+    saveState(state);
+    await editOrSend(projectRepositoryPayload(pending));
+  } catch (err) {
+    if (state.pendingAction[ctx.key] !== pending) return;
+    await editOrSend({ text: t('Could not get the repository list: {message}', { message: escapeHtml(err.message) }),
+      reply_markup: { inline_keyboard: [[{ text: t('🔄 Retry'), callback_data: 'project_refresh' }], [{ text: t('📁 Empty project'), callback_data: 'project_empty' }]] } });
+  }
+}
+
+const PROJECT_NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}$/;
+const PROJECT_CANCEL = [[{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]];
+// Creates only the folder the user explicitly named. An existing own project is attached, not touched;
+// names that could not appear in the project list (archive-like) or collide with a file are refused.
+function createEmptyProject(name) {
+  if (!PROJECT_NAME.test(name)) return { error: t('⚠️ Use only Latin letters, digits, <code>-</code>, <code>_</code> or <code>.</code> (up to 61 characters). Try again or cancel:') };
+  if (/(^|-)(worktree-)?archive-\d{6,}$/.test(name)) return { error: t('⚠️ This name is reserved for archives and will not appear in the project list. Choose another one:') };
+  const targetDir = path.join(PROJECTS_DIR, name);
+  let stat = null;
+  try { stat = fs.statSync(targetDir); } catch (err) { if (err.code !== 'ENOENT') return { error: t('❌ Could not check the folder. Choose another name or cancel:') }; }
+  if (stat && !stat.isDirectory()) return { error: t('⚠️ This name is taken by a file. Choose another one:') };
+  if (stat) return listProjects().includes(name) ? { existing: true } : { error: t('⚠️ This folder is not suitable as a project. Choose another name:') };
+  try { fs.mkdirSync(PROJECTS_DIR, { recursive: true }); fs.mkdirSync(targetDir); } catch { return { error: t('❌ Could not create the folder: check permissions. Choose another name or cancel:') }; }
+  return { created: true };
+}
+
+async function finishNewProject(chatId, threadId, ctx, projectKey, pending, cloned = false, existing = false, attachedFolder = false) {
+  const targetDir = path.join(PROJECTS_DIR, projectKey);
+  delete state.pendingAction[ctx.key];
+  saveState(state);
+  const kind = attachedFolder ? t('The folder already existed - attached it') : existing ? t('Project (already cloned)') : cloned ? t('Repository') : t('Folder');
+  if (pending.isForumChat) {
+    try {
+      const old = Object.values(state.contexts).find((c) => c.chatId === chatId && c.projectKey === projectKey && !c.isTemp && !c.closed);
+      if (existing && old) {
+        const url = topicDeepLink(chatId, old.threadId);
+        await tgSend(chatId, threadId, t('✅ Project <code>{targetDir}</code> is already connected - its topic exists.', { targetDir: escapeHtml(targetDir) }), {
+          parse_mode: 'HTML',
+          ...(url ? { reply_markup: { inline_keyboard: [[{ text: t('➡️ Open topic'), url }]] } } : {}),
+        });
+        return;
+      }
+      const created = await createProjectTopic(chatId, projectKey);
+      await tgSend(chatId, threadId, t('✅ {kind} <code>{targetDir}</code> and topic <b>{name}</b> created!', { kind, targetDir: escapeHtml(targetDir), name: escapeHtml(created.name) }), { parse_mode: 'HTML' });
+      return;
+    } catch (err) {
+      await tgSend(chatId, threadId, t('✅ {kind} created, but the topic could not be created: {message}', { kind, message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+    }
+  }
+  setCtxProject(ctx, projectKey);
+  const p = mainMenuPayload(getCtx(chatId, threadId), pending.isForumChat);
+  await tgSend(chatId, threadId, t('✅ {kind} <code>{targetDir}</code> is ready, switched to project <b>{projectKey}</b>.\n\n{text}', { kind, targetDir: escapeHtml(targetDir), projectKey: escapeHtml(projectKey), text: p.text }), { parse_mode: 'HTML', reply_markup: p.reply_markup });
+}
+
+function githubPayload() {
+  const gh = findBinary('gh', ENV.GH_BIN);
+  const connected = gh && githubStatus(gh);
+  return {
+    text: t('<b>GitHub for your server account</b>\n\n{status}\nA connection is needed for private repositories and push; it is not needed for local Git. Signing in only grants access to repositories your GitHub account already has rights to. Do not send your password or token to Telegram.', { status: connected ? t('✅ Signed in.') : gh ? t('Not connected.') : t('GitHub CLI is not installed on the server; ask the administrator to install gh.') }),
+    reply_markup: { inline_keyboard: [
+      ...(gh ? [[{ text: t('Sign in through the browser'), callback_data: 'git:login' }]] : []),
+      [{ text: t('Check connection'), callback_data: 'git:check' }],
+      [{ text: t('⬅️ Menu'), callback_data: 'menu' }],
+    ] },
+  };
+}
+
+function setupStatus() {
+  const selected = CLIENT && state.onboarding.step !== 'done' ? state.onboarding.agentId : state.currentAgent;
+  const agents = registry.list().filter(a => a.id !== 'vast' && a.resolvedBin).map(a => a.id);
+  return readiness({ agents, selected, personal:!CLIENT,
+    authenticated: !CLIENT || (state.onboarding.step === 'done' && state.onboarding.agentId === selected),
+    projects:listProjects().length,
+    voice:{piper:!!shortcutTts, fish:!!fish, groq:!!(TMA_URL && ENV.STT_API_KEY)},
+  });
+}
+
+function clientChecklist() {
+  const active = state.onboarding.step !== 'done';
+  const next = active ? onboardingPayload() : null;
+  const rows = next?.reply_markup.inline_keyboard || [[
+    {text:t('📂 Projects'), callback_data:'projects'}, {text:t('🧠 Agents'), callback_data:'agents'},
+  ], [{text:'GitHub',callback_data:'git:check'}]];
+  if (ENV.AGY_SETUP_URL) rows.unshift([{text:t('Open checklist'), web_app:{url:ENV.AGY_SETUP_URL}}]);
+  const text = escapeHtml(readinessText(setupStatus())) + (active ? `\n\n${next.text}` : '');
+  return tgSend(OWNER_ID, 0, text, {parse_mode:'HTML', reply_markup:{inline_keyboard:rows}});
+}
+
+// Only the latest keyboard in this worker may advance setup. Old messages
+// (including pre-restart login buttons) can only refresh the screen.
+let onboardingButtons = new Map();
+function onboardingPayload() {
+  const payload = onboardingScreen();
+  const nonce = randomBytes(8).toString('hex');
+  onboardingButtons = new Map();
+  for (const button of payload.reply_markup.inline_keyboard.flat()) {
+    const action = button.callback_data;
+    button.callback_data = `${action}:${nonce}`;
+    onboardingButtons.set(button.callback_data, action);
+  }
+  return payload;
+}
+
+function clientLaunchFailure(stderr) {
+  if (/quota|rate.?limit|usage limit|429/i.test(stderr)) return t('Request limit reached. Try again later.');
+  if (/subscription|billing|payment|credit|402/i.test(stderr)) return t('Check your subscription and balance with the provider.');
+  if (/auth|log.?in|sign.?in|token|api.?key|401|403/i.test(stderr)) return t('Check your sign-in and access rights via /onboarding.');
+  return t('Could not start the agent. Check your sign-in, subscription and limits, or contact the administrator.');
+}
+
+function onboardingScreen() {
+  const { step, agentId, paid } = state.onboarding;
+  if (step === 'subscription') return {
+    text: t('<b>Let\'s set up your first agent.</b> Everything happens here, in this private chat.\n\nDo you have a paid subscription to Claude Code, Codex or another agent?'),
+    reply_markup: { inline_keyboard: [[
+      { text: t('Yes, I have a subscription'), callback_data: 'ob:paid' },
+      { text: t('No, I want to try it for free'), callback_data: 'ob:free' },
+    ]] },
+  };
+  if (step === 'pick') return {
+    text: t('<b>{heading}</b>\n\nAntigravity (agy): installed once on the server; Google sign-in by link and code right here.\nClaude Code: <code>npm install -g @anthropic-ai/claude-code</code>, subscription via setup-token.\nCodex CLI: <code>npm install -g @openai/codex</code>, browser sign-in and code right here.\nGemini CLI: <code>npm install -g @google/gemini-cli</code>, sign-in via Google or an API key.\n\nThe CLI is installed once on the server for everyone; nothing needs to be downloaded on your phone. Pick an agent:', { heading: paid ? t('Pick the agent you have a subscription for') : t('Start with Antigravity: you can try it for free (limits and availability depend on the account).') }),
+    reply_markup: { inline_keyboard: ONBOARD_AGENTS.map((id) => [{
+      text: `${registry.getExact(id).name}${registry.getExact(id).resolvedBin ? t(' (installed)') : t(' (needs installation)')}`,
+      callback_data: `ob:agent:${id}`,
+    }]) },
+  };
+  const agent = registry.getExact(agentId);
+  const key = ONBOARD_KEYS[agentId];
+  if (step === 'token') return {
+    text: t('<b>Send only {key}</b> as a separate message in this private chat.\nI will delete the message first and only then save the value to a private file of your server account. Telegram is not a secret store: deleting a message in the chat does not guarantee it is deleted from Telegram\'s infrastructure. Do not send your password, 2FA codes or the bot token.', { key }),
+    reply_markup: { inline_keyboard: [[{ text: t('Back'), callback_data: 'ob:back' }]] },
+  };
+  if (step === 'device') return {
+    text: t('Waiting for Codex confirmation in the browser. The link and one-time code will arrive in a separate message from the CLI. If they do not arrive, press "Cancel" and try again.'),
+    reply_markup: { inline_keyboard: [[{ text: t('Cancel sign-in'), callback_data: 'ob:cancel' }]] },
+  };
+  if (step === 'agy_launch') return {
+    text: t('Starting Antigravity Google sign-in. Wait for the link from the CLI; it is single-use and tied to this attempt.'),
+    reply_markup: { inline_keyboard: [[{ text: t('Cancel sign-in'), callback_data: 'ob:cancel' }]] },
+  };
+  if (step === 'agy_code' || step === 'agy_wait') return {
+    text: step === 'agy_code'
+      ? t('Open the link that was sent. If the browser returned an authorization code (or a URL with code=), send it here in a single message: I will delete it before passing it to the CLI. Telegram may keep deleted messages; do not send your password or a 2FA code.')
+      : t('The code was passed to the CLI. When the sign-in finishes in the browser, press "Check sign-in".'),
+    reply_markup: { inline_keyboard: [
+      [{ text: t('Check sign-in'), callback_data: 'ob:agy_verify' }],
+      [{ text: t('Cancel sign-in'), callback_data: 'ob:cancel' }],
+    ] },
+  };
+  const instructions = {
+    agy: t('Antigravity is available for free within the account limits. Press "Sign in with Google", open the link issued by the CLI and, if needed, send the return code here. The bot will delete the code before passing it to the CLI.'),
+    claude: t('If you have a Claude subscription, create a setup-token with Claude Code on your own device and send it below. Do not send your password or a confirmation code here.'),
+    codex: t('Connect your Codex subscription yourself: the bot will show the link and one-time code issued by the CLI. Open the link in a browser, enter the code and come back here.'),
+    gemini: t('If you have a Gemini API key, send it below. There is no verified browser Google sign-in flow without server access yet.'),
+  };
+  return {
+    text: t('<b>{name}</b>\n\n{instruction}\n\n{cli}\nThe check only confirms a local sign-in or the presence of a key. The service will verify the subscription and limits on the first task.', { name: agent.name, instruction: instructions[agentId], cli: agent.resolvedBin ? t('The CLI was found on the server.') : t('The CLI is not installed for your account yet. Ask the administrator to install it and press "Check".') }),
+    reply_markup: { inline_keyboard: [
+      ...(key ? [[{ text: t('Enter {key}', { key }), callback_data: 'ob:token' }]] : []),
+      ...(agentId === 'agy' ? [[{ text: t('Sign in with Google'), callback_data: 'ob:agy' }]] : []),
+      ...(agentId === 'codex' ? [[{ text: t('Sign in via browser and code'), callback_data: 'ob:device' }]] : []),
+      [{ text: t('Check and start'), callback_data: 'ob:ready' }],
+      [{ text: t('Pick another agent'), callback_data: 'ob:pick' }],
+    ] },
+  };
+}
+
+function saveOnboardingCredential(key, value) {
+  const credentialPath = path.join(DATA_DIR, 'credentials.env');
+  const existing = loadEnv(credentialPath);
+  existing[key] = value;
+  const tmp = `${credentialPath}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, Object.entries(existing).filter(([name]) => Object.values(ONBOARD_KEYS).includes(name))
+      .map(([name, secret]) => `${name}=${secret}`).join('\n') + '\n', { flag: 'wx', mode: 0o600 });
+    fs.renameSync(tmp, credentialPath);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function splitText(text, maxLen = 3600) {
+  if (text.length <= maxLen) return [text];
+  const chunks = [];
+  let rest = text;
+  while (rest.length > maxLen) {
+    let cut = rest.lastIndexOf('\n\n', maxLen);
+    if (cut < maxLen * 0.4) cut = rest.lastIndexOf('\n', maxLen);
+    if (cut < maxLen * 0.4) cut = maxLen;
+    chunks.push(rest.slice(0, cut));
+    rest = rest.slice(cut).replace(/^\n+/, '');
+  }
+  if (rest) chunks.push(rest);
+  return chunks;
+}
+
+async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null) {
+  const chunks = splitText(rawText.trim() || t('(empty reply)'), 12000);
+  const sentIds = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i];
+    const reply = i === 0 && replyToMsgId
+      ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {};
+    const markup = i === chunks.length - 1 && replyMarkup ? { reply_markup: replyMarkup } : {};
+    try {
+      const sent = await tg('sendRichMessage', {
+        chat_id: chatId,
+        ...threadExtra(threadId),
+        rich_message: { markdown: chunk },
+        ...reply,
+        ...markup,
+      });
+      if (sent?.message_id) sentIds.push(sent.message_id);
+    } catch {
+      const fallbackChunks = splitText(chunk, 3600);
+      for (let j = 0; j < fallbackChunks.length; j++) {
+        const part = fallbackChunks[j];
+        const extra = {
+          ...(j === 0 ? reply : {}),
+          ...(j === fallbackChunks.length - 1 ? markup : {}),
+        };
+        let sent;
+        try {
+          sent = await tgSend(chatId, threadId, formatMarkdownToHtml(part), {
+            parse_mode: 'HTML', disable_web_page_preview: true, ...extra,
+          });
+        } catch {
+          sent = await tgSend(chatId, threadId, part, { disable_web_page_preview: true, ...extra });
+        }
+        if (sent?.message_id) sentIds.push(sent.message_id);
+      }
+    }
+  }
+  return sentIds;
+}
+
+function cleanupOldTmp() {
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  try {
+    for (const f of fs.readdirSync(TMP_DIR)) {
+      const p = path.join(TMP_DIR, f);
+      if (fs.statSync(p).mtimeMs < cutoff) fs.unlinkSync(p);
+    }
+  } catch {}
+}
+
+async function downloadTelegramFile(fileId, fallbackExt = '.bin', customName = '', forceExt = false) {
+  cleanupOldTmp();
+  const info = await tg('getFile', { file_id: fileId });
+  const remotePath = info.file_path;
+  const ext = forceExt ? fallbackExt : path.extname(remotePath) || fallbackExt;
+  const safeBase = customName
+    ? customName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 60)
+    : `tg_${Date.now()}_${randomBytes(6).toString('hex')}${ext}`;
+  const localName = customName ? `${Date.now()}_${safeBase}` : safeBase;
+  const localPath = path.join(TMP_DIR, localName);
+
+  if (WORKER_MODE) {
+    const encoded = await gatewayCall('downloadFile', { file_path: remotePath });
+    fs.writeFileSync(localPath, Buffer.from(encoded, 'base64'), { mode: 0o600 });
+  } else {
+    const res = await fetch(`${FILE_BASE}/${remotePath}`);
+    if (!res.ok) throw new Error(`File download failed: ${res.status}`);
+    fs.writeFileSync(localPath, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
+  }
+  return localPath;
+}
+
+function recordUsage(convId, usage) {
+  if (!usage) return;
+  const day = new Date().toISOString().slice(0, 10);
+  const add = (bucket) => {
+    bucket.turns = (bucket.turns || 0) + 1;
+    bucket.input = (bucket.input || 0) + (usage.input || 0);
+    bucket.output = (bucket.output || 0) + (usage.output || 0);
+    bucket.thinking = (bucket.thinking || 0) + (usage.thinking || 0);
+    bucket.cacheRead = (bucket.cacheRead || 0) + (usage.cacheRead || 0);
+    bucket.total = (bucket.total || 0) + (usage.total || ((usage.input || 0) + (usage.output || 0)));
+    bucket.costUsd = (bucket.costUsd || 0) + (usage.costUsd || 0);
+    bucket.updatedAt = Date.now();
+  };
+
+  if (!state.usage.byDay[day]) state.usage.byDay[day] = {};
+  add(state.usage.byDay[day]);
+
+  if (convId) {
+    if (!state.usage.byConv[convId]) state.usage.byConv[convId] = {};
+    add(state.usage.byConv[convId]);
+  }
+
+  const days = Object.keys(state.usage.byDay).sort();
+  while (days.length > 30) delete state.usage.byDay[days.shift()];
+  const convKeys = Object.entries(state.usage.byConv)
+    .sort((a, b) => (b[1].updatedAt || 0) - (a[1].updatedAt || 0));
+  if (convKeys.length > 50) {
+    state.usage.byConv = Object.fromEntries(convKeys.slice(0, 50));
+  }
+  saveState(state);
+}
+
+function recordConversation(ctx, convId, titlePreview, updateActive = true, projectKeyOverride = null, agentIdOverride = null, workdir = null) {
+  if (!convId) return;
+  if (updateActive) setCtxConv(ctx, convId);
+  const pKey = projectKeyOverride || ctx.projectKey;
+  const aId = agentIdOverride || ctx.agentId;
+  const sk = `${pKey}:${aId}`;
+  if (!state.history[sk]) state.history[sk] = [];
+  const existing = state.history[sk].find((c) => c.id === convId);
+  if (existing) {
+    existing.updatedAt = Date.now();
+    if (workdir) existing.workdir = workdir;
+  } else {
+    state.history[sk].unshift({
+      id: convId, workdir,
+      title: (titlePreview || t('Chat')).replace(/\s+/g, ' ').trim().slice(0, 50),
+      updatedAt: Date.now(),
+    });
+  }
+  state.history[sk] = state.history[sk]
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+    .slice(0, 20);
+  saveState(state);
+}
+
+function recordMsgRoutes(chatId, msgIds, convId, projectKey, agentId, workdir = null, jobKey = null) {
+  if ((!convId && !jobKey) || !Array.isArray(msgIds) || msgIds.length === 0) return;
+  if (!state.msgRoutes) state.msgRoutes = {};
+  const ts = Date.now();
+  for (const mid of msgIds) {
+    if (!mid) continue;
+    state.msgRoutes[`${chatId}:${mid}`] = { convId, projectKey, agentId, workdir, jobKey, ts };
+  }
+  const keys = Object.keys(state.msgRoutes);
+  if (keys.length > 500) {
+    const kept = Object.entries(state.msgRoutes)
+      .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0))
+      .slice(0, 400);
+    state.msgRoutes = Object.fromEntries(kept);
+  }
+  saveState(state);
+}
+
+function getMsgRoute(chatId, msgId) {
+  if (!msgId || !state.msgRoutes) return null;
+  return state.msgRoutes[`${chatId}:${msgId}`] || null;
+}
+
+function resolveReplyTaskOpts(msg, ctx) {
+  const replyId = msg?.reply_to_message?.message_id;
+  if (!replyId) return null;
+  // In Telegram forum topics, normal topic messages carry reply_to_message.message_id === threadId
+  if (ctx.isTopic && replyId === ctx.threadId) return null;
+  const route = getMsgRoute(ctx.chatId, replyId);
+  if (!route) return null;
+  const live = route.jobKey ? activeJobs.get(route.jobKey) : null;
+  if (live && live.chatId === ctx.chatId && live.statusMsgId === replyId) {
+    return {
+      jobKeyOverride: live.jobKey,
+      ...(live.convId ? { explicitConvId: live.convId } : {}),
+      projectKeyOverride: live.projectKey,
+      agentIdOverride: live.agentId,
+      workdirOverride: live.cwd,
+      parallelInTopic: Boolean(live.parallelInTopic),
+      preserveMainConv: Boolean(live.parallelInTopic),
+      replyToMsgId: msg.message_id,
+    };
+  }
+  if (!route.convId) return null;
+
+  const targetProject = (clientMode() || route.projectKey === '_root' || fs.existsSync(path.join(PROJECTS_DIR, route.projectKey)))
+    ? route.projectKey
+    : ctx.projectKey;
+  const targetAgent = registry.getExact(route.agentId) ? route.agentId : ctx.agentId;
+
+  const liveSession = [...activeJobs.values()].find((job) =>
+    job.chatId === ctx.chatId && job.threadId === ctx.threadId &&
+    job.convId === route.convId && job.projectKey === targetProject &&
+    job.agentId === targetAgent && (!route.workdir || job.cwd === route.workdir));
+  if (liveSession) {
+    return {
+      jobKeyOverride: liveSession.jobKey,
+      explicitConvId: route.convId,
+      projectKeyOverride: targetProject,
+      agentIdOverride: targetAgent,
+      workdirOverride: liveSession.cwd,
+      parallelInTopic: Boolean(liveSession.parallelInTopic),
+      preserveMainConv: Boolean(liveSession.parallelInTopic),
+      replyToMsgId: msg.message_id,
+    };
+  }
+  // A reply to the current conversation can use normal routing only in the same workspace.
+  if (route.convId === ctx.convId && targetProject === ctx.projectKey && targetAgent === ctx.agentId &&
+      (!route.workdir || route.workdir === getCtxWorkdir(ctx))) {
+    return null;
+  }
+
+  return {
+    jobKeyOverride: `sess:${ctx.chatId}:${ctx.threadId}:${route.convId}`,
+    explicitConvId: route.convId,
+    projectKeyOverride: targetProject,
+    agentIdOverride: targetAgent,
+    ...(route.workdir ? { workdirOverride: route.workdir } : {}),
+    parallelInTopic: true,
+    preserveMainConv: true,
+    replyToMsgId: msg.message_id,
+  };
+}
+
+// --- Parallel Jobs & Queues ---
+let jobSeq = Date.now();
+let taskSeq = Date.now();
+const activeJobs = new Map(); // jobKey -> job object
+const startingJobs = new Set();
+const queues = new Map();     // jobKey -> task[]
+const loopTimers = new Map();
+let runningJobs = 0;
+let drainingForRestart = false;
+const voiceQueue = createVoiceQueue({jobs:()=>state.jobs,queue:getQueue,persist:persistJob});
+async function sendRichPost(method,body) {
+  if (WORKER_MODE || !body.cover) return tg(method,body);
+  const response = await (await fetch(`${API_BASE}/${method}`,{
+    method:'POST',body:richForm(body),signal:AbortSignal.timeout(60000),
+  })).json();
+  if (!response.ok) throw Error(response.description || t('Rich Message error'));
+  return response.result;
+}
+let voiceSigningKey;
+const posts = {
+  preview:(args,route)=>preparePost(args,{route,channel:ENV.TELEGRAM_POST_CHANNEL,root:PROJECTS_DIR,dir:DATA_DIR,owner:OWNER_ID,send:sendRichPost,canPublish:!WORKER_MODE || ADMIN_MODE}),
+  async publish(record) {
+    if (!WORKER_MODE) {
+      const {method,body} = approvedPost(record,OWNER_ID,state.orchestra.generation,DATA_DIR,ENV.TELEGRAM_POST_CHANNEL);
+      return sendRichPost(method,body);
+    }
+    const signature = record.approvalMethod === 'voice' && voiceSigningKey ? signVoicePost(record,voiceSigningKey) : undefined;
+    const response = await gatewayCall('publishApprovedPost',{id:record.id,signature});
+    if (!response.ok) throw Error(t('Publishing error'));
+    return response.result;
+  },
+};
+const orchestra = connectOrchestra({
+  client: clientMode(),
+  deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
+  notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveState(state),
+  getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
+  activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, voiceButton,
+  editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+setInterval(() => {
+  if (drainingForRestart || !orchestra.enabled()) return;
+  const running = [...activeJobs.values()].filter(j => !j.task.orchestra?.leader)
+    .map(j => ({ target: j.convId || `new:${j.task.id}`, startedAt: j.startedAt }));
+  orchestra.tick(running).catch(err => console.error('Orchestra tick:', err.message));
+}, 15000).unref();
+
+function stopLoop(jobKey) {
+  clearTimeout(loopTimers.get(jobKey));
+  loopTimers.delete(jobKey);
+  if (!state.loops[jobKey]) return false;
+  delete state.loops[jobKey];
+  saveState(state);
+  return true;
+}
+
+function scheduleLoop(jobKey) {
+  if (drainingForRestart) return;
+  const loop = state.loops[jobKey];
+  if (!loop || loopTimers.has(jobKey) || activeJobs.has(jobKey) || startingJobs.has(jobKey) || getQueue(jobKey).length) return;
+  if (isTopicCtx(loop.threadId) && (!state.contexts[makeCtxKey(loop.chatId, loop.threadId)] || state.contexts[makeCtxKey(loop.chatId, loop.threadId)].closed)) {
+    stopLoop(jobKey);
+    return;
+  }
+  const timer = setTimeout(() => {
+    loopTimers.delete(jobKey);
+    if (state.loops[jobKey] !== loop) return;
+    if (isTopicCtx(loop.threadId) && (!state.contexts[makeCtxKey(loop.chatId, loop.threadId)] || state.contexts[makeCtxKey(loop.chatId, loop.threadId)].closed)) {
+      stopLoop(jobKey);
+      return;
+    }
+    if (drainingForRestart || activeJobs.has(jobKey) || startingJobs.has(jobKey) || getQueue(jobKey).length) return;
+    const task = { id: taskSeq++, jobKey, chatId: loop.chatId, threadId: loop.threadId,
+      projectKey: loop.projectKey, agentId: loop.agentId, workdir: loop.workdir,
+      explicitConvId: loop.convId, prompt: t('Continue working on the goal: {goal}\nCheck the current state and what was done in previous passes. Do not repeat what is finished. Do the next concrete step and report a verifiable result. Do not claim the loop runs on its own - the bot starts the next pass.', { goal: loop.goal }),
+      displayTitle: loop.goal, loopRun: true, loopRevision: loop.revision, isForumChat: Boolean(loop.threadId) };
+    runNextTask(task).catch((err) => console.error('Loop pass failed:', err));
+  }, Math.max(0, loop.nextAt - Date.now()));
+  loopTimers.set(jobKey, timer);
+}
+
+function getQueue(jobKey) {
+  if (!queues.has(jobKey)) queues.set(jobKey, []);
+  return queues.get(jobKey);
+}
+
+async function deploymentStatus(watch) {
+  if (watch.kind === 'github-run') {
+    const { stdout } = await execFileAsync('gh', ['run', 'view', watch.target, '--json', 'status,conclusion'], {
+      cwd: getProjectDir(watch.projectKey), env: agentEnv(), timeout: 10000,
+    });
+    const run = JSON.parse(stdout);
+    return run.status === 'completed' ? (run.conclusion || 'completed') : null;
+  }
+  const { stdout } = await execFileAsync('systemctl', ['show', watch.target,
+    '--property=ActiveState,StateChangeTimestampMonotonic'], { timeout: 10000 });
+  const props = Object.fromEntries(stdout.trim().split('\n').map((line) => line.split('=', 2)));
+  if (!props.StateChangeTimestampMonotonic || props.StateChangeTimestampMonotonic === watch.initialStateChange) return null;
+  return props.ActiveState === 'active' ? 'success' : props.ActiveState === 'failed' ? 'failure' : null;
+}
+
+async function registerDeploymentWatch(route, request) {
+  const { kind, target, prompt } = request;
+  if (kind === 'github-run') {
+    if (typeof target !== 'string' || !/^[1-9][0-9]{0,19}$/.test(target)) throw new Error('GitHub run ID must be numeric.');
+  } else if (kind === 'systemd-unit') {
+    if (typeof target !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.@:-]{0,100}\.service$/.test(target)) throw new Error('Expected a systemd .service unit.');
+  } else throw new Error('Choose github-run or systemd-unit.');
+  if (typeof prompt !== 'string' || !prompt.trim() || prompt.length > 2000) throw new Error('Provide a continuation prompt of at most 2000 characters.');
+  if (Object.values(state.deploymentWatches).filter((watch) => watch.jobKey === route.jobKey).length >= 4) throw new Error('At most four deployment watches per task.');
+  let initialStateChange;
+  if (kind === 'systemd-unit') {
+    const { stdout } = await execFileAsync('systemctl', ['show', target, '--property=StateChangeTimestampMonotonic'], { timeout: 10000 });
+    initialStateChange = stdout.trim().split('=')[1];
+    if (!initialStateChange) throw new Error('systemd unit not found.');
+  }
+  const id = randomBytes(8).toString('hex');
+  state.deploymentWatches[id] = {
+    id, kind, target, prompt: prompt.trim(), initialStateChange,
+    chatId: route.chatId, threadId: route.threadId, jobKey: route.jobKey,
+    projectKey: route.projectKey, agentId: route.agentId, workdir: route.workdir,
+    convId: route.convId, createdAt: Date.now(),
+  };
+  saveState(state);
+  setImmediate(() => checkDeploymentWatches().catch((err) => console.error('Deployment check failed:', err)));
+  return { id, kind, target };
+}
+
+let checkingDeploymentWatches = false;
+async function checkDeploymentWatches() {
+  if (checkingDeploymentWatches || drainingForRestart) return;
+  checkingDeploymentWatches = true;
+  try {
+    for (const [id, watch] of Object.entries(state.deploymentWatches)) {
+      if (isTopicCtx(watch.threadId) && (!state.contexts[makeCtxKey(watch.chatId, watch.threadId)] || state.contexts[makeCtxKey(watch.chatId, watch.threadId)].closed)) {
+        delete state.deploymentWatches[id];
+        saveState(state);
+        continue;
+      }
+      let outcome;
+      try { outcome = await deploymentStatus(watch); }
+      catch (err) { console.error(`Deployment watch ${id}:`, err.message); continue; }
+      if (state.deploymentWatches[id] !== watch) continue;
+      if (isTopicCtx(watch.threadId) && (!state.contexts[makeCtxKey(watch.chatId, watch.threadId)] || state.contexts[makeCtxKey(watch.chatId, watch.threadId)].closed)) {
+        delete state.deploymentWatches[id];
+        saveState(state);
+        continue;
+      }
+      if (!outcome) continue;
+      const task = {
+        id: taskSeq++, jobKey: watch.jobKey, chatId: watch.chatId, threadId: watch.threadId,
+        projectKey: watch.projectKey, agentId: watch.agentId, workdir: watch.workdir,
+        explicitConvId: watch.convId, displayTitle: watch.prompt,
+        prompt: t('Deploy event {kind} {target} finished: {outcome}. {prompt}', { kind: watch.kind, target: watch.target, outcome, prompt: watch.prompt }),
+        isForumChat: Boolean(watch.threadId),
+      };
+      const saved = state.jobs[watch.jobKey];
+      const queued = getQueue(watch.jobKey);
+      if (activeJobs.has(watch.jobKey) || startingJobs.has(watch.jobKey) || saved?.active) {
+        queued.push(task);
+        state.jobs[watch.jobKey] = { ...saved, active: saved?.active || activeJobs.get(watch.jobKey)?.task, queued: [...queued] };
+      } else {
+        state.jobs[watch.jobKey] = { active: task, queued: [...queued] };
+      }
+      delete state.deploymentWatches[id];
+      saveState(state);
+      if (state.jobs[watch.jobKey].active === task) runNextTask(task).catch((err) => console.error('Deployment wake failed:', err));
+    }
+  } finally { checkingDeploymentWatches = false; }
+}
+setInterval(() => checkDeploymentWatches().catch((err) => console.error('Deployment check failed:', err)), 20000).unref();
+setImmediate(() => checkDeploymentWatches().catch((err) => console.error('Deployment check failed:', err)));
+
+function persistJob(jobKey, active = state.jobs[jobKey]?.active || null) {
+  const queued = queues.get(jobKey) || [];
+  const previous = state.jobs[jobKey];
+  const sameTask = active && previous?.active?.id === active.id;
+  if (active || queued.length) state.jobs[jobKey] = {
+    active, queued: [...queued],
+    ...(sameTask && previous.statusMsgId ? { statusMsgId: previous.statusMsgId } : {}),
+    ...(sameTask && previous.steer ? { steer: previous.steer } : {}),
+  };
+  else delete state.jobs[jobKey];
+  saveState(state);
+}
+
+function skipUnstartedTask(jobKey) {
+  startingJobs.delete(jobKey);
+  stopLoop(jobKey);
+  if (drainingForRestart) {
+    persistJob(jobKey, null);
+    return;
+  }
+  const next = getQueue(jobKey).shift();
+  persistJob(jobKey, next || null);
+  if (next) runNextTask(next).catch((err) => console.error('Queued task failed:', err));
+}
+
+function recoverJobs() {
+  const pending = Object.entries(state.jobs);
+  state.restartLog = recordBoot(state.restartLog, state.jobs);
+  for (const [jobKey, saved] of pending) {
+    if (Array.isArray(saved.queued)) queues.set(jobKey, saved.queued);
+  }
+  for (const [jobKey, saved] of pending) {
+    const task = saved.steer ? { ...saved.steer } : saved.active || getQueue(jobKey).shift();
+    if (!task) continue;
+    if (saved.steer) {
+      task.explicitConvId ||= saved.active?.explicitConvId || null;
+      if (!task.explicitConvId) {
+        task.prompt = t('After the restart, resume the unfinished work. Check the state of the files and do not repeat what is already done. Original request: {original}\nNew instruction: {instruction}', { original: saved.active.prompt, instruction: task.prompt });
+      }
+    }
+    if (saved.active) {
+      task.resumeAfterRestart = Boolean(task.explicitConvId);
+      task.previousStatusMsgId = saved.statusMsgId;
+    }
+    recordResume(state.restartLog, saved.active || task, !saved.active ? 'queue' : task.explicitConvId ? 'conversation' : 'restored');
+    persistJob(jobKey, task);
+    runNextTask(task).catch((err) => console.error('Recovery failed:', err));
+  }
+  for (const jobKey of Object.keys(state.loops)) scheduleLoop(jobKey);
+}
+
+function findJobById(jobId) {
+  for (const job of activeJobs.values()) {
+    if (job.jobId === jobId) return job;
+  }
+  return null;
+}
+
+function getJobsInContext(chatId, threadId) {
+  const out = [];
+  for (const job of activeJobs.values()) {
+    if (job.chatId === chatId && (job.threadId || 0) === (threadId || 0)) out.push(job);
+  }
+  return out;
+}
+
+function cleanupOwnedWorktrees(key) {
+  const topic = state.contexts[key];
+  const owned = topic?.ownedWorktrees || state.pendingWorktreeCleanup?.[key] || [];
+  const kept = [];
+  const failures = [];
+  for (const item of owned) {
+    const shared = Object.entries(state.contexts).some(([otherKey, ctx]) =>
+      otherKey !== key && ctx.workdir === item.dir)
+      || Object.values(state.workspaceDirs).includes(item.dir);
+    const busy = [...activeJobs.values()].some((job) => job.cwd === item.dir)
+      || [...queues.values()].some((q) => q.some((task) => task.workdir === item.dir));
+    const reason = shared ? t('the worktree is selected by another chat') : busy ? t('the task is still running') :
+      removeTopicWorktree(getProjectDir(item.projectKey), item.dir);
+    if (reason) {
+      kept.push(item);
+      failures.push(`${item.dir}: ${reason}`);
+    } else if (topic?.workdir === item.dir) topic.workdir = null;
+  }
+  if (topic) topic.ownedWorktrees = kept;
+  else if (kept.length) (state.pendingWorktreeCleanup ||= {})[key] = kept;
+  else if (state.pendingWorktreeCleanup) delete state.pendingWorktreeCleanup[key];
+  saveState(state);
+  return failures;
+}
+
+async function reportWorktreeCleanup(chatId, failures) {
+  if (failures.length) await tgSend(chatId, 0,
+    t('⚠️ Git worktree kept, automatic removal is unsafe:\n{failures}', { failures: escapeHtml(failures.join('\n')) }),
+    { parse_mode: 'HTML' }).catch(() => {});
+}
+
+setImmediate(() => {
+  for (const key of Object.keys(state.pendingWorktreeCleanup || {})) {
+    reportWorktreeCleanup(Number(key.split(':')[0]), cleanupOwnedWorktrees(key))
+      .catch((err) => console.error('Worktree cleanup failed:', err));
+  }
+});
+
+
+// Background janitor: managed worktrees (outside PROJECTS_DIR) are removed once idle, clean and unreferenced.
+// Worktrees still selected by a chat are released too when their branch is merged into origin's default branch.
+const WORKTREE_IDLE_MS = 6 * 3600e3;
+const WORKTREE_MERGED_IDLE_MS = 24 * 3600e3;
+const WORKTREE_FOREIGN_IDLE_MS = 48 * 3600e3;
+function sweepManagedWorktrees() {
+  let root;
+  try { root = fs.realpathSync(worktreesRoot()); } catch { return; }
+  const inUse = new Set([...activeJobs.values()].map((job) => job.cwd));
+  for (const q of queues.values()) for (const task of q) if (task.workdir) inUse.add(task.workdir);
+  const referenced = new Map(); // dir -> clear()
+  for (const [key, ctx] of Object.entries(state.contexts)) {
+    if (ctx.workdir) referenced.set(ctx.workdir, [...(referenced.get(ctx.workdir) || []), () => { ctx.workdir = null; }]);
+  }
+  for (const [key, dir] of Object.entries(state.workspaceDirs)) {
+    referenced.set(dir, [...(referenced.get(dir) || []), () => { delete state.workspaceDirs[key]; }]);
+  }
+  let freed = 0;
+  for (const projectKey of ['_root', ...listProjects()]) {
+    const base = getProjectDir(projectKey);
+    const keep = new Set(inUse);
+    for (const tree of worktreeList(base)) {
+      if (!tree.dir.startsWith(root + path.sep) || !referenced.has(tree.dir) || inUse.has(tree.dir)) continue;
+      const stale = isMergedIntoDefault(base, tree.branch) && worktreeIdleMs(tree.dir) > WORKTREE_MERGED_IDLE_MS;
+      if (stale && !removeTopicWorktree(base, tree.dir)) {
+        for (const clear of referenced.get(tree.dir)) clear();
+        saveState(state);
+        console.log(`Worktree released (merged): ${tree.dir}`);
+        freed++;
+      } else keep.add(tree.dir);
+    }
+    const { removed, skipped } = sweepWorktrees(base, { keep, idleMs: WORKTREE_IDLE_MS });
+    for (const r of removed) { console.log(`Worktree removed (idle): ${r.dir}`); freed++; }
+    for (const sk of skipped) console.log(`Worktree kept: ${sk.dir}: ${sk.reason}`);
+    if (ENV.AGY_FOREIGN_WORKTREE_SWEEP !== '0') {
+      // Safety net for worktrees agents create on their own (e.g. PROJECTS_DIR/<name>-x, .claude/worktrees).
+      const foreign = sweepWorktrees(base, { keep, idleMs: WORKTREE_FOREIGN_IDLE_MS, scope: 'foreign' });
+      for (const r of foreign.removed) { console.log(`Foreign worktree removed (clean, pushed, idle): ${r.dir}`); freed++; }
+      for (const sk of foreign.skipped) console.log(`Foreign worktree kept: ${sk.dir}: ${sk.reason}`);
+    }
+  }
+  return freed;
+}
+setTimeout(() => { try { sweepManagedWorktrees(); } catch (err) { console.error('Worktree sweep failed:', err.message); } }, 15000).unref();
+setInterval(() => { try { sweepManagedWorktrees(); } catch (err) { console.error('Worktree sweep failed:', err.message); } }, 30 * 60e3).unref();
+
+function clearQueuedTasksInContext(chatId, threadId) {
+  for (const [key, loop] of Object.entries(state.loops)) {
+    if (loop.chatId === chatId && (loop.threadId || 0) === (threadId || 0)) stopLoop(key);
+  }
+  for (const [key, q] of queues) {
+    const remaining = q.filter((task) => task.chatId !== chatId || (task.threadId || 0) !== (threadId || 0));
+    if (remaining.length) queues.set(key, remaining);
+    else queues.delete(key);
+  }
+}
+
+function stopJobsInContext(chatId, threadId) {
+  clearQueuedTasksInContext(chatId, threadId);
+  let n = 0;
+  for (const job of getJobsInContext(chatId, threadId)) {
+    if (stopJob(job.jobKey, true)) n++;
+  }
+  return n;
+}
+
+function findQueuedTaskById(taskId) {
+  for (const [jobKey, q] of queues.entries()) {
+    const idx = q.findIndex((t) => t.id === taskId);
+    if (idx !== -1) return { jobKey, q, idx, task: q[idx] };
+  }
+  return null;
+}
+
+function findOtherJobInSameCwd(jobKey, cwd) {
+  for (const [k, job] of activeJobs.entries()) {
+    if (k !== jobKey && job.cwd === cwd) return job;
+  }
+  return null;
+}
+
+function stopJob(jobKey, clearQueue = true) {
+  if (clearQueue) {
+    queues.delete(jobKey);
+    stopLoop(jobKey);
+  }
+  const job = activeJobs.get(jobKey);
+  if (!job) return false;
+  job.stopped = true;
+  persistJob(jobKey, null);
+  try { job.child.kill('SIGTERM'); } catch {}
+  setTimeout(() => {
+    try { job.child.kill('SIGKILL'); } catch {}
+  }, 3000);
+  return true;
+}
+
+function stopAllJobs() {
+  for (const key of Object.keys(state.loops)) stopLoop(key);
+  queues.clear();
+  let count = 0;
+  for (const k of [...activeJobs.keys()]) {
+    if (stopJob(k, true)) count++;
+  }
+  state.jobs = {};
+  saveState(state);
+  return count;
+}
+
+function triggerSteer(jobKey, task) {
+  const job = activeJobs.get(jobKey);
+  if (!job) return false;
+  const q = getQueue(jobKey);
+  const idx = q.findIndex((t) => t.id === task.id);
+  if (idx !== -1) q.splice(idx, 1);
+  if (job.canInjectLive?.() && job.activeBgTaskIds?.size > 0 && !task.audioPath) {
+    persistJob(jobKey, job.task);
+    if (job.injectLiveMessage(task.prompt, task.displayTitle)) return 'injected';
+  }
+  job.steered = true;
+  job.steerTask = task;
+  persistJob(jobKey, job.task);
+  state.jobs[jobKey].steer = task;
+  saveState(state);
+  try { job.child.kill('SIGTERM'); } catch {}
+  setTimeout(() => {
+    try { job.child.kill('SIGKILL'); } catch {}
+  }, 2000);
+  return true;
+}
+
+// --- Forum Topic auto-provisioning ---
+function topicDeepLink(chatId, threadId) {
+  const s = String(chatId || '');
+  if (!s.startsWith('-100') || !threadId) return null;
+  return `https://t.me/c/${s.slice(4)}/${threadId}`;
+}
+
+function nextParallelTopicTitle(chatId, projectKey, hint = '') {
+  const label = getProjectLabel(projectKey);
+  const cleanHint = (hint || '').replace(/^[🎤🖼📎]\s*/u, '').replace(/\s+/g, ' ').trim();
+  if (cleanHint && cleanHint.length >= 3 && !langData('bot.genericHint', /^Voice$|^Photo$|^File$/i).test(cleanHint)) {
+    const short = cleanHint.length > 28 ? `${cleanHint.slice(0, 27)}…` : cleanHint;
+    return `⚡ ${label} · ${short}`.slice(0, 128);
+  }
+  const existing = Object.values(state.contexts)
+    .filter((c) => c.chatId === chatId && c.threadId > 1 && c.projectKey === projectKey)
+    .length;
+  return `⚡ ${label} · #${existing + 1}`.slice(0, 128);
+}
+
+async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {}) {
+  const label = getProjectLabel(projectKey);
+  const name = (customTitle || (projectKey === '_root' ? t('📁 General (projects)') : `📂 ${label}`)).slice(0, 128);
+  const topic = await tg('createForumTopic', { chat_id: chatId, name });
+  const threadId = topic.message_thread_id;
+  const key = makeCtxKey(chatId, threadId);
+  let ownedWorktree = null;
+  let worktreeError = null;
+  if (opts.isTemp) {
+    try {
+      ownedWorktree = createTopicWorktree(
+        registeredWorktree(getProjectDir(projectKey), opts.workdir) || getProjectDir(projectKey),
+        PROJECTS_DIR, projectKey
+      );
+    } catch (err) { worktreeError = err.message; }
+  }
+  state.contexts[key] = {
+    chatId,
+    threadId,
+    projectKey,
+    agentId: opts.agentId || DEFAULT_AGENT,
+    convId: null,
+    models: opts.models ? { ...opts.models } : {},
+    efforts: opts.efforts ? { ...opts.efforts } : {},
+    workdir: ownedWorktree || opts.workdir || null,
+    ownedWorktrees: ownedWorktree ? [{ projectKey, dir: ownedWorktree }] : [],
+    title: name,
+    isTemp: Boolean(opts.isTemp),
+    closed: false,
+  };
+  saveState(state);
+  if (worktreeError) await tgSend(chatId, threadId, t('⚠️ A separate worktree was not created: {worktreeError}. The topic works in the shared folder; do not run parallel edits.', { worktreeError: escapeHtml(worktreeError) }), { parse_mode: 'HTML' }).catch(() => {});
+
+  if (!opts.silent) {
+    const ctx = getCtx(chatId, threadId);
+    const menu = mainMenuPayload(ctx, true);
+    const note = opts.isTemp
+      ? t('⚡ Temporary topic for project <b>{label}</b>.{branchNote}\nWhen you are done, press <b>🗑 Delete topic</b> (the history is kept in /chats; the Git branch stays).\n\n', { label: escapeHtml(label), branchNote: ownedWorktree ? t('\n🌿 Separate branch: <code>{ownedWorktree}</code> (from HEAD, without the uncommitted changes of the source folder).', { ownedWorktree: escapeHtml(branchName(ownedWorktree)) }) : '' })
+      : t('✅ The topic is linked to project <b>{label}</b>.\n\n', { label: escapeHtml(label) });
+    await tgSend(chatId, threadId, `${note}${menu.text}`, {
+      parse_mode: 'HTML',
+      reply_markup: menu.reply_markup,
+    }).catch(() => {});
+  }
+  return { threadId, name, url: topicDeepLink(chatId, threadId) };
+}
+
+// Forget a saved topic context whose Telegram topic is gone (same bookkeeping as /deltopic).
+function dropTopicContext(key) {
+  const ctx = state.contexts[key];
+  if (!ctx) return false;
+  stopJobsInContext(ctx.chatId, ctx.threadId);
+  if (ctx.ownedWorktrees?.length) (state.pendingWorktreeCleanup ||= {})[key] = ctx.ownedWorktrees;
+  if (state.orchestra.chatId === ctx.chatId && state.orchestra.threadId === ctx.threadId) orchestra.disable();
+  delete state.contexts[key];
+  delete state.pendingAction[key];
+  saveState(state);
+  try { cleanupOwnedWorktrees(key); } catch {}
+  return true;
+}
+
+// Ask Telegram whether each saved topic of this chat still exists. A deleted topic answers
+// "message thread not found"; any other error (network, rights, closed topic) keeps the context.
+async function pruneDeletedTopics(chatId) {
+  const removed = [];
+  for (const [key, c] of Object.entries(state.contexts)) {
+    if (c.chatId !== chatId || !(c.threadId > 1) || c.closed) continue;
+    try {
+      await tg('sendChatAction', { chat_id: chatId, message_thread_id: c.threadId, action: 'typing' });
+    } catch (err) {
+      if (isDeletedTopicError(err) && dropTopicContext(key)) removed.push(c.title || `thread ${c.threadId}`);
+    }
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return removed;
+}
+
+// One-off: AGY_PURGE_TOPIC_THREADS="chatId:threadId,..." removes those saved contexts once at startup.
+function purgeConfiguredTopics() {
+  const done = (state.purgedTopics ||= []);
+  let changed = false;
+  for (const { chatId, threadId } of parsePurgeSpec(ENV.AGY_PURGE_TOPIC_THREADS)) {
+    const mark = `${chatId}:${threadId}`;
+    if (done.includes(mark)) continue;
+    const key = makeCtxKey(chatId, threadId);
+    if (state.contexts[key]) dropTopicContext(key);
+    done.push(mark); changed = true;
+  }
+  if (changed) saveState(state);
+}
+
+// At startup: apply the one-off purge list, then forget contexts of topics deleted while the bot was away.
+function startupTopicCleanup() {
+  if (CLIENT) return;
+  purgeConfiguredTopics();
+  const chats = [...new Set(Object.values(state.contexts).filter((c) => c.chatId < 0 && c.threadId > 1).map((c) => c.chatId))];
+  (async () => {
+    for (const chatId of chats) {
+      const removed = await pruneDeletedTopics(chatId).catch(() => []);
+      if (removed.length) console.error(`Forgot ${removed.length} deleted topic(s) in a chat`);
+    }
+  })();
+}
+
+function syncPlan(chatId) {
+  const bound = new Set(Object.values(state.contexts)
+    .filter((c) => c.chatId === chatId && c.threadId > 1 && !c.isTemp).map((c) => c.projectKey));
+  const { wanted, skippedService } = topicCandidates(listProjects(),
+    { exclude: parseList(ENV.AGY_SYNC_EXCLUDE), include: parseList(ENV.AGY_SYNC_INCLUDE) });
+  return { toCreate: wanted.filter((p) => !bound.has(p)), existing: wanted.filter((p) => bound.has(p)), skippedService };
+}
+
+// Step 1: clean up deleted topics and show what would be created; nothing is created without the button.
+async function previewProjectTopics(chatId, threadId) {
+  let chatInfo;
+  try { chatInfo = await tg('getChat', { chat_id: chatId }); }
+  catch (err) { await tgSend(chatId, threadId, t('❌ Could not check the chat: {message}', { message: err.message })); return; }
+  if (!chatInfo.is_forum) return syncProjectTopics(chatId, threadId);
+  const removed = await pruneDeletedTopics(chatId);
+  const plan = syncPlan(chatId);
+  const lines = [t('🗂 <b>Topic sync</b>'), ''];
+  if (removed.length) lines.push(t('🧹 Forgot deleted topics ({count}): {list}\n', { count: removed.length, list: escapeHtml(removed.join(', ')) }));
+  if (plan.skippedService.length) lines.push(t('🙈 Service folders without a topic: {list}\n', { list: escapeHtml(plan.skippedService.join(', ')) }));
+  if (!plan.toCreate.length) {
+    lines.push(t('No new topics needed.'));
+    await tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML' });
+    return;
+  }
+  lines.push(t('Will be created ({count}):\n{list}', { count: plan.toCreate.length, list: plan.toCreate.map((p) => `• ${escapeHtml(getProjectLabel(p))}`).join('\n') }));
+  await tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[
+    { text: t('✅ Create'), callback_data: 'sync_topics_go' }, { text: t('✖️ Cancel'), callback_data: 'sync_topics_no' },
+  ]] } });
+}
+
+async function syncProjectTopics(chatId, threadId) {
+  let chatInfo;
+  try {
+    chatInfo = await tg('getChat', { chat_id: chatId });
+  } catch (err) {
+    await tgSend(chatId, threadId, t('❌ Could not check the chat: {message}', { message: err.message }));
+    return;
+  }
+  if (!chatInfo.is_forum) {
+    await tgSend(
+      chatId,
+      threadId,
+      t('ℹ️ This chat is not a group with topics.\n\nTo work on projects in separate topics:\n1. Create a private group and enable <b>Topics</b> in its settings.\n2. Add me as an admin with the <b>Manage Topics</b> right.\n3. Send <code>/sync</code> - I will create topics for all projects myself.'),
+      { parse_mode: 'HTML' }
+    );
+    return;
+  }
+
+  await pruneDeletedTopics(chatId);
+  const { toCreate, existing } = syncPlan(chatId);
+  const boundProjects = new Set(existing);
+  const wanted = [...toCreate, ...existing];
+  const created = [];
+  const skipped = [];
+  const failed = [];
+
+  for (const proj of wanted) {
+    if (boundProjects.has(proj)) {
+      skipped.push(getProjectLabel(proj));
+      continue;
+    }
+    try {
+      const res = await createProjectTopic(chatId, proj);
+      created.push(res.name);
+      await new Promise((r) => setTimeout(r, 350));
+    } catch (err) {
+      failed.push(`${getProjectLabel(proj)}: ${err.message}`);
+    }
+  }
+
+  const lines = [t('🗂 <b>Topic sync finished</b>'), ''];
+  if (created.length) lines.push(t('✅ <b>Created ({count}):</b>\n{list}', { count: created.length, list: created.map((n) => `• ${escapeHtml(n)}`).join('\n') }));
+  if (skipped.length) lines.push(t('\n↩️ <b>Already existed ({count}):</b> {list}', { count: skipped.length, list: escapeHtml(skipped.join(', ')) }));
+  if (failed.length) {
+    lines.push(t('\n❌ <b>Errors:</b>\n{list}', { list: failed.map((f) => `• ${escapeHtml(f)}`).join('\n') }));
+    lines.push(t('\n<i>Check that the bot is a group admin with the "Manage Topics" right.</i>'));
+  }
+  await tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML' });
+}
+
+// --- UI Payloads ---
+function usageText(ctx) {
+  const convId = ctx.convId;
+  const today = new Date().toISOString().slice(0, 10);
+
+  const fmtBucket = (b) => {
+    if (!b || !b.turns) return t('no data yet');
+    const parts = [
+      t('turns: <b>{turns}</b>', { turns: b.turns }),
+      t('total: <b>{total}</b>', { total: fmtTokens(b.total) }),
+      `in: <code>${fmtTokens(b.input)}</code> / out: <code>${fmtTokens(b.output)}</code>`,
+    ];
+    if (b.thinking) parts.push(`thinking: <code>${fmtTokens(b.thinking)}</code>`);
+    if (b.cacheRead) parts.push(`cache: <code>${fmtTokens(b.cacheRead)}</code>`);
+    if (b.costUsd > 0) parts.push(`~$${b.costUsd.toFixed(3)}`);
+    return parts.join('\n  ');
+  };
+
+  const recentDays = Object.keys(state.usage.byDay).sort().slice(-7).reverse();
+  const weekLines = recentDays.map((d) => {
+    const b = state.usage.byDay[d];
+    return t('• <code>{d}</code>: <b>{total}</b> ({turns} turns)', { d, total: fmtTokens(b.total), turns: b.turns });
+  });
+
+  return [
+    t('📊 <b>Token statistics</b>'),
+    '',
+    t('💬 <b>Current chat</b> (<code>{id}</code>):', { id: convId ? convId.slice(0, 8) : t('fresh') }),
+    `  ${fmtBucket(convId ? state.usage.byConv[convId] : null)}`,
+    '',
+    t('📅 <b>Today ({today}):</b>', { today }),
+    `  ${fmtBucket(state.usage.byDay[today])}`,
+    weekLines.length ? t('\n📈 <b>Recent days:</b>\n{list}', { list: weekLines.join('\n') }) : '',
+    '',
+    t('<i>Note: the remaining % of the account quota is shown by the CLI only in the interactive tmux (/usage).</i>'),
+  ].filter(Boolean).join('\n');
+}
+
+function getDiffSummary(cwd) {
+  try {
+    execSync('git rev-parse --is-inside-work-tree', { cwd, stdio: 'ignore' });
+  } catch {
+    return { isRepo: false };
+  }
+  const branch = execSync('git status -sb', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
+  const unstaged = execSync('git diff --stat', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
+  const staged = execSync('git diff --cached --stat', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
+  const fullDiff = execSync('git diff HEAD 2>/dev/null || git diff', { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 5 * 1024 * 1024 });
+  return { isRepo: true, branch, unstaged, staged, fullDiff };
+}
+
+function diffPayload(ctx) {
+  const cwd = getCtxWorkdir(ctx);
+  const label = getProjectLabel(ctx.projectKey);
+  const info = getDiffSummary(cwd);
+  if (!info.isRepo) {
+    return {
+      text: t('📝 <b>Diff · {label}</b>\n\nThe folder <code>{cwd}</code> is not a git repository.', { label: escapeHtml(label), cwd: escapeHtml(cwd) }),
+      reply_markup: { inline_keyboard: [[{ text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+    };
+  }
+  const lines = [
+    `📝 <b>Git Diff · ${escapeHtml(label)}</b>`,
+    '',
+    `<pre>${escapeHtml(info.branch.slice(0, 1200))}</pre>`,
+  ];
+  if (info.staged) lines.push(`<b>Staged:</b>\n<pre>${escapeHtml(info.staged.slice(0, 900))}</pre>`);
+  if (info.unstaged) lines.push(`<b>Unstaged:</b>\n<pre>${escapeHtml(info.unstaged.slice(0, 900))}</pre>`);
+  if (!info.staged && !info.unstaged) lines.push(t('✨ The working tree is clean.'));
+
+  const buttons = [];
+  if (info.fullDiff.trim()) buttons.push({ text: t('📄 Full .diff as a file'), callback_data: 'diff_file' });
+  buttons.push({ text: t('🔄 Refresh'), callback_data: 'diff' });
+
+  return {
+    text: lines.join('\n'),
+    reply_markup: { inline_keyboard: [buttons, [{ text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+  };
+}
+
+function historyPayload(ctx, page = 0, convOverride = null) {
+  const convId = convOverride || ctx.convId;
+  const isCustomConv = Boolean(convOverride && convOverride !== ctx.convId && convOverride.length <= 45);
+  const label = getProjectLabel(ctx.projectKey);
+  if (!convId) {
+    return {
+      text: t('📖 <b>History · {label}</b>\n\nNo chat started yet - send the first message or pick a past chat in /chats.', { label: escapeHtml(label) }),
+      reply_markup: { inline_keyboard: [[{ text: t('📜 Chats'), callback_data: 'chats' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+    };
+  }
+  const entries = loadTranscript(convId, DATA_DIR, false);
+  if (entries.length === 0) {
+    return {
+      text: t('📖 <b>History · {label}</b> (<code>{id}</code>)\n\nNo messages in the log yet.', { label: escapeHtml(label), id: convId.slice(0, 8) }),
+      reply_markup: { inline_keyboard: [[{ text: t('📜 Chats'), callback_data: 'chats' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+    };
+  }
+  const rendered = renderHistoryPage(entries, page, 6);
+  const header = t('📖 <b>History · {label}</b> (<code>{id}</code>)\nShowing {start}–{end} of {total} (page {page}/{totalPages})\n\n', { label: escapeHtml(label), id: convId.slice(0, 8), start: rendered.start, end: rendered.end, total: rendered.total, page: rendered.page + 1, totalPages: rendered.totalPages });
+  const cbPrefix = isCustomConv ? `histc:${convId}:` : 'hist:';
+  const rows = [
+    [
+      { text: t('◀️ Earlier · 6'), callback_data: rendered.page + 1 < rendered.totalPages ? `${cbPrefix}${rendered.page + 1}` : 'hist_edge:old' },
+      { text: t('Newer · 6 ▶️'), callback_data: rendered.page > 0 ? `${cbPrefix}${rendered.page - 1}` : 'hist_edge:new' },
+    ],
+    [
+      { text: t('📄 Whole chat (.md)'), callback_data: isCustomConv ? `hf:${convId}` : 'histfile' },
+      { text: t('📜 Chat list'), callback_data: 'chats' },
+    ],
+    [{ text: t('⬅️ Menu'), callback_data: 'menu' }],
+  ];
+  return {
+    text: (header + rendered.text).slice(0, 4000),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function mainMenuPayload(ctx, isForumChat = false) {
+  if (ctx.isTopic && orchestra.isLeader(ctx)) return orchestra.menu(ctx);
+  const agent = registry.get(ctx.agentId);
+  const activeModel = ctx.models[agent.id] || t('default');
+  const activeEffort = agent.supportsEffort && ctx.efforts[agent.id] ? ` · ${ctx.efforts[agent.id]}` : '';
+  const jk = getJobKey(ctx);
+  const curJob = activeJobs.get(jk);
+  const topicJobs = getJobsInContext(ctx.chatId, ctx.threadId);
+  const qLen = getQueue(jk).length;
+  const totalRunning = activeJobs.size;
+  let runningText;
+  if (topicJobs.length > 1) {
+    runningText = t('⚙️ Running in parallel here: {length}', { length: topicJobs.length });
+  } else if (curJob) {
+    runningText = t('⚙️ Running ({seconds}s)', { seconds: Math.round((Date.now() - curJob.startedAt) / 1000) });
+  } else if (topicJobs.length === 1) {
+    runningText = t('⚙️ Parallel chat ({seconds}s)', { seconds: Math.round((Date.now() - topicJobs[0].startedAt) / 1000) });
+  } else if (totalRunning > 0) {
+    runningText = t('🟢 Idle (running in other chats: {totalRunning})', { totalRunning });
+  } else {
+    runningText = t('🟢 Idle');
+  }
+  const notifyLabel = state.tmuxNotify !== false ? t('🔔 tmux pushes: ON') : t('🔕 tmux pushes: OFF');
+  const selectedDir = getCtxWorkdir(ctx);
+  const topicBadge = ctx.isTopic ? (ctx.isTemp ? t(' · <i>temporary topic</i>') : t(' · <i>topic</i>')) : '';
+
+  const text = [
+    `🤖 <b>VPS Coding Agents</b>${topicBadge}`,
+    '',
+    t('🧠 <b>Agent:</b> <code>{name}</code>{note}', { name: escapeHtml(agent.name), note: agent.resolvedBin ? '' : t(' ⚠️ not installed') }),
+    t('🎛 <b>Model:</b> <code>{activeModel}{activeEffort}</code>', { activeModel: escapeHtml(activeModel), activeEffort: escapeHtml(activeEffort) }),
+    t('📂 <b>Project:</b> <code>{projectKey}</code>', { projectKey: escapeHtml(getProjectLabel(ctx.projectKey)) }),
+    t('🌿 <b>Branch:</b> <code>{selectedDir}</code>', { selectedDir: escapeHtml(branchName(selectedDir)) }),
+    t('📁 <b>Folder:</b> <code>{selectedDir}</code>', { selectedDir: escapeHtml(selectedDir) }),
+    t('💬 <b>Chat:</b> <code>{id}</code>', { id: ctx.convId ? ctx.convId.slice(0, 8) : t('fresh') }),
+    t('📊 <b>Status:</b> {runningText}{queue}', { runningText, queue: qLen ? t(' (queued: {qLen})', { qLen }) : '' }),
+    '',
+    t('Send text, a voice message, a screenshot, <code>/bg task</code> (in parallel here) or <code>!command</code>.'),
+  ].join('\n');
+
+  const keyboard = [
+    [
+      { text: t('📂 Pick a project'), callback_data: 'projects' },
+      { text: t('🧠 Agent: {shortName}', { shortName: agent.shortName }), callback_data: 'agents' },
+    ],
+    [
+      { text: t('🎛 Model'), callback_data: 'models' },
+      { text: t('🌿 Branch / worktree'), callback_data: 'workspace' },
+    ],
+    [
+      { text: t('📜 Chat list'), callback_data: 'chats' },
+      { text: t('📖 Chat history'), callback_data: 'hist:0' },
+    ],
+    [
+      { text: t('🆕 New chat'), callback_data: 'new_chat' },
+      { text: '📝 Diff', callback_data: 'diff' },
+    ],
+    [
+      { text: t('📊 Tokens'), callback_data: 'usage' },
+      { text: t('➕ Project'), callback_data: 'new_project' },
+    ],
+  ];
+
+  if (WORKER_MODE && !ADMIN_MODE) keyboard.push([{ text: '🔐 GitHub', callback_data: 'git:check' }]);
+  if (TMA_URL && !ctx.isTopic && ctx.chatId === OWNER_ID) keyboard.unshift([{ text: t('✨ Open app'), web_app: { url: TMA_URL } }]);
+
+  if (isForumChat || ctx.isTopic) {
+    keyboard.push([
+      { text: t('⚡ Temporary topic'), callback_data: 'quick_topic' },
+      { text: t('🗂 Sync topics'), callback_data: 'sync_topics' },
+    ]);
+  }
+
+  if (ctx.isTopic) {
+    keyboard.push([
+      ctx.closed
+        ? { text: t('🔓 Open topic'), callback_data: 'topic_reopen' }
+        : { text: t('🔒 Close topic'), callback_data: 'topic_close' },
+      { text: t('🗑 Delete topic'), callback_data: 'topic_del_ask' },
+    ]);
+  }
+
+  keyboard.push([
+    { text: notifyLabel, callback_data: 'toggle_notify' },
+    { text: t('🖥 VPS ({totalRunning} active)', { totalRunning }), callback_data: 'status' },
+  ]);
+
+  if (curJob) {
+    const topRow = [{ text: t('⏹ Stop task'), callback_data: `stopj:${curJob.jobId}` }];
+    if (isForumChat || ctx.isTopic) {
+      topRow.push({ text: t('⚡ Temporary topic'), callback_data: 'quick_topic' });
+    }
+    keyboard.unshift(topRow);
+  } else if (topicJobs.length > 0) {
+    keyboard.unshift([{ text: t('⏹ Stop parallel ({length})', { length: topicJobs.length }), callback_data: `stopj:${topicJobs[0].jobId}` }]);
+  }
+
+  return { text, reply_markup: { inline_keyboard: keyboard } };
+}
+
+function modelsMenuPayload(ctx) {
+  const agent = registry.get(ctx.agentId);
+  const curModel = ctx.models[agent.id] || '';
+  const curEffort = ctx.efforts[agent.id] || '';
+  const list = agent.listModels ? agent.listModels(agent.resolvedBin) : [];
+
+  const rows = [
+    [{ text: t('{mark}Default (from CLI settings)', { mark: !curModel ? '✅ ' : '' }), callback_data: 'setmodel:' }],
+  ];
+
+  const preferred = list.length > 12
+    ? list.filter((m) => /neon-(high|xhigh|medium)|flash-(high|medium)|opus-5-5-(high|medium)|sonnet-5-5-(high|medium)|gpt-oss/i.test(m.id)).slice(0, 12)
+    : list;
+  const shown = preferred.length > 0 ? preferred : list.slice(0, 12);
+
+  for (const m of shown) {
+    rows.push([{ text: `${curModel === m.id ? '✅ ' : ''}${m.label}`, callback_data: `setmodel:${m.id}` }]);
+  }
+
+  if (agent.supportsEffort) {
+    const levelIds = agent.effortLevels || ['low', 'medium', 'high', 'xhigh'];
+    const levels = [
+      { id: '', label: 'Auto' },
+      ...levelIds.map((id) => ({ id, label: id === 'medium' ? 'med' : id })),
+    ];
+    rows.push(levels.map((l) => ({
+      text: `${curEffort === l.id ? '✅ ' : ''}${l.label}`,
+      callback_data: `seteffort:${l.id}`,
+    })));
+  }
+
+  rows.push([{ text: t('⬅️ Menu'), callback_data: 'menu' }]);
+
+  return {
+    text: [
+      t('🎛 <b>Model and Effort · {name}</b>', { name: escapeHtml(agent.name) }),
+      '',
+      t('Model: <code>{model}</code>', { model: escapeHtml(curModel || t('default')) }),
+      agent.supportsEffort ? `Effort: <code>${escapeHtml(curEffort || t('default'))}</code>` : '',
+    ].filter(Boolean).join('\n'),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function agentsMenuPayload(ctx) {
+  const curId = ctx.agentId;
+  const rows = registry.list().filter((a) => TRUSTED_OWNER || a.id !== 'vast').map((a) => {
+    const installed = Boolean(a.resolvedBin);
+    const active = a.id === curId;
+    const prefix = active ? '✅ ' : (installed ? '🟢 ' : '⚪ ');
+    return [{ text: `${prefix}${a.name}${installed ? '' : t(' (not installed)')}`, callback_data: `agent:${a.id}` }];
+  });
+  rows.push([{ text: t('🧪 Codex in Claude Code: {state}', { state: state.codexBridgeEnabled ? t('on') : t('off') }), callback_data: 'codex_bridge' }]);
+  rows.push([{ text: t('⬅️ Menu'), callback_data: 'menu' }]);
+  return {
+    text: t('🧠 <b>Choose a CLI agent</b>\n\n🟢 - installed, you can switch right away.\n⚪ - not installed yet (press for the install command).'),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function codexBridgePayload() {
+  const configured = isClaudeConfigured({ ...ENV, HOME });
+  return {
+    text: t('🧪 <b>Codex inside Claude Code - experimental</b>\n\nStatus: <b>{status}</b>.{note}\n\nWhen enabled, Claude Code can pass requests and project data to Codex. This feature is off for new users and is enabled only after confirmation.', { status: state.codexBridgeEnabled && configured ? t('enabled') : t('disabled'), note: configured ? '' : t('\nSet up Claude Code first.') }),
+    reply_markup: { inline_keyboard: [
+      [{ text: state.codexBridgeEnabled ? t('Turn off') : t('Show enable confirmation'), callback_data: state.codexBridgeEnabled ? 'codex_bridge_off' : 'codex_bridge_ask' }],
+      [{ text: t('⬅️ Agents'), callback_data: 'agents' }],
+    ] },
+  };
+}
+
+function projectsMenuPayload(ctx) {
+  const dirs = listProjects();
+  const cur = ctx.projectKey;
+  const rows = clientMode() ? [] : [
+    [{ text: t('{mark}General ({PROJECTS_DIR})', { mark: cur === '_root' ? '✅ ' : '📁 ', PROJECTS_DIR }), callback_data: 'select:_root' }],
+  ];
+  for (let i = 0; i < dirs.length; i += 2) {
+    rows.push(dirs.slice(i, i + 2).map((name) => ({
+      text: `${cur === name ? '✅ ' : '📂 '}${name}`,
+      callback_data: `select:${name}`,
+    })));
+  }
+  rows.push([
+    { text: t('➕ Create project'), callback_data: 'new_project' },
+    { text: t('⬅️ Menu'), callback_data: 'menu' },
+  ]);
+  return {
+    text: t('📂 <b>Choose a project</b>{note}\nCurrent: <code>{cur}</code>', { note: ctx.isTopic ? t(' (for this topic)') : '', cur: escapeHtml(getProjectLabel(cur)) }),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function chatsMenuPayload(ctx) {
+  const agent = registry.get(ctx.agentId);
+  const sk = `${ctx.projectKey}:${agent.id}`;
+  const activeId = ctx.convId;
+
+  const mergedMap = new Map();
+  for (const item of (state.history[sk] || [])) {
+    mergedMap.set(item.id, { ...item, external: false });
+  }
+  if (agent.id === 'agy') {
+    for (const ext of listExternalAgyChats(getProjectDir(ctx.projectKey), PROJECTS_DIR, 10)) {
+      if (!mergedMap.has(ext.id)) {
+        mergedMap.set(ext.id, ext);
+      } else {
+        const curItem = mergedMap.get(ext.id);
+        curItem.steps = ext.steps;
+        if (ext.updatedAt > (curItem.updatedAt || 0)) curItem.updatedAt = ext.updatedAt;
+      }
+    }
+  }
+
+  const list = [...mergedMap.values()]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 10);
+
+  const rows = [];
+  for (const item of list) {
+    const icon = item.id === activeId ? '✅ ' : (item.external ? '🖥 ' : '💬 ');
+    const stepsTag = item.steps ? ` (${item.steps})` : '';
+    const label = `${icon}${(item.title || item.id.slice(0, 8)).slice(0, 34)}${stepsTag}`;
+    rows.push([{ text: label, callback_data: `conv:${item.id}` }]);
+  }
+
+  rows.push([
+    { text: t('📖 Current history'), callback_data: 'hist:0' },
+    { text: t('🆕 New chat'), callback_data: 'new_chat' },
+  ]);
+  rows.push([{ text: t('⬅️ Menu'), callback_data: 'menu' }]);
+
+  const hint = agent.id === 'agy'
+    ? t('💬 - bot chats, 🖥 - chats from your computer/tmux (you can continue them right here):')
+    : t('Pick a chat or start a new one:');
+
+  return {
+    text: t('📜 <b>Chats</b> <code>{project}</code> · <code>{agent}</code>\n{body}', { project: escapeHtml(getProjectLabel(ctx.projectKey)), agent: escapeHtml(agent.shortName), body: list.length ? hint : t('No chats yet - just send a message.') }),
+    reply_markup: { inline_keyboard: rows },
+  };
+}
+
+function statusPayload(ctx) {
+  let tmuxOut = t('(none)');
+  try { tmuxOut = execSync('tmux ls 2>/dev/null || true', { encoding: 'utf8' }).trim() || t('(none)'); } catch {}
+  let memOut = '';
+  try { memOut = execSync("free -h | awk '/Mem:/ {print $3 \"/\" $2}'", { encoding: 'utf8' }).trim(); } catch {}
+  let diskOut = '';
+  try { diskOut = execSync("df -h / | awk 'NR==2 {print $3 \"/\" $2 \" (\" $5 \")\"}'", { encoding: 'utf8' }).trim(); } catch {}
+
+  const agentsSummary = registry.list()
+    .map((a) => `${a.resolvedBin ? '🟢' : '⚪'} ${a.shortName}`)
+    .join('  ');
+
+  const activeLines = [];
+  const stopRows = [];
+  for (const job of activeJobs.values()) {
+    const sec = Math.round((Date.now() - job.startedAt) / 1000);
+    const parTag = job.parallelInTopic ? '🔀 ' : '';
+    const convShort = job.convId ? ` #${job.convId.slice(0, 4)}` : '';
+    const lbl = `${parTag}${getProjectLabel(job.projectKey)} · ${job.agentId}${convShort}`;
+    activeLines.push(`• <code>${escapeHtml(lbl)}</code> (${sec}s) · 🌿 ${escapeHtml(branchName(job.cwd))}\n  <code>${escapeHtml(job.cwd)}</code> — ${escapeHtml(job.latestAction.slice(0, 40))}`);
+    for (const helper of job.subagents?.values() || []) {
+      activeLines.push(`  ↳ ${escapeHtml(helper.name)} · ${escapeHtml(helper.model)} · ${escapeHtml(helper.effort)} — ${escapeHtml(helper.action.slice(0, 70))}`);
+    }
+    stopRows.push([{ text: t('⏹ Stop: {label}', { label: lbl.slice(0, 28) }), callback_data: `stopj:${job.jobId}` }]);
+  }
+  if (activeJobs.size > 1) {
+    stopRows.push([{ text: t('🛑 Stop ALL tasks'), callback_data: 'stopall' }]);
+  }
+
+  const text = [
+    t('🖥 <b>VPS status</b>'),
+    '',
+    t('🤖 Agents: {agentsSummary}', { agentsSummary: escapeHtml(agentsSummary) }),
+    t('⚙️ Active tasks: <b>{size}</b>', { size: activeJobs.size }),
+    ...Object.entries(state.loops).filter(([, loop]) => loop.chatId === ctx.chatId && loop.threadId === ctx.threadId)
+      .map(([key, loop]) => t('🔁 Loop {project} · {agent}: {runCount} passes, {state}', { project: escapeHtml(getProjectLabel(loop.projectKey)), agent: escapeHtml(loop.agentId), runCount: loop.runCount, state: activeJobs.has(key) ? t('running') : t('next in {seconds}s', { seconds: Math.max(0, Math.ceil((loop.nextAt - Date.now()) / 1000)) }) })),
+    activeLines.length ? activeLines.join('\n') : '',
+    t('⏰ Waiting for events: <b>{length}</b> · /watches', { length: Object.values(state.deploymentWatches).filter((watch) => watch.chatId === ctx.chatId && watch.threadId === ctx.threadId).length }),
+    t('🔔 tmux pushes: {state}', { state: state.tmuxNotify !== false ? t('ON') : t('OFF') }),
+    memOut ? `🧠 RAM: <code>${escapeHtml(memOut)}</code>` : '',
+    diskOut ? t('💾 Disk: <code>{diskOut}</code>', { diskOut: escapeHtml(diskOut) }) : '',
+    '',
+    t('🖥 <b>tmux sessions:</b>\n<pre>{tmuxOut}</pre>', { tmuxOut: escapeHtml(tmuxOut) }),
+  ].filter(Boolean).join('\n');
+
+  stopRows.push([{ text: t('🔄 Refresh'), callback_data: 'status' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]);
+  return { text, reply_markup: { inline_keyboard: stopRows } };
+}
+
+function runQuickShell(ctx, cmd) {
+  const cwd = getCtxWorkdir(ctx);
+  const label = getProjectLabel(ctx.projectKey);
+  const startedAt = Date.now();
+  return new Promise((resolve) => {
+    const child = spawn('bash', ['-lc', cmd], {
+      cwd,
+      env: agentEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '';
+    const append = (chunk) => { if (out.length < 200_000) out += chunk.toString('utf8'); };
+    child.stdout.on('data', append);
+    child.stderr.on('data', append);
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, 30000);
+
+    child.on('close', async (code) => {
+      clearTimeout(timer);
+      const sec = ((Date.now() - startedAt) / 1000).toFixed(1);
+      const icon = timedOut ? '⏱' : (code === 0 ? '✅' : '❌');
+      const header = `${icon} <code>[${escapeHtml(label)}] $ ${escapeHtml(cmd.slice(0, 120))}</code> (${sec}s, exit ${code ?? '?'})`;
+      const clean = out.trim();
+      if (!clean) {
+        await tgSend(ctx.chatId, ctx.threadId, t('{header}\n<i>(empty output)</i>', { header }), { parse_mode: 'HTML' }).catch(() => {});
+      } else if (clean.length <= 3400) {
+        await tgSend(ctx.chatId, ctx.threadId, `${header}\n<pre>${escapeHtml(clean)}</pre>`, { parse_mode: 'HTML' }).catch(async () => {
+          await tgSend(ctx.chatId, ctx.threadId, `${cmd}\n\n${clean.slice(0, 3800)}`);
+        });
+      } else {
+        await tgSend(ctx.chatId, ctx.threadId, t('{header}\n<pre>{tail}</pre>\n<i>Showing the tail; the full output is in the file below.</i>', { header, tail: escapeHtml(clean.slice(-2500)) }), { parse_mode: 'HTML' }).catch(() => {});
+        await tgSendDocument(ctx.chatId, ctx.threadId, 'shell-output.txt', clean, `$ ${cmd.slice(0, 200)}`).catch(() => {});
+      }
+      resolve();
+    });
+  });
+}
+
+async function transcribeAudioViaFallback(audioPath) {
+  const transcriber = registry.list().find((a) => a.supportsAudio && a.resolvedBin);
+  if (!transcriber) return null;
+
+  const prompt = t('Listen to the audio file {audioPath} with the file-reading tool and output ONLY a verbatim transcript of the user\'s speech, with no explanations or formatting.', { audioPath });
+  const args = transcriber.buildArgs({ prompt, convId: null });
+
+  return new Promise((resolve) => {
+    const child = spawn(transcriber.resolvedBin, args, {
+      cwd: TMP_DIR,
+      env: agentEnv({ AGY_BOT_SILENT: '1' }),
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const acc = { convId: null, action: '', streamed: '', finalText: '', durationSec: null, status: null, usage: null };
+    let buf = '';
+    child.stdout.on('data', (chunk) => {
+      buf += chunk.toString('utf8');
+      let nl;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        try { transcriber.parseLine(line, acc); } catch {}
+      }
+    });
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(null); }, 45000);
+    child.on('close', () => { clearTimeout(timer); resolve((acc.finalText || acc.streamed).trim() || null); });
+    child.on('error', () => { clearTimeout(timer); resolve(null); });
+  });
+}
+
+function quotaRouteAvailable({ agentIdOverride, projectKeyOverride, workdirOverride, explicitConvId, orchestra }) {
+  const agent = registry.getExact(agentIdOverride);
+  const base = getProjectDir(projectKeyOverride);
+  if (!agent?.resolvedBin || (orchestra?.leader && state.orchestra.convId !== explicitConvId)) return false;
+  if ((registeredWorktree(base, workdirOverride) || base) !== workdirOverride) return false;
+  return !(agent.id === 'codex' && agent.claudeFramework &&
+    fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(explicitConvId));
+}
+
+async function enqueueTask(ctx, taskData, immediateSteer = false) {
+  const requested = taskData;
+  if (await clientProjectGate(ctx, requested)) return { rejected: true, noProject: true };
+  try {
+    taskData = orchestra.prepare(ctx, taskData);
+    if (taskData !== requested && await clientProjectGate(ctx, taskData)) return { rejected: true, noProject: true };
+    if (requested.quotaContinuation && (
+      ['jobKeyOverride', 'projectKeyOverride', 'agentIdOverride', 'workdirOverride', 'explicitConvId']
+        .some(key => !requested[key] || requested[key] !== taskData[key]) ||
+      !quotaRouteAvailable(taskData))) return { rejected: true };
+  }
+  catch (err) {
+    if (requested.quotaContinuation) return { rejected: true };
+    await tgSend(ctx.chatId, ctx.threadId, `⚠️ ${err.message}`);
+    return;
+  }
+  const jobKey = taskData.jobKeyOverride || getJobKey(ctx);
+  const task = {
+    id: taskSeq++,
+    jobKey,
+    chatId: ctx.chatId,
+    threadId: ctx.threadId,
+    projectKey: taskData.projectKeyOverride || ctx.projectKey,
+    agentId: taskData.agentIdOverride || ctx.agentId,
+    workdir: taskData.workdirOverride || getCtxWorkdir(ctx),
+    ...taskData,
+  };
+  if (task.explicitConvId === undefined) task.explicitConvId = ctx.convId || null;
+  orchestra.approvals.bind(task);
+
+  if (activeJobs.has(jobKey) || startingJobs.has(jobKey)) {
+    const activeJob = activeJobs.get(jobKey);
+    if (immediateSteer && activeJob) {
+      const outcome = triggerSteer(jobKey, task);
+      await tgSend(
+        ctx.chatId,
+        ctx.threadId,
+        outcome === 'injected'
+          ? t('💬 Passed the instruction to the active session - background agents keep working.')
+          : t('⚡ Interrupting the current step and sending the new instruction to this same chat...'),
+        task.replyToMsgId ? { reply_parameters: { message_id: task.replyToMsgId, allow_sending_without_reply: true } } : {}
+      );
+      return;
+    }
+    const q = getQueue(jobKey);
+    if (task.orchestra?.voice) task.queuedAt = Date.now();
+    placeVoiceTask(q, task);
+    persistJob(jobKey);
+    if (task.quotaContinuation) return { queued: true, taskId: task.id };
+    // One quiet, content-free hint: the live turn is waiting behind running work. Never spoken.
+    if (task.orchestra?.voice && !task.orchestra.automatic && !task.orchestra.meeting && !task.orchestra.shortcutId) {
+      const target = voiceTarget(task.orchestra);
+      if (target) voiceStream.publish({ target, turn:String(task.id), text:'', done:false, waiting:true,
+        ...(task.orchestra.requestId ? { requestId:task.orchestra.requestId } : {}) });
+    }
+    if (drainingForRestart) {
+      // Parallel/fork buttons would start new jobs and prolong the restart: just confirm the queue.
+      await tgSend(ctx.chatId, ctx.threadId, DRAIN_NOTICE,
+        task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {});
+      return;
+    }
+    const canForkTopic = Boolean(ctx.isTopic || task.isForumChat);
+    const canLiveSend = Boolean(activeJob?.canInjectLive?.() && activeJob.activeBgTaskIds?.size > 0 && !task.audioPath);
+    if (task.quiet) return { queued: true, taskId: task.id, canLive: canLiveSend }; // Mini App renders its own queue actions
+    const topRow = [{ text: t('🔀 In parallel here'), callback_data: `par:${task.id}` }];
+    if (canForkTopic) topRow.push({ text: t('⚡ Temporary topic'), callback_data: `fork:${task.id}` });
+    const inline_keyboard = [
+      topRow,
+      [
+        { text: canLiveSend ? t('💬 Send to this chat') : t('⚡ Interrupt now'), callback_data: `steer:${task.id}` },
+        { text: t('❌ Discard'), callback_data: `unqueue:${task.id}` },
+      ],
+    ];
+    const promptText = canLiveSend
+      ? t('⏳ Agent {state} - message queued (#{length}).\nSend into this same session (background agents will not be interrupted), run in parallel{parallelHint} or wait?', { state: activeJob.waitingForBackground ? t('is waiting for background helpers') : t('is still busy (there are background helpers)'), length: q.length, parallelHint: canForkTopic ? t(', move to a temporary topic') : '' })
+      : t('⏳ The agent is still busy - message queued (#{length}).\nRun in parallel right here{topicHint}, interrupt the current step or wait?', { length: q.length, topicHint: canForkTopic ? t(', move to a temporary topic') : '' });
+    await tgSend(
+      ctx.chatId,
+      ctx.threadId,
+      promptText,
+      {
+        ...(task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}),
+        reply_markup: { inline_keyboard },
+      }
+    );
+    return;
+  }
+  if (drainingForRestart) {
+    const q = getQueue(jobKey);
+    q.push(task);
+    persistJob(jobKey, null);
+    await tgSend(ctx.chatId, ctx.threadId, DRAIN_NOTICE,
+      task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}
+    ).catch(() => null);
+    return { queued: true, taskId: task.id };
+  }
+  // Fire and forget so other topics/projects/parallel chats can execute concurrently!
+  runNextTask(task).catch((err) => console.error('runNextTask error:', err));
+  return { queued: false, taskId: task.id };
+}
+
+async function runNextTask(task) {
+  runningJobs++;
+  try {
+    await runTaskBody(task);
+  } finally {
+    if (task.orchestra?.shortcutId) jarvis.complete(task.orchestra.shortcutId,null,false);
+    runningJobs--;
+    maybeFinishDrain();
+  }
+}
+
+async function runTaskBody(task) {
+  const {
+    jobKey,
+    chatId,
+    threadId,
+    displayTitle,
+    projectKey,
+    agentId,
+    audioPath,
+    imagePath,
+    caption,
+    parallelInTopic,
+    preserveMainConv,
+    replyToMsgId,
+  } = task;
+  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
+    skipUnstartedTask(jobKey);
+    return;
+  }
+  if (task.orchestra?.shortcutId && !jarvis.waiting(task.orchestra.shortcutId)) return skipUnstartedTask(jobKey);
+  if (task.orchestra?.superseded) return skipUnstartedTask(jobKey);
+  if (task.orchestra?.ownerApproval && !orchestra.approvals.verify(task)) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId, threadId, t('The approval expired or does not match the task. A new request is needed.'));
+    return;
+  }
+  if (task.quotaContinuation && !quotaRouteAvailable(task)) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId, threadId, t('Continuation cancelled: the original dialog, agent or directory is unavailable.'));
+    return;
+  }
+  if (task.orchestra?.leader) task.explicitConvId = task.orchestra.callLane ? orchestra.callSession(task.orchestra.callId) : state.orchestra.convId;
+  startingJobs.add(jobKey);
+  persistJob(jobKey, task);
+  let { prompt } = task;
+  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return skipUnstartedTask(jobKey);
+  const ctx = getCtx(chatId, threadId);
+  const agent = registry.get(agentId);
+  if (task.orchestra?.voiceWorker && (agent.id==='claude' || agent.claudeFramework ||
+      /claude|sonnet|haiku|opus|fable/i.test(task.orchestra.model || ctx.models[agent.id] || ''))) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick AGY.'));
+    return;
+  }
+  // Queued and restored tasks must not inherit getProjectDir's root fallback.
+  if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
+  const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
+  const cwd = registeredWorktree(base, task.workdir) || base;
+  if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return skipUnstartedTask(jobKey);
+  const launchBranch = branchName(cwd);
+  const label = getProjectLabel(projectKey);
+  const baseTag = `${label} · ${agent.shortName}`;
+
+  if (agent.id === 'vast') {
+    const active = TRUSTED_OWNER ? await vastService.activeUnit() : null;
+    const snapshot = active ? await vastService.status().catch(() => null) : null;
+    if (state.vastSession?.phase !== 'ready' || state.vastSession.preset !== active ||
+        !snapshot?.ready || snapshot.failed || snapshot.exhausted) {
+      await tgSend(chatId, threadId, t('Vast is not ready right now. Run /vast coder, /vast eco or /vast max.'));
+      skipUnstartedTask(jobKey);
+      return;
+    }
+  }
+
+  if (!agent.resolvedBin) {
+    await tgSend(
+      chatId,
+      threadId,
+      t('⚠️ Agent <b>{name}</b> is not installed on the VPS.\n\nInstall:\n<pre>{installHint}</pre>\nOr switch the agent in /agent.', { name: escapeHtml(agent.name), installHint: escapeHtml(agent.installHint) }),
+      {
+        parse_mode: 'HTML',
+        reply_markup: { inline_keyboard: [[{ text: t('🧠 Pick an agent'), callback_data: 'agents' }]] },
+      }
+    );
+    skipUnstartedTask(jobKey);
+    return;
+  }
+
+  // Parallel same-folder worktree safety guard
+  const ownsCwd = ctx.isTopic && ctx.raw.ownedWorktrees?.some((item) => item.dir === cwd);
+  if (ownsCwd) {
+    prompt = t('[SYSTEM NOTE: The current folder {cwd} is already a separate git worktree of this topic. Work in it; do not create a second copy unless the user asks directly.]\n\n{prompt}', { cwd, prompt });
+  }
+  const sibling = findOtherJobInSameCwd(jobKey, cwd);
+  const siblingWarn = sibling
+    ? t('\n⚠️ A parallel task is already running in folder {label} - the agent was warned about git worktree.', { label })
+    : '';
+  if (sibling) {
+    prompt = t('[SYSTEM NOTE: Another agent session is working in folder {cwd} in parallel right now. Do not overwrite someone else\'s uncommitted edits; if the task requires code changes, work in a separate git worktree.]\n\n{prompt}', { cwd, prompt });
+  }
+
+  let convId = task.explicitConvId !== undefined ? task.explicitConvId : (ctx.convId || null);
+  if (!task.quotaContinuation && agent.id === 'codex' && agent.claudeFramework && convId &&
+      fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(convId)) {
+    convId = null;
+  }
+  const formatTag = (cid) => {
+    if (!parallelInTopic) return baseTag;
+    const short = cid ? ` · #${cid.slice(0, 4)}` : '';
+    return `🔀 ${baseTag}${short}`;
+  };
+
+  const jobId = jobSeq++;
+  let statusMsgId = null;
+  const quietCheck = task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
+  if (!quietCheck && !task.orchestra?.voice) try {
+    const sent = await tgSend(
+      chatId,
+      threadId,
+      t('⏳ [{convId}] {status}\n🌿 Start: {launchBranch} · {cwd}{siblingWarn}', { convId: formatTag(convId), status: audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId) ? t('Transcribing voice message...') : t('Thinking...'), launchBranch, cwd, siblingWarn }),
+      {
+        ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+        reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
+      }
+    );
+    statusMsgId = sent.message_id;
+    if (statusMsgId) recordMsgRoutes(chatId, [statusMsgId], convId, projectKey, agent.id, cwd, jobKey);
+    if (statusMsgId && task.resumeAfterRestart && task.previousStatusMsgId) {
+      await tg('deleteMessage', { chat_id: chatId, message_id: task.previousStatusMsgId }).catch(() => {});
+    }
+    if (statusMsgId) {
+      state.jobs[jobKey].statusMsgId = statusMsgId;
+      saveState(state);
+    }
+  } catch {}
+
+  let transcriptPrefix = '';
+  if (audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId)) {
+    // Owner-only Orbit STT first (no agent subscription needed); other agents' transcriber is the fallback.
+    const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
+    const stt = sttAllowed ? await transcribeTelegramVoice(audioPath, transcribeVoice) : { text: null, error: null };
+    const transcript = stt.text || (stt.final ? null : await transcribeAudioViaFallback(audioPath));
+    if (!transcript) {
+      if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+      await tgSend(chatId, threadId, t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: stt.error ? ` ${stt.error}` : '' }));
+      skipUnstartedTask(jobKey);
+      return;
+    }
+    transcriptPrefix = `🎤 ${transcript}\n\n`;
+    prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript, caption }) : transcript;
+  }
+
+  if (task.resumeAfterRestart && convId) {
+    prompt = t('The service was restarted while you were working. Resume the unfinished task in this session: first check the state of the files and the history, and do not repeat actions that are already done. Original request: {prompt}', { prompt: task.prompt });
+  }
+  const usesClaudeFramework = Boolean(agent.claudeFramework);
+  const meta = task.orchestra;
+  const warmCall = agent.id === 'agy' && meta?.voice && meta.callId && !meta.meeting &&
+    (!meta.automatic || (meta.leader && meta.shortcutId && jarvis.waiting(meta.shortcutId))) &&
+    !meta.from && !meta.ownerApproval && !task.resumeAfterRestart &&
+    !drainingForRestart && ENV.AGY_WARM_VOICE !== '0' ? meta.callId : null;
+  const turnNonce = warmCall ? randomBytes(16).toString('hex') : '';
+  try {
+    const fallback = usesClaudeFramework && agent.id !== 'vast' ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
+    prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
+  } catch (error) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));
+    return;
+  }
+  const usesClaudeBridge = usesClaudeFramework && agent.id !== 'vast';
+  if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
+  const { model, effort } = orchestra.launch(task, agent, ctx);
+  const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());
+  // Agents must not spawn their own worktrees: Claude's native EnterWorktree is disabled and `git worktree add`
+  // outside the managed directory is rejected by a PreToolUse hook (see scripts/worktree-guard.mjs).
+  const disallowedTools = [...(noWebSearch ? ['WebSearch'] : []), ...(usesClaudeFramework ? ['EnterWorktree'] : [])];
+  const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command',
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'worktree-guard.mjs'))}` }] }] } } : null;
+  const workspaceRules = worktreeRules();
+  if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
+  const useLiveStdin = Boolean(agent.supportsLiveStdin);
+  const timing = meta?.voice && !meta.shortcutId ? voiceTiming(task, entry => console.log(JSON.stringify(entry))) : null;
+  const spoken = meta?.shortcutId ? null : voiceTurn(task, event => {
+    timing?.(event);
+    if (!meta.superseded && orchestra.enabled() && state.orchestra.generation === meta.generation) voiceStream.publish(event);
+  });
+  const args = agent.buildArgs({ prompt, convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
+    model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
+    disallowedTools: disallowedTools.length ? disallowedTools : null, settings: guardSettings,
+    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, liveStdin: useLiveStdin });
+  if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
+
+  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
+    if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+    return skipUnstartedTask(jobKey);
+  }
+  const startedAt = Date.now();
+  // Status delivery and transcription can yield while the folder is removed.
+  if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
+  const launchOptions = token => ({
+    cwd,
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(agent.env || {}) }, agent.id),
+    stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+  });
+  const warm = warmAgy.run({call:warmCall,conv:convId,prompt,
+    key:JSON.stringify([jobKey,cwd,projectKey,agent.id,model,effort,meta?.generation,meta?.leader]),
+    create:token=>({command:'/usr/bin/nice', options:launchOptions(token),
+      args:['-n','10',agent.resolvedBin,...agent.buildArgs({convId,model,effort,warmVoice:true})]}),
+  });
+  const secret = warm?.token || randomBytes(32).toString('hex');
+  const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, ...args], launchOptions(secret));
+  child.stdin?.on('error', () => {});
+
+  const initialUserUuid = useLiveStdin ? randomUUID() : null;
+  const jobObj = {
+    jobId,
+    jobKey,
+    child,
+    task,
+    cwd,
+    startedAt,
+    projectKey,
+    agentId: agent.id,
+    convId,
+    parallelInTopic: Boolean(parallelInTopic),
+    stopped: false,
+    resetConvOnExit: false,
+    steered: false,
+    steerTask: null,
+    statusMsgId,
+    chatId,
+    threadId,
+    latestAction: t('Thinking...'),
+    subagents: new Map(),
+    liveStdin: useLiveStdin,
+    stdinClosed: !useLiveStdin,
+    unackedUserMsgIds: new Set(),
+    activeBgTaskIds: new Set(),
+    waitingForBackground: false,
+    receivedFirstResult: false,
+    canInjectLive() {
+      return useLiveStdin && !jobObj.stdinClosed && !jobObj.stopped && Boolean(child.stdin?.writable);
+    },
+    injectLiveMessage(text, title = null) {
+      if (!jobObj.canInjectLive()) return false;
+      const uuid = randomUUID();
+      jobObj.unackedUserMsgIds.add(uuid);
+      jobObj.waitingForBackground = false;
+      try {
+        child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } })}\n`);
+      } catch {
+        jobObj.unackedUserMsgIds.delete(uuid);
+        return false;
+      }
+      if (acc.convId) appendLocalTranscript(DATA_DIR, acc.convId, 'user', title || text);
+      acc.action = t('Thinking...');
+      updateStatus(true).catch(() => {});
+      return true;
+    },
+  };
+  activeJobs.set(jobKey, jobObj);
+  startingJobs.delete(jobKey);
+
+  let lastStatusText = '';
+  let lastEditAt = 0;
+  let stderrBuf = '';
+
+  const acc = {
+    convId,
+    action: t('Thinking...'),
+    streamed: '',
+    finalText: '',
+    durationSec: null,
+    status: null,
+    usage: null,
+    subagents: jobObj.subagents,
+    onTextDelta: spoken?.delta,
+    onInit(id) {
+      jobObj.convId = id;
+      orchestra.initLeader(task.orchestra, id);
+      const route = agentFileRoutes.get(fileToken);
+      if (route) route.convId = id;
+      for (const watch of Object.values(state.deploymentWatches)) {
+        if (watch.jobKey === jobKey && !watch.convId) watch.convId = id;
+      }
+      saveState(state);
+      if (state.jobs[jobKey]?.active?.id === task.id) {
+        state.jobs[jobKey].active.explicitConvId = id;
+        saveState(state);
+      }
+      if (isTopicCtx(threadId) && !state.contexts[makeCtxKey(chatId, threadId)]) return;
+      const currentCtx = getCtx(chatId, threadId);
+      const stillSelected = currentCtx.projectKey === projectKey && currentCtx.agentId === agent.id && getCtxWorkdir(currentCtx) === cwd;
+      if (!task.orchestra?.leader) recordConversation(currentCtx, id, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd);
+      if (statusMsgId) recordMsgRoutes(chatId, [statusMsgId], id, projectKey, agent.id, cwd, jobKey);
+    },
+    onBackgroundTasksChanged(_count, tasks) {
+      jobObj.activeBgTaskIds = new Set(tasks.map((item) => item?.task_id).filter(Boolean));
+    },
+    onTaskStarted(evt) {
+      if (evt?.task_id) jobObj.activeBgTaskIds.add(evt.task_id);
+    },
+    onTaskNotification(evt) {
+      if (evt?.task_id) jobObj.activeBgTaskIds.delete(evt.task_id);
+    },
+    onUserReplay(uuid) {
+      jobObj.unackedUserMsgIds.delete(uuid);
+    },
+    onTurnResult(evt) {
+      if (!useLiveStdin || jobObj.stdinClosed) return;
+      if (!jobObj.receivedFirstResult) {
+        jobObj.receivedFirstResult = true;
+        if (initialUserUuid) jobObj.unackedUserMsgIds.delete(initialUserUuid);
+      }
+      if ((jobObj.activeBgTaskIds.size === 0 || evt?.is_error) && jobObj.unackedUserMsgIds.size === 0) {
+        jobObj.stdinClosed = true;
+        try { child.stdin.end(); } catch {}
+      } else if (jobObj.activeBgTaskIds.size > 0 && jobObj.unackedUserMsgIds.size === 0) {
+        jobObj.waitingForBackground = true;
+        acc.action = t('⏳ Waiting for background agents...');
+        updateStatus(true).catch(() => {});
+      }
+    },
+  };
+  if (useLiveStdin && initialUserUuid) {
+    jobObj.unackedUserMsgIds.add(initialUserUuid);
+    try {
+      child.stdin.write(`${JSON.stringify({ type: 'user', uuid: initialUserUuid, message: { role: 'user', content: prompt } })}\n`);
+    } catch {}
+  }
+
+  // Use the same contextual buttons for live loop replies and the final answer.
+  const replyMarkup = (running = false) => {
+    const rows = [];
+    if (running) rows.push([{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]);
+    if (task.orchestra?.leader && orchestra.enabled()) {
+      return { inline_keyboard: [...rows, ...orchestra.buttons(ctx)] };
+    }
+    const historyPrefix = acc.convId && acc.convId.length <= 45 ? `histc:${acc.convId}:` : 'hist:';
+    rows.push([
+      { text: t('◀️ Earlier · 6'), callback_data: `${historyPrefix}1` },
+      { text: t('Newer · 6 ▶️'), callback_data: `${historyPrefix}0` },
+    ]);
+    if (parallelInTopic && acc.convId && acc.convId.length <= 45) {
+      rows.push([{ text: t('📖 Chat history'), callback_data: `${historyPrefix}0` }, { text: t('📝 Changes (diff)'), callback_data: 'diff' }]);
+      rows.push([{ text: t('📌 Make primary'), callback_data: `pinconv:${acc.convId}` }]);
+    } else {
+      rows.push([{ text: t('📂 Project: {label}', { label: label.slice(0, 18) }), callback_data: 'projects' }, { text: `🧠 ${agent.shortName}`, callback_data: 'agents' }]);
+      rows.push([{ text: t('📖 Chat history'), callback_data: `${historyPrefix}0` }, { text: t('📝 Changes (diff)'), callback_data: 'diff' }]);
+    }
+    const currentCtx = isTopicCtx(threadId) && !state.contexts[makeCtxKey(chatId, threadId)] ? null : getCtx(chatId, threadId);
+    if (currentCtx?.isTopic && currentCtx.isTemp) rows.push([
+      { text: t('🔒 Close topic'), callback_data: 'topic_close' },
+      { text: t('🗑 Delete topic'), callback_data: 'topic_del_ask' },
+    ]);
+    return { inline_keyboard: rows };
+  };
+
+  // /loop may keep the Claude process alive for hours. Deliver completed assistant
+  // messages before exit instead of showing only their last 450 characters.
+  const liveTexts = [];
+  const pendingLive = new Set();
+  let liveSendQueue = Promise.resolve();
+  const queueLiveReply = (text) => {
+    liveSendQueue = liveSendQueue.then(async () => {
+      const body = text.replace(/^MEMORY \{.*\}$/gm, '').trim();
+      if (!body || (task.orchestra?.automatic && body === '[QUIET]')) return;
+      const first = liveTexts.length === 0;
+      const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+      const header = t('⏳ [{convId}] {elapsed}s\n🌿 Start: {launchBranch} · {cwd}', { convId: formatTag(acc.convId), elapsed, launchBranch, cwd });
+      const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${body}`, replyMarkup(true), first ? replyToMsgId : null);
+      if (!ids.length) return;
+      liveTexts.push(body);
+      if (acc.convId) recordMsgRoutes(chatId, ids, acc.convId, projectKey, agent.id, cwd, jobKey);
+      acc.action = t('🔄 Resuming work...');
+      await updateStatus(true);
+    }).catch((err) => console.error('Live reply delivery failed:', err));
+  };
+  const scheduleLiveReply = (text) => {
+    if (quietCheck || task.orchestra?.callId) return;
+    // Short calls keep their usual single answer+footer; a continuing loop sends after this grace.
+    const timer = setTimeout(() => { pendingLive.delete(timer); queueLiveReply(text); }, 1500);
+    pendingLive.add(timer);
+  };
+
+  const typing = () => tg('sendChatAction', { chat_id:chatId, ...threadExtra(threadId), action:'typing' }).catch(() => {});
+  const typingInterval = quietCheck ? null : setInterval(typing, 4500);
+  if (!quietCheck) typing();
+
+  async function updateStatus(force = false) {
+    jobObj.latestAction = acc.action;
+    if (!statusMsgId) return;
+    const now = Date.now();
+    if (!force && now - lastEditAt < 2000) return;
+    const elapsed = Math.max(1, Math.round((now - startedAt) / 1000));
+    const preview = !liveTexts.length && acc.streamed.trim() ? `\n\n${acc.streamed.trim().slice(-450)}` : '';
+    const helpers = [...jobObj.subagents.values()].map((item) => `↳ ${item.name} · ${item.model} · ${item.effort}: ${item.action}`).join('\n');
+    const nextText = t('⏳ [{convId}] {elapsed}s\n🌿 Start: {launchBranch} · {cwd}\n{action}{helpers}{siblingWarn}{preview}', { convId: formatTag(acc.convId), elapsed, launchBranch, cwd, action: acc.action, helpers: helpers ? `\n${helpers}` : '', siblingWarn, preview }).slice(0, 3900);
+    if (nextText === lastStatusText) return;
+    lastStatusText = nextText;
+    lastEditAt = now;
+    try {
+      await tg('editMessageText', {
+        chat_id: chatId,
+        message_id: statusMsgId,
+        text: nextText,
+        reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
+      });
+    } catch {}
+  }
+
+  let stdoutLineBuf = '';
+  child.stdout.on('data', (chunk) => {
+    stdoutLineBuf += chunk.toString('utf8');
+    let nl;
+    while ((nl = stdoutLineBuf.indexOf('\n')) !== -1) {
+      const line = stdoutLineBuf.slice(0, nl).trim();
+      stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+      if (!line) continue;
+      try {
+        const before = acc.streamed.length;
+        agent.parseLine(line, acc);
+        if (spoken && acc.streamed.length > before) spoken.block(acc.streamed);
+        if (usesClaudeFramework && acc.streamed.length > before) scheduleLiveReply(acc.streamed.slice(before));
+        updateStatus();
+      } catch {}
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    stderrBuf += chunk.toString('utf8');
+    if (stderrBuf.length > 4000) stderrBuf = stderrBuf.slice(-4000);
+  });
+
+  const exitCode = await new Promise((resolve) => {
+    child.on('close', (code) => resolve(code));
+    child.on('error', (err) => { stderrBuf += `\n${err.message}`; resolve(1); });
+  });
+
+  clearInterval(typingInterval);
+  for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
+  pendingLive.clear();
+  await liveSendQueue; // don't let the footer overtake the last live response
+  const wasStopped = jobObj.stopped;
+  const wasSteered = jobObj.steered;
+  const nextSteerTask = jobObj.steerTask;
+  if (!wasSteered && !wasStopped && !drainingForRestart) {
+    // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
+    const shortText = (acc.finalText || acc.streamed).trim();
+    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
+    if (quota?.until && recordQuotaHold(state, agent.id, quota.until)) saveState(state);
+    else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
+  }
+  if (!wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
+    const failed = (typeof exitCode === 'number' && exitCode !== 0) || Boolean(acc.status && acc.status !== 'SUCCESS');
+    const done = exitCode === 0 && !failed && Boolean((acc.finalText || acc.streamed).trim());
+    const outcome = wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
+    if (outcome) { recordOutcome(state.restartLog, task, outcome); saveState(state); }
+  }
+  agentFileRoutes.delete(fileToken);
+  spoken?.finish(wasStopped || wasSteered ? t('Stopped') : (acc.finalText || acc.streamed).trim() || t('CLI error'));
+  if (!wasSteered && !task.orchestra?.superseded) {
+    const rawAnswer = (acc.finalText || acc.streamed).trim();
+    const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
+    if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
+    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok)
+      .catch(error => console.error('Orchestra completion:', error.message));
+  }
+  activeJobs.delete(jobKey);
+  const topicKey = makeCtxKey(chatId, threadId);
+  const topic = state.contexts[topicKey];
+  if (topic?.closed || state.pendingWorktreeCleanup?.[topicKey]?.length) {
+    await reportWorktreeCleanup(chatId, cleanupOwnedWorktrees(topicKey));
+  }
+  if (isTopicCtx(threadId) && !state.contexts[topicKey]) {
+    if (acc.convId) recordConversation(ctx, acc.convId, displayTitle, false, projectKey, agent.id);
+    if (acc.usage) recordUsage(acc.convId, acc.usage);
+    return;
+  }
+
+  const latestCtx = getCtx(chatId, threadId);
+  if (acc.convId) {
+    const stillSelected = latestCtx.projectKey === projectKey && latestCtx.agentId === agent.id && getCtxWorkdir(latestCtx) === cwd;
+    if (!task.orchestra?.leader) recordConversation(latestCtx, acc.convId, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd);
+  }
+  if (acc.usage) {
+    recordUsage(acc.convId, acc.usage);
+  }
+
+  if (statusMsgId) {
+    await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+  }
+
+  const totalSec = acc.durationSec != null
+    ? acc.durationSec.toFixed(1)
+    : ((Date.now() - startedAt) / 1000).toFixed(1);
+
+  const tag = formatTag(acc.convId);
+  const footerMarkup = replyMarkup();
+
+  if (wasSteered && nextSteerTask && !wasStopped) {
+    if (acc.convId && nextSteerTask.explicitConvId == null) nextSteerTask.explicitConvId = acc.convId;
+    if (parallelInTopic) {
+      nextSteerTask.parallelInTopic = true;
+      nextSteerTask.preserveMainConv = true;
+    }
+    if (drainingForRestart) {
+      getQueue(jobKey).unshift(nextSteerTask);
+      persistJob(jobKey, null);
+      return;
+    }
+    await runNextTask(nextSteerTask);
+    return;
+  } else if (task.orchestra?.superseded || task.orchestra?.shortcutId) {
+    // Keep session and usage bookkeeping, not the obsolete Telegram response.
+  } else if (wasStopped) {
+    const sent = await tgSend(chatId, threadId, t('⏹ [{tag}] Stopped ({totalSec}s).', { tag, totalSec }), {
+      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+      reply_markup: footerMarkup,
+    }).catch(() => null);
+    if (sent?.message_id && acc.convId) recordMsgRoutes(chatId, [sent.message_id], acc.convId, projectKey, agent.id, cwd);
+  } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim() &&
+      detectQuota(exitCode, stderrBuf) && (acc.convId || convId)) {
+    const quota = detectQuota(exitCode, stderrBuf);
+    const pause = recordQuotaPause(state, { ...task, workdir: cwd, agentId: agent.id }, { convId: acc.convId || convId, resetHint: quota.resetHint,
+      project: safeProject(projectKey) });
+    saveState(state);
+    await tgSend(chatId, threadId, quotaMessage(pause), {
+      reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue after reset'), callback_data: `qp:${pause.id}` }]] },
+    }).catch(() => null);
+  } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim()) {
+    const errSnippet = stderrBuf.trim().slice(-800) || t('Exit code: {exitCode}', { exitCode });
+    const failure = WORKER_MODE && !ADMIN_MODE
+      ? clientLaunchFailure(stderrBuf)
+      : t('❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
+    const sent = await tgSend(chatId, threadId, failure, {
+      ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+      reply_markup: footerMarkup,
+    }).catch(() => null);
+    if (sent?.message_id && acc.convId) recordMsgRoutes(chatId, [sent.message_id], acc.convId, projectKey, agent.id, cwd);
+  } else {
+    const body = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim() || t('(reply is empty)');
+    if (acc.convId) {
+      appendLocalTranscript(DATA_DIR, acc.convId, 'user', displayTitle || prompt);
+      appendLocalTranscript(DATA_DIR, acc.convId, 'assistant', body);
+    }
+    const statusIcon = exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? '⚠️' : '✅';
+    const tokTag = acc.usage?.total ? ` · ${fmtTokens(acc.usage.total)} tok` : '';
+    const replyHint = parallelInTopic && acc.convId ? t('\n↩️ Replying to this message will continue this chat') : '';
+    // A long-lived /loop already sent its assistant messages. Send only the footer on exit,
+    // except when the result contains new text that did not arrive in an assistant event.
+    const finalText = acc.finalText.trim();
+    const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
+    const full = alreadyDelivered
+      ? `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`
+      : `${transcriptPrefix}${body}\n\n${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`;
+    const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId);
+    if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
+  }
+
+  if (wasStopped) {
+    if (activeJobs.has(jobKey) || startingJobs.has(jobKey)) return;
+    if (drainingForRestart) {
+      persistJob(jobKey, null);
+      return;
+    }
+    const next = getQueue(jobKey).shift();
+    persistJob(jobKey, next || null);
+    if (next) await runNextTask(next);
+    return;
+  }
+  if (state.jobs[jobKey]?.active?.id !== task.id) return;
+  const q = getQueue(jobKey);
+  if (q.length > 0 && !wasStopped) {
+    if (drainingForRestart) {
+      persistJob(jobKey, null);
+      return;
+    }
+    const next = q.shift();
+    if (next.orchestra?.target === `new:${task.id}` && acc.convId) next.explicitConvId = acc.convId;
+    if (parallelInTopic && acc.convId && next.explicitConvId == null) {
+      next.explicitConvId = acc.convId;
+      next.parallelInTopic = true;
+      next.preserveMainConv = true;
+    }
+    persistJob(jobKey, next);
+    await runNextTask(next);
+    return;
+  }
+  const loop = state.loops[jobKey];
+  if (loop && !task.loopRun && acc.convId) loop.convId = acc.convId;
+  persistJob(jobKey, null);
+  if (task.loopRun && loop?.revision === task.loopRevision) {
+    if (exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') || !(acc.finalText || acc.streamed).trim()) {
+      stopLoop(jobKey);
+      await tgSend(chatId, threadId, t('⏸ The loop stopped after a failed pass. Check the agent\'s reply and run /loop <goal> again.')).catch(() => {});
+      return;
+    }
+    loop.runCount++;
+    loop.convId = acc.convId || loop.convId;
+    loop.nextAt = Date.now() + 20000;
+    saveState(state);
+  }
+  scheduleLoop(jobKey);
+}
+
+// --- Handlers ---
+async function handleCallback(cq) {
+  if (cq.from?.id !== OWNER_ID) {
+    console.error(`Blocked callback from unauthorized user: ${cq.from?.id}`);
+    return;
+  }
+  const chatId = cq.message?.chat?.id;
+  const threadId = getThreadId(cq.message);
+  const isForumChat = Boolean(cq.message?.chat?.is_forum);
+  const msgId = cq.message?.message_id;
+  let data = cq.data || '';
+  const quickAnswer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status'].includes(data)
+    ? tg('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {}) : null;
+  const ctx = getCtx(chatId, threadId);
+  const answer = (text = '') => quickAnswer || tg('answerCallbackQuery', { callback_query_id: cq.id, text }).catch(() => {});
+
+  const editOrSend = async (payload) => {
+    await tg('editMessageText', {
+      chat_id: chatId,
+      message_id: msgId,
+      text: payload.text,
+      parse_mode: 'HTML',
+      reply_markup: payload.reply_markup,
+    }).catch(async () => {
+      await tgSend(chatId, threadId, payload.text, { parse_mode: 'HTML', reply_markup: payload.reply_markup });
+    });
+  };
+
+  if (WORKER_MODE && !ADMIN_MODE && (state.onboarding.step !== 'done' || data.startsWith('ob:'))) {
+    if (chatId !== OWNER_ID || cq.message?.chat?.type !== 'private') return;
+    if (state.onboarding.step === 'done') {
+      await answer();
+      return editOrSend(mainMenuPayload(ctx, false));
+    }
+    if (/^stopj:\d+$/.test(data)) {
+      const job = getJobsInContext(chatId, threadId).find(j => j.jobId === Number(data.slice(6)));
+      return answer(job && stopJob(job.jobKey, true) ? t('Stopping...') : t('The task has already finished'));
+    }
+    if (!data.startsWith('ob:')) return answer(t('Open /start to continue setup'));
+    data = onboardingButtons.get(data) || '';
+    if (state.onboarding.step === 'subscription' && (data === 'ob:paid' || data === 'ob:free')) {
+      state.onboarding = { step: 'pick', paid: data === 'ob:paid' };
+    } else if (data === 'ob:pick' && ['auth', 'token'].includes(state.onboarding.step)) {
+      state.onboarding = { step: 'pick', paid: state.onboarding.paid };
+    } else if (data.startsWith('ob:agent:') && state.onboarding.step === 'pick' &&
+        ONBOARD_AGENTS.includes(data.slice('ob:agent:'.length))) {
+      state.onboarding = { step: 'auth', paid: state.onboarding.paid, agentId: data.slice('ob:agent:'.length) };
+    } else if (data === 'ob:agy' && state.onboarding.step === 'auth' && state.onboarding.agentId === 'agy') {
+      const agent = registry.getExact('agy');
+      if (!agent.resolvedBin || !fs.existsSync('/usr/bin/script')) {
+        await answer(t('Antigravity or the script terminal is not installed on the server yet'));
+        return;
+      }
+      if (authSession) { await answer(t('Sign-in is already running')); return; }
+      state.onboarding.step = 'agy_launch';
+      saveState(state);
+      await answer(t('Starting Google sign-in'));
+      await editOrSend(onboardingPayload());
+      startAgyLogin(chatId, agent);
+      return;
+    } else if (data === 'ob:agy_verify' && ['agy_code', 'agy_wait'].includes(state.onboarding.step) &&
+        state.onboarding.agentId === 'agy') {
+      const agent = registry.getExact('agy');
+      if (!agyLoggedIn(agent)) {
+        await answer(t('Sign-in is not confirmed yet'));
+        return;
+      }
+      stopOnboardingLogin();
+      state.onboarding.step = 'auth';
+      state.onboarding.authenticated = true;
+    } else if (data === 'ob:device' && state.onboarding.step === 'auth' && state.onboarding.agentId === 'codex') {
+      const agent = registry.getExact('codex');
+      if (!agent.resolvedBin) {
+        await answer(t('Codex is not installed on the server yet'));
+        return;
+      }
+      if (authSession) { await answer(t('Sign-in is already running')); return; }
+      state.onboarding.step = 'device';
+      saveState(state);
+      await answer(t('Starting sign-in'));
+      await editOrSend(onboardingPayload());
+      startCodexLogin(chatId, agent);
+      return;
+    } else if (data === 'ob:cancel' && ['device', 'agy_launch', 'agy_code', 'agy_wait'].includes(state.onboarding.step)) {
+      stopOnboardingLogin();
+      state.onboarding.step = 'auth';
+    } else if (data === 'ob:token' && state.onboarding.step === 'auth' && ONBOARD_KEYS[state.onboarding.agentId]) {
+      state.onboarding.step = 'token';
+    } else if (data === 'ob:back' && state.onboarding.step === 'token') {
+      state.onboarding.step = 'auth';
+    } else if (data === 'ob:ready' && state.onboarding.step === 'auth') {
+      const agent = registry.getExact(state.onboarding.agentId);
+      if (!agent.resolvedBin) {
+        await answer(t('The agent is not installed on the server yet'));
+        await editOrSend(onboardingPayload());
+        return;
+      }
+      if (agent.id === 'codex' && !codexLoggedIn(agent)) {
+        await answer(t('Finish the Codex sign-in first'));
+        await editOrSend(onboardingPayload());
+        return;
+      }
+      if (agent.id === 'agy' && !agyLoggedIn(agent)) {
+        await answer(t('Finish the Antigravity sign-in first'));
+        await editOrSend(onboardingPayload());
+        return;
+      }
+      if (agent.id === 'claude' && !isClaudeConfigured(agentEnv({}, 'claude'))) {
+        return answer(t('Connect Claude Code first'));
+      }
+      if (agent.id === 'gemini' && !agentEnv({}, 'gemini').GEMINI_API_KEY) {
+        return answer(t('Connect the Gemini API key first'));
+      }
+      state.currentAgent = agent.id;
+      state.onboarding.step = 'done';
+      saveState(state);
+      await answer(t('Local check passed'));
+      const menu = mainMenuPayload(getCtx(chatId, 0), false);
+      await editOrSend({ text: t('The CLI was found, and a local sign-in or key is configured. Subscription and limits are not verified. {next} For private repositories, connect GitHub via /git.\n\n{text}', { next: listProjects().length ? t('Pick a project in /projects and write your first task.') : t('Next step: create your first project in /projects - tasks do not run without one.'), text: menu.text }),
+        reply_markup: menu.reply_markup });
+      return;
+    } else {
+      await answer();
+      await editOrSend(onboardingPayload());
+      return;
+    }
+    saveState(state);
+    await answer();
+    await editOrSend(onboardingPayload());
+    return;
+  }
+
+  if (data === 'voice_private' && TMA_URL && orchestra.isLeader(ctx)) {
+    await answer(t('Open a private chat with the bot'));
+    return sendVoiceLaunch();
+  }
+  if (data.startsWith('qp:')) {
+    return continueQuota(state, data.slice(3), ctx, isForumChat, saveState, enqueueTask, answer);
+  }
+  if (data.startsWith('orch:')) {
+    await answer();
+    return orchestra.callback(ctx, data, editOrSend, cq.from.id, msgId);
+  }
+
+  if (data.startsWith('git:')) {
+    if (!WORKER_MODE || cq.message?.chat?.type !== 'private' || chatId !== OWNER_ID) {
+      await answer(t('Only available in a private chat'));
+      return;
+    }
+    const gh = findBinary('gh', ENV.GH_BIN);
+    if (data === 'git:cancel') {
+      stopGitLogin();
+      await answer(t('Sign-in cancelled'));
+      await editOrSend(githubPayload());
+    } else if (data === 'git:login') {
+      if (!gh) { await answer(t('GitHub CLI is not installed')); return; }
+      if (gitAuthSession) { await answer(t('Sign-in is already in progress')); return; }
+      await answer(t('Starting sign-in through GitHub CLI'));
+      startGitLogin(chatId, gh);
+      await editOrSend({ text: t('Starting GitHub CLI. The link and one-time code will arrive in a separate message. Confirm the sign-in only on the website issued by the CLI.'),
+        reply_markup: { inline_keyboard: [[{ text: t('Cancel sign-in'), callback_data: 'git:cancel' }]] } });
+    } else if (data === 'git:check') {
+      await answer();
+      await editOrSend(githubPayload());
+    } else await answer(t('Unknown action'));
+    return;
+  }
+
+  if (data === 'codex_bridge') {
+    codexBridgePromptedAt = 0;
+    await answer();
+    await editOrSend(codexBridgePayload());
+    return;
+  }
+  if (data === 'codex_bridge_off') {
+    state.codexBridgeEnabled = false;
+    codexBridgePromptedAt = 0;
+    saveState(state);
+    await answer(t('Codex in Claude Code is off'));
+    await editOrSend(codexBridgePayload());
+    return;
+  }
+  if (data === 'codex_bridge_ask') {
+    if (cq.message?.chat?.type !== 'private' || chatId !== OWNER_ID) {
+      await answer(t('Confirm in a private chat with the bot'));
+      return;
+    }
+    if (!isClaudeConfigured({ ...ENV, HOME })) {
+      await answer(t('Set up Claude Code first'));
+      await editOrSend(codexBridgePayload());
+      return;
+    }
+    codexBridgePromptedAt = Date.now();
+    await answer();
+    await editOrSend({
+      text: t('⚠️ <b>Confirm the experimental feature?</b>\n\nClaude Code will be able to pass tasks and project data to Codex. Enable it only if you agree to the data being passed to another provider.'),
+      reply_markup: { inline_keyboard: [
+        [{ text: t('I understand the risks - enable'), callback_data: 'codex_bridge_on' }],
+        [{ text: t('Cancel'), callback_data: 'codex_bridge' }],
+      ] },
+    });
+    return;
+  }
+  if (data === 'codex_bridge_on') {
+    if (cq.message?.chat?.type !== 'private' || chatId !== OWNER_ID ||
+        !codexBridgePromptedAt || Date.now() - codexBridgePromptedAt > 5 * 60 * 1000 ||
+        !isClaudeConfigured({ ...ENV, HOME })) {
+      await answer(t('The confirmation expired or Claude Code is not configured'));
+      return;
+    }
+    codexBridgePromptedAt = 0;
+    state.codexBridgeEnabled = true;
+    saveState(state);
+    await answer(t('Codex in Claude Code is on'));
+    await editOrSend(codexBridgePayload());
+    return;
+  }
+
+  if (data === 'menu') {
+    delete state.pendingAction[ctx.key];
+    saveState(state);
+    await answer();
+    await editOrSend(mainMenuPayload(ctx, isForumChat));
+    return;
+  }
+
+  if (data === 'workspace') {
+    await answer();
+    await editOrSend(workspaceMenuPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('ws:') || data.startsWith('wsbranch:')) {
+    const base = getProjectDir(ctx.projectKey);
+    const trees = worktreeList(base).slice(0, 20);
+    const isBranch = data.startsWith('wsbranch:');
+    const index = Number(data.slice(isBranch ? 9 : 3));
+    const choices = isBranch
+      ? localBranches(base).filter((name) => !trees.some((tree) => tree.branch === name)).slice(0, 20)
+      : trees;
+    if (!Number.isInteger(index) || index < 0 || index >= choices.length) { await answer(t('The list changed, open it again')); return; }
+    try {
+      const before = isBranch ? new Set(worktreeList(base).map((tree) => tree.dir)) : null;
+      const dir = isBranch
+        ? selectBranch(base, PROJECTS_DIR, ctx.projectKey, choices[index], false)
+        : choices[index].dir;
+      setCtxWorkdir(ctx, dir, isBranch && !before.has(dir));
+      setCtxConv(ctx, null);
+      await answer(t('Branch: {dir}', { dir: branchName(dir) }));
+      await editOrSend(workspaceMenuPayload(getCtx(chatId, threadId)));
+    } catch (err) {
+      await answer(t('Could not select the branch'));
+      await tgSend(chatId, threadId, `❌ ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (data === 'ws_new') {
+    state.pendingAction[ctx.key] = { type: 'new_worktree', projectKey: ctx.projectKey };
+    saveState(state);
+    await answer();
+    await tgSend(chatId, threadId, t('🌿 Enter the name of the new branch, for example <code>feature/new-ui</code>. I will create a separate worktree from a fresh <code>origin/main</code>.'), {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]] },
+    });
+    return;
+  }
+
+  if (data === 'models') {
+    await answer();
+    await editOrSend(modelsMenuPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('setmodel:')) {
+    const modelId = data.slice('setmodel:'.length);
+    setCtxModel(ctx, ctx.agentId, modelId);
+    await answer(modelId ? t('Model: {modelId}', { modelId }) : t('Default model'));
+    await editOrSend(modelsMenuPayload(getCtx(chatId, threadId)));
+    return;
+  }
+
+  if (data.startsWith('seteffort:')) {
+    const level = data.slice('seteffort:'.length);
+    setCtxEffort(ctx, ctx.agentId, level);
+    await answer(level ? `Effort: ${level}` : t('Default effort'));
+    await editOrSend(modelsMenuPayload(getCtx(chatId, threadId)));
+    return;
+  }
+
+  if (data === 'agents') {
+    await answer();
+    await editOrSend(agentsMenuPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('agent:')) {
+    const id = data.slice('agent:'.length);
+    const found = registry.getExact(id);
+    if (!found || (id === 'vast' && !TRUSTED_OWNER)) { await answer(t('Agent not found')); return; }
+    if (!found.resolvedBin) {
+      await answer(t('Not installed yet'));
+      await tgSend(
+        chatId,
+        threadId,
+        t('⚪ <b>{name}</b> is not installed on the VPS yet.\n\nInstall:\n<pre>{installHint}</pre>\nAfter installing it turns 🟢 right away (no bot restart needed).', { name: escapeHtml(found.name), installHint: escapeHtml(found.installHint) }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: t('🔄 Check again'), callback_data: 'agents' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+        }
+      );
+      return;
+    }
+    setCtxAgent(ctx, found.id);
+    await answer(t('Agent: {name}', { name: found.name }));
+    await editOrSend(mainMenuPayload(getCtx(chatId, threadId), isForumChat));
+    return;
+  }
+
+  if (data === 'projects') {
+    await answer();
+    await editOrSend(projectsMenuPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('select:')) {
+    const key = data.slice('select:'.length);
+    if ((clientMode() || key !== '_root') && !listProjects().includes(key)) {
+      await answer(t('Folder not found'));
+      return;
+    }
+    setCtxProject(ctx, key);
+    await answer(t('Project: {key}', { key: getProjectLabel(key) }));
+    await editOrSend(mainMenuPayload(getCtx(chatId, threadId), isForumChat));
+    return;
+  }
+
+  if (data === 'new_project') {
+    state.pendingAction[ctx.key] = { type: 'new_project', isForumChat };
+    saveState(state);
+    await answer();
+    await showProjectRepositories(chatId, threadId, ctx, editOrSend);
+    return;
+  }
+
+  if (data === 'project_refresh' || data === 'project_empty' || data.startsWith('project_page:') || data.startsWith('project_repo:')) {
+    const pending = state.pendingAction[ctx.key];
+    const repeatedEmpty = data === 'project_empty' && pending?.type === 'new_project_empty';
+    if (pending?.type !== 'new_project' && !repeatedEmpty) { await answer(t('Press "Create project" first')); return; }
+    if (data === 'project_refresh') {
+      await answer();
+      await showProjectRepositories(chatId, threadId, ctx, editOrSend);
+    } else if (data === 'project_empty') {
+      pending.type = 'new_project_empty';
+      saveState(state);
+      await answer(repeatedEmpty ? t('Waiting for the folder name') : '');
+      await editOrSend({ text: t('➕ Enter the folder name of the new project (Latin letters, digits, <code>-</code> or <code>_</code>):{note}', { note: isForumChat ? t('\n<i>I will create a topic for it automatically.</i>') : '' }),
+        reply_markup: { inline_keyboard: [[{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]] } });
+    } else if (data.startsWith('project_page:')) {
+      const [nonce, rawPage] = data.slice('project_page:'.length).split(':');
+      const page = Number(rawPage);
+      if (nonce !== pending.nonce || !Number.isInteger(page) || page < 0 || page * 10 >= (pending.repositories?.length || 0)) { await answer(t('The list is outdated')); return; }
+      await answer();
+      await editOrSend(projectRepositoryPayload(pending, page));
+    } else {
+      const [nonce, rawIndex] = data.slice('project_repo:'.length).split(':');
+      const index = Number(rawIndex);
+      const repo = nonce === pending.nonce && Number.isInteger(index) && pending.repositories?.[index];
+      if (!repo) { await answer(t('The list is outdated')); return; }
+      const projectKey = repo.split('/')[1];
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,60}$/.test(projectKey)) { await answer(t('The repository name does not fit as a folder name')); return; }
+      const targetDir = path.join(PROJECTS_DIR, projectKey);
+      if (fs.existsSync(targetDir)) {
+        // The folder is already there: attach it instead of failing, as long as it is a checkout of the same repository.
+        let origin = '';
+        try { origin = (await execFileAsync('git', ['-C', targetDir, 'remote', 'get-url', 'origin'], { timeout: 5000 })).stdout.trim(); } catch {}
+        const same = origin && origin.toLowerCase().replace(/\.git$/, '').endsWith(repo.toLowerCase());
+        if (!same) {
+          await answer(t('The folder is taken by another project'));
+          await tgSend(chatId, threadId, t('⚠️ The folder <code>{targetDir}</code> already exists and is not a clone of <code>{repo}</code>{origin}. Rename or delete it manually and try again.', { targetDir: escapeHtml(targetDir), repo: escapeHtml(repo), origin: origin ? ` (origin: <code>${escapeHtml(origin)}</code>)` : '' }), { parse_mode: 'HTML' });
+          return;
+        }
+        await answer(t('The project already exists - connecting'));
+        await finishNewProject(chatId, threadId, ctx, projectKey, pending, false, true);
+        return;
+      }
+      const gh = findBinary('gh', ENV.GH_BIN);
+      if (!gh || !githubStatus(gh)) { await answer(t('Connect GitHub again')); return; }
+      pending.type = 'cloning_project';
+      saveState(state);
+      await answer(t('Cloning the repository'));
+      try {
+        await execFileAsync(gh, ['repo', 'clone', repo, targetDir], {
+          cwd: PROJECTS_DIR, env: githubEnvironment(), timeout: 120000, maxBuffer: 1024 * 1024,
+        });
+        await finishNewProject(chatId, threadId, ctx, projectKey, pending, true);
+      } catch (err) {
+        pending.type = 'new_project';
+        saveState(state);
+        await tgSend(chatId, threadId, t('❌ Could not clone {repo}: {message}{note}', { repo: escapeHtml(repo), message: escapeHtml(err.message), note: fs.existsSync(targetDir) ? t('\nCheck the partially created folder manually before trying again.') : '' }), { parse_mode: 'HTML' });
+      }
+    }
+    return;
+  }
+
+  if (data === 'new_topic') {
+    if (!isForumChat && !ctx.isTopic) {
+      await answer(t('Topics are available in a group with topics'));
+      return;
+    }
+    state.pendingAction[ctx.key] = {
+      type: 'new_topic',
+      projectKey: ctx.projectKey,
+      agentId: ctx.agentId,
+      models: { ...ctx.models },
+      efforts: { ...ctx.efforts },
+      workdir: getCtxWorkdir(ctx),
+    };
+    saveState(state);
+    await answer();
+    await tgSend(
+      chatId,
+      threadId,
+      t('➕ Enter a name for the new topic of project <b>{projectKey}</b> (for example, <code>project · feature</code>):', { projectKey: escapeHtml(getProjectLabel(ctx.projectKey)) }),
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]] } }
+    );
+    return;
+  }
+
+  if (data === 'quick_topic') {
+    if (!isForumChat && !ctx.isTopic) {
+      await answer(t('Available in a group with topics'));
+      return;
+    }
+    await answer(t('Creating a temporary topic...'));
+    try {
+      const title = nextParallelTopicTitle(chatId, ctx.projectKey);
+      const created = await createProjectTopic(chatId, ctx.projectKey, title, {
+        agentId: ctx.agentId,
+        models: ctx.models,
+        efforts: ctx.efforts,
+        workdir: getCtxWorkdir(ctx),
+        isTemp: true,
+      });
+      const rows = created.url ? [[{ text: t('➡️ Open "{name}"', { name: created.name }), url: created.url }]] : [];
+      await tgSend(
+        chatId,
+        threadId,
+        t('⚡ Temporary topic <b>{name}</b> created for <code>{projectKey}</code>.\nGo there and write your task - then delete it with 1 tap (the history stays in /chats).', { name: escapeHtml(created.name), projectKey: escapeHtml(getProjectLabel(ctx.projectKey)) }),
+        { parse_mode: 'HTML', ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}) }
+      );
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not create the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (data === 'topic_close') {
+    if (!ctx.isTopic) { await answer(t('Only available inside a topic')); return; }
+    try {
+      await tg('closeForumTopic', { chat_id: chatId, message_thread_id: threadId });
+      if (state.orchestra.chatId === chatId && state.orchestra.threadId === threadId) orchestra.disable();
+      ctx.raw.closed = true;
+      clearQueuedTasksInContext(chatId, threadId);
+      saveState(state);
+      await reportWorktreeCleanup(chatId, cleanupOwnedWorktrees(ctx.key));
+      await answer(t('Topic closed'));
+      await tgSend(chatId, threadId, t('🔒 Topic closed. You can reopen it or delete it (the chat history stays in /chats).'), {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: t('🔓 Open'), callback_data: 'topic_reopen' },
+            { text: t('🗑 Delete topic'), callback_data: 'topic_del_ask' },
+          ]],
+        },
+      }).catch(() => {});
+    } catch (err) {
+      await answer(t('Could not close'));
+      await tgSend(chatId, threadId, t('❌ Could not close the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data === 'topic_reopen') {
+    if (!ctx.isTopic) { await answer(t('Only available inside a topic')); return; }
+    try {
+      await tg('reopenForumTopic', { chat_id: chatId, message_thread_id: threadId });
+      ctx.raw.closed = false;
+      saveState(state);
+      await answer(t('Topic opened'));
+      await editOrSend(mainMenuPayload(getCtx(chatId, threadId), isForumChat));
+    } catch (err) {
+      await answer(t('Could not open'));
+      await tgSend(chatId, threadId, t('❌ Could not open the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data === 'topic_del_ask') {
+    if (!ctx.isTopic) { await answer(t('Only available inside a topic')); return; }
+    await answer();
+    const label = getProjectLabel(ctx.projectKey);
+    const kind = ctx.isTemp ? t('temporary topic') : t('main topic of project <b>{label}</b>', { label: escapeHtml(label) });
+    await tgSend(
+      chatId,
+      threadId,
+      t('🗑 Delete this {kind}?\n<i>The conversation history with the agent is kept and stays available in /chats and /history.</i>', { kind }),
+      {
+        parse_mode: 'HTML',
+        reply_markup: {
+          inline_keyboard: [[
+            { text: t('🗑 Yes, delete the topic'), callback_data: 'topic_del_yes' },
+            { text: t('❌ Cancel'), callback_data: 'topic_del_no' },
+          ]],
+        },
+      }
+    );
+    return;
+  }
+
+  if (data === 'topic_del_no') {
+    await answer(t('Cancelled'));
+    await tg('deleteMessage', { chat_id: chatId, message_id: msgId }).catch(() => {});
+    return;
+  }
+
+  if (data === 'topic_del_yes') {
+    if (!ctx.isTopic) { await answer(t('Only available inside a topic')); return; }
+    await answer(t('Deleting the topic...'));
+    stopJobsInContext(chatId, threadId);
+    try {
+      await tg('deleteForumTopic', { chat_id: chatId, message_thread_id: threadId });
+      stopJobsInContext(chatId, threadId);
+      if (ctx.raw.ownedWorktrees?.length) {
+        (state.pendingWorktreeCleanup ||= {})[ctx.key] = ctx.raw.ownedWorktrees;
+      }
+      if (state.orchestra.chatId === chatId && state.orchestra.threadId === threadId) orchestra.disable();
+      delete state.contexts[ctx.key];
+      delete state.pendingAction[ctx.key];
+      saveState(state);
+      await reportWorktreeCleanup(chatId, cleanupOwnedWorktrees(ctx.key));
+    } catch (err) {
+      await tgSend(
+        chatId,
+        threadId,
+        t('❌ Telegram did not allow deleting the topic: {message}\n<i>Check that the bot has the "Delete messages" / "Manage topics" right. You can simply close the topic:</i>', { message: escapeHtml(err.message) }),
+        {
+          parse_mode: 'HTML',
+          reply_markup: { inline_keyboard: [[{ text: t('🔒 Close topic'), callback_data: 'topic_close' }]] },
+        }
+      ).catch(() => {});
+    }
+    return;
+  }
+
+  if (data === 'stop_and_new') {
+    const jk = getJobKey(ctx);
+    const running = activeJobs.get(jk);
+    if (running) running.resetConvOnExit = true;
+    const stopped = stopJob(jk, true);
+    setCtxConv(ctx, null);
+    await answer(stopped ? t('Stopping and starting a new chat') : t('New chat ready'));
+    const agent = registry.get(ctx.agentId);
+    await tgSend(
+      chatId,
+      threadId,
+      stopped
+        ? t('⏹ Stopping the current task and resetting the chat in <code>{projectKey}</code> · <code>{shortName}</code>.\nIn a couple of seconds, send a new task!', { projectKey: escapeHtml(getProjectLabel(ctx.projectKey)), shortName: escapeHtml(agent.shortName) })
+        : t('🆕 New chat started in <code>{projectKey}</code> · <code>{shortName}</code>. Send a task!', { projectKey: escapeHtml(getProjectLabel(ctx.projectKey)), shortName: escapeHtml(agent.shortName) }),
+      { parse_mode: 'HTML' }
+    );
+    return;
+  }
+
+  if (data === 'sync_topics') {
+    await answer(t('Checking topics...'));
+    await previewProjectTopics(chatId, threadId);
+    return;
+  }
+  if (data === 'sync_topics_no') {
+    await answer(t('Cancelled'));
+    await tg('deleteMessage', { chat_id: chatId, message_id: msgId }).catch(() => {});
+    return;
+  }
+  if (data === 'sync_topics_go') {
+    await answer(t('Creating topics...'));
+    await tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+    await syncProjectTopics(chatId, threadId);
+    return;
+  }
+
+  if (data === 'cancel_pending') {
+    delete state.pendingAction[ctx.key];
+    saveState(state);
+    await answer(t('Cancelled'));
+    await editOrSend(mainMenuPayload(ctx, isForumChat));
+    return;
+  }
+
+  if (data === 'new_chat') {
+    const jk = getJobKey(ctx);
+    if (activeJobs.has(jk)) {
+      await answer(t('A task is still running in this chat'));
+      const label = getProjectLabel(ctx.projectKey);
+      const canFork = isForumChat || ctx.isTopic;
+      const rows = canFork
+        ? [
+          [{ text: t('⚡ Create temporary topic'), callback_data: 'quick_topic' }],
+          [{ text: t('✏️ Topic with a custom name'), callback_data: 'new_topic' }],
+          [{ text: t('⏹ Stop the current one and start here'), callback_data: 'stop_and_new' }],
+        ]
+        : [[{ text: t('⏹ Stop the current one and start here'), callback_data: 'stop_and_new' }]];
+      await tgSend(
+        chatId,
+        threadId,
+        canFork
+          ? t('⏳ The agent is still busy in this topic.\n\nA quick parallel task can be started right here with <code>/bg task</code>, and for a large branch you can open a temporary topic:')
+          : t('⏳ A task is still running in project <b>{label}</b>.\nFor a quick parallel task send <code>/bg task</code> or stop the current one:', { label: escapeHtml(label) }),
+        { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } }
+      );
+      return;
+    }
+    setCtxConv(ctx, null);
+    await answer(t('New chat ready'));
+    await editOrSend(mainMenuPayload(getCtx(chatId, threadId), isForumChat));
+    return;
+  }
+
+  if (data === 'chats') {
+    await answer();
+    await editOrSend(chatsMenuPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('conv:')) {
+    const convId = data.slice('conv:'.length);
+    setCtxConv(ctx, convId);
+    await answer(t('Chat switched'));
+    await editOrSend(historyPayload(getCtx(chatId, threadId), 0));
+    return;
+  }
+
+  if (data.startsWith('pinconv:')) {
+    const convId = data.slice('pinconv:'.length);
+    setCtxConv(ctx, convId);
+    await answer(t('📌 Chat #{id} is now the primary one here', { id: convId.slice(0, 6) }));
+    return;
+  }
+
+  if (data.startsWith('hist_edge:')) {
+    await answer(data === 'hist_edge:old' ? t('This is the start of the history') : t('This is the end of the history'));
+    return;
+  }
+
+  if (data.startsWith('histc:')) {
+    const rest = data.slice('histc:'.length);
+    const lastColon = rest.lastIndexOf(':');
+    const convId = lastColon !== -1 ? rest.slice(0, lastColon) : rest;
+    const page = lastColon !== -1 ? (Number(rest.slice(lastColon + 1)) || 0) : 0;
+    await answer();
+    const p = historyPayload(ctx, page, convId);
+    if ((cq.message?.text || '').startsWith(t('📖 History'))) {
+      await editOrSend(p);
+    } else {
+      await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    }
+    return;
+  }
+
+  if (data.startsWith('hf:')) {
+    const convId = data.slice('hf:'.length);
+    if (!convId) { await answer(t('Chat not found')); return; }
+    await answer(t('Preparing .md...'));
+    const entries = loadTranscript(convId, DATA_DIR, true);
+    if (!entries.length) {
+      await tgSend(chatId, threadId, t('The history is empty.'));
+      return;
+    }
+    const agent = registry.get(ctx.agentId);
+    const md = renderHistoryMarkdown(entries, {
+      projectLabel: getProjectLabel(ctx.projectKey),
+      agentName: agent.name,
+      convId,
+    });
+    const fname = `history-${getProjectLabel(ctx.projectKey).replace(/[^a-zA-Z0-9_-]/g, '_')}-${convId.slice(0, 8)}.md`;
+    await tgSendDocument(chatId, threadId, fname, md, t('📖 Full history ({length} msgs)', { length: entries.length })).catch(() => {});
+    return;
+  }
+
+  if (data.startsWith('hist:')) {
+    const page = Number(data.slice('hist:'.length)) || 0;
+    await answer();
+    const payload = historyPayload(ctx, page);
+    if ((cq.message?.text || '').startsWith(t('📖 History')) || (cq.message?.text || '').startsWith('🤖 VPS Coding Agents')) {
+      await editOrSend(payload);
+    } else {
+      await tgSend(chatId, threadId, payload.text, { parse_mode: 'HTML', reply_markup: payload.reply_markup });
+    }
+    return;
+  }
+
+  if (data === 'histfile') {
+    if (!ctx.convId) { await answer(t('The chat has not started yet')); return; }
+    await answer(t('Preparing .md...'));
+    const entries = loadTranscript(ctx.convId, DATA_DIR, true);
+    if (!entries.length) {
+      await tgSend(chatId, threadId, t('The history is empty.'));
+      return;
+    }
+    const agent = registry.get(ctx.agentId);
+    const md = renderHistoryMarkdown(entries, {
+      projectLabel: getProjectLabel(ctx.projectKey),
+      agentName: agent.name,
+      convId: ctx.convId,
+    });
+    const fname = `history-${getProjectLabel(ctx.projectKey).replace(/[^a-zA-Z0-9_-]/g, '_')}-${ctx.convId.slice(0, 8)}.md`;
+    await tgSendDocument(chatId, threadId, fname, md, t('📖 Full history ({length} msgs)', { length: entries.length })).catch(() => {});
+    return;
+  }
+
+  if (data === 'diff') {
+    await answer();
+    await editOrSend(diffPayload(ctx));
+    return;
+  }
+
+  if (data === 'diff_file') {
+    await answer(t('Sending diff...'));
+    const info = getDiffSummary(getProjectDir(ctx.projectKey));
+    if (info.isRepo && info.fullDiff.trim()) {
+      await tgSendDocument(chatId, threadId, `${getProjectLabel(ctx.projectKey)}.diff`, info.fullDiff, `git diff (${getProjectLabel(ctx.projectKey)})`).catch(() => {});
+    }
+    return;
+  }
+
+  if (data === 'usage') {
+    await answer();
+    await editOrSend({
+      text: usageText(ctx),
+      reply_markup: { inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+    });
+    return;
+  }
+
+  if (data === 'toggle_notify') {
+    state.tmuxNotify = state.tmuxNotify === false;
+    saveState(state);
+    await answer(state.tmuxNotify ? t('tmux pushes enabled') : t('tmux pushes disabled'));
+    await editOrSend(mainMenuPayload(ctx, isForumChat));
+    return;
+  }
+
+  if (data === 'status') {
+    await answer();
+    await editOrSend(statusPayload(ctx));
+    return;
+  }
+
+  if (data.startsWith('par:')) {
+    const id = Number(data.slice('par:'.length));
+    const found = findQueuedTaskById(id);
+    if (!found) { await answer(t('The task is already running or cancelled')); return; }
+    const task = found.q.splice(found.idx, 1)[0];
+    persistJob(found.jobKey);
+    await answer(t('Starting in parallel here...'));
+    await tg('editMessageText', {
+      chat_id: chatId,
+      message_id: msgId,
+      text: t('🔀 Started in parallel in this chat (separate session).\nTo continue it later, just Reply to its answer.'),
+    }).catch(() => {});
+    const parallelTask = {
+      ...task,
+      jobKey: `par:${task.chatId}:${task.threadId}:${task.id}`,
+      explicitConvId: null,
+      parallelInTopic: true,
+      preserveMainConv: true,
+      replyToMsgId: task.userMsgId || task.replyToMsgId || null,
+    };
+    runNextTask(parallelTask).catch((err) => console.error('parallel runNextTask error:', err));
+    return;
+  }
+
+  if (data.startsWith('fork:')) {
+    const id = Number(data.slice('fork:'.length));
+    const found = findQueuedTaskById(id);
+    if (!found) { await answer(t('The task is already running or cancelled')); return; }
+    const task = found.q.splice(found.idx, 1)[0];
+    persistJob(found.jobKey);
+    await answer(t('Creating a temporary topic and starting...'));
+    try {
+      const title = nextParallelTopicTitle(chatId, task.projectKey, task.displayTitle || task.prompt);
+      const created = await createProjectTopic(chatId, task.projectKey, title, {
+        agentId: task.agentId,
+        models: ctx.models,
+        efforts: ctx.efforts,
+        workdir: task.workdir,
+        isTemp: true,
+        silent: true,
+      });
+      const newCtx = getCtx(chatId, created.threadId);
+      const agent = registry.get(newCtx.agentId);
+      const preview = (task.displayTitle || task.prompt || '').replace(/\s+/g, ' ').trim().slice(0, 300);
+      await tgSend(
+        chatId,
+        created.threadId,
+        t('⚡ <b>Temporary topic</b> · <code>{projectKey}</code> · <code>{shortName}</code>\n\n💬 <i>{preview}</i>', { projectKey: escapeHtml(getProjectLabel(newCtx.projectKey)), shortName: escapeHtml(agent.shortName), preview: escapeHtml(preview) }),
+        { parse_mode: 'HTML' }
+      ).catch(() => {});
+
+      const linkRows = created.url ? [[{ text: t('➡️ Open "{name}"', { name: created.name }), url: created.url }]] : [];
+      await tg('editMessageText', {
+        chat_id: chatId,
+        message_id: msgId,
+        text: t('⚡ Moved to temporary topic <b>{name}</b>.', { name: escapeHtml(created.name) }),
+        parse_mode: 'HTML',
+        ...(linkRows.length ? { reply_markup: { inline_keyboard: linkRows } } : {}),
+      }).catch(() => {});
+
+      await enqueueTask(newCtx, {
+        prompt: task.prompt,
+        displayTitle: task.displayTitle,
+        audioPath: task.audioPath,
+        voiceSenderId: task.voiceSenderId,
+        imagePath: task.imagePath,
+        caption: task.caption,
+        isForumChat: true,
+      });
+    } catch (err) {
+      found.q.splice(found.idx, 0, task);
+      persistJob(found.jobKey);
+      await tgSend(chatId, threadId, t('❌ Could not create a temporary topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' }).catch(() => {});
+    }
+    return;
+  }
+
+  if (data.startsWith('steer:')) {
+    const id = Number(data.slice('steer:'.length));
+    const found = findQueuedTaskById(id);
+    if (!found) { await answer(t('The task is already running or cancelled')); return; }
+    const outcome = triggerSteer(found.jobKey, found.task);
+    if (outcome) {
+      await answer(outcome === 'injected' ? t('Passed to the active session...') : t('Interrupting the current step...'));
+      await tg('editMessageText', {
+        chat_id: chatId,
+        message_id: msgId,
+        text: outcome === 'injected'
+          ? t('💬 Passed this instruction to the active session - background agents keep working.')
+          : t('⚡ Interrupting the current step and sending this instruction to the same chat...'),
+      }).catch(() => {});
+    } else {
+      await answer(t('The agent has already become free'));
+    }
+    return;
+  }
+
+  if (data.startsWith('unqueue:')) {
+    const id = Number(data.slice('unqueue:'.length));
+    const found = findQueuedTaskById(id);
+    if (found) {
+      found.q.splice(found.idx, 1);
+      persistJob(found.jobKey);
+      await answer(t('Removed from the queue'));
+      await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: t('❌ Message cancelled.') }).catch(() => {});
+    } else {
+      await answer(t('Already running'));
+    }
+    return;
+  }
+
+  if (data.startsWith('stopj:')) {
+    const jid = Number(data.slice('stopj:'.length));
+    const job = findJobById(jid);
+    const stopped = job ? stopJob(job.jobKey, true) : false;
+    await answer(stopped ? t('Stopping...') : t('The task has already finished'));
+    return;
+  }
+
+  if (data === 'stopall') {
+    const n = stopAllJobs();
+    await answer(n ? t('Stopping ({n})...', { n }) : t('No active tasks'));
+    return;
+  }
+
+  await answer();
+}
+
+function richTextPlain(value) {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(richTextPlain).join('');
+  if (!value || typeof value !== 'object') return '';
+  if (value.type === 'custom_emoji') return value.alternative_text || '';
+  if (value.type === 'mathematical_expression') return value.expression || '';
+  return richTextPlain(value.text);
+}
+
+function richBlocksPlain(blocks) {
+  if (!Array.isArray(blocks)) return '';
+  return blocks.map((block) => {
+    if (!block || typeof block !== 'object') return '';
+    if (['paragraph', 'heading', 'pre', 'footer', 'pullquote'].includes(block.type)) return richTextPlain(block.text);
+    if (block.type === 'mathematical_expression') return block.expression || '';
+    if (['blockquote', 'block_quotation', 'expandable_blockquote', 'expandable_block_quotation', 'details'].includes(block.type)) {
+      return [richTextPlain(block.summary), richBlocksPlain(block.blocks)].filter(Boolean).join('\n');
+    }
+    if (block.type === 'list') return (block.items || []).map((item) => richBlocksPlain(item.blocks)).filter(Boolean).join('\n');
+    if (block.type === 'table') return (block.cells || []).map((row) => row.map((cell) => richTextPlain(cell.text)).join(' | ')).join('\n');
+    return '';
+  }).filter(Boolean).join('\n\n');
+}
+
+const batches = new Map(); // ctx.key -> { msgs, timer, manual, replyOpts, isForumChat, chatId, threadId }
+
+async function describeBatchMessage(m) {
+  const forwarded = isForwarded(m);
+  const parts = [];
+  const body = (m.text || m.caption || '').trim();
+  if (body) parts.push(body);
+  const photoLabel = t('photo');
+  const grab = async (fileId, ext, label, name = '') => {
+    try {
+      parts.push(`[${label}: ${await downloadTelegramFile(fileId, ext, name)}]`);
+    } catch (err) {
+      parts.push(t('[{label}: download failed - {message}]', { label, message: err.message }));
+    }
+  };
+  if (Array.isArray(m.photo) && m.photo.length) await grab(m.photo.at(-1).file_id, '.jpg', photoLabel);
+  if (m.document) await grab(m.document.file_id, path.extname(m.document.file_name || '') || '.bin', t('file {name}', { name: m.document.file_name || '' }).trim(), m.document.file_name || '');
+  if (m.voice) await grab(m.voice.file_id, '.ogg', t('voice message, listen to it'));
+  if (m.audio) await grab(m.audio.file_id, path.extname(m.audio.file_name || '') || '.mp3', t('audio, listen to it'));
+  const other = ['video', 'video_note', 'sticker', 'animation', 'location', 'contact', 'poll'].find((k) => m[k]);
+  if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
+  return { forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
+}
+
+async function flushBatch(key) {
+  const b = batches.get(key);
+  if (!b) return;
+  clearTimeout(b.timer);
+  batches.delete(key);
+  const msgs = [...b.msgs].sort((x, y) => x.message_id - y.message_id);
+  try {
+    const items = [];
+    for (const m of msgs) items.push(await describeBatchMessage(m));
+    const { prompt, count, instruction } = buildBatchPrompt(items);
+    if (count === 0 && !instruction) return;
+    const images = items.flatMap((i) => i.photoPaths);
+    const ctx = getCtx(b.chatId, b.threadId);
+    await enqueueTask(ctx, {
+      prompt,
+      ...(images.length ? { imagePath: images.length === 1 ? images[0] : images } : {}),
+      displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
+      isForumChat: b.isForumChat,
+      userMsgId: msgs.at(-1).message_id,
+      ...b.replyOpts,
+    });
+  } catch (err) {
+    await tgSend(b.chatId, b.threadId, t('❌ Could not assemble the batch: {message}', { message: err.message }));
+  }
+}
+
+function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
+  let b = batches.get(ctx.key);
+  if (!b) {
+    b = { msgs: [], timer: null, manual, replyOpts, isForumChat, chatId: ctx.chatId, threadId: ctx.threadId };
+    batches.set(ctx.key, b);
+  }
+  b.msgs.push(msg);
+  clearTimeout(b.timer);
+  if (b.manual) return b;
+  if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);
+  else b.timer = setTimeout(() => flushBatch(ctx.key), BATCH_IDLE_MS);
+  return b;
+}
+
+// send_files is reachable by agents that may be prompt-injected; never let them post secrets into a chat.
+function secretLookingFile(file) {
+  const name = path.basename(file).toLowerCase();
+  if (file === path.join(BOT_DIR, '.env') || file.startsWith(DATA_DIR + path.sep)) return true;
+  return /^\.env(\.|$)|\.env$|^\.netrc$|^\.npmrc$|^\.pgpass$|^credentials?(\.|$)|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|kdbx)$/.test(name)
+    || /\/\.(ssh|gnupg|aws|docker|kube)\//.test(file);
+}
+
+const photoAlbums = new Map();
+
+async function handleMessage(msg) {
+  if (msg.from?.is_bot) return;
+  if (msg.from?.id !== OWNER_ID) {
+    console.error('Blocked message from unauthorized user');
+    return;
+  }
+  if (!msg.text && msg.rich_message) msg.text = richBlocksPlain(msg.rich_message.blocks);
+  // Ignore Telegram service messages (topic created/closed/reopened etc.)
+  if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.document) return;
+
+  const chatId = msg.chat.id;
+  const threadId = getThreadId(msg);
+  const isForumChat = Boolean(msg.chat?.is_forum);
+  const ctx = getCtx(chatId, threadId);
+
+  // Strip @BotUsername suffix from group commands like /menu@example_bot
+  const rawText = (msg.text || '').trim();
+  const cmdMatch = rawText.match(/^(\/[a-zA-Z0-9_]+)(?:@[a-zA-Z0-9_]+)?(?:\s+([\s\S]*))?$/);
+  const cmd = cmdMatch ? cmdMatch[1].toLowerCase() : '';
+  const cmdArg = cmdMatch ? (cmdMatch[2] || '').trim() : '';
+
+  const onboarding = WORKER_MODE && !ADMIN_MODE && state.onboarding.step !== 'done';
+  if (onboarding && (msg.chat.type !== 'private' || chatId !== OWNER_ID)) return;
+  // Forwarded or inline-bot text was written by someone else: it is content for the agent, never a command.
+  // Without this, forwarding a stranger's `!curl … | sh` or `/sh …` would run it with the owner's rights.
+  if (isForwarded(msg) || msg.via_bot) {
+    if (!onboarding) addToBatch(ctx, msg, { isForumChat, replyOpts: resolveReplyTaskOpts(msg, ctx) || {} });
+    return;
+  }
+
+  if (cmd === '/stop') {
+    const loopStopped = stopLoop(getJobKey(ctx));
+    const mainStopped = stopJob(getJobKey(ctx), true);
+    if (mainStopped) {
+      await tgSend(chatId, threadId, t('⏹ Stopping the main task in this chat...'));
+      return;
+    }
+    const topicJobs = getJobsInContext(chatId, threadId);
+    if (topicJobs.length === 1) {
+      stopJob(topicJobs[0].jobKey, true);
+      await tgSend(chatId, threadId, t('⏹ Stopping the parallel task in this chat...'));
+      return;
+    }
+    if (topicJobs.length > 1) {
+      const rows = topicJobs.map((j) => [{
+        text: t('⏹ Stop {tag} ({action})', { tag: j.convId ? '#' + j.convId.slice(0, 4) : '#' + j.jobId, action: j.latestAction.slice(0, 22) }),
+        callback_data: `stopj:${j.jobId}`,
+      }]);
+      await tgSend(chatId, threadId, t('⚙️ Several parallel tasks are running in this chat. Which one should be stopped?'), {
+        reply_markup: { inline_keyboard: rows },
+      });
+      return;
+    }
+    await tgSend(chatId, threadId, loopStopped ? t('⏹ Loop stopped.') : t('Nothing is running in this chat right now.'));
+    return;
+  }
+
+  if (onboarding) {
+    if (cmd && !['/onboarding','/menu'].includes(cmd)) return clientChecklist();
+    if (cmd) {
+      const p = onboardingPayload();
+      return tgSend(chatId, 0, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    } else if (state.onboarding.step === 'agy_code' && rawText) {
+      try {
+        await tg('deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+      } catch {
+        await tgSend(chatId, 0, t('Could not delete the message with the code. Delete it manually and try again; the code was not passed to the CLI.'));
+        return;
+      }
+      if (authSession?.provider !== 'agy') {
+        await tgSend(chatId, 0, t('The sign-in attempt has ended. Start the Google sign-in again.'));
+        return;
+      }
+      let code = rawText;
+      if (/^https?:\/\//i.test(code)) {
+        try { code = new URL(code).searchParams.get('code') || ''; } catch { code = ''; }
+      }
+      if (!code || code.length > 4096 || /\s|[\u0000-\u001f]/.test(code)) {
+        await tgSend(chatId, 0, t('Could not recognize the code. Send only the authorization code or the redirect URL with the code= parameter.'));
+        return;
+      }
+      authSession.child.stdin.write(`${code}\r`);
+      state.onboarding.step = 'agy_wait';
+      saveState(state);
+      const p = onboardingPayload();
+      await tgSend(chatId, 0, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+      return;
+    } else if (state.onboarding.step === 'token' && rawText) {
+      const key = ONBOARD_KEYS[state.onboarding.agentId];
+      try {
+        await tg('deleteMessage', { chat_id: chatId, message_id: msg.message_id });
+      } catch {
+        await tgSend(chatId, 0, t('Could not delete the message. Delete it manually; the value was not saved.'));
+        return;
+      }
+      if (rawText.length > 4096 || /\s|[\u0000-\u001f]/.test(rawText)) {
+        await tgSend(chatId, 0, t('The value must be a single line without spaces, up to 4096 characters. Try again.'));
+        return;
+      }
+      try {
+        saveOnboardingCredential(key, rawText);
+        state.onboarding.step = 'auth';
+        saveState(state);
+        await tgSend(chatId, 0, t('The value was saved in a private file of your server account. Check the connection and continue:'),
+          { reply_markup: onboardingPayload().reply_markup });
+      } catch {
+        await tgSend(chatId, 0, t('Could not save the value. The message was deleted; ask the administrator to check the permissions of the private folder.'));
+      }
+      return;
+    } else {
+      await tgSend(chatId, 0, t('Let\'s finish the setup first. Send /start to continue.'));
+      return;
+    }
+  }
+
+  if (cmd === '/setup' && CLIENT && msg.chat.type === 'private' && chatId === OWNER_ID) return clientChecklist();
+  if (cmd === '/onboarding' && WORKER_MODE && !ADMIN_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
+    const agentId = [state.currentAgent, state.onboarding.agentId].find(id => ONBOARD_AGENTS.includes(id));
+    state.onboarding = agentId ? { step: 'auth', agentId, paid: state.onboarding.paid } : { step: 'subscription' };
+    saveState(state);
+    const p = onboardingPayload();
+    await tgSend(chatId, 0, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/jarvis') return jarvis.command(msg,cmdArg);
+  if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
+  if (['/orchestrator', '/o', '/memory'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
+
+  if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
+    const p = githubPayload();
+    await tgSend(chatId, 0, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (msg.chat.type === 'private' && chatId === OWNER_ID && (!WORKER_MODE || ADMIN_MODE) &&
+      (cmd === '/setup' || (cmd === '/start' && !state.setupSeen && !threadId))) {
+    const installed = registry.list().filter(a => a.resolvedBin && a.id !== 'vast').map(a => a.id);
+    const voice = [fish && 'Fish', shortcutTts && 'Piper', TMA_URL && ENV.STT_API_KEY && 'Groq'].filter(Boolean);
+    const text = [
+      t('🪐 Orbit · personal bot connected'),
+      t('CLI: {list}. Check sign-in on the server: npm run doctor.', { list: installed.join(', ') || t('none found') }),
+      t('Mini App voice: {list}.', { list: voice.join(' + ') || t('not configured (optional)') }),
+      '',
+      t('1. /projects - pick or create a project.'),
+      t('2. /agent - pick the CLI for this chat.'),
+      t('3. Write: "What does this project do? Don\'t change any files."'),
+      '',
+      t('Do not send keys or the bot token to the chat. /menu - all actions.'),
+    ].join('\n');
+    await tgSend(chatId, threadId, text, { reply_markup: { inline_keyboard: [
+      ...(TMA_URL ? [[{text:t('Open checklist'),web_app:{url:TMA_URL}}]] : []), [
+      { text:t('📂 Projects'), callback_data:'projects' }, { text:t('🧠 Agents'), callback_data:'agents' },
+    ]] } });
+    state.setupSeen = true;
+    delete state.pendingAction[ctx.key];
+    saveState(state);
+    return;
+  }
+
+  if (cmd === '/start' || cmd === '/menu') {
+    delete state.pendingAction[ctx.key];
+    saveState(state);
+    const p = mainMenuPayload(ctx, isForumChat);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/sync' || (cmd === '/setup' && msg.chat.type !== 'private')) {
+    await previewProjectTopics(chatId, threadId);
+    return;
+  }
+
+  if (cmd === '/history') {
+    const p = historyPayload(ctx, 0);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/model' || cmd === '/models') {
+    if (ctx.isTopic && orchestra.isLeader(ctx)) return orchestra.command(ctx, cmd);
+    const p = modelsMenuPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/agent' || cmd === '/agents') {
+    const p = agentsMenuPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/branch' || cmd === '/branches' || cmd === '/worktree') {
+    if (!cmdArg) {
+      const p = workspaceMenuPayload(ctx);
+      await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+      return;
+    }
+    try {
+      const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, cmdArg, cmd === '/worktree');
+      setCtxWorkdir(ctx, dir, cmd === '/worktree');
+      setCtxConv(ctx, null);
+      await tgSend(chatId, threadId, t('🌿 Selected <code>{branch}</code>\n📁 <code>{folder}</code>\n💬 New chat for this working folder.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
+    } catch (err) {
+      await tgSend(chatId, threadId, `❌ ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (cmd === '/vast') {
+    if (!TRUSTED_OWNER) {
+      await tgSend(chatId, threadId, t('Vast is currently available to the administrator only.'));
+      return;
+    }
+    const action = cmdArg.trim().toLowerCase();
+    if (action === 'stop') {
+      try {
+        for (const [key, job] of activeJobs) if (job.agentId === 'vast') stopJob(key, true);
+        let stopped = await vastCoordinator.stop();
+        if (!stopped) {
+          const active = await vastService.activeUnit();
+          if (active) {
+            await vastService.stop(active);
+            stopped = true;
+          }
+        }
+        await tgSend(chatId, threadId, stopped ? t('⏹ Vast stopped. The GPU rental has ended.') : t('Vast is already stopped.'));
+      } catch (error) {
+        await tgSend(chatId, threadId, t('❌ Could not stop Vast: {message}', { message: error.message }));
+      }
+      return;
+    }
+    if (action === 'status' || !action) {
+      const active = await vastService.activeUnit();
+      const snapshot = active ? await vastService.status().catch(() => null) : null;
+      const phase = state.vastSession?.phase || t('turned off');
+      const cost = snapshot ? ` · $${snapshot.spent_usd || 0} / $${snapshot.budget_usd || 0}` : '';
+      await tgSend(chatId, threadId,
+        t('Vast: {state} · {phase}{cost}\nStart: /vast coder 10, /vast eco 5 or /vast max 20 (the amount is the limit in USD). Stop: /vast stop.', { state: active || t('turned off'), phase, cost }));
+      return;
+    }
+    const [preset, budgetText, ...extra] = action.split(/\s+/);
+    const budgetUsd = budgetText ? Number(budgetText) : 10;
+    if (!VALID_PRESETS.includes(preset) || extra.length || !Number.isFinite(budgetUsd) || budgetUsd < 1 || budgetUsd > 100) {
+      await tgSend(chatId, threadId, t('Format: /vast coder 10, /vast eco 5 or /vast max 20. The limit is from $1 to $100.'));
+      return;
+    }
+    try {
+      const phase = await vastCoordinator.start({ chatId, threadId }, preset, budgetUsd);
+      await tgSend(chatId, threadId, phase === 'ready'
+        ? t('✅ Vast {preset} is already ready. This chat\'s agent was switched to Vast.', { preset })
+        : t('⏳ Starting Vast {preset}, limit ${budgetUsd}. I will send a message here after the model responds.', { preset, budgetUsd }));
+    } catch (error) {
+      await tgSend(chatId, threadId, `❌ Vast: ${error.message}`);
+    }
+    return;
+  }
+  if (cmd === '/projects') {
+    if (['new_project', 'new_project_empty'].includes(state.pendingAction[ctx.key]?.type)) {
+      delete state.pendingAction[ctx.key];
+      saveState(state);
+    }
+    const p = projectsMenuPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/new') {
+    const jk = getJobKey(ctx);
+    if (activeJobs.has(jk)) {
+      const label = getProjectLabel(ctx.projectKey);
+      const canFork = isForumChat || ctx.isTopic;
+      const rows = canFork
+        ? [
+          [{ text: t('⚡ Create temporary topic'), callback_data: 'quick_topic' }],
+          [{ text: t('✏️ Topic with a custom name'), callback_data: 'new_topic' }],
+          [{ text: t('⏹ Stop the current one and start here'), callback_data: 'stop_and_new' }],
+        ]
+        : [[{ text: t('⏹ Stop the current one and start here'), callback_data: 'stop_and_new' }]];
+      await tgSend(
+        chatId,
+        threadId,
+        canFork
+          ? t('⏳ The agent is still busy in this topic.\n\nA quick parallel task can be started right here with <code>/bg task</code>, and for a large branch you can open a temporary topic:')
+          : t('⏳ A task is still running in project <b>{label}</b>.\nFor a quick parallel task send <code>/bg task</code> or stop the current one:', { label: escapeHtml(label) }),
+        { parse_mode: 'HTML', reply_markup: { inline_keyboard: rows } }
+      );
+      return;
+    }
+    setCtxConv(ctx, null);
+    const agent = registry.get(ctx.agentId);
+    const dir = getCtxWorkdir(ctx);
+    await tgSend(chatId, threadId, t('🆕 New chat: <code>{projectKey}</code> · <code>{shortName}</code>\n🌿 <code>{branch}</code>\n📁 <code>{folder}</code>', { projectKey: escapeHtml(getProjectLabel(ctx.projectKey)), shortName: escapeHtml(agent.shortName), branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
+    return;
+  }
+
+  if (cmd === '/bg' || cmd === '/p') {
+    if (!cmdArg) {
+      await tgSend(
+        chatId,
+        threadId,
+        t('🔀 Usage: <code>/bg your task</code>\nStarts a separate parallel chat right in this topic without touching the main one. To continue it later, just Reply to its answer.'),
+        { parse_mode: 'HTML' }
+      );
+      return;
+    }
+    await enqueueTask(ctx, {
+      prompt: cmdArg,
+      displayTitle: cmdArg,
+      isForumChat,
+      userMsgId: msg.message_id,
+      jobKeyOverride: `par:${chatId}:${threadId}:${taskSeq}`,
+      explicitConvId: null,
+      parallelInTopic: true,
+      preserveMainConv: true,
+      replyToMsgId: msg.message_id,
+    });
+    return;
+  }
+
+  if (cmd === '/parallel' || cmd === '/fork') {
+    if (!isForumChat && !ctx.isTopic) {
+      await tgSend(chatId, threadId, t('ℹ️ Temporary topics work in a group with topics (Topics). In a private chat, use <code>/bg task</code> for a parallel task.'), { parse_mode: 'HTML' });
+      return;
+    }
+    try {
+      const title = cmdArg
+        ? `⚡ ${getProjectLabel(ctx.projectKey)} · ${cmdArg}`.slice(0, 128)
+        : nextParallelTopicTitle(chatId, ctx.projectKey);
+      const created = await createProjectTopic(chatId, ctx.projectKey, title, {
+        agentId: ctx.agentId,
+        models: ctx.models,
+        efforts: ctx.efforts,
+        workdir: getCtxWorkdir(ctx),
+        isTemp: true,
+      });
+      const rows = created.url ? [[{ text: t('➡️ Open "{name}"', { name: created.name }), url: created.url }]] : [];
+      await tgSend(
+        chatId,
+        threadId,
+        t('⚡ Temporary topic <b>{name}</b> created for <code>{projectKey}</code>. Go there - you can delete it later with 1 tap!', { name: escapeHtml(created.name), projectKey: escapeHtml(getProjectLabel(ctx.projectKey)) }),
+        { parse_mode: 'HTML', ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}) }
+      );
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not create a temporary topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (cmd === '/close') {
+    if (!ctx.isTopic) {
+      await tgSend(chatId, threadId, t('ℹ️ The /close command only works inside a topic.'));
+      return;
+    }
+    try {
+      await tg('closeForumTopic', { chat_id: chatId, message_thread_id: threadId });
+      if (state.orchestra.chatId === chatId && state.orchestra.threadId === threadId) orchestra.disable();
+      ctx.raw.closed = true;
+      clearQueuedTasksInContext(chatId, threadId);
+      saveState(state);
+      await reportWorktreeCleanup(chatId, cleanupOwnedWorktrees(ctx.key));
+      await tgSend(chatId, threadId, t('🔒 Topic closed.'), {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: t('🔓 Open'), callback_data: 'topic_reopen' },
+            { text: t('🗑 Delete topic'), callback_data: 'topic_del_ask' },
+          ]],
+        },
+      }).catch(() => {});
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not close the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (cmd === '/deltopic') {
+    if (!ctx.isTopic) {
+      await tgSend(chatId, threadId, t('ℹ️ The /deltopic command only works inside a topic.'));
+      return;
+    }
+    stopJobsInContext(chatId, threadId);
+    try {
+      await tg('deleteForumTopic', { chat_id: chatId, message_thread_id: threadId });
+      stopJobsInContext(chatId, threadId);
+      if (ctx.raw.ownedWorktrees?.length) {
+        (state.pendingWorktreeCleanup ||= {})[ctx.key] = ctx.raw.ownedWorktrees;
+      }
+      if (state.orchestra.chatId === chatId && state.orchestra.threadId === threadId) orchestra.disable();
+      delete state.contexts[ctx.key];
+      delete state.pendingAction[ctx.key];
+      saveState(state);
+      await reportWorktreeCleanup(chatId, cleanupOwnedWorktrees(ctx.key));
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not delete the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+    }
+    return;
+  }
+
+  if (cmd === '/chats') {
+    const p = chatsMenuPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/diff') {
+    const p = diffPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/usage') {
+    await tgSend(chatId, threadId, usageText(ctx), {
+      parse_mode: 'HTML',
+      reply_markup: { inline_keyboard: [[{ text: t('📋 Menu'), callback_data: 'menu' }]] },
+    });
+    return;
+  }
+
+  if (cmd === '/loop') {
+    const reply = resolveReplyTaskOpts(msg, ctx) || {};
+    const key = reply.jobKeyOverride || getJobKey(ctx);
+    if (cmdArg.toLowerCase() === 'stop') {
+      const stopped = stopLoop(key);
+      if (activeJobs.get(key)?.task.loopRun) stopJob(key, false);
+      await tgSend(chatId, threadId, stopped ? t('⏹ Loop stopped; there will be no new passes.') : t('There is no active loop in this chat.'));
+      return;
+    }
+    if (!cmdArg) {
+      const loop = state.loops[key];
+      await tgSend(chatId, threadId, loop
+        ? t('🔁 Loop active: {runCount} passes. {state}\nGoal: {goal}\nStop: /loop stop', { runCount: loop.runCount, state: activeJobs.has(key) ? t('The agent is working.') : t('Next run in {seconds}s.', { seconds: Math.max(0, Math.ceil((loop.nextAt - Date.now()) / 1000)) }), goal: loop.goal.slice(0, 1000) })
+        : t('The loop is not running. Start it: /loop <goal>. Stop it: /loop stop.'));
+      return;
+    }
+    if (cmdArg.length > 2500) {
+      await tgSend(chatId, threadId, t('The loop goal must be shorter than 2500 characters.'));
+      return;
+    }
+    stopLoop(key);
+    const live = activeJobs.get(key);
+    state.loops[key] = {
+      revision: taskSeq++, goal: cmdArg, chatId, threadId,
+      projectKey: reply.projectKeyOverride || ctx.projectKey,
+      agentId: reply.agentIdOverride || ctx.agentId,
+      workdir: reply.workdirOverride || getCtxWorkdir(ctx),
+      convId: live?.convId || reply.explicitConvId || ctx.convId || null,
+      runCount: 0, nextAt: Date.now(),
+    };
+    saveState(state);
+    scheduleLoop(key);
+    await tgSend(chatId, threadId, t('🔁 Loop started. {note} After each pass the bot starts the next one without a new message. /loop - status, /loop stop - stop.', { note: live ? t('The current task will finish, then the bot will continue toward the goal automatically.') : t('The first pass is starting now.') }));
+    return;
+  }
+
+  if (cmd === '/stopall') {
+    const n = stopAllJobs();
+    await tgSend(chatId, threadId, n ? t('🛑 Stopping all tasks ({n})...', { n }) : t('No active tasks.'));
+    return;
+  }
+
+  if (cmd === '/watches') {
+    const entries = Object.values(state.deploymentWatches).filter((watch) => watch.chatId === chatId && watch.threadId === threadId);
+    if (cmdArg.startsWith('stop ')) {
+      const id = cmdArg.slice(5).trim();
+      const watch = entries.find((item) => item.id === id);
+      if (!watch) await tgSend(chatId, threadId, t('There is no such subscription in this chat.'));
+      else {
+        delete state.deploymentWatches[id];
+        saveState(state);
+        await tgSend(chatId, threadId, t('⏹ Waiting for {kind} {target} cancelled.', { kind: watch.kind, target: watch.target }));
+      }
+      return;
+    }
+    const lines = entries.map((watch) => `• ${watch.kind} ${watch.target} · ${watch.id}\n  ${watch.prompt.slice(0, 100)}`);
+    await tgSend(chatId, threadId, lines.length ? t('⏰ Awaited events:\n{list}\n\nCancel: /watches stop <id>', { list: lines.join('\n') }) : t('No awaited events.'));
+    return;
+  }
+
+  if (cmd === '/restart' || cmd === '/afterrestart') {
+    // Owner overview of all chats only in the owner's private chat (admin or personal mode); everywhere else the current topic/chat.
+    const scope = restartScope({ chatType: msg.chat.type, chatId, threadId, ownerId: OWNER_ID, ownerMode: ADMIN_MODE || !WORKER_MODE });
+    const watches = countWatches(state.deploymentWatches, scope);
+    for (const part of restartReportParts(state.restartLog, state.jobs, { chatId: scope.chatId, threadId: scope.threadId, scopeLabel: scope.label, watches })) {
+      await tgSend(chatId, threadId, part);
+    }
+    return;
+  }
+
+  if (cmd === '/status') {
+    const p = statusPayload(ctx);
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
+
+  if (cmd === '/sh' && cmdArg) {
+    await runQuickShell(ctx, cmdArg);
+    return;
+  }
+
+  if (rawText.startsWith('!') && rawText.length > 1) {
+    await runQuickShell(ctx, rawText.slice(1).trim());
+    return;
+  }
+
+  // Pending interactive flows (new project / new topic)
+  const pending = state.pendingAction[ctx.key];
+  if (pending && rawText && !rawText.startsWith('/')) {
+    if (pending.type === 'new_worktree') {
+      delete state.pendingAction[ctx.key];
+      saveState(state);
+      if (pending.projectKey !== ctx.projectKey) {
+        await tgSend(chatId, threadId, t('⚠️ The project changed. Open /branch again.'));
+        return;
+      }
+      try {
+        const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, rawText, true);
+        setCtxWorkdir(ctx, dir, true);
+        setCtxConv(ctx, null);
+        await tgSend(chatId, threadId, t('✅ Branch <code>{branch}</code> created in a separate worktree:\n<code>{folder}</code>\nThe new chat will work here.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
+      } catch (err) {
+        await tgSend(chatId, threadId, `❌ ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
+      }
+      return;
+    }
+
+    if (pending.type === 'new_project_empty') {
+      const result = createEmptyProject(rawText);
+      if (result.error) {
+        await tgSend(chatId, threadId, result.error, { parse_mode: 'HTML', reply_markup: { inline_keyboard: PROJECT_CANCEL } });
+        return;
+      }
+      await finishNewProject(chatId, threadId, ctx, rawText, pending, false, false, result.existing);
+      return;
+    }
+
+    if (pending.type === 'new_topic') {
+      delete state.pendingAction[ctx.key];
+      saveState(state);
+      try {
+        const title = /^⚡/.test(rawText) ? rawText : `⚡ ${rawText}`;
+        const created = await createProjectTopic(chatId, pending.projectKey, title, {
+          agentId: pending.agentId,
+          models: pending.models,
+          efforts: pending.efforts,
+          workdir: pending.workdir,
+          isTemp: true,
+        });
+        const rows = created.url ? [[{ text: t('➡️ Open "{name}"', { name: created.name }), url: created.url }]] : [];
+        await tgSend(chatId, threadId, t('⚡ Temporary topic <b>{name}</b> created for project <code>{projectKey}</code>.', { name: escapeHtml(created.name), projectKey: escapeHtml(getProjectLabel(pending.projectKey)) }), {
+          parse_mode: 'HTML',
+          ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}),
+        });
+      } catch (err) {
+        await tgSend(chatId, threadId, t('❌ Could not create the topic: {message}', { message: escapeHtml(err.message) }), { parse_mode: 'HTML' });
+      }
+      return;
+    }
+  }
+
+  // Reply-to-message session routing (continue any parallel/older chat in this topic by replying to its message)
+  const replyOpts = resolveReplyTaskOpts(msg, ctx) || {};
+  const mediaParallelOpts = (cap) => {
+    if (/^\/(?:bg|p)(?:\s|$)/i.test(cap)) {
+      return {
+        cleanCaption: cap.replace(/^\/(?:bg|p)\s*/i, '').trim(),
+        extra: {
+          jobKeyOverride: `par:${chatId}:${threadId}:${taskSeq}`,
+          explicitConvId: null,
+          parallelInTopic: true,
+          preserveMainConv: true,
+          replyToMsgId: msg.message_id,
+        },
+      };
+    }
+    return { cleanCaption: cap, extra: replyOpts };
+  };
+
+  // Explicit steer: /steer <text> or >> <text>
+  if (cmd === '/steer' && cmdArg) {
+    await enqueueTask(ctx, { prompt: cmdArg, displayTitle: cmdArg, isForumChat, userMsgId: msg.message_id, ...replyOpts }, true);
+    return;
+  }
+  if (rawText.startsWith('>> ')) {
+    const steerPrompt = rawText.slice(3).trim();
+    if (steerPrompt) await enqueueTask(ctx, { prompt: steerPrompt, displayTitle: steerPrompt, isForumChat, userMsgId: msg.message_id, ...replyOpts }, true);
+    return;
+  }
+
+  // Batch of forwarded messages -> ONE request (auto: idle window; manual: /batch ... /go)
+  if (cmd === '/batch') {
+    const open = batches.get(ctx.key);
+    if (cmdArg.toLowerCase() === 'off' || cmdArg.toLowerCase() === 'cancel') {
+      if (open) { clearTimeout(open.timer); batches.delete(ctx.key); }
+      await tgSend(chatId, threadId, t('🗑 Batch cancelled.'));
+    } else {
+      if (open) clearTimeout(open.timer);
+      const b = open || { msgs: [], timer: null, chatId, threadId };
+      Object.assign(b, { manual: true, replyOpts, isForumChat });
+      batches.set(ctx.key, b);
+      await tgSend(chatId, threadId, t('📥 Collecting messages into one batch. Forward and write whatever you need, then /go - send, /batch off - cancel.'));
+    }
+    return;
+  }
+  if (cmd === '/go') {
+    const b = batches.get(ctx.key);
+    if (!b || !b.msgs.length) await tgSend(chatId, threadId, t('The batch is empty. First /batch and forward messages.'));
+    else { await tgSend(chatId, threadId, t('📨 Sending the batch ({length} msgs) as a single request…', { length: b.msgs.length })); await flushBatch(ctx.key); }
+    return;
+  }
+  {
+    const open = batches.get(ctx.key);
+    const plain = !rawText.startsWith('/') && !rawText.startsWith('!');
+    if (plain && (isForwarded(msg) || open)) {
+      const b = addToBatch(ctx, msg, { isForumChat, replyOpts });
+      // A plain (non-forwarded) message right after forwards is the user's instruction: send immediately.
+      if (!b.manual && !isForwarded(msg)) await flushBatch(ctx.key);
+      return;
+    }
+  }
+
+  // Voice / audio
+  if (msg.voice || msg.audio) {
+    const media = msg.voice || msg.audio;
+    const ext = msg.voice ? '.ogg' : (path.extname(msg.audio.file_name || '') || '.mp3');
+    try {
+      const filePath = await downloadTelegramFile(media.file_id, ext, '', Boolean(msg.voice));
+      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
+      const prompt = [
+        t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath }),
+        t('Be sure to listen to this audio file with the file-reading tool.'),
+        t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.'),
+        caption ? t('Message caption: {caption}', { caption }) : '',
+      ].filter(Boolean).join('\n');
+      await enqueueTask(ctx, {
+        prompt,
+        audioPath: filePath,
+        voiceSenderId: msg.from?.id,
+        caption,
+        displayTitle: t('🎤 Voice{caption}', { caption: caption ? `: ${caption}` : '' }),
+        isForumChat,
+        userMsgId: msg.message_id,
+        ...extra,
+      });
+    } catch {
+      await tgSend(chatId, threadId, t('❌ Could not process the voice message.'));
+    }
+    return;
+  }
+
+  // Photo
+  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
+    const handlePhotos = async (messages) => {
+      try {
+        const imagePaths = [];
+        for (const photoMessage of messages) {
+          imagePaths.push(await downloadTelegramFile(photoMessage.photo.at(-1).file_id, '.jpg'));
+        }
+        const captionMessage = messages.find((message) => message.caption) || messages[0];
+        const { cleanCaption: caption, extra } = mediaParallelOpts((captionMessage.caption || '').trim());
+        const prompt = imagePaths.length === 1
+          ? caption
+            ? t('The user sent an image ({path}) with the request:\n{caption}\n\nLook at the image and carry out the request.', { path: imagePaths[0], caption })
+            : t('The user sent an image ({path}). Look at it and describe what is in it / how you can help.', { path: imagePaths[0] })
+          : t('The user sent {length} images ({list}). Look at all the images and {action}', { length: imagePaths.length, list: imagePaths.map((file, i) => `${i + 1}: ${file}`).join(', '), action: caption ? t('carry out the request:\n{caption}', { caption }) : t('describe them / how you can help.') });
+        await enqueueTask(ctx, {
+          prompt,
+          imagePath: imagePaths.length === 1 ? imagePaths[0] : imagePaths,
+          displayTitle: `🖼 ${caption || t('Photo ×{length}', { length: imagePaths.length })}`,
+          isForumChat,
+          userMsgId: captionMessage.message_id,
+          ...extra,
+        });
+      } catch (err) {
+        await tgSend(chatId, threadId, t('❌ Could not download the photo: {message}', { message: err.message }));
+      }
+    };
+    if (msg.media_group_id) {
+      const albumKey = `${chatId}:${threadId}:${msg.media_group_id}`;
+      let album = photoAlbums.get(albumKey);
+      if (!album) {
+        album = { messages: [], timer: null, deliver: handlePhotos };
+        photoAlbums.set(albumKey, album);
+      }
+      album.messages.push(msg);
+      clearTimeout(album.timer);
+      album.timer = setTimeout(() => {
+        photoAlbums.delete(albumKey);
+        album.deliver(album.messages).catch((err) => console.error('Photo album failed:', err));
+      }, 800);
+    } else {
+      await handlePhotos([msg]);
+    }
+    return;
+  }
+
+  // Document
+  if (msg.document) {
+    try {
+      const filePath = await downloadTelegramFile(
+        msg.document.file_id,
+        path.extname(msg.document.file_name || '') || '.bin',
+        msg.document.file_name || ''
+      );
+      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
+      const prompt = caption
+        ? t('The user sent a file ({filePath}) with the request:\n{caption}\n\nStudy the file and carry out the request.', { filePath, caption })
+        : t('The user sent a file ({filePath}). Study its contents and briefly answer what is in it / how you can help.', { filePath });
+      await enqueueTask(ctx, {
+        prompt,
+        displayTitle: `📎 ${msg.document.file_name || t('File')}`,
+        isForumChat,
+        userMsgId: msg.message_id,
+        ...extra,
+      });
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not download the file: {message}', { message: err.message }));
+    }
+    return;
+  }
+
+  // Plain text (also forwards agent slash commands like /plan, /compact, /goal, /boost, /btw)
+  if (rawText) {
+    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ...replyOpts });
+  }
+}
+
+// --- Telegram Mini App (TMA) ---
+const TMA_URL = (!WORKER_MODE || ADMIN_MODE) && /^https:\/\//.test(ENV.TMA_URL || '') ? ENV.TMA_URL : '';
+
+function tmaListChats(projectKey, agentId) {
+  const sk = `${projectKey}:${agentId}`;
+  const map = new Map();
+  for (const item of (state.history[sk] || [])) map.set(item.id, { ...item });
+  if (agentId === 'agy') {
+    for (const ext of listExternalAgyChats(getProjectDir(projectKey), PROJECTS_DIR, 30)) {
+      const cur = map.get(ext.id);
+      if (!cur) map.set(ext.id, ext);
+      else {
+        cur.steps = ext.steps;
+        if (ext.updatedAt > (cur.updatedAt || 0)) cur.updatedAt = ext.updatedAt;
+      }
+    }
+  }
+  return [...map.values()]
+    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+    .slice(0, 60)
+    .map((c) => ({ id: c.id, title: c.title || c.id.slice(0, 8), steps: c.steps || 0, updatedAt: c.updatedAt || 0, external: Boolean(c.external) }));
+}
+
+function tmaJobs() {
+  return [...activeJobs.values()].filter(j => !j.task?.orchestra?.leader).map((j) => ({
+    jobKey: j.jobKey,
+    project: j.projectKey,
+    agent: j.agentId,
+    conv: j.convId || null,
+    startedAt: j.startedAt,
+    action: String(j.latestAction || '').slice(0, 90),
+    title: String(j.task?.displayTitle || '').replace(/\s+/g, ' ').slice(0, 80),
+    own: j.chatId === OWNER_ID && !(j.threadId > 0),
+    jobId: j.jobId,
+    canLive: Boolean(j.canInjectLive?.() && j.activeBgTaskIds?.size > 0),
+  }));
+}
+
+function tmaFindJob(project, agent, conv) {
+  return tmaJobs().find((j) => j.project === project && j.agent === agent && (conv ? j.conv === conv : (!j.conv && j.own)));
+}
+
+function tmaRunInfo(project, agent, conv) {
+  const j = tmaFindJob(project, agent, conv);
+  if (!j) return { running: false, runningSince: 0, action: '', queue: [] };
+  const queue = (queues.get(j.jobKey) || []).map((t) => ({
+    id: t.id,
+    text: String(t.displayTitle || t.prompt || '').replace(/\s+/g, ' ').slice(0, 300),
+    canLive: j.canLive && !t.audioPath,
+  }));
+  return { running: true, runningSince: j.startedAt, action: j.action, queue };
+}
+
+function tmaSessions() {
+  const ctx = getCtx(OWNER_ID, 0);
+  const out = new Map();
+  const visible = new Set(['_root', ...listProjects()]);
+  const add = (project, agent, c, external = false) => {
+    if (!c?.id || out.has(c.id) || !visible.has(project) || c.id === state.orchestra.convId || state.orchestra.leaderIds?.includes(c.id)) return;
+    out.set(c.id, {
+      id: c.id, project, projectLabel: getProjectLabel(project), agent, agentShort: registry.get(agent)?.shortName || agent,
+      title: c.title || t('Chat'), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external,
+    });
+  };
+  for (const [sk, list] of Object.entries(state.history || {})) {
+    const i = sk.indexOf(':');
+    const project = sk.slice(0, i), agent = sk.slice(i + 1);
+    if (!registry.get(agent)) continue;
+    for (const c of list) add(project, agent, c);
+  }
+  if (registry.get('agy')) for (const ext of listExternalAgyChats(getProjectDir(ctx.projectKey), PROJECTS_DIR, 20)) add(ctx.projectKey, 'agy', ext, true);
+  for (const j of tmaJobs()) {
+    const hit = j.conv && [...out.values()].find((x) => x.id === j.conv);
+    if (!hit && !j.conv) {
+      out.set(`new:${j.jobId}`, { id: `new:${j.jobId}`, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('New chat'), updatedAt: j.startedAt, steps: 0, external: false });
+    } else if (!hit) {
+      out.set(j.conv, { id: j.conv, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('Chat'), updatedAt: j.startedAt, steps: 0, external: false });
+    }
+  }
+  const jobs = tmaJobs();
+  const list = [...out.values()].map((it) => {
+    const job = jobs.find((j) => j.project === it.project && j.agent === it.agent && (it.id.startsWith('new:') ? `new:${j.jobId}` === it.id : j.conv === it.id));
+    return {
+      ...it,
+      running: Boolean(job), runningSince: job?.startedAt || 0, action: job?.action || '',
+      active: it.id === ctx.convId && it.project === ctx.projectKey && it.agent === ctx.agentId,
+    };
+  });
+  list.sort((a, b) => (Number(b.running) - Number(a.running)) || (b.running ? b.runningSince - a.runningSince : (b.updatedAt || 0) - (a.updatedAt || 0)));
+  return list.slice(0, 200);
+}
+
+const voiceStream = createVoiceStream();
+const transcribeVoice = createStt(ENV.STT_API_KEY, fetch, ENV.STT_MODEL);
+const fish = TMA_URL && ENV.FISH_API_KEY ? createFishTts({key:ENV.FISH_API_KEY,model:ENV.FISH_MODEL,voiceId:ENV.FISH_VOICE_ID,streetVoiceId:ENV.FISH_STREET_VOICE_ID,temperature:ENV.FISH_TEMPERATURE,topP:ENV.FISH_TOP_P}) : null;
+const rtc = TMA_URL && ENV.STT_API_KEY && ENV.RTC_PYTHON ? createRtc({
+  handleVoice:orchestra.approvals.handleVoice, fish, python:ENV.RTC_PYTHON, espeak:ENV.RTC_ESPEAK, bind:ENV.RTC_BIND_IP, port:ENV.RTC_PORT, piperDir:ENV.RTC_PIPER_DIR, transcribe:transcribeVoice,
+}) : null;
+const shortcutTts = TMA_URL && ENV.RTC_PYTHON ? createShortcutTts({
+  python:ENV.RTC_PYTHON,espeak:ENV.RTC_ESPEAK,piperDir:ENV.RTC_PIPER_DIR,
+}) : null;
+// Use the native Codex executable, never the optional Claude Code proxy.
+const fastEnabled = ENV.VOICE_FAST_BRAIN === '1';
+let fastConfig;
+try { if (fastEnabled) fastConfig = voiceConfig(ENV); }
+catch { console.error('Invalid voice model configuration; fast voice disabled.'); }
+const fastBin = fastConfig && findBinary(ENV[`${fastConfig.agent.toUpperCase()}_BIN`] || fastConfig.agent);
+const voiceBrain = fastBin ? createVoiceBrain({
+  ...fastConfig,bin:fastBin,socket:AGENT_FILE_SOCKET,
+  callScript:path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'),
+  env:agentEnv({}, fastConfig.agent==='codex'?'':fastConfig.agent),timeoutMs:Number(ENV.VOICE_FAST_TIMEOUT_MS) || 20000,
+  register:(token,route)=>agentFileRoutes.set(token,route),unregister:token=>agentFileRoutes.delete(token),
+  log:entry=>console.error(JSON.stringify(entry)),
+}) : null;
+const voiceDialog = createVoiceDialog({ state, dataDir:DATA_DIR, save:() => saveState(state), send:tgSend });
+const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID,url:TMA_URL,orchestra,tts:shortcutSpeech(shortcutTts,fish),send:tgSend,
+  onExchange:voiceDialog.record,
+  brain:fastEnabled && (async ({text,shortcutId,scope,callId}) => {
+    if (!voiceBrain) return {text:t('The voice agent is not configured. Check the model selection in Telegram.')};
+    const s = state.orchestra;
+    const workers = ENV.CODEX_CLAUDE_PROXY_URL ? ['agy'] : ['agy','codex'];
+    return voiceBrain.ask({ prompt:t('{context}\nAvailable executors: {workers}.\n\n{text}', { context: orchestra.voiceContext(text, null, voiceDialog.recent()), workers: workers.join(', '), text }), route:{
+      generation:s.generation, leader:true, target:'orchestrator', shortcutId, voiceScope:scope, voice:true, automatic:true, callId,
+      voiceWorkers:workers, shortcutText:text, chatId:s.chatId, threadId:s.threadId, jobKey:'orchestra:voice', projectKey:'_root', agentId:fastConfig.agent,
+      workdir:getProjectDir('_root'), convId:null } }).catch(error=>({
+        text:error.usedTools ? t('Did not get an exact status. Check the task in Telegram before repeating.') : t('The fast voice agent did not respond. Try again.'),
+        usedTools:error.usedTools,
+      }));
+  })});
+if (shortcutTts) process.once('exit',()=>shortcutTts.shutdown());
+const tmaApi = {
+  jarvis,
+  replay: createReplay({ fish, piper:shortcutTts }),
+  interruptVoice:voiceQueue.interrupt,
+  endCall:id => { warmAgy.endCall(id); orchestra.endCall(id); },
+  rtc,
+  voiceGeneration: () => orchestra.enabled() && state.orchestra.generation,
+  voiceStream,
+  orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), serverSpeech: Boolean(ENV.STT_API_KEY) }),
+  transcribe(req) {
+    if (!orchestra.enabled()) throw Object.assign(new Error(t('The orchestrator is disabled')), { status: 403 });
+    return transcribeVoice(req);
+  },
+  setSoulMode: orchestra.setSoulMode,
+  talk: orchestra.talk,
+  snapshot() {
+    const ctx = getCtx(OWNER_ID, 0);
+    const agent = registry.get(ctx.agentId);
+    const workdir = getCtxWorkdir(ctx);
+    return {
+      readiness: setupStatus(),
+      project: ctx.projectKey,
+      projectLabel: getProjectLabel(ctx.projectKey),
+      projects: [{ key: '_root', label: getProjectLabel('_root') }, ...listProjects().map((key) => ({ key, label: key }))],
+      agent: { id: agent.id, name: agent.name, shortName: agent.shortName },
+      agents: registry.list().map((a) => ({ id: a.id, name: a.name, shortName: a.shortName, available: Boolean(a.resolvedBin) })),
+      convId: ctx.convId,
+      model: ctx.models[agent.id] || '',
+      branch: branchName(workdir),
+      ...tmaRunInfo(ctx.projectKey, ctx.agentId, ctx.convId),
+      queued: getQueue(getJobKey(ctx)).length,
+    };
+  },
+  sessions() {
+    const ctx = getCtx(OWNER_ID, 0);
+    return { readiness:setupStatus(), sessions: tmaSessions(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
+  },
+  chats(projectKey, agentId) {
+    const ctx = getCtx(OWNER_ID, 0);
+    const project = projectKey && (projectKey === '_root' || listProjects().includes(projectKey)) ? projectKey : ctx.projectKey;
+    const agent = agentId && registry.get(agentId) ? agentId : ctx.agentId;
+    return tmaListChats(project, agent);
+  },
+  transcript(convId, projectKey, agentId) {
+    const ctx = getCtx(OWNER_ID, 0);
+    const project = projectKey || ctx.projectKey;
+    const agent = agentId && registry.get(agentId) ? agentId : ctx.agentId;
+    const id = convId && /^[\w.-]{1,80}$/.test(convId) ? convId : null;
+    const all = id ? loadTranscript(id, DATA_DIR, false) : [];
+    const sameCtx = project === ctx.projectKey && agent === ctx.agentId;
+    return {
+      convId: id,
+      total: all.length,
+      entries: all.slice(-300).map((e) => ({ role: e.role, text: e.text, ts: e.ts || '' })),
+      ...tmaRunInfo(project, agent, id),
+      queued: sameCtx ? getQueue(getJobKey(ctx)).length : 0,
+    };
+  },
+  branches(projectKey) {
+    const ctx = getCtx(OWNER_ID, 0);
+    const project = projectKey && (projectKey === '_root' || listProjects().includes(projectKey)) ? projectKey : ctx.projectKey;
+    const base = getProjectDir(project);
+    const trees = worktreeList(base);
+    if (!trees.length) return { git: false, project, current: '', branches: [] };
+    const saved = state.workspaceDirs[`${ctx.key}:${project}`];
+    const selected = registeredWorktree(base, saved) || base;
+    const current = branchName(selected);
+    const open = new Set(trees.map((t) => t.branch));
+    const auto = /^agy\/topic-[0-9a-f]{16}$/;
+    const branches = localBranches(base).filter((name) => name === current || !auto.test(name)).slice(0, 100)
+      .map((name) => ({ name, current: name === current, open: open.has(name) }));
+    if (!branches.some((b) => b.current) && current && !current.startsWith('detached')) branches.unshift({ name: current, current: true, open: true });
+    return { git: true, project, current, branches };
+  },
+  checkout({ project, branch, create }) {
+    if (typeof branch !== 'string' || !branch) throw Object.assign(new Error('branch required'), { status: 400 });
+    if (project !== undefined) tmaApi.select({ project });
+    const ctx = getCtx(OWNER_ID, 0);
+    const base = getProjectDir(ctx.projectKey);
+    try {
+      const before = new Set(worktreeList(base).map((tree) => tree.dir));
+      const dir = selectBranch(base, PROJECTS_DIR, ctx.projectKey, branch, Boolean(create));
+      setCtxWorkdir(ctx, dir, !before.has(dir));
+      setCtxConv(getCtx(OWNER_ID, 0), null); // agent sessions are bound to the working directory
+    } catch (err) {
+      throw Object.assign(new Error(err.message), { status: 400 });
+    }
+    return tmaApi.snapshot();
+  },
+  async send(text, target) {
+    if (target && typeof target === 'object') tmaApi.select({ project: target.project, agent: target.agent, conv: target.conv || undefined, newChat: !target.conv && undefined });
+    const ctx = getCtx(OWNER_ID, 0);
+    const result = await enqueueTask(ctx, { prompt: text, displayTitle: text, isForumChat: false, quiet: true });
+    return { ok: true, queued: Boolean(result?.queued), taskId: result?.taskId ?? null };
+  },
+  queueAction({ id, action }) {
+    const taskId = Number(id);
+    const found = Number.isFinite(taskId) ? findQueuedTaskById(taskId) : null;
+    if (!found) throw Object.assign(new Error(t('The message was already handled or cancelled')), { status: 409 });
+    if (action === 'cancel') {
+      found.q.splice(found.idx, 1);
+      persistJob(found.jobKey);
+      return { ok: true, result: 'cancelled' };
+    }
+    if (action === 'steer') {
+      const outcome = triggerSteer(found.jobKey, found.task);
+      if (!outcome) throw Object.assign(new Error(t('The agent has already become free')), { status: 409 });
+      return { ok: true, result: outcome === 'injected' ? 'injected' : 'steered' };
+    }
+    if (action === 'parallel') {
+      const task = found.q.splice(found.idx, 1)[0];
+      persistJob(found.jobKey);
+      runNextTask({
+        ...task,
+        jobKey: `par:${task.chatId}:${task.threadId}:${task.id}`,
+        explicitConvId: null,
+        parallelInTopic: true,
+        preserveMainConv: true,
+        replyToMsgId: task.userMsgId || task.replyToMsgId || null,
+      }).catch((err) => console.error('parallel runNextTask error:', err));
+      return { ok: true, result: 'parallel' };
+    }
+    throw Object.assign(new Error('unknown action'), { status: 400 });
+  },
+  stop(target) {
+    const job = target ? tmaFindJob(target.project, target.agent, target.conv || null) : null;
+    if (!job) return { ok: true, stopped: 0 };
+    return { ok: true, stopped: stopJob(job.jobKey, true) ? 1 : 0 };
+  },
+  select({ project, agent, conv, newChat }) {
+    if (project !== undefined) {
+      if (project !== '_root' && !listProjects().includes(project)) throw Object.assign(new Error('unknown project'), { status: 400 });
+      setCtxProject(getCtx(OWNER_ID, 0), project);
+    }
+    if (agent !== undefined) {
+      if (!registry.get(agent)) throw Object.assign(new Error('unknown agent'), { status: 400 });
+      setCtxAgent(getCtx(OWNER_ID, 0), agent);
+    }
+    const fresh = getCtx(OWNER_ID, 0);
+    if (newChat) setCtxConv(fresh, null);
+    else if (typeof conv === 'string' && /^[\w.-]{1,80}$/.test(conv)) setCtxConv(fresh, conv);
+    return tmaApi.snapshot();
+  },
+};
+
+let botProfile;
+function voiceButton(chatId) {
+  return voiceLink({ url:TMA_URL, owner:OWNER_ID, chatId, bot:botProfile, shortName:ENV.TMA_SHORT_NAME });
+}
+function sendVoiceLaunch() {
+  return tgSend(OWNER_ID, 0, t('Open the conversation with the orchestrator. The microphone is turned on manually.'), {
+    reply_markup:{ inline_keyboard:[[voiceButton(OWNER_ID)]] },
+  });
+}
+function startTma() {
+  if (!TMA_URL) return;
+  const refreshProfile = () => tg('getMe').then(me => { botProfile = me; }).catch(() => {});
+  refreshProfile();
+  setInterval(refreshProfile, 15 * 60_000).unref();
+  const port = Number(ENV.TMA_PORT) || 8787;
+  const server = createTmaServer({ botToken: BOT_TOKEN, ownerId: OWNER_ID, webDir: WEB_DIR, api: tmaApi });
+  server.on('error', (err) => console.error('TMA server error:', err.message));
+  const host = ENV.TMA_HOST || '127.0.0.1';
+  server.listen(port, host, () => console.log(`TMA listening on ${host}:${port} → ${TMA_URL}`));
+  // The gateway does not forward setChatMenuButton; in worker mode set the menu button once via the Bot API.
+  if (!WORKER_MODE) {
+    tg('setChatMenuButton', {
+      chat_id: OWNER_ID,
+      menu_button: { type: 'web_app', text: t('Chat'), web_app: { url: TMA_URL } },
+    }).catch((err) => console.error('setChatMenuButton failed:', err.message));
+  }
+}
+
+async function setupCommands() {
+  try {
+    await tg('setMyCommands', {
+      commands: [
+        { command: 'setup', description: t('First steps and setup in a private chat') },
+        { command: 'menu', description: t('Main menu (project, agent, model)') },
+        { command: 'jarvis', description: t('Siri and the action button (private chat only)') },
+        { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
+        { command: 'o', description: t('Ask the orchestrator') },
+        { command: 'memory', description: t('Goals, tasks and experience') },
+        { command: 'bg', description: t('Start a parallel chat right in this topic') },
+        { command: 'parallel', description: t('Create a temporary topic for a separate branch') },
+        { command: 'deltopic', description: t('Delete the current topic (history stays in /chats)') },
+        { command: 'sync', description: t('Create topics for all projects (in a forum)') },
+        { command: 'projects', description: t('Pick or create a project') },
+        { command: 'branch', description: t('Pick a branch and worktree') },
+        { command: 'worktree', description: t('New worktree: /worktree branch-name') },
+        { command: 'agent', description: t('Switch the CLI agent') },
+        { command: 'vast', description: t('Open model on Vast: /vast coder') },
+        { command: 'model', description: t('Pick model and effort') },
+        { command: 'chats', description: t('Project chats (including tmux/computer)') },
+        { command: 'history', description: t('Message history of the current session') },
+        { command: 'new', description: t('New chat in the current project/topic') },
+        { command: 'diff', description: t('Git status and diff of the project') },
+        { command: 'usage', description: t('Token statistics') },
+        { command: 'steer', description: t('Interrupt the turn and send a new instruction') },
+        { command: 'loop', description: t('Keep working toward the goal automatically: /loop <goal>') },
+        { command: 'batch', description: t('Collect messages into one batch, then /go') },
+        { command: 'stop', description: t('Stop the task and the loop in this chat') },
+        { command: 'status', description: t('VPS and parallel tasks status') },
+        { command: 'restart', description: t('What is left after a restart') },
+      ],
+    });
+  } catch (err) {
+    console.error('setMyCommands failed:', err.message);
+  }
+}
+
+async function pollLoop() {
+  await setupCommands();
+  const avail = registry.list().filter((a) => a.resolvedBin).map((a) => a.id).join(',');
+  console.log(`Orbit started. Agents: ${avail || "none"}. Open /setup in private chat.`);
+
+  let offset = 0;
+  while (true) {
+    try {
+      const updates = await tg('getUpdates', {
+        offset,
+        timeout: 30,
+        allowed_updates: ['message', 'callback_query'],
+      });
+      for (const u of updates) {
+        offset = u.update_id + 1;
+        if (u.callback_query) {
+          handleCallback(u.callback_query).catch((e) => console.error('callback err:', e));
+        } else if (u.message) {
+          handleMessage(u.message).catch((e) => console.error('message err:', e));
+        }
+      }
+    } catch (err) {
+      console.error('poll error:', err.message);
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+  }
+}
+
+let drainSnapshot = [];
+function drainReport() {
+  return workerDrainSummary({ atDrain: drainSnapshot, activeNow: [...activeJobs.values()], starting: startingJobs.size,
+    queued: [...queues.values()].reduce((sum, queue) => sum + queue.length, 0) });
+}
+
+function maybeFinishDrain() {
+  if (!drainingForRestart || runningJobs > 0 || activeJobs.size > 0 || startingJobs.size > 0) return;
+  stopOnboardingLogin();
+  stopGitLogin();
+  for (const timer of loopTimers.values()) clearTimeout(timer);
+  loopTimers.clear();
+  if (WORKER_MODE && process.connected) {
+    // Exit only after the report is flushed to the gateway (bounded wait); an immediate exit can drop it.
+    try {
+      process.send({ type: 'drained', summary: drainReport() }, () => process.exit(0));
+      setTimeout(() => process.exit(0), 1000);
+      return;
+    } catch {}
+  }
+  process.exit(0);
+}
+
+// Restart does not wait for agents by default: active jobs stay persisted in state.jobs and resume
+// in the same conversation right after restart (see recoverJobs), so waiting only delays everyone's
+// replies. AGY_DRAIN_TIMEOUT_MS > 0 lets jobs finish naturally for up to that long first.
+const DRAIN_TIMEOUT_MS = (() => {
+  const raw = Number(ENV.AGY_DRAIN_TIMEOUT_MS);
+  return Number.isFinite(raw) && raw >= 0 ? raw : 0;
+})();
+const DRAIN_NOTICE = t('🔄 The bot is restarting - your message is queued and will run right after the restart.');
+
+async function forceFinishDrain() {
+  if (!drainingForRestart) return;
+  console.error(`Restart: interrupting ${activeJobs.size} active job(s); they resume after restart`);
+  if (WORKER_MODE && process.connected) {
+    try { process.send({ type: 'drainSummary', summary: drainReport() }); } catch {}
+  }
+  const notices = [...activeJobs.values()].map((job) => tgSend(job.task.chatId, job.task.threadId,
+    t('🔄 Bot restart: the task was interrupted and will continue in this same chat right after the restart.'))
+    .catch(() => null));
+  await Promise.race([Promise.all(notices), new Promise((r) => setTimeout(r, 5000))]);
+  suspendForRestart();
+}
+
+function startDrainForRestart() {
+  if (drainingForRestart) return;
+  drainingForRestart = true;
+  drainSnapshot = [...activeJobs.values()];
+  for (const timer of loopTimers.values()) clearTimeout(timer);
+  loopTimers.clear();
+  maybeFinishDrain();
+  const interrupt = () => { forceFinishDrain().catch(() => suspendForRestart()); };
+  if (DRAIN_TIMEOUT_MS === 0) interrupt();
+  else setTimeout(interrupt, DRAIN_TIMEOUT_MS).unref();
+}
+
+function suspendForRestart() {
+  warmAgy.shutdown();
+  stopOnboardingLogin();
+  stopGitLogin();
+  for (const job of activeJobs.values()) job.child.kill('SIGTERM');
+  process.exit(0);
+}
+process.on('SIGTERM', suspendForRestart);
+process.on('SIGINT', suspendForRestart);
+process.on('SIGUSR1', startDrainForRestart);
+
+if (WORKER_MODE) {
+  // Only the gateway polls Telegram. Each worker receives updates for its own private chat.
+  if (CLIENT) process.on('disconnect', suspendForRestart);
+  process.on('message', (message) => {
+    if (handleGatewayResponse(message)) return;
+    if (CLIENT && message?.type === 'readiness' && typeof message.nonce === 'string') {
+      process.send({type:'readiness', nonce:message.nonce, status:setupStatus()});
+      return;
+    }
+    if (ADMIN_MODE && message?.type === 'voiceSigningKey' && !voiceSigningKey) {
+      voiceSigningKey = message.key;
+      return;
+    }
+    if (message?.type === 'drain') {
+      startDrainForRestart();
+      return;
+    }
+    if (message?.type !== 'update') return;
+    const update = message.update;
+    if (update?.message?.from?.id === OWNER_ID && update.message.chat?.id != null &&
+        (ADMIN_MODE || (update.message.chat?.type === 'private' && update.message.chat.id === OWNER_ID))) {
+      handleMessage(update.message).catch((e) => console.error('message err:', e));
+    } else if (update?.callback_query?.from?.id === OWNER_ID &&
+        update.callback_query.message?.chat?.id != null &&
+        (ADMIN_MODE || (update.callback_query.message.chat.type === 'private' && update.callback_query.message.chat.id === OWNER_ID))) {
+      handleCallback(update.callback_query).catch((e) => console.error('callback err:', e));
+    }
+  });
+  recoverJobs();
+  startupTopicCleanup();
+  if (TRUSTED_OWNER) vastCoordinator.resume();
+  if (ADMIN_MODE) startTma();
+} else {
+  recoverJobs();
+  startupTopicCleanup();
+  if (TRUSTED_OWNER) vastCoordinator.resume();
+  startTma();
+  pollLoop();
+}

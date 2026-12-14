@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="color-scheme" content="dark light">
+<title>Orbit · Sessions</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/setup.css">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body>
+<div id="app">
+  <section id="list-view" class="view">
+    <header class="bar" id="list-bar">
+      <div class="bar-title"><span id="brand"></span>Orbit</div>
+      <button class="icon-btn" id="theme" aria-label="Change theme" data-i18n-attrs="aria-label"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path fill="currentColor" d="M12 4a8 8 0 0 0 0 16Z"/></svg></button>
+      <button class="icon-btn" id="voice-compose" aria-label="Voice call and meeting" title="Voice call and meeting" data-i18n-attrs="aria-label title">
+        <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-compose" aria-label="New chat" data-i18n-attrs="aria-label">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+    </header>
+    <button id="hub"><span class="hub-copy"><small data-i18n>Main console</small><strong data-i18n>Orchestrator</strong><span id="hub-detail" data-i18n>Voice and text</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+    <div id="list-scroll">
+      <details hidden id="setup-panel">
+        <summary data-i18n>Getting started</summary>
+        <div class="checklist"></div>
+      </details>
+      <h1 data-i18n>Sessions</h1>
+      <div id="search-wrap"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg><input id="search" type="search" placeholder="Search chats and projects" data-i18n-attrs="placeholder" autocomplete="off"></div>
+      <div id="chips"></div>
+      <div id="sessions"></div>
+    </div>
+  </section>
+
+  <section id="chat-view" class="view">
+    <header class="bar" id="bar">
+      <button class="icon-btn" id="btn-back" aria-label="Back to sessions" data-i18n-attrs="aria-label">
+        <svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7"/></svg>
+      </button>
+      <button class="icon-btn" id="home" aria-label="To the Orchestrator" title="To the Orchestrator" data-i18n-attrs="aria-label title"></button>
+      <div id="title">
+        <span id="title-main" data-i18n>New chat</span>
+        <span id="title-sub"><span id="sub-text"></span><button id="branch-chip" hidden></button></span>
+      </div>
+      <button class="icon-btn" id="voice-new" aria-label="Voice call and meeting" title="Voice call and meeting" data-i18n-attrs="aria-label title">
+        <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-new" aria-label="New chat in this project" data-i18n-attrs="aria-label">
+        <svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 013 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>
+      </button>
+    </header>
+    <div id="strip" hidden></div>
+    <main id="scroller"><div id="feed"></div></main>
+    <button id="jump" aria-label="Down" data-i18n-attrs="aria-label" hidden>
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+    </button>
+    <footer id="dock">
+      <div id="replay-notice" data-i18n hidden>Replaying sends the text to Fish Audio</div>
+      <form id="composer" autocomplete="off">
+        <textarea id="input" rows="1" placeholder="Message" data-i18n-attrs="placeholder" enterkeyhint="send"></textarea>
+        <button id="send" type="submit" aria-label="Send" data-i18n-attrs="aria-label" disabled>
+          <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+          <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+        </button>
+      </form>
+    </footer>
+  </section>
+</div>
+
+<div id="scrim" hidden></div>
+<section id="sheet" role="dialog" aria-modal="true" hidden>
+  <div id="grabber"></div>
+  <div id="sheet-head"><h2 id="sheet-title"></h2><button id="sheet-close" aria-label="Close" data-i18n-attrs="aria-label" data-i18n>Done</button></div>
+  <div id="sheet-body"></div>
+</section>
+<div id="toast" hidden></div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+aiortc==1.17.2
+aioice==0.15.1
+av==19.0.2
+webrtcvad-wheels==2.0.14.post1
+piper-tts==1.9.1

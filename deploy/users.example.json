@@ -1,0 +1,12 @@
+[
+  {
+    "telegramId": 123,
+    "uid": 901,
+    "gid": 901,
+    "home": "/home/agy_abcde0123456789abcde",
+    "defaultAgent": "agy",
+    "tmaPort": 8443,
+    "tmaDomain": "client.example.org",
+    "disabled": true
+  }
+]

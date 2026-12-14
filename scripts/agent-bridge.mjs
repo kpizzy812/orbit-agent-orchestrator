@@ -1,0 +1,125 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {spawn} from 'node:child_process';
+import readline from 'node:readline';
+import net from 'node:net';
+import { configuredPostChannel } from '../src/bot/telegram-post.mjs';
+import { SEARCH_PATH, isClaudeConfigured, delegateEfforts, validateDelegateEffort, validateDelegateModel } from '../src/agents/agents.mjs';
+const home=process.env.HOME||os.homedir(), root=fs.realpathSync(process.env.PROJECTS_DIR||path.join(home,'projects')), nested=Number(process.env.AGY_AGENT_BRIDGE_DEPTH||0)>0;
+const codexEnabled=(process.env.AGY_CODEX_BRIDGE_ENABLED==='1'||(process.env.AGY_CODEX_BRIDGE_ENABLED==null&&process.getuid?.()===0&&home===os.userInfo().homedir))&&isClaudeConfigured(process.env);
+const bins={agy:process.env.AGY_BIN||'agy',claude:process.env.CLAUDE_BIN||'claude',codex:process.env.CODEX_BIN||'codex'}, max=50000;
+const socket = process.env.AGY_FILE_SOCKET, token = process.env.AGY_FILE_TOKEN;
+const string = {type:'string', minLength:1};
+const target = {...string, description:"Session ID or 'orchestrator'"};
+const number = {type:'number'};
+function orchestraTool(action, description, properties = {}, required = Object.keys(properties)) {
+  return {name:`orchestra_${action}`, description,
+    inputSchema:{type:'object', properties, required, additionalProperties:false}};
+}
+const approval = {...string, maxLength:240, description:'Leader only. Exact operation to confirm in Telegram before dispatch.'};
+const postChannel = configuredPostChannel();
+const orchestraTools = [
+  orchestraTool('publish_post', 'Leader only: sendRichMessage, up to 32768 chars including markup and auto-inserted cover. Rich HTML by default: h1–h3, p, ul/li, table, blockquote, details/summary, hr, footer. Clean preview in the current orchestrator topic. ' +
+    (postChannel ? 'Channel publication requires the configured channel and owner approval.' : 'Preview only. Set TELEGRAM_POST_CHANNEL to enable publication.'), {
+    text:{...string,maxLength:32768}, format:{type:'string',enum:['html','markdown']}, mode:{type:'string',enum:['preview','channel']},
+    channel:postChannel ? {...string,enum:[postChannel]} : string,
+    photo:{...string,description:'Absolute path to JPEG or PNG inside a project, up to 10 MB.'},
+  }, ['text']),
+  orchestraTool('approval', 'Verify Telegram owner approval for this task only; null means none.'),
+  orchestraTool('sessions', 'List available sessions and their IDs.'),
+  orchestraTool('send', 'Send a message to another session or the orchestrator.', {
+    target, text:string, approval, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
+  }, ['target','text']),
+  orchestraTool('delegate', 'Delegate a task to an agent in a project.', {
+    project:string, agent:string, text:string, approval,
+    effort:{type:'string', enum:delegateEfforts, description:'Per task: low/medium/high/xhigh. Claude and agy also accept max, agy also none.'},
+    model:{...string, maxLength:80, description:'Optional model id for the NEW session only (see /model); omit for the default.'},
+  }, ['project','agent','text']),
+  orchestraTool('recall', 'Search memory for relevant goals, tasks and lessons.', {text:string}),
+  orchestraTool('suggest', 'Suggest a goal, task or lesson for long-term memory.', {text:string}),
+  orchestraTool('schedule', 'Schedule a notification after a delay or on a session event.', {
+    minutes:number, reason:string, repeatMinutes:number,
+    event:{type:'string', enum:['completed','failed','stalled']}, target,
+  }, ['reason']),
+  orchestraTool('timers', 'List scheduled notifications.'),
+  orchestraTool('cancel_timer', 'Cancel a scheduled notification by ID.', {id:string}),
+  orchestraTool('status', 'Check the status of a session.', {target}),
+  orchestraTool('stop', 'Stop a running session.', {target}),
+];
+
+async function orchestra(name, args = {}) {
+  const tool = orchestraTools.find(t => t.name === name);
+  if (!tool) throw Error('Unknown tool.');
+  if (!socket || !token) throw Error('No active agent task route.');
+  if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('Expected an argument object.');
+  const {properties, required} = tool.inputSchema;
+  for (const key of required) {
+    if (!Object.hasOwn(args, key)) throw Error(`Missing argument: ${key}`);
+  }
+  for (const [key, value] of Object.entries(args)) {
+    if (!Object.hasOwn(properties, key)) throw Error(`Unknown argument: ${key}`);
+    const field = properties[key];
+    if (typeof value !== field.type || (field.type === 'string' && (!value.trim() || (field.maxLength && Array.from(value).length > field.maxLength))) ||
+        (field.type === 'number' && !Number.isFinite(value)) || (field.enum && !field.enum.includes(value))) {
+      throw Error(`Invalid argument: ${key}`);
+    }
+  }
+  if (name === 'orchestra_publish_post' && !postChannel && (args.mode === 'channel' || (!args.mode && args.channel))) {
+    throw Error('Channel publication is disabled. Configure TELEGRAM_POST_CHANNEL or use mode:preview.');
+  }
+  if (name === 'orchestra_delegate') { validateDelegateEffort(args.agent,args.effort); validateDelegateModel(args.model); }
+  const response = await taskRequest({orchestra:{action:name.slice('orchestra_'.length), ...args}});
+  if (response.ok !== true || !Object.hasOwn(response, 'result')) throw Error('Invalid orchestra response.');
+  return typeof response.result === 'string' ? response.result : JSON.stringify(response.result);
+}
+
+function taskRequest(payload) {
+  return new Promise((resolve, reject) => {
+    const c = net.createConnection(socket);
+    let out = '';
+    c.setEncoding('utf8');
+    c.on('connect', () => c.end(JSON.stringify({token, ...payload})));
+    c.on('data', chunk => out += chunk);
+    c.on('error', reject);
+    c.on('end', () => {
+      try {
+        const response = JSON.parse(out);
+        if (!response.ok) throw Error(response.error || 'Agent task request failed.');
+        resolve(response);
+      } catch (error) { reject(error); }
+    });
+  });
+}
+
+const specs=[
+...(socket && token ? orchestraTools : []),
+{name:'ask_agent',description:'Ask another installed agent for read-only review/analysis; nested peer calls are disabled.',inputSchema:{type:'object',properties:{agent:{type:'string',enum:['agy','claude','codex']},prompt:{type:'string',minLength:1,maxLength:max},workdir:{type:'string',description:'Existing directory under the configured project directory'},model:{type:'string'}},required:['agent','prompt','workdir'],additionalProperties:false}},
+{name:'generate_image',description:'Generate a PNG through Codex CLI built-in image_gen using the logged-in ChatGPT subscription. Writes only under the configured project directory.',inputSchema:{type:'object',properties:{prompt:{type:'string',minLength:1,maxLength:max},output:{type:'string',description:'PNG destination under the configured project directory'},references:{type:'array',items:{type:'string'},maxItems:8},workdir:{type:'string',description:'Existing project directory under the configured project directory'}},required:['prompt','output','workdir'],additionalProperties:false}}
+,{name:'send_files',description:'Send 1 to 10 files from the configured project directory to the Telegram chat/topic that started this agent task. Images are sent as photos when possible; other files as documents.',inputSchema:{type:'object',properties:{files:{type:'array',minItems:1,maxItems:10,items:{type:'object',properties:{path:{type:'string',description:'Absolute file path under the configured project directory'},caption:{type:'string',maxLength:900}},required:['path'],additionalProperties:false}}},required:['files'],additionalProperties:false}},
+{name:'watch_deployment',description:'Wake this Telegram agent session when a GitHub Actions run completes or a systemd service changes to active/failed. The subscription survives bot restarts; provide the continuation instruction to run after the event.',inputSchema:{type:'object',properties:{kind:{type:'string',enum:['github-run','systemd-unit']},target:{type:'string',description:'Numeric GitHub run ID or systemd .service unit'},prompt:{type:'string',minLength:1,maxLength:2000,description:'Task to continue after the event'}},required:['kind','target','prompt'],additionalProperties:false}}
+];
+const availableSpecs=codexEnabled?specs:specs.filter(s=>s.name!=='generate_image').map(s=>s.name==='ask_agent'?{...s,inputSchema:{...s.inputSchema,properties:{...s.inputSchema.properties,agent:{...s.inputSchema.properties.agent,enum:['agy','claude']}}}}:s);
+function inside(v,exists=true){if(typeof v!=='string'||!path.isAbsolute(v))throw Error('Path must be absolute.');let p=path.resolve(v);if(p!==root&&!p.startsWith(root+path.sep))throw Error('Path must stay under the configured project directory.');if(!exists)return p;p=fs.realpathSync(p);if(p!==root&&!p.startsWith(root+path.sep))throw Error('Resolved path must stay under the configured project directory.');return p;}
+function model(v){if(v==null||v==='')return '';if(typeof v!=='string'||!/^[a-zA-Z0-9._:-]{1,100}$/.test(v))throw Error('Invalid model ID.');return v;}
+function run(cmd,args,cwd,limitMs){return new Promise((ok,no)=>{const c=spawn(cmd,args,{cwd,env:{...process.env,HOME:home,PATH:SEARCH_PATH,AGY_AGENT_BRIDGE_DEPTH:'1'},stdio:['ignore','pipe','pipe']});let o='',e='';const t=setTimeout(()=>c.kill('SIGTERM'),limitMs);c.stdout.on('data',b=>o=(o+b).toString().slice(-50000));c.stderr.on('data',b=>e=(e+b).toString().slice(-12000));c.on('error',x=>{clearTimeout(t);no(x)});c.on('close',(code,sig)=>{clearTimeout(t);if(sig)return no(Error('Agent timed out/stopped: '+sig+'\n'+e));if(code)return no(Error('Agent exited '+code+'\n'+(e||o).slice(-12000)));ok(o.trim()||e.trim()||'(no text returned)')})});}
+async function sendFiles(a){
+ if(!Array.isArray(a.files)||a.files.length<1||a.files.length>10)throw Error('Send between 1 and 10 files.');
+ const files=a.files.map(f=>{const p=inside(f.path);const st=fs.statSync(p);if(!st.isFile()||st.size<1||st.size>45*1024*1024)throw Error('Each file must be a non-empty regular file smaller than 45 MB.');return {path:p,...(typeof f.caption==='string'?{caption:f.caption.slice(0,900)}:{})};});
+ if(!socket||!token)throw Error('This agent task has no Telegram file route.');
+ const {sent} = await taskRequest({files});
+ return 'Sent to Telegram: '+sent.join(', ');
+}
+async function watchDeployment(a){
+ if(!['github-run','systemd-unit'].includes(a.kind)||typeof a.target!=='string'||typeof a.prompt!=='string')throw Error('Provide kind, target, and continuation prompt.');
+ if(!socket||!token)throw Error('This agent task has no Telegram route.');
+ const {watch} = await taskRequest({watch:a});
+ return 'Watching '+watch.kind+' '+watch.target+' (id '+watch.id+'). The bot will resume this session when it finishes.';
+}
+async function ask(a){if(a.agent==='codex'&&!codexEnabled)throw Error('Codex bridge is disabled or Claude Code is not configured.');if(!['agy','claude','codex'].includes(a.agent))throw Error('Unknown agent.');if(typeof a.prompt!=='string'||!a.prompt.trim()||a.prompt.length>max)throw Error('Prompt is empty or too long.');const cwd=inside(a.workdir),m=model(a.model);let args;if(a.agent==='codex'){args=['exec','--ephemeral','--skip-git-repo-check','--sandbox','read-only','-C',cwd];if(m)args.push('--model',m);args.push(a.prompt);}else if(a.agent==='claude'){args=['-p','--permission-mode','plan','--output-format','text'];if(m)args.push('--model',m);args.push(a.prompt);}else{args=['--mode','plan'];if(m)args.push('--model',m);args.push('--print='+a.prompt);}return run(bins[a.agent],args,cwd,180000);}
+async function image(a){if(!codexEnabled)throw Error('Codex bridge is disabled or Claude Code is not configured.');if(typeof a.prompt!=='string'||!a.prompt.trim()||a.prompt.length>max)throw Error('Prompt is empty or too long.');const cwd=inside(a.workdir),out=inside(a.output,false);if(!out.toLowerCase().endsWith('.png'))throw Error('Output must end in .png.');const refs=a.references||[];if(!Array.isArray(refs)||refs.length>8)throw Error('At most 8 references are allowed.');const safe=refs.map(p=>inside(p));fs.mkdirSync(path.dirname(out),{recursive:true});const parent=fs.realpathSync(path.dirname(out));if(parent!==root&&!parent.startsWith(root+path.sep))throw Error('Output must stay under the configured project directory.');const target=path.join(parent,path.basename(out));const prompt='Use your built-in image generation tool (image_gen). '+a.prompt+' Save the final PNG to '+target+'. Reply with the saved path only.';const args=['exec','--ephemeral','--skip-git-repo-check','--sandbox','workspace-write','-C',cwd,prompt];for(const p of safe)args.push('--image',p);const result=await run(bins.codex,args,cwd,900000);const st=fs.statSync(target);if(!st.isFile()||st.size<100)throw Error('Codex finished but no PNG exists at '+target+'\n'+result);return 'Saved PNG: '+target+' ('+st.size+' bytes)\n'+result;}
+function send(id,result){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');}
+function err(id,code,message){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,error:{code,message}})+'\n');}
+async function handle(m){if(!m||m.jsonrpc!=='2.0'||!('id'in m))return;if(m.method==='initialize')return send(m.id,{protocolVersion:m.params?.protocolVersion||'2024-11-05',capabilities:{tools:{listChanged:false}},serverInfo:{name:'coding-agent-bridge',version:'1.0.0'}});if(m.method==='ping')return send(m.id,{});if(nested)return err(m.id,-32000,'Nested peer calls are disabled.');if(m.method==='tools/list')return send(m.id,{tools:availableSpecs});if(m.method==='tools/call'){try{const p=m.params||{},r=p.name==='ask_agent'?await ask(p.arguments||{}):p.name==='generate_image'?await image(p.arguments||{}):p.name==='send_files'?await sendFiles(p.arguments||{}):p.name==='watch_deployment'?await watchDeployment(p.arguments||{}):await orchestra(p.name,p.arguments);return send(m.id,{content:[{type:'text',text:r}],isError:false});}catch(e){return send(m.id,{content:[{type:'text',text:String(e?.message||e)}],isError:true});}}err(m.id,-32601,'Method not found.');}
+readline.createInterface({input:process.stdin,crlfDelay:Infinity}).on('line',s=>{try{void handle(JSON.parse(s));}catch(e){process.stderr.write(String(e?.message||e)+'\n');}});

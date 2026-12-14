@@ -1,0 +1,139 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const bridge = fileURLToPath(new URL('../scripts/agent-bridge.mjs', import.meta.url));
+const list = {method:'tools/list'};
+const call = (action, args) => ({method:'tools/call', params:{name:`orchestra_${action}`, arguments:args}});
+const tools = reply => reply.result.tools.filter(tool => tool.name.startsWith('orchestra_'));
+
+function run(env, calls) {
+  return new Promise((resolve, reject) => {
+    const child = execFile(process.execPath, [bridge], {
+      env:{PROJECTS_DIR:os.tmpdir(), AGY_CODEX_BRIDGE_ENABLED:'0', ...env}, timeout:5000,
+    }, (error, stdout) => error ? reject(error) : resolve(stdout));
+    child.stdin.end(calls.map((request, id) => JSON.stringify({jsonrpc:'2.0', id, ...request})).join('\n') + '\n');
+  }).then(stdout => stdout.trim().split('\n').map(line => JSON.parse(line)).sort((a,b) => a.id-b.id));
+}
+
+async function route(t, respond) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orchestra-'));
+  const socket = path.join(dir, 'task.sock');
+  const server = net.createServer({allowHalfOpen:true}, conn => {
+    let input = '';
+    conn.setEncoding('utf8');
+    conn.on('data', chunk => input += chunk);
+    conn.on('end', () => conn.end(JSON.stringify(respond(JSON.parse(input)))));
+  });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, {recursive:true, force:true});
+  });
+  server.listen(socket);
+  await once(server, 'listening');
+  return {AGY_FILE_SOCKET:socket, AGY_FILE_TOKEN:'task-token'};
+}
+
+test('orchestra tools require both task credentials, including direct calls', async () => {
+  for (const env of [{}, {AGY_FILE_TOKEN:'token'}, {AGY_FILE_SOCKET:'/unused.sock'}]) {
+    const [listing, result] = await run(env, [list, call('sessions')]);
+    assert.deepEqual(tools(listing), []);
+    assert.equal(result.result.isError, true);
+    assert.match(result.result.content[0].text, /No active/);
+  }
+});
+
+test('lists all actions and sends exactly the task token and orchestra payload', async t => {
+  const actions = {
+    publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, approval:{}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
+    delegate:{project:'repo', agent:'agy', text:'Review', effort:'high', approval:'Push branch'}, recall:{text:'Goals'}, suggest:{text:'Lesson'},
+    schedule:{reason:'Check', minutes:1.5, repeatMinutes:10, event:'stalled', target:'s1'},
+    timers:{}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},
+  };
+  const requests = [];
+  const env = await route(t, request => {
+    requests.push(request);
+    return {ok:true, result:request.orchestra.action === 'send' ? 'Sent' : request.orchestra};
+  });
+  const [listing, ...results] = await run(env, [list, ...Object.entries(actions).map(([action, args]) =>
+    call(action, action === 'sessions' ? undefined : args))]);
+  const specs = tools(listing);
+  assert.deepEqual(specs.map(s => s.name).sort(), Object.keys(actions).map(a => `orchestra_${a}`).sort());
+  const schedule = specs.find(s => s.name === 'orchestra_schedule').inputSchema;
+  const delegate=specs.find(s=>s.name==='orchestra_delegate').inputSchema;
+  assert.ok(delegate.properties.effort.enum.includes('high'));
+  assert.ok(!delegate.required.includes('effort'));
+  assert.deepEqual(schedule.required, ['reason']);
+  assert.deepEqual(schedule.properties.event.enum, ['completed','failed','stalled']);
+  assert.equal(requests.length, results.length);
+  for (const [i, [action, args]] of Object.entries(actions).entries()) {
+    const orchestra = {action, ...args};
+    assert.deepEqual(requests.find(r => r.orchestra.action === action), {token:'task-token', orchestra});
+    const {isError, content} = results[i].result;
+    assert.equal(isError, false);
+    if (action === 'send') assert.equal(content[0].text, 'Sent');
+    else assert.deepEqual(JSON.parse(content[0].text), orchestra);
+  }
+});
+
+test('publication uses only the configured channel; previews work without configuration', async t => {
+  const requests = [];
+  const env = await route(t, ({orchestra}) => {
+    requests.push(orchestra);
+    return {ok:true, result:{status:orchestra.mode === 'preview' ? 'preview' : 'pending'}};
+  });
+  const channel = '@demo_channel';
+  const post = args => call('publish_post', {text:'News', ...args});
+  const [preview, implicit, explicit] = await run(env, [
+    post({mode:'preview',channel}), post({channel}), post({mode:'channel'}),
+  ]);
+  assert.equal(preview.result.isError, false);
+  for (const reply of [implicit, explicit]) {
+    assert.equal(reply.result.isError, true);
+    assert.match(reply.result.content[0].text, /TELEGRAM_POST_CHANNEL/);
+  }
+  const [listing, allowed, wrong] = await run({...env, TELEGRAM_POST_CHANNEL:` ${channel} `}, [
+    list, post({channel}), post({channel:'@other_channel'}),
+  ]);
+  const spec = tools(listing).find(tool => tool.name === 'orchestra_publish_post');
+  assert.deepEqual(spec.inputSchema.properties.channel.enum, [channel]);
+  assert.equal(allowed.result.isError, false);
+  assert.equal(wrong.result.isError, true);
+  assert.deepEqual(requests, [
+    {action:'publish_post',text:'News',mode:'preview',channel},
+    {action:'publish_post',text:'News',channel},
+  ]);
+});
+
+test('invalid arguments and unknown actions never reach the socket', async t => {
+  const env = await route(t, () => assert.fail('Unexpected socket request'));
+  const replies = await run(env, [
+    call('delegate', {agent:'codex',project:'demo',text:'review',effort:'max'}),
+    call('sessions', {action:'stop'}), call('timers', {token:'other'}), call('unknown'),
+    call('send', {target:'s1', text:'hi', reply:1}), call('delegate', {agent:'agy', text:'hi'}),
+    call('schedule', {reason:'check', event:'done'}), call('schedule', {reason:'check', minutes:'1'}),
+    call('stop', {target:' '}), call('status', []), call('cancel_timer', {id:42}),
+  ]);
+  assert.equal(replies.length, 11);
+  for (const reply of replies) assert.equal(reply.result.isError, true);
+});
+
+test('propagates expired task errors and blocks nested agents', async t => {
+  let requests = 0;
+  const env = await route(t, () => {
+    requests++;
+    return {ok:false, error:'Task expired'};
+  });
+  const [reply] = await run(env, [call('schedule', {reason:'check', event:'completed'})]);
+  assert.equal(reply.result.isError, true);
+  assert.equal(reply.result.content[0].text, 'Task expired');
+  const nested = await run({...env, AGY_AGENT_BRIDGE_DEPTH:'1'}, [list, call('sessions')]);
+  for (const response of nested) assert.match(response.error.message, /Nested/);
+  assert.equal(requests, 1);
+});

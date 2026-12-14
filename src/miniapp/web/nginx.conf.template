@@ -1,0 +1,22 @@
+server {
+  listen 80;
+  root /usr/share/nginx/html;
+  add_header Cache-Control "private, no-store, max-age=0, must-revalidate" always;
+  add_header X-Content-Type-Options nosniff always;
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
+
+  location /api/ {
+    proxy_pass ${API_UPSTREAM};
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header Authorization $http_authorization;
+    proxy_buffering off;
+    proxy_read_timeout 90s;
+    client_max_body_size 512k;
+  }
+  # Never serve the SPA shell in place of a missing module.
+  location /assets/ { try_files $uri =404; }
+  location / {
+    try_files $uri /index.html;
+  }
+}

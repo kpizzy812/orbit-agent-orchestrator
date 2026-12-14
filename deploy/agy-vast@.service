@@ -1,0 +1,27 @@
+[Unit]
+Description=AGY Vast open model (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/agy-bot
+EnvironmentFile=/etc/agy-bot/vast.env
+EnvironmentFile=-/run/agy-bot-vast-budget.env
+Environment=PRESET=%i
+Environment=VAST_LABEL_PREFIX=agy-vast
+Environment=PROXY_PORT=4000
+Environment=INSTANCE_FILE=/var/lib/agy-vast-%i/instance.json
+Environment=COST_FILE=/var/lib/agy-vast-%i/cost.json
+Environment=SERVE_SH=/opt/agy-bot/src/vast/proxy/serve.sh
+ExecStart=/opt/agy-bot/.venv-vast/bin/python /opt/agy-bot/src/vast/proxy/vastproxy.py serve
+ExecStopPost=/opt/agy-bot/.venv-vast/bin/python /opt/agy-bot/src/vast/proxy/vastproxy.py kill
+RuntimeMaxSec=10800
+TimeoutStopSec=90
+Restart=no
+StateDirectory=agy-vast-%i
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

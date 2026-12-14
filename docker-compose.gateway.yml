@@ -1,0 +1,21 @@
+# Hosted gateway for your own server: docker compose -f docker-compose.gateway.yml up -d --build
+# Put TLS in front (Caddy, Traefik, nginx) and set RUNNER_PUBLIC_URL to that https address.
+services:
+  gateway:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.gateway
+    init: true
+    restart: unless-stopped
+    env_file: [gateway-hosted.env]
+    ports:
+      - "127.0.0.1:8791:8791"
+    volumes:
+      - orbit-gateway-data:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  orbit-gateway-data:

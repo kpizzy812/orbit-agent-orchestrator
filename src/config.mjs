@@ -18,7 +18,8 @@ export function loadEnv(file) {
 
 export const validOwner = id => /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id));
 export const validToken = token => /^[1-9]\d{5,15}:[\w-]{30,64}$/.test(token);
-export const validDirectory = dir => !!dir && !/[\x00-\x1f]/.test(dir) && path.isAbsolute(dir) && path.resolve(dir) !== '/';
+export const validDirectory = dir => typeof dir === 'string' && !/[\x00-\x1f]/.test(dir) &&
+  path.isAbsolute(dir) && path.parse(path.resolve(dir)).base !== '';
 export function validUrl(value) {
   try {
     const url = new URL(value);

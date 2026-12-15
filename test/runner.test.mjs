@@ -1,13 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { EventEmitter } from 'node:events';
 import { mkdtempSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { createRunnerHub } from '../src/hosted/runner-hub.mjs';
 import { createRunnerHandler } from '../src/hosted/runner-http.mjs';
-import { runJob, runLoop, resolveProject, enroll } from '../runner/orbit-runner.mjs';
+import { createOrchestratorHost, runJob, runLoop, resolveProject, enroll } from '../runner/orbit-runner.mjs';
 
 function setup(opts) {
   const hub = createRunnerHub(opts);
@@ -118,6 +119,83 @@ test('resolveProject blocks traversal and symlink escape', () => {
   assert.ok(resolveProject(root, 'ok').endsWith('/ok'));
   assert.throws(() => resolveProject(root, 'evil'), /outside/);
   assert.throws(() => resolveProject(root, '../x'), /bad project/);
+});
+
+test('hosted inbox: a surviving runner can acknowledge across gateway restarts', async () => {
+  let saved = [];
+  const persist = { load: () => structuredClone(saved), save: rows => { saved = structuredClone(rows); } };
+  const { hub, enrollFor } = setup({ persist });
+  const { token } = enrollFor('A');
+  const status = { orchestrator: { state: 'running' } };
+  hub.heartbeat(token, status);
+  const { seq: ack } = hub.pushUpdate('A', { text: 'first message' });
+  assert.ok(!JSON.stringify(saved).includes('first message'));
+  const restarted = createRunnerHub({ persist });
+  restarted.heartbeat(token, status);
+  restarted.pushUpdate('A', { text: 'second message' });
+  const { updates } = await restarted.poll(token, { ack, waitMs: 0 });
+  assert.deepEqual(updates?.map(u => u.update.text), ['second message']);
+  assert.ok(updates[0].seq > ack);
+  assert.deepEqual(await restarted.poll(token, { ack: updates[0].seq, waitMs: 0 }), {});
+});
+
+test('hosted inbox: failed sequence reservation leaves no update or unreserved number', async () => {
+  let saved;
+  const persist = { save(rows) { saved = rows; } };
+  const { hub, enrollFor } = setup({ persist });
+  const { token } = enrollFor('A');
+  hub.heartbeat(token, { orchestrator: { state: 'running' } });
+  const save = persist.save;
+  persist.save = () => { throw new Error('disk full'); };
+  assert.throws(() => hub.pushUpdate('A', { n: 1 }), /disk full/);
+  assert.deepEqual(await hub.poll(token, { waitMs: 0 }), {});
+  persist.save = save;
+  const { seq } = hub.pushUpdate('A', { n: 2 });
+  assert.ok(saved[0].inboxThrough >= seq);
+});
+
+test('hosted inbox: retry a declined update before accepting the rest of the batch', async () => {
+  const { hub, enrollFor } = setup();
+  const { token } = enrollFor('A');
+  hub.heartbeat(token, { orchestrator: { state: 'running' } });
+  for (const n of [1, 2, 3]) hub.pushUpdate('A', { n });
+  const stop = new AbortController();
+  const attempts = [], acks = [];
+  const host = {
+    start() {}, stop() {}, status: () => ({ state: 'running' }),
+    deliver({ n }) { attempts.push(n); return attempts.length !== 2; },
+  };
+  await runLoop({}, {
+    host, signal: stop.signal, agentLogins: () => [], sleep: async () => {},
+    fetchImpl: async (url, opts) => {
+      if (url.endsWith('heartbeat')) return Response.json({});
+      const { ack } = JSON.parse(opts.body);
+      acks.push(ack);
+      if (acks.length === 3) stop.abort();
+      return Response.json(await hub.poll(token, { ack, waitMs: 0 }));
+    },
+  });
+  assert.deepEqual(attempts, [1, 2, 2, 3]);
+  assert.deepEqual(acks, [0, 1, 3]);
+  assert.deepEqual(await hub.poll(token, { waitMs: 0 }), {});
+});
+
+test('hosted inbox: wait for IPC acceptance even when send reports backpressure', async () => {
+  const child = new EventEmitter();
+  child.connected = true;
+  child.send = ({ update }, done) => {
+    queueMicrotask(() => done(update.n === 1 ? new Error('closed') : null));
+    return false;
+  };
+  const host = createOrchestratorHost({ tenantId: '123' }, {
+    appDir: '.', agents: () => [], spawnImpl: () => child,
+  });
+  assert.equal(await host.deliver({ n: 1 }), false);
+  host.start();
+  assert.equal(await host.deliver({ n: 1 }), false);
+  assert.equal(await host.deliver({ n: 2 }), true);
+  child.connected = false;
+  assert.equal(await host.deliver({ n: 3 }), false);
 });
 
 async function serve(hub) {

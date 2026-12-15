@@ -37,11 +37,15 @@ export function createRunnerHub({ now = Date.now, limits = {}, persist, onTelegr
   // Telegram updates on their way to the tenant's orchestrator. Memory only, bounded, short TTL:
   // the gateway is a transit, it never keeps the tenant's conversation.
   const inbox = new Map();        // runnerId -> [{ seq, update, at }]
-  const inboxSeq = new Map();     // runnerId -> last seq
   const tgCalls = new Map();      // runnerId -> [timestamps]
-  const snapshot = () => persist?.save([...runners.values()].map(({ id, tenantId, name, agents, tokenHash, revoked }) =>
-    ({ id, tenantId, name, agents, tokenHash, revoked })));
-  for (const r of persist?.load?.() || []) runners.set(r.id, { ...r, lastSeen: 0 });
+  const snapshot = () => persist?.save([...runners.values()].map(({ id, tenantId, name, agents, tokenHash, revoked, inboxThrough }) =>
+    ({ id, tenantId, name, agents, tokenHash, revoked, inboxThrough })));
+  for (const r of persist?.load?.() || []) {
+    // Older snapshots used small in-memory counters. Start above them on upgrade.
+    const inboxThrough = r.inboxThrough ?? now();
+    if (!Number.isSafeInteger(inboxThrough) || inboxThrough < 0) throw new Error('Invalid inbox sequence');
+    runners.set(r.id, { ...r, lastSeen: 0, inboxThrough, inboxSeq: inboxThrough });
+  }
 
   const emit = (job, event) => { for (const fn of listeners) try { fn(job, event); } catch {} };
   const dropInbox = (runnerId, reason) => {
@@ -115,7 +119,8 @@ export function createRunnerHub({ now = Date.now, limits = {}, persist, onTelegr
       const token = randomBytes(32).toString('base64url');
       const id = randomBytes(8).toString('hex');
       runners.set(id, { id, tenantId: e.tenantId, name: String(name).slice(0, 40),
-        agents: agents.filter((a) => AGENTS.includes(a)), tokenHash: sha(token), revoked: false, lastSeen: now() });
+        agents: agents.filter((a) => AGENTS.includes(a)), tokenHash: sha(token), revoked: false, lastSeen: now(),
+        inboxSeq: 0, inboxThrough: 0 });
       snapshot();
       return { runnerId: id, token, tenantId: e.tenantId };
     },
@@ -158,8 +163,15 @@ export function createRunnerHub({ now = Date.now, limits = {}, persist, onTelegr
       }
       const items = inbox.get(target.id) || [];
       if (items.length >= L.inboxPerRunner) throw fail('limit', 'Too many undelivered messages');
-      const seq = (inboxSeq.get(target.id) || 0) + 1;
-      inboxSeq.set(target.id, seq);
+      // Reserve numbers before delivery so a surviving runner's ack cannot cover new messages.
+      if (target.inboxSeq === target.inboxThrough) {
+        const end = target.inboxSeq + 1024;
+        if (!Number.isSafeInteger(end)) throw fail('limit', 'Inbox sequence exhausted');
+        target.inboxThrough = end;
+        try { snapshot(); }
+        catch (error) { target.inboxThrough = target.inboxSeq; throw error; }
+      }
+      const seq = ++target.inboxSeq;
       items.push({ seq, update, at: now() });
       inbox.set(target.id, items);
       wake(target.id);

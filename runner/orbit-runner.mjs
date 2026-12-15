@@ -23,7 +23,7 @@ export const AGENT_CMDS = {
   gemini: (p) => ['gemini', ['-p', asText(p)]],
   agy: (p) => ['agy', ['-p', asText(p)]],
 };
-export const VERSION = '0.2.0';
+export const VERSION = '0.2.1';
 const HERE = dirname(fileURLToPath(import.meta.url));
 const FLUSH_MS = 700, MAX_BATCH = 64 * 1024, HEARTBEAT_MS = 20_000;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -138,7 +138,6 @@ export function createOrchestratorHost(cfg, { spawnImpl = spawn, fetchImpl = fet
   agents = () => detectAgents(), maxRestarts = 5, retryAfterMs = 5 * 60_000 } = {}) {
   let child = null, timer = null, stopped = false, restarts = 0, notifiedAt = 0;
   let state = 'starting', error = null;
-  const backlog = [];
   if (!appDir) { state = 'disabled'; error = 'orchestrator app not found, set ORBIT_APP_DIR'; }
   else if (!/^[1-9]\d{0,15}$/.test(String(cfg.tenantId || ''))) { state = 'disabled'; error = 'runner enrolled without a Telegram tenant, run enroll again'; }
 
@@ -187,15 +186,14 @@ export function createOrchestratorHost(cfg, { spawnImpl = spawn, fetchImpl = fet
       timer = setTimeout(start, Math.min(30_000, 500 * 2 ** restarts)); timer.unref?.();
     });
     setTimeout(() => { if (child === c) restarts = 0; }, 60_000).unref?.();
-    while (backlog.length && c.connected) c.send({ type: 'update', update: backlog.shift() });
   }
   return {
     start,
     deliver(update) {
       if (state === 'disabled' || state === 'crashed') { notify(); return false; }
-      if (child?.connected) { child.send({ type: 'update', update }); return true; }
-      if (backlog.length < 50) backlog.push(update);
-      return true;
+      if (!child?.connected || stopped) return false;
+      // Leave undelivered updates in the gateway inbox. A false send() return can mean backpressure.
+      return new Promise(resolve => child.send({ type: 'update', update }, error => resolve(!error)));
     },
     status: () => ({ state, error }),
     // SIGTERM lets the bot stop its own agent processes; SIGKILL follows if it does not exit.
@@ -224,15 +222,18 @@ export async function runLoop(cfg, deps = {}) {
       try {
         const out = await call(cfg, 'poll', { waitMs: 25_000, ack }, deps);
         backoff = 1000;
-        for (const u of out.updates || []) {
-          if (u.seq <= ack) continue;
-          host?.deliver(u.update);
-          ack = u.seq;
-        }
         for (const id of out.cancel || []) running.get(id)?.kill('SIGTERM');
         if (out.job) {
           runJob(cfg, out.job, { ...deps, onChild: (c) => running.set(out.job.id, c) })
             .catch(() => {}).finally(() => running.delete(out.job.id));
+        }
+        for (const u of out.updates || []) {
+          if (u.seq <= ack) continue;
+          if (!await host?.deliver(u.update)) {
+            await (deps.sleep || sleep)(1000);
+            break;
+          }
+          ack = u.seq;
         }
       } catch (e) {
         if (e.revoked) {

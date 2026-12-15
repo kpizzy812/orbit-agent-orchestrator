@@ -7,8 +7,8 @@ import { createMemory } from '../src/orchestra/memory-core.mjs';
 
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'memory-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const m = createMemory(dir);
+  t.after(() => { m.close(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, m, cmd: text => m.command('A', text), ctx: query => m.context({ project: 'A', agent: 'beta', query }) };
 }
 
@@ -28,9 +28,12 @@ test('mandatory recall, cross-agent persistence, hierarchy and versioned complet
   cmd('edit 2 Replace CI');
   cmd('rollback 2 1');
   assert.match(cmd('history 2'), /v3 rollback.*Speed up CI\nv2 edit.*Replace/);
-  const prompt = createMemory(dir).context({ project: 'A', agent: 'other', query: 'CI' });
-  assert.match(prompt, /Speed up CI/);
-  assert.doesNotMatch(prompt, /Replace|Measure|Check the cache/);
+  const other = createMemory(dir);
+  try {
+    const prompt = other.context({ project: 'A', agent: 'other', query: 'CI' });
+    assert.match(prompt, /Speed up CI/);
+    assert.doesNotMatch(prompt, /Replace|Measure|Check the cache/);
+  } finally { other.close(); }
 });
 
 test('only explicit owner global is shared, even for hostile project names and IDs', t => {

@@ -14,7 +14,6 @@ const agents = [
 
 function setup(t) {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-lm-'));
-  t.after(() => rmSync(dir, { recursive:true, force:true }));
   const state = { onboarding:{ step:'done' }, contexts:{}, jobs:{}, history:{} };
   const tasks = [], sent = [];
   const dm = { chatId:owner, threadId:0, projectKey:'app', agentId:'a', convId:'main' };
@@ -32,6 +31,7 @@ function setup(t) {
       state.contexts[`${chatId}:11`] = c; return c;
     },
     topicDeepLink:() => 'link', tgSend:async (chatId, threadId, text, opts) => sent.push({ chatId, threadId, text, ...opts }) });
+  t.after(() => { api.close(); rmSync(dir, { recursive:true, force:true }); });
   return { api, state, s:state.orchestra, tasks, sent, dm, worker, leaderCtx:() => state.contexts[`${forum}:11`] };
 }
 const find = (view, text) => view.reply_markup.inline_keyboard.flat().find(b => b.text.includes(text));

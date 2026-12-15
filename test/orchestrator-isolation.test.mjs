@@ -18,13 +18,15 @@ const ctx = (m, query) => m.context({ project: 'P', agent: 'claude', query });
 test('memory of one tenant orchestrator never appears in another', (t) => {
   const [a, b] = tenants(t);
   const ma = createMemory(a), mb = createMemory(b);
-  ma.command('P', '/memory mission Zebramission');
-  ma.command('P', 'goal #1 Zebragoal');
-  assert.match(ctx(ma, ""), /Zebramission/);
-  assert.doesNotMatch(ctx(mb, ""), /Zebra/);
-  assert.doesNotMatch(mb.command('P', 'tree'), /Zebra/);
-  for (const f of readdirSync(b)) assert.ok(!readFileSync(join(b, f)).includes('Zebramission'));
-  assert.equal(statSync(join(a, 'memory.sqlite')).mode & 0o077, 0);
+  try {
+    ma.command('P', '/memory mission Zebramission');
+    ma.command('P', 'goal #1 Zebragoal');
+    assert.match(ctx(ma, ""), /Zebramission/);
+    assert.doesNotMatch(ctx(mb, ""), /Zebra/);
+    assert.doesNotMatch(mb.command('P', 'tree'), /Zebra/);
+    for (const f of readdirSync(b)) assert.ok(!readFileSync(join(b, f)).includes('Zebramission'));
+    assert.equal(statSync(join(a, 'memory.sqlite')).mode & 0o077, 0);
+  } finally { ma.close(); mb.close(); }
 });
 
 test('timers of one tenant are invisible and uncancellable from another', (t) => {

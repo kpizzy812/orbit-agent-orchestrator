@@ -19,7 +19,6 @@ test('Telegram formatting groups quotes, preserves code, links, literal URLs and
 
 function setup(t, config={channel,canPublish:true}) {
   const root=mkdtempSync(join(tmpdir(),'post-'));
-  t.after(()=>rmSync(root,{recursive:true,force:true}));
   mkdirSync(join(root,'demo'));
   const photo=join(root,'demo','banner.png');
   writeFileSync(photo,Buffer.from('89504e470d0a1a0a','hex'));
@@ -32,6 +31,7 @@ function setup(t, config={channel,canPublish:true}) {
   const api=connectOrchestra({state,owner,dir:root,save(){},posts,
     registry:{list:()=>[{id:'agy',resolvedBin:true}]},tgSend:async(chat,thread,body,extra)=>{cards.push({body,...extra});return {message_id:6};},
     enqueueTask:()=>assert.fail('posts never launch a CLI'),stopJob(){},listProjects:()=>[]});
+  t.after(()=>{api.close();rmSync(root,{recursive:true,force:true});});
   api.configure({chatId:owner,threadId:0,agent:'agy'});
   const tool=(args={},overrides={})=>api.tool({leader:true,generation:state.orchestra.generation,...overrides},{action:'publish_post',text,...args});
   const click=(yes=true,actor=owner)=>api.callback(ctx,cards.at(-1).reply_markup.inline_keyboard[0][yes?0:1].callback_data,()=>{},actor,6);

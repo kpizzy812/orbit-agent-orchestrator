@@ -229,7 +229,6 @@ function startAgentFileSocket() {
   server.on('error', (err) => console.error('Agent file socket error:', err.message));
   server.listen(AGENT_FILE_SOCKET, () => fs.chmodSync(AGENT_FILE_SOCKET, 0o600));
 }
-startAgentFileSocket();
 
 function defaultProjectKey() {
   const requested = ENV.DEFAULT_PROJECT;
@@ -261,7 +260,13 @@ function defaultState() {
 }
 
 function migrateState(parsed) {
-  const next = { ...defaultState(), ...parsed };
+  const isRecord = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+  if (!isRecord(parsed)) throw new Error('Invalid state');
+  const defaults = defaultState();
+  for (const [key, value] of Object.entries(defaults)) {
+    if (isRecord(value) && parsed[key] != null && !isRecord(parsed[key])) throw new Error('Invalid state field');
+  }
+  const next = { ...defaults, ...parsed };
   const newConvs = {};
   for (const [k, v] of Object.entries(next.conversations || {})) {
     newConvs[k.includes(':') ? k : `${k}:agy`] = v;
@@ -291,10 +296,18 @@ function migrateState(parsed) {
 }
 
 function loadState() {
+  let raw;
   try {
-    return migrateState(JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')));
+    raw = fs.readFileSync(STATE_PATH, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return defaultState();
+    throw new Error(`Cannot read state.json (${error.code}). Check file access before restarting.`);
+  }
+  try {
+    return migrateState(JSON.parse(raw));
   } catch {
-    return defaultState();
+    // JSON parser errors can include private message content.
+    throw new Error('Cannot load state.json. Repair or restore the original file before restarting.');
   }
 }
 
@@ -305,6 +318,7 @@ function saveState(s) {
 }
 
 let state = loadState();
+startAgentFileSocket();
 const vastService = createVastSession();
 const vastCoordinator = createVastCoordinator({
   read: () => state.vastSession,

@@ -63,7 +63,7 @@ test('bot drainReport uses real active, starting and queued state without changi
   assert.match(source, /process\.send\(\{ type: 'drainSummary', summary: drainReport\(\) \}\)/);
   assert.match(source, /type: 'drained', summary: drainReport\(\) \}, \(\) => process\.exit\(0\)\)/);
   const forced = source.slice(source.indexOf('async function forceFinishDrain'), source.indexOf('function startDrainForRestart'));
-  assert.match(forced, /suspendForRestart\(\);\n\}/);
+  assert.match(forced, /suspendForRestart\(\);\r?\n\}/);
 });
 
 test('gateway uses the ledger: tracks each worker, settles after exit+close, logs one aggregate line', () => {

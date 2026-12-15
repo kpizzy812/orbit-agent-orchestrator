@@ -71,25 +71,34 @@ ${cliBody}
 console.log(JSON.stringify({ event: 'init', conversation_id: project }));
 console.log(JSON.stringify({ event: 'result', result: { response, conversation_id: project } }));
 `, { mode: 0o700 });
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  return { home, projects, cli, runs: () => (fs.existsSync(path.join(home, 'runs')) ? fs.readFileSync(path.join(home, 'runs'), 'utf8') : '') };
+  const box = { home, projects, cli, runs: () => (fs.existsSync(path.join(home, 'runs')) ? fs.readFileSync(path.join(home, 'runs'), 'utf8') : '') };
+  t.after(async () => {
+    await box.shutdown?.();
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  return box;
 }
 
 async function connectRunner(t, w, url, tenant, box) {
   const { code } = w.hub.createEnrollment(String(tenant));
   const cfg = await enroll(url, code, { agents: ['agy'], save() {} });
   cfg.projectsDir = box.projects;
-  let stderr = '';
+  let stderr = '', closed;
   const host = createOrchestratorHost(cfg, {
     appDir: APP, agents: () => ['agy'],
     env: { HOME: box.home, PATH: process.env.PATH, AGY_BIN: box.cli, DEFAULT_AGENT: 'agy', LANG: 'C.UTF-8' },
-    spawnImpl: (bin, args, opts) => { const c = spawn(bin, args, opts); c.stderr?.on('data', (d) => { stderr += d; }); return c; },
+    spawnImpl: (bin, args, opts) => {
+      const c = spawn(bin, args, opts);
+      closed = new Promise(resolve => c.once('close', resolve));
+      c.stderr?.on('data', (d) => { stderr += d; });
+      return c;
+    },
   });
   const controller = new AbortController();
   let forgotten = false;
   const loop = runLoop(cfg, { host, signal: controller.signal, heartbeatMs: 300, sleep: () => delay(20), forget: () => { forgotten = true; },
     agentLogins: () => [{ id: 'agy', found: true, loggedIn: 'unknown' }, { id: 'claude', found: true, loggedIn: 'yes' }] });
-  t.after(async () => { controller.abort(); host.stop('SIGKILL'); await Promise.race([loop, delay(500)]); });
+  box.shutdown = async () => { controller.abort(); host.stop('SIGKILL'); await closed; await loop; };
   for (let i = 0; i < 100 && !w.hub.listRunners(String(tenant))[0]?.status; i++) await delay(20);
   return { cfg, host, loop, stderr: () => stderr, forgotten: () => forgotten };
 }

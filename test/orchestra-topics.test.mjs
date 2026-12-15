@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { continueQuota, recordQuotaPause, CONTINUE_PROMPT } from '../src/bot/quota-pause.mjs';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, posix } from 'node:path';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
 import { placeVoiceTask } from '../src/voice/voice-queue.mjs';
 import { voiceTarget } from '../src/voice/voice-turn.mjs';
@@ -11,7 +11,6 @@ import { voiceTarget } from '../src/voice/voice-turn.mjs';
 const owner = 42, forum = -100123, leadKey = 'orchestra:leader';
 function setup(t, voiceButton, initialState, now, extra = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orchestra-topics-'));
-  t.after(() => rmSync(dir, { recursive:true, force:true }));
   const state = initialState || { onboarding:{ step:'done' }, contexts:{}, jobs:{}, history:{} };
   const sent = [], tasks = [], stopped = [], activeJobs = new Map();
   const dm = { chatId:owner, threadId:0, projectKey:'app', agentId:'a', convId:'main' };
@@ -49,6 +48,7 @@ function setup(t, voiceButton, initialState, now, extra = {}) {
     tgSend:(...args) => hooks.tgSend(...args),
     ...extra,
   });
+  t.after(() => { api.close(); rmSync(dir, { recursive:true, force:true }); });
   const cmd = (arg, ctx = general, name = '/orchestrator') => api.command(ctx, name, arg, ctx.chatId !== owner);
   const tool = args => api.tool({ generation:state.orchestra.generation, leader:true }, args);
   return { api, cmd, tool, dm, general, state, s:state.orchestra, topic, sent, tasks, stopped, activeJobs, hooks };
@@ -597,7 +597,7 @@ test('quota callback: leader refusal allows manual retry; concurrent clicks enqu
   const ctx = h.state.contexts[`${forum}:${h.s.threadId}`];
   h.api.initLeader(h.api.prepare(ctx, {}).orchestra, 'L');
   const p = recordQuotaPause(h.state, { ...ctx, id:1, jobKey:leadKey, agentId:h.s.agent,
-    projectKey:'_root', workdir:join('/projects', '_root'), orchestra:{ ownerApproval:{ id:'old' } } }, { convId:'L' });
+    projectKey:'_root', workdir:posix.join('/projects', '_root'), orchestra:{ ownerApproval:{ id:'old' } } }, { convId:'L' });
   h.activeJobs.set(leadKey, { stopped:true });
   await h.click(p, ctx);
   assert.deepEqual(h.snapshots, ['pending', 'waiting']);
@@ -646,7 +646,7 @@ test('quota callback refuses a leader agent change instead of silently rerouting
   const ctx = h.state.contexts[`${forum}:${h.s.threadId}`];
   h.api.initLeader(h.api.prepare(ctx, {}).orchestra, 'L');
   const p = recordQuotaPause(h.state, { ...ctx, id:2, jobKey:leadKey, agentId:h.s.agent,
-    projectKey:'_root', workdir:join('/projects', '_root') }, { convId:'L' });
+    projectKey:'_root', workdir:posix.join('/projects', '_root') }, { convId:'L' });
   h.s.agent = p.agentId === 'a' ? 'b' : 'a';
   await h.click(p, ctx);
   assert.equal(p.status, 'waiting');

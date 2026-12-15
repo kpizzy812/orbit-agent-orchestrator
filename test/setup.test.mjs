@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 import { createAgentRegistry } from '../src/agents/agents.mjs';
 import { loadEnv, configErrors } from '../src/config.mjs';
 import { setup } from '../scripts/setup.mjs';
@@ -73,7 +74,8 @@ test('config rejects malformed or unsafe identifiers, paths, URLs and incomplete
   const { env, registry } = fixture(t);
   assert.deepEqual(configErrors(env,registry),[]);
   for (const patch of [{OWNER_ID:'1e2'},{OWNER_ID:'0'},{OWNER_ID:'9007199254740992'},
-    {BOT_TOKEN:'123:example'},{PROJECTS_DIR:'/'},{PROJECTS_DIR:'relative'},{DEFAULT_AGENT:'unknown'},
+    {BOT_TOKEN:'123:example'},{PROJECTS_DIR:'/'},{PROJECTS_DIR:path.parse(env.PROJECTS_DIR).root},
+    {PROJECTS_DIR:'relative'},{DEFAULT_AGENT:'unknown'},
     {TMA_URL:'https://user:pass@example.invalid'},{TMA_PORT:'-1'},{FISH_API_KEY:'secret'},
     {RTC_PIPER_DIR:'/models'},{TELEGRAM_POST_CHANNEL:'@one,@two'}]) {
     assert.ok(configErrors({...env,...patch},registry).length > 0);
@@ -127,7 +129,7 @@ test('real standalone bot shows /setup only to its owner and never prints creden
       }
       return Response.json({ok:true,result});
     };`);
-  const result = spawnSync(process.execPath,['--import',preload,'src/bot/bot.mjs'],{cwd:dir, env:{HOME:dir,PATH:'/usr/bin:/bin'},encoding:'utf8',timeout:6000});
+  const result = spawnSync(process.execPath,['--import',pathToFileURL(preload).href,'src/bot/bot.mjs'],{cwd:dir, env:{HOME:dir,PATH:'/usr/bin:/bin'},encoding:'utf8',timeout:6000});
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/npm run doctor/);
   assert.equal(result.stdout.match(/reply:/g)?.length,1);
@@ -150,7 +152,7 @@ esac\n`,{mode:0o700});
   const cmd = path.join(dir,'orbit-setup');
   fs.symlinkSync('scripts/setup.mjs',cmd);
   const env = { HOME:dir, PATH:process.env.PATH, CODEX_BIN:cli };
-  const run = (input='') => spawnSync(process.execPath,['--import',preload,cmd],{env,input,encoding:'utf8',timeout:6000});
+  const run = (input='') => spawnSync(process.execPath,['--import',pathToFileURL(preload).href,cmd],{env,input,encoding:'utf8',timeout:6000});
   const result = run([token,'123','','codex','key','secret','off',''].join('\n'));
   assert.equal(result.status,0,result.stderr);
   assert.match(result.stdout,/npm start/);

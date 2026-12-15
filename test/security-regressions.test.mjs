@@ -97,7 +97,7 @@ test('forwarded text never acts as a command in the bot, the gateway or hosted m
 });
 
 test('send_files refuses secret-looking files', () => {
-  const bot = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+  const bot = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
   const body = bot.slice(bot.indexOf('function secretLookingFile'), bot.indexOf('\n}\n', bot.indexOf('function secretLookingFile')) + 3);
   const path = { basename: (f) => f.split('/').pop(), join: (...p) => p.join('/'), sep: '/' };
   const check = new Function('path', 'BOT_DIR', 'DATA_DIR', `${body}; return secretLookingFile;`)(path, '/app', '/app/data');

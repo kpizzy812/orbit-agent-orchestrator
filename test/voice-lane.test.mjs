@@ -15,7 +15,6 @@ const rid = n => `00000000-0000-0000-0000-${String(n).padStart(12,'0')}`;
 // Mirrors bot.mjs queue semantics: one active task per jobKey, others wait behind it.
 function harness(t) {
   const dir = mkdtempSync(join(tmpdir(), 'voice-lane-'));
-  t.after(() => rmSync(dir, { recursive:true, force:true }));
   const state = { onboarding:{ step:'done' }, contexts:{}, jobs:{}, history:{} };
   const dm = { chatId:owner, threadId:0, projectKey:'app', agentId:'a', convId:'main' };
   const general = { ...dm, chatId:forum };
@@ -37,6 +36,7 @@ function harness(t) {
     stopJob(key) { stopped.push(key); return true; },
     createProjectTopic: async (chatId, projectKey) => ({ chatId, threadId:77, projectKey, isTopic:true, convId:null, agentId:'a' }),
     topicDeepLink:() => 'link', tgSend: async () => {} });
+  t.after(() => { api.close(); rmSync(dir, { recursive:true, force:true }); });
   const on = async () => { await api.command(dm, '/orchestrator', 'on', false); assert.ok(state.orchestra?.enabled, 'orchestrator on'); };
   return { notices, on, api, state, dm, general, started, stopped, voiceQueue, queues };
 }

@@ -700,5 +700,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator timers | cancel ID | audit | memory list`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
+  return { ...bus, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
 }

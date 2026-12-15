@@ -350,6 +350,7 @@ export function createMemory(dir) {
         return `${PROMPT()}${warning}\n` + t('Memory data (JSON): {data}', { data: JSON.stringify(lines) });
       });
     },
+    close: () => db.close(),
     finish,
     review: (project, tab, number, change) => transaction(() => review(project, tab, number, change)),
     command: (project, text) => transaction(() => command(project, text)),

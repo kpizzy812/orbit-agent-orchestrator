@@ -1,5 +1,4 @@
 import { t } from './i18n.js';
-import { highlight } from './highlight.js';
 
 // Small, safe markdown renderer: everything is HTML-escaped first, only a fixed set of tags is emitted.
 const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -80,7 +79,7 @@ export function renderMarkdown(src) {
   while ((m = re.exec(src))) {
     if (m.index > last) parts.push(blocks(src.slice(last, m.index)));
     const code = m[2].replace(/\n$/, '');
-    parts.push(`<div class="code"><div class="code-head"><span>${esc(m[1] || 'code')}</span><button class="copy" data-copy>${COPY_ICON}<span>${t('Copy')}</span></button></div><pre><code>${highlight(code, m[1])}</code></pre></div>`);
+    parts.push(`<div class="code"><div class="code-head"><span>${esc(m[1] || 'code')}</span><button class="copy" data-copy>${COPY_ICON}<span>${t('Copy')}</span></button></div><pre><code>${esc(code)}</code></pre></div>`);
     last = m.index + m[0].length;
     if (m[0].length === 0) re.lastIndex++;
   }

@@ -36,7 +36,7 @@ export function createAttachments({ dir, now = Date.now, id = () => randomBytes(
   function save({ name, data }) {
     sweep();
     if (!Buffer.isBuffer(data) || !data.length) throw fail(400, t('The file is empty'));
-    if (data.length > maxFile) throw fail(413, t('The file is too large (limit {mb} MB)', { mb: Math.floor(maxFile / 1048576) }));
+    if (data.length > maxFile) throw fail(413, t('The file is too large (limit {mb} MB)', { mb: Math.floor(maxFile / 1_048_576) }));
     if (pending.size >= PENDING_LIMIT) throw fail(429, t('Too many files waiting. Send the message first.'));
     const image = sniff(data);
     const base = safeName(name);

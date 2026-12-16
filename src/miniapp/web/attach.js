@@ -6,8 +6,8 @@ export const isImage = (file) => /^image\//.test(file?.type || '');
 
 export function formatSize(bytes) {
   if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1048576) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / 1048576).toFixed(bytes < 10485760 ? 1 : 0)} MB`;
+  if (bytes < 1_048_576) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1_048_576).toFixed(bytes < 10_485_760 ? 1 : 0)} MB`;
 }
 
 // Pasted screenshots and camera shots have no useful name.
@@ -43,7 +43,7 @@ export function createTray({ upload, discard = () => {}, change = () => {}, erro
       for (const file of [...files]) {
         if (items.filter((i) => i.status !== 'error').length >= count) { error(t('Too many attachments (up to {count})', { count })); break; }
         if (!file.size) { error(t('The file is empty')); continue; }
-        if (file.size > max) { error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(max / 1048576) })); continue; }
+        if (file.size > max) { error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(max / 1_048_576) })); continue; }
         const item = { key: ++seq, file, name: fileName(file, seq), size: file.size, image: isImage(file), status: 'uploading', progress: 0, id: '', url: '', abort: new AbortController() };
         item.url = item.image ? preview(file) : '';
         items.push(item);

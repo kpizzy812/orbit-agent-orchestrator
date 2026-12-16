@@ -44,12 +44,12 @@ export function validateInitData(initData, botToken, now = Date.now(), maxAge = 
 function readRaw(req, limit = MAX_UPLOAD) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
-    if (Number.isFinite(declared) && declared > limit) return reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1048576) })), { status: 413 }));
+    if (Number.isFinite(declared) && declared > limit) return reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1_048_576) })), { status: 413 }));
     let size = 0;
     const chunks = [];
     req.on('data', (c) => {
       size += c.length;
-      if (size > limit) { reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1048576) })), { status: 413 })); req.destroy(); return; }
+      if (size > limit) { reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1_048_576) })), { status: 413 })); req.destroy(); return; }
       chunks.push(c);
     });
     req.on('end', () => resolve(Buffer.concat(chunks)));

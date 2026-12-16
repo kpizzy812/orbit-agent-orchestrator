@@ -108,13 +108,13 @@ test('the upload route checks initData, takes the raw file and passes the decode
   t.after(() => { server.closeAllConnections(); server.close(); });
   const base = `http://127.0.0.1:${server.address().port}`;
   const owner = `tma ${sign({ id: 7 }, 'tok')}`, stranger = `tma ${sign({ id: 8 }, 'tok')}`;
-  const up = (auth, body = Buffer.from('data')) => fetch(`${base}/api/attach`, { method: 'POST', body, headers: { authorization: auth, 'x-file-name': encodeURIComponent('отчёт.pdf'), 'content-type': 'application/octet-stream' } });
+  const up = (auth, body = Buffer.from('data')) => fetch(`${base}/api/attach`, { method: 'POST', body, headers: { authorization: auth, 'x-file-name': encodeURIComponent('\u043e\u0442\u0447\u0451\u0442.pdf'), 'content-type': 'application/octet-stream' } });
   assert.equal((await up(stranger)).status, 401);
   assert.equal((await up('')).status, 401);
   assert.deepEqual(calls, []);
   const ok = await up(owner);
   assert.equal(ok.status, 200);
-  assert.deepEqual(calls[0], ['attach', 'отчёт.pdf', 4]);
+  assert.deepEqual(calls[0], ['attach', '\u043e\u0442\u0447\u0451\u0442.pdf', 4]);
   const send = await fetch(`${base}/api/send`, { method: 'POST', headers: { authorization: owner, 'content-type': 'application/json' }, body: JSON.stringify({ text: '', attachments: ['abc'] }) });
   assert.equal(send.status, 200); // an attachment alone is a message
   assert.deepEqual(calls.at(-1), ['send', '', ['abc']]);

@@ -80,7 +80,7 @@ test('images get a preview that is released on removal; pasted screenshots get a
   tray.remove(tray.items[0].key);
   assert.deepEqual(released, ['blob:image.png']);
   assert.equal(fileName(file('report.pdf')), 'report.pdf');
-  assert.equal(formatSize(512), '512 B'); assert.equal(formatSize(2048), '2 KB'); assert.equal(formatSize(3 * 1048576), '3.0 MB');
+  assert.equal(formatSize(512), '512 B'); assert.equal(formatSize(2048), '2 KB'); assert.equal(formatSize(3 * 1_048_576), '3.0 MB');
 });
 
 test('chips are drawn per file with progress, size, error and a remove button', async () => {

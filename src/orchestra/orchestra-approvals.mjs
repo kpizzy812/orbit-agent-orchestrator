@@ -5,9 +5,13 @@ import { t } from '../i18n.mjs';
 const DAY = 86400000;
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 // A short owner-facing reason without tokens, paths' secrets or stack traces.
-export const safeReason = error => String(error?.message || error || t('Unknown error'))
+const clip = value => String(value)
   .replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi,'[hidden]')
   .replace(/[\p{Cc}\p{Cf}]+/gu,' ').trim().slice(0,200);
+const pick = read => { try { const v = read(); return typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint' ? clip(v) : ''; } catch { return ''; } };
+// Never empty: a missing, blank, non-string or "undefined"/"[object Object]" message becomes 'Unknown error'.
+export const safeReason = error => [pick(() => error?.message), pick(() => error)]
+  .find(r => r && !/^(?:undefined|null|nan|\[object \w+\])$/i.test(r)) || t('Unknown error');
 const validSummary = value => typeof value === 'string' && value.trim() && value.length <= 240 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
 
 // State belongs to one worker. Both human confirmation paths use the same claim.
@@ -95,8 +99,9 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
   }
   function fail(a, error) {
     const reason = safeReason(error);
-    log({event:'orchestra.approval.error', id:a.id, kind:a.kind || 'task', code:error?.code || null, reason});
-    if (error?.code === 'WORKSPACE_BUSY' && a.kind !== 'post' && a.taskId == null) {
+    const code = pick(() => error?.code) || null;
+    log({event:'orchestra.approval.error', id:a.id, kind:a.kind || 'task', code, reason});
+    if (code === 'WORKSPACE_BUSY' && a.kind !== 'post' && a.taskId == null) {
       // Confirmed grant is kept: it waits for the folder and starts by itself (see drain).
       a.status = 'queued';
       a.queuedAt ||= now();

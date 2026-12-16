@@ -454,7 +454,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
         lines.push(`https://t.me/${target}/${a.publishedId}`);
       }
     }
-    if (a.error) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(a.error)}`);
+    const problem = a.error || (a.status === 'failed' ? t('Unknown error') : '');
+    if (problem) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
     const rows = [];
     if (a.status === 'pending') {
       lines.push(t('Until {date}', { date: new Date(a.expiresAt).toISOString() }));

@@ -136,7 +136,7 @@ test('provisional voice activity pauses only the UI and keeps the turn readable'
   f.voice.stop();
 });
 
-test('barge preference is live, does not disable manual interrupt or muted playback status', async () => {
+test('the microphone is never deaf during playback: barge-in stays on, manual interrupt and muted status still work', async () => {
   const f = fixture();
   f.voice.barge(false);
   await f.start();
@@ -144,7 +144,7 @@ test('barge preference is live, does not disable manual interrupt or muted playb
   f.channel.onopen();
   f.voice.interrupt();
   f.voice.barge(true);
-  assert.deepEqual(f.messages, [{type:'barge',enabled:false},{type:'interrupt'},{type:'barge',enabled:true}]);
+  assert.deepEqual(f.messages, [{type:'barge',enabled:true},{type:'interrupt'},{type:'barge',enabled:true}]);
   f.voice.toggleMute();
   f.channel.receive({type:'phase',phase:'speaking'});
   f.channel.receive({type:'phase',phase:'unknown'});

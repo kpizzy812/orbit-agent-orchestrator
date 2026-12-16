@@ -41,3 +41,11 @@ test('group voice links ask Telegram for the compact (half-screen) mode', async 
   assert.equal(named.url, 'https://t.me/BotUsername/call?startapp=voice&mode=compact');
   assert.equal(main.url, 'https://t.me/BotUsername?startapp=voice&mode=compact');
 });
+
+test('full duplex: no "do not interrupt" switch, barge-in is always requested, the worker ignores a deaf request', () => {
+  assert.doesNotMatch(voiceSource, /no-barge|noBarge/);
+  assert.match(voiceSource, /barge\(\) \{ bargeEnabled = true; rtc\?\.barge\(true\); \}/);
+  const worker = readFileSync(new URL('../src/voice/rtc/worker.py', import.meta.url), 'utf8');
+  assert.match(worker, /self\.barge = True\n/);
+  assert.doesNotMatch(worker, /self\.barge = msg\['enabled'\]/);
+});

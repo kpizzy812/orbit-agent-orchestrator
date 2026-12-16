@@ -119,7 +119,6 @@ test('Orbit navigation, themes, phases and per-message Piper replay in Chromium'
       assert.equal(await page.getAttribute('.visual .state','data-phase'),phase);
       assert.ok(await page.locator('.visual .orb').evaluate(el=>el.getAnimations({subtree:true}).length >= 2));
     }
-    await page.check('.no-barge input');
     await page.evaluate(() => Promise.all([...document.querySelectorAll('.transcript > div')].flatMap(el=>el.getAnimations().map(a=>a.finished))));
     await capture(width===390 ? 'preview' : `desktop-${width}`);
     await page.click('.transcript .outgoing .replay');

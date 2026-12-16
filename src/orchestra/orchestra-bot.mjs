@@ -125,6 +125,12 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       other !== key && !activeJobs.has(other) && active && !active.orchestra?.leader && active.workdir === workdir);
   }
 
+  // A live or waiting task on this queue address: a new task would stand in line behind it.
+  function jobBusy(key) {
+    const job = state.jobs[key];
+    return Boolean(activeJobs.get(key) || job?.active || job?.queued?.length);
+  }
+
   function workerTopic(dest) {
     // Preserve the actual queue address and exact session bindings. Never
     // use the leader topic as a catch-all for history or new delegations.
@@ -150,7 +156,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       if (meta.requestId && Object.entries(state.jobs).some(([k,j]) => k.startsWith(callPrefix) &&
           [j.active,...(j.queued || [])].some(t => t?.orchestra?.requestId === meta.requestId))) return { queued:true, duplicate:true };
     }
-    const conv = lane ? null : meta.leader ? s.convId : dest.id?.startsWith('new:') ? null : dest.id;
+    let conv = lane ? null : meta.leader ? s.convId : dest.id?.startsWith('new:') ? null : dest.id;
     const topic = meta.leader ? s : workerTopic(dest);
     const delivery = topic.threadId ? topicDeepLink(topic.chatId, topic.threadId) || t('Topic #{id}', { id: topic.threadId })
       : topic.chatId === owner ? t('Private chat with the bot') : t('General topic');
@@ -164,25 +170,41 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     let workdir = dest.workdir || getProjectDir(dest.project);
     let key = lane ? callPrefix + meta.callId : meta.leader ? leadKey : dest.jobKey || (dest.ctx ? getJobKey(ctx) : `orchestra:${conv || dest.project + ':' + dest.agent}`);
     checkQueue(key);
-    if (meta.automatic && !meta.leader && workspaceBusy(key, workdir)) {
-      // A new delegated session may run beside the busy one in its own git worktree.
+    // Parallel by default: a new task for a busy session starts its own session in its own git
+    // worktree instead of waiting in that session's queue. Only an explicit continuation
+    // (continueSession: same context), the replies that return to a session and owner-approved
+    // operations bound to their session keep the queue.
+    const parallel = meta.automatic && !meta.leader && !meta.continueSession && !meta.ownerApproval && jobBusy(key);
+    let target = dest.id, parallelSession = false;
+    if (meta.automatic && !meta.leader && (parallel || workspaceBusy(key, workdir))) {
+      // The new task may run beside the busy one in its own git worktree.
       let isolated = null;
-      if (!conv && !dest.jobKey && !dest.ctx && !dest.workdir) {
-        try { isolated = isolate(workdir, dest.project); }
+      if (parallel || (!conv && !dest.jobKey && !dest.ctx && !dest.workdir)) {
+        try { isolated = isolate(parallel ? getProjectDir(dest.project) : workdir, dest.project); }
         catch (error) { log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)}); }
       }
-      if (!isolated) throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
-      workdir = isolated;
-      key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
-      log({event:'orchestra.worktree', project:dest.project, workdir});
+      if (isolated) {
+        workdir = isolated;
+        key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
+        // A fresh session in its own folder, not a continuation of the busy one.
+        conv = null;
+        target = null;
+        parallelSession = parallel;
+        log({event:'orchestra.worktree', project:dest.project, workdir, parallel});
+      } else if (!parallel || workspaceBusy(key, workdir)) {
+        throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
+      }
+      // Not a git project and the folder is free: keep the old behaviour and wait in the queue.
     }
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? `↪ ${meta.from || t('Orchestrator')}` : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
       workdirOverride:workdir, preserveMainConv:true, quiet:true,
-      orchestra:{ ...meta, target:dest.id, delivery },
+      orchestra:{ ...meta, target, delivery },
     });
-    return meta.from === 'orchestrator' ? { ...result, delivery } : result;
+    // Tell the leader the task went to a new parallel session, not the busy one it addressed.
+    const out = parallelSession ? { ...result, newSession:true, parallel:true } : result;
+    return meta.from === 'orchestrator' ? { ...out, delivery } : out;
   }
 
   function initLeader(meta, id) {

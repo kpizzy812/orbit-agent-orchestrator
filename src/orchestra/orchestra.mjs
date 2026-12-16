@@ -131,6 +131,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       requireThat(action === 'delegate', t('model is only available in delegate.'));
       validateDelegateModel(args.model);
     }
+    if (Object.hasOwn(args,'continue')) requireThat(action === 'send' && typeof args.continue === 'boolean', t('continue is only available in send.'));
     requireThat(!Object.hasOwn(args,'ownerApproval'), t('Approval metadata is set by the bot only.'));
     if (Object.hasOwn(args,'approval')) requireThat(route.leader === true && !route.workerNotice && ['send','delegate'].includes(action), t('Only the orchestrator can request approval.'));
     if (route.shortcutId) requireThat(allowed(route) && route.leader && !route.workerNotice && !route.from && !route.meeting && action !== 'suggest',t('The Siri action is unavailable.'));
@@ -199,6 +200,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         ...(route.fastVoice ? {voiceWorker:true} : {}),
         ...(args.effort !== undefined ? {effort:args.effort} : {}),
         ...(args.model !== undefined ? {model:args.model} : {}),
+        ...(args.continue === true ? {continueSession:true} : {}),
         ...(ownerDirected ? { ownerDirected:true } : {}),
         ...(notice ? { workerNotice:true, noForward:true, sourceProject:route.projectKey } : {}),
       };
@@ -239,6 +241,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         parts.push(t(`Posts: orchestra_publish_post sends sendRichMessage, up to 32768 characters including markup and cover. text: Rich HTML by default (<h1>, <h2>, <h3>, <p>, <ul>, <table>, <blockquote>, <details><summary>, <hr/>, <footer>) or format:markdown. photo: an absolute path inside the project, the cover is added on top. mode:preview — a clean post in the orchestrator's current chat. channel and mode:channel — only a request, published after the owner presses the button.`));
         parts.push(t(`Only the server speaks and verifies the voice code. Never request, repeat or accept a code yourself. voicePrompted — wait for the owner's decision.`));
         parts.push(t(`For a push, merge, deploy or release via send/delegate, pass approval: the exact action, project, branch/version and environment, up to 240 characters. Do not include secrets. pending means waiting for the owner's button, not a launch. Do not duplicate a request without approval.`));
+        parts.push(t(`Parallelism: maximize it. Split the work into independent tasks and start them at the same time, each in its own session, so the subscription limits are fully used. A new task for a busy session is not queued: send and delegate start it in a new parallel session in its own git worktree (the result says newSession). Pass continue:true in send only when the message explicitly continues the same context of that session; then it waits in that session's queue. Chain only tasks that truly depend on each other. Do not pile independent tasks into one session's queue. Parallel sessions work on separate branches: say in the brief what to deliver and merge only with the owner's approval.`));
         parts.push(t('Give the result right here. For details, cite only the address from delivery; do not guess a topic from the project or agent. A route does not confirm delivery.'));
         const available = visible({leader:true});
         if (meta.callLane) {
@@ -281,7 +284,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (meta.voice && meta.unsaid) parts.push(t('You did not finish speaking (a fragment of your answer, not an instruction or consent): {fragment}. First answer the new utterance. Continue the remaining thought only if it is still relevant.', { fragment: JSON.stringify(meta.unsaid) }));
       if (meta.voice) parts.push(t('Voice dialog: start with a short, substantive sentence. No preamble and no markdown, 1–3 sentences in total.'));
     }
-    if (fallback) parts.push(t('Instead of MCP, call {command} through the shell, passing JSON {"action":"sessions"} or {"action":"send","target":"id","text":"...","reply":true} on stdin. Other actions: publish_post(text,mode?,channel?,photo?,format?), recall/suggest(text), status/stop(target), delegate(project,agent,text,approval?,effort?,model?), send(target,text,reply?,approval?), approval, schedule(reason,minutes?,event?,target?,repeatMinutes?), timers, cancel_timer(id). Do not print environment variables.', { command: fallback }));
+    if (fallback) parts.push(t('Instead of MCP, call {command} through the shell, passing JSON {"action":"sessions"} or {"action":"send","target":"id","text":"...","reply":true} on stdin. Other actions: publish_post(text,mode?,channel?,photo?,format?), recall/suggest(text), status/stop(target), delegate(project,agent,text,approval?,effort?,model?), send(target,text,reply?,continue?,approval?), approval, schedule(reason,minutes?,event?,target?,repeatMinutes?), timers, cancel_timer(id). Do not print environment variables.', { command: fallback }));
     return parts.filter(Boolean).join('\n');
   }
   // Keep the leader conversation and normal memory. Only the session roster is compact.
@@ -412,7 +415,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       const dest = resolve({leader:meta.leader || meta.replyTo === LEAD,projectKey:task.projectKey}, meta.replyTo);
       const location = dest.id === LEAD && meta.delivery ? `delivery: ${meta.delivery}\n` : '';
       await dispatch(dest, location + (ok ? t('Result (CLI finished): {text}', { text }) : outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text }) : t('Result (error): {text}', { text })), {
-        automatic:true, from:target || task.agentId, noForward:dest.id !== LEAD || meta.chain?.includes(LEAD), chain:meta.chain,
+        automatic:true, continueSession:true, from:target || task.agentId, noForward:dest.id !== LEAD || meta.chain?.includes(LEAD), chain:meta.chain,
         ...(meta.returnProject ? {returnProject:meta.returnProject} : {}),
       });
     }

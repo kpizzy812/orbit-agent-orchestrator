@@ -11,9 +11,27 @@ const LEAD = 'orchestrator';
 const MAX_WORKER_CHAIN = 16;
 // Catch common omitted approval fields, including commands delegated with
 // a vague 'do it' after a concrete voice request. This is not a shell sandbox.
-const SENSITIVE_OP = /\b(?:push|merge|deploy(?:ment)?|release|publish|production|prod)\b/iu;
+const SENSITIVE_OP = /\b(?:push|merge|deploy(?:ment)?|release|publish|production|prod|rollback|roll back)\b/iu;
+// Only an obvious negation or question right before the word makes a task harmless
+// ("do not deploy", "whether we can deploy"). When in doubt the task is blocked.
+const SENSITIVE_SAFE = /(?:\b(?:do not|don't|dont|never|not|without|no)|\b(?:whether(?: (?:we|i|you) can)?|can we|should we|may we|is it (?:safe|ok|okay) to|check if))\s+(?:(?!forget|miss)[\p{L}\p{N}'-]+\s+)?$/iu;
+const SENSITIVE_NEUTRAL = /\brelease[- ]notes?\b|\bchangelog\b/giu;
+const flat = text => String(text).normalize('NFKC').replace(/\p{Cf}/gu,'');
 function sensitiveOperation(text) {
-  return data('orchestra.sensitiveOp', SENSITIVE_OP).test(String(text).normalize('NFKC').replace(/\p{Cf}/gu,''));
+  return data('orchestra.sensitiveOp', SENSITIVE_OP).test(flat(text));
+}
+// True when the task text would push, deploy, merge or release something and no negating/questioning context is obvious.
+function needsApproval(text) {
+  const source = data('orchestra.sensitiveOp', SENSITIVE_OP);
+  const neutral = data('orchestra.sensitiveNeutral', SENSITIVE_NEUTRAL);
+  const safe = data('orchestra.sensitiveSafe', SENSITIVE_SAFE);
+  const body = flat(text).replace(new RegExp(neutral.source, neutral.flags.includes('g') ? neutral.flags : neutral.flags + 'g'), ' ');
+  const re = new RegExp(source.source, source.flags.includes('g') ? source.flags : source.flags + 'g');
+  for (const m of body.matchAll(re)) {
+    const clause = body.slice(Math.max(0, m.index - 40), m.index).split(/[.,;:!?\n]/).pop();
+    if (!safe.test(clause)) return true;
+  }
+  return false;
 }
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
 const clean = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').slice(0, 3200);
@@ -152,6 +170,11 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       // budget() in dispatch. Worker-to-worker send keeps the anti-loop rules: no noForward routes,
       // no revisiting a chain member (below) and a depth ceiling of MAX_WORKER_CHAIN.
       const leaderHop = route.leader === true && !route.workerNotice;
+      // Server-side precheck before anything is resolved or submitted. Siri has its own confirmation path below.
+      if (leaderHop && !siri && !Object.hasOwn(args,'approval') && needsApproval(text)) {
+        log('approval_required', targetOf(route), target || args.project);
+        throw Object.assign(new Error(t('The task looks like a push, deploy, merge, release or publication. Pass approval with the exact action, project, branch and environment (up to 240 characters), otherwise the task is not started.')), { status: 400 });
+      }
       const chain = leaderHop ? [from] : [...(route.chain || []), from];
       requireThat(from && (leaderHop || (chain.length <= MAX_WORKER_CHAIN && !route.noForward)), t('No sender address, or the chain limit was reached.'));
       let dest;

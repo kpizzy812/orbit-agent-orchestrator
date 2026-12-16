@@ -238,7 +238,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
             // Inside a split utterance a failed part is a gap, not a reason to drop the call.
             if (msg.more === true || held) { text = ''; lost = true; }
             else if (msg.interrupted) text = ''; // A failed classification must not discard paused audio.
-            else if (++sttFailures >= 3) throw err;
+            else if (++sttFailures >= 3) throw Object.assign(err instanceof Error ? err : new Error('stt'), { endsCall: true });
             else text = ''; // One failed recognition never ends a live call.
           }
           if (current !== call || !valid()) return;
@@ -270,7 +270,13 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
             }
             send({type:'transcript',id:msg.id,text});
           }
-        }).catch(() => { send({type:'error'}); stop(); }).finally(() => { pending--; });
+        }).catch(err => {
+          // Content-free: the error name only. Repeated recognition failure ends the call; any other failure
+          // of one utterance (approval check, claim bookkeeping, a write) is dropped for that utterance only.
+          log(JSON.stringify({event:'voice.rtc.turn_error', code:String(err?.code || err?.name || 'error').slice(0,40), ends_call:err?.endsCall === true}));
+          if (err?.endsCall === true) { send({type:'error'}); stop(); return; }
+          send({type:'transcript',id:msg.id,text:''});
+        }).finally(() => { pending--; });
       });
       send(request);
     });

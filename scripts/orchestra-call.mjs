@@ -16,6 +16,7 @@ if (Object.hasOwn(orchestra,'effort')) {
   if (orchestra.action !== 'delegate') throw Error('effort requires delegate');
   validateDelegateEffort(orchestra.agent,orchestra.effort);
 }
+if (Object.hasOwn(orchestra,'continue') && (orchestra.action !== 'send' || typeof orchestra.continue !== 'boolean')) throw Error('continue requires send and a boolean');
 if (Object.hasOwn(orchestra,'model')) {
   if (orchestra.action !== 'delegate') throw Error('model requires delegate');
   validateDelegateModel(orchestra.model);

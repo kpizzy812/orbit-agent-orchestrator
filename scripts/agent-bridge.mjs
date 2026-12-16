@@ -30,8 +30,9 @@ const orchestraTools = [
   }, ['text']),
   orchestraTool('approval', 'Verify Telegram owner approval for this task only; null means none.'),
   orchestraTool('sessions', 'List available sessions and their IDs.'),
-  orchestraTool('send', 'Send a message to another session or the orchestrator.', {
+  orchestraTool('send', 'Send a message to another session or the orchestrator. A new task for a busy session starts in a new parallel session (own git worktree); pass continue:true only to continue the same context.', {
     target, text:string, approval, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
+    continue:{type:'boolean', description:'true only to continue the SAME context of that session (queued behind its current work). By default a new task for a busy session starts a new parallel session in its own git worktree.'},
   }, ['target','text']),
   orchestraTool('delegate', 'Delegate a task to an agent in a project.', {
     project:string, agent:string, text:string, approval,

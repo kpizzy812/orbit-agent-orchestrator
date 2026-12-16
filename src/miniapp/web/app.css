@@ -493,3 +493,6 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 .att-x { position: absolute; top: 2px; right: 2px; width: 24px; height: 24px; border-radius: 12px; font-size: 18px; line-height: 22px; color: var(--text-2); }
 .att-x:active { background: var(--fill); }
 #chat-view.dropping #scroller { outline: 2px dashed var(--violet); outline-offset: -10px; }
+
+#update-banner { display: block; margin: 8px 12px 0; padding: 8px 12px; border-radius: 10px; font-size: 13px; text-align: center;
+  color: var(--text, inherit); background: color-mix(in srgb, currentColor 8%, transparent); text-decoration: none; opacity: .85; }

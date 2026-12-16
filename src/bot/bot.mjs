@@ -47,6 +47,7 @@ import { tidySessions } from '../miniapp/session-list.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
+import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
@@ -5099,7 +5100,7 @@ const tmaApi = {
   },
   sessions() {
     const ctx = getCtx(OWNER_ID, 0);
-    return { readiness:setupStatus(), sessions: tmaSessions(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
+    return { readiness:setupStatus(), sessions: tmaSessions(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), update: updateChecker.banner(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
   },
   chats(projectKey, agentId) {
     const ctx = getCtx(OWNER_ID, 0);
@@ -5227,6 +5228,23 @@ function sendVoiceLaunch() {
     reply_markup:{ inline_keyboard:[[voiceButton(OWNER_ID)]] },
   });
 }
+// Self-hosted update notice: one anonymous read of the public releases API per day; off with ORBIT_UPDATE_CHECK=off.
+const updateCfg = updateCheckConfig(ENV);
+const updateChecker = createUpdateChecker({
+  current: readLocalVersion(), repo: updateCfg.repo, enabled: updateCfg.enabled && (!WORKER_MODE || ADMIN_MODE),
+  store: (state.update ||= {}), save: saveState,
+  notify: async (r) => {
+    const notes = trimNotes(r.notes);
+    await tgSend(OWNER_ID, 0, [
+      t('🆕 Orbit {version} is available (installed: {current}).', { version: escapeHtml(r.version), current: escapeHtml(readLocalVersion() || '?') }),
+      notes && `\n${escapeHtml(notes)}`,
+      `\n${t('Release notes')}: ${escapeHtml(r.url)}`,
+      `\n${t('Update')}:\n<pre>git pull --ff-only &amp;&amp; npm ci\n# systemd: systemctl --user restart orbit\n# Docker: docker compose up -d --build</pre>`,
+      t('Turn these notices off: ORBIT_UPDATE_CHECK=off in .env.'),
+    ].filter(Boolean).join('\n'), { parse_mode: 'HTML', disable_web_page_preview: true });
+  },
+});
+updateChecker.start();
 function startTma() {
   if (!TMA_URL) return;
   const refreshProfile = () => tg('getMe').then(me => { botProfile = me; }).catch(() => {});

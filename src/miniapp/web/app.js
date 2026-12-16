@@ -210,6 +210,7 @@ async function loadSessions() {
     updatePanel($('setup-panel'), d.readiness, store);
     $('hub-detail').textContent = d.orchestrator === false ? t('Disabled') : t('Voice and text');
     updateNotice();
+    showUpdate(d.update);
     if (!S.seen) { S.seen = Object.fromEntries(S.sessions.map((s) => [s.id, s.updatedAt || 0])); store.set('seen', S.seen); }
     const nowRunning = new Set(S.sessions.filter((s) => s.running).map((s) => s.id));
     for (const s of S.sessions) {
@@ -391,6 +392,12 @@ function renderHeader() {
 function playback() {
   const { neural, rate } = store.get('voice.playback', {});
   return { voice:rtcVoice(neural, S.fish), rate, error:toast, hold:call?.holdPlayback };
+}
+function showUpdate(u) {
+  const a = $('update-banner');
+  const ok = u && typeof u.version === 'string' && /^https:\/\/github\.com\//.test(u.url || '');
+  a.hidden = !ok;
+  if (ok) { a.textContent = t('Version {version} is available', { version: u.version }); a.href = u.url; }
 }
 function updateNotice() {
   $('replay-notice').hidden = !isFishVoice(playback().voice);

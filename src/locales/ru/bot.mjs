@@ -536,4 +536,8 @@ export default {
   'available': 'доступна',
   '  • <code>{id}</code>: {active} running, {sessions} sessions · {state}': '  • <code>{id}</code>: запущено {active}, сессий {sessions} · {state}',
   '  Current chat is on <code>{id}</code>': '  Текущий чат на подписке <code>{id}</code>',
+  '🆕 Orbit {version} is available (installed: {current}).': '🆕 Вышла версия Orbit {version} (установлена: {current}).',
+  'Release notes': 'Что нового',
+  'Update': 'Обновление',
+  'Turn these notices off: ORBIT_UPDATE_CHECK=off in .env.': 'Отключить эти уведомления: ORBIT_UPDATE_CHECK=off в .env.',
 };

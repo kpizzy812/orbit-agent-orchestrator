@@ -43,6 +43,7 @@ import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
 import { tidySessions } from '../miniapp/session-list.mjs';
+import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
@@ -1158,7 +1159,8 @@ function recordUsage(convId, usage) {
   saveState(state);
 }
 
-function recordConversation(ctx, convId, titlePreview, updateActive = true, projectKeyOverride = null, agentIdOverride = null, workdir = null) {
+let autoTitler = null; // set up with the voice services below
+function recordConversation(ctx, convId, titlePreview, updateActive = true, projectKeyOverride = null, agentIdOverride = null, workdir = null, message = null) {
   if (!convId) return;
   if (updateActive) setCtxConv(ctx, convId);
   const pKey = projectKeyOverride || ctx.projectKey;
@@ -1180,6 +1182,7 @@ function recordConversation(ctx, convId, titlePreview, updateActive = true, proj
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 20);
   saveState(state);
+  if (message?.text) autoTitler?.note(convId, message.text, message.id, !existing);
 }
 
 function recordMsgRoutes(chatId, msgIds, convId, projectKey, agentId, workdir = null, jobKey = null) {
@@ -2781,7 +2784,7 @@ async function runTaskBody(task) {
       if (isTopicCtx(threadId) && !state.contexts[makeCtxKey(chatId, threadId)]) return;
       const currentCtx = getCtx(chatId, threadId);
       const stillSelected = currentCtx.projectKey === projectKey && currentCtx.agentId === agent.id && getCtxWorkdir(currentCtx) === cwd;
-      if (!task.orchestra?.leader) recordConversation(currentCtx, id, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd);
+      if (!task.orchestra?.leader) recordConversation(currentCtx, id, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd, { id: task.id, text: task.prompt });
       if (statusMsgId) recordMsgRoutes(chatId, [statusMsgId], id, projectKey, agent.id, cwd, jobKey);
     },
     onBackgroundTasksChanged(_count, tasks) {
@@ -2972,7 +2975,7 @@ async function runTaskBody(task) {
   const latestCtx = getCtx(chatId, threadId);
   if (acc.convId) {
     const stillSelected = latestCtx.projectKey === projectKey && latestCtx.agentId === agent.id && getCtxWorkdir(latestCtx) === cwd;
-    if (!task.orchestra?.leader) recordConversation(latestCtx, acc.convId, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd);
+    if (!task.orchestra?.leader) recordConversation(latestCtx, acc.convId, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd, { id: task.id, text: task.prompt });
   }
   if (acc.usage) {
     recordUsage(acc.convId, acc.usage);
@@ -4969,6 +4972,17 @@ const voiceBrain = fastBin ? createVoiceBrain({
   env:agentEnv({}, fastConfig.agent==='codex'?'':fastConfig.agent),timeoutMs:Number(ENV.VOICE_FAST_TIMEOUT_MS) || 20000,
   register:(token,route)=>agentFileRoutes.set(token,route),unregister:token=>agentFileRoutes.delete(token),
   log:entry=>console.error(JSON.stringify(entry)),
+}) : null;
+const titleBin = TMA_URL && ENV.AUTO_TITLES !== '0' ? findBinary(ENV.CLAUDE_BIN || 'claude') : null;
+autoTitler = titleBin ? createAutoTitler({
+  store: (state.titleStore ||= {}),
+  run: claudeTitleRunner({ bin: titleBin, env: agentEnv({}, 'claude'), cwd: os.tmpdir() }),
+  apply: (convId, title) => {
+    for (const list of Object.values(state.history || {})) for (const c of list) if (c.id === convId) c.title = title;
+    saveState(state);
+  },
+  save: () => saveState(state),
+  log: entry => console.error(JSON.stringify(entry)),
 }) : null;
 const voiceDialog = createVoiceDialog({ state, dataDir:DATA_DIR, save:() => saveState(state), send:tgSend });
 const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID,url:TMA_URL,orchestra,tts:shortcutSpeech(shortcutTts,fish),send:tgSend,

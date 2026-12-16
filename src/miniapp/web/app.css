@@ -81,6 +81,16 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .copy:active { background: var(--fill-2); } .copy svg { width: 14px; height: 14px; }
 .code pre { margin: 0; padding: 12px 14px; overflow-x: auto; font: 13px/1.55 var(--mono); tab-size: 2; }
 .code pre code { background: none; padding: 0; font-size: inherit; }
+/* Syntax colours come only from the Orbit palette: violet keywords, aqua strings, quiet comments and numbers. */
+.tk-kw { color: var(--violet); font-weight: 600; }
+.tk-str { color: var(--accent); }
+.tk-num, .tk-lit { color: color-mix(in srgb, var(--violet) 55%, var(--accent)); }
+.tk-comment { color: var(--text-3); font-style: italic; }
+.tk-fn { color: color-mix(in srgb, var(--accent) 60%, var(--text)); }
+.tk-prop { color: color-mix(in srgb, var(--violet) 60%, var(--text)); }
+.tk-add { color: var(--accent); background: var(--accent-soft); display: inline-block; min-width: 100%; }
+.tk-del { color: var(--danger); display: inline-block; min-width: 100%; }
+.copy.done { color: var(--accent); background: var(--accent-soft); }
 .tools { display: flex; gap: 2px; margin-top: 6px; margin-left: -8px; align-items: center; }
 .msg.ai > div { min-width:0; }
 .tool { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: var(--text-3); }

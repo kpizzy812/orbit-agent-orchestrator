@@ -153,3 +153,23 @@ test('recognition that returns after the call ended sends nothing', async t => {
   release(); await tick(); await tick();
   assert.deepEqual([d.texts(), d.repeats(), d.out.length], [[], 0, mark]);
 });
+
+test('a failure while handling one utterance drops that utterance only; the call and the microphone stay up', async t => {
+  let child, calls = 0; const logs = [];
+  const rtc = createRtc({python:process.execPath, espeak:process.execPath, transcribe:async () => ({text:'phrase'}), log:l => logs.push(l),
+    handleVoice:async () => { if (++calls === 1) throw new Error('private details must not be logged'); return null; },
+    launch() { child = Object.assign(new EventEmitter(), {stdin:new PassThrough(), stdout:new PassThrough()}); return child; }});
+  t.after(() => rtc.close());
+  const answer = rtc.offer('owner', offer, () => true);
+  child.stdout.write(JSON.stringify({type:'answer', sdp:'x'})+'\n');
+  await answer;
+  child.stdin.read();
+  const out = [];
+  child.stdin.on('data', d => { for (const l of String(d).split('\n').filter(Boolean)) out.push(JSON.parse(l)); });
+  const speech = id => child.stdout.write(JSON.stringify({type:'speech', id, audio:Buffer.from('x').toString('base64')})+'\n');
+  speech('1'); await tick(); speech('2'); await tick();
+  assert.ok(!out.some(m => m.type === 'error'), 'no call-ending error');
+  assert.deepEqual(out.filter(m => m.type === 'transcript').map(m => [m.id, m.text]), [['1', ''], ['2', 'phrase']]);
+  assert.equal(logs.length, 1);
+  assert.doesNotMatch(logs[0], /private details/);
+});

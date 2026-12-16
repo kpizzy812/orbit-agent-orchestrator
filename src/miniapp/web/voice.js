@@ -266,7 +266,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   const queue = [];
   const supportsRtc = !!api && rtcSupported(browser);
   let useRtc = false, fellBack = false, rtc, neuralVoice, radio, bargeEnabled = true, silenceMs = 1500;
-  let rtcPhase = 'listening', awaitingReply = false, capturing = false, issue = '';
+  let sayId = 0, rtcPhase = 'listening', awaitingReply = false, capturing = false, issue = '';
   const phases = {
     recognizing:t('Recognizing…'), thinking:t('Thinking…'), synthesizing:t('Synthesizing…'),
     speaking:t('Speaking…'), paused:t('Paused…'),
@@ -379,6 +379,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       },
       transcript(text) { stopDraft(true); if (!isSpeechNoise(text)) send(text); },
       phase:showPhase,
+      chunk(event) { karaoke?.chunk(event.index, event); },
       failed(error) {
         stopDraft();
         rtc = null;
@@ -456,9 +457,9 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   function next() {
     if (current || !queue.length || !active || paused || userVoice) return;
     if (rtc) {
-      while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice)) {
+      while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice, sayId + 1)) {
         const sent = queue.shift(); // never inside an optional call: it would be skipped without karaoke
-        karaoke?.sent(sent.seg, rate);
+        karaoke?.sent(sent.seg, rate, ++sayId);
       }
       return;
     }

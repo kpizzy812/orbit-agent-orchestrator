@@ -209,6 +209,61 @@ def fish_audio(hz=44100):
     return base64.b64encode(out.getvalue()).decode()
 
 
+class PhraseEvents(unittest.IsolatedAsyncioTestCase):
+    async def test_phrase_event_carries_index_duration_and_text_span(self):
+        events = []
+
+        async def output(**msg):
+            s.command(dict(type='fish', id=msg['id'], audio='ok'))
+
+        class Channel:
+            readyState = 'open'
+            bufferedAmount = 0
+            def send(self, raw):
+                events.append(json.loads(raw))
+
+        s = worker.Session(output)
+        s.channel = Channel()
+        s.barge = True
+        s.voice = 'fish'
+        long_text = 'One two three. ' + 'Words ' * 40 + 'End.'
+        s.message(json.dumps(dict(type='say', id=3, text=long_text)))
+        s.message(json.dumps(dict(type='say', id=4, text='Second.')))
+        s.message(json.dumps(dict(type='say', text='No id.')))
+        with patch.object(worker, 'fish_pcm', return_value=bytes(96000)):
+            while s.playback.queue or s.playback.job or s.playback.audio:
+                await s.playback.recv()
+                if s.playback.job:
+                    await s.playback.job
+        phrases = [e for e in events if e['type'] == 'phrase']
+        self.assertEqual([e['index'] for e in phrases[:-1]][-1], 3)
+        self.assertEqual(phrases[-1]['index'], 4)
+        self.assertTrue(all(e['ms'] == 1000 for e in phrases))
+        mine = [e for e in phrases if e['index'] == 3]
+        self.assertGreater(len(mine), 1)  # the long phrase is cut into chunks, each reports its own span
+        self.assertEqual(mine[0]['from'], 0)
+        self.assertEqual([e['to'] for e in mine[:-1]], [e['from'] for e in mine[1:]])
+        self.assertEqual(mine[-1]['to'], mine[-1]['chars'])
+        self.assertEqual([e['more'] for e in mine], [True] * (len(mine) - 1) + [False])
+        self.assertEqual(len(phrases), len(mine) + 1)  # a say without an id produces no event
+
+    async def test_bad_id_is_ignored_and_old_clients_get_no_event(self):
+        events = []
+
+        class Channel:
+            readyState = 'open'
+            bufferedAmount = 0
+            def send(self, raw):
+                events.append(json.loads(raw))
+
+        s = worker.Session(None)
+        s.channel = Channel()
+        s.message(json.dumps(dict(type='say', id='x', text='Hello.')))
+        self.assertEqual(len(s.playback.queue[0]), 3)
+        s.playback.on_start((1, 5, 0, 5, False), 100)
+        self.assertEqual(events, [])  # barge not negotiated: legacy client
+
+
 class FishPlayback(unittest.IsolatedAsyncioTestCase):
     async def test_short_fish_requests_keep_order_and_do_not_break_capture(self):
         sent = []

@@ -293,7 +293,9 @@ class Playback(AudioStreamTrack):
         self.timing = None
         self.paused = False
         self.on_phase = None
+        self.on_start = None  # called with the tag and the duration of each client phrase chunk that starts playing
         self.audio_text = self.job_text = ''
+        self.audio_tag = self.job_tag = None
         self.total_bytes = 0
 
     async def warm(self, voice):
@@ -341,7 +343,10 @@ class Playback(AudioStreamTrack):
                 self.audio = memoryview(self.job.result())
                 self.total_bytes = len(self.audio)
                 self.audio_text = self.job_text
+                self.audio_tag = None if self.notice_job else self.job_tag
                 self.notice_audio = self.notice_job
+                if self.audio_tag and self.on_start:
+                    self.on_start(self.audio_tag, len(self.audio) * 1000 // 96000)
             except asyncio.CancelledError:
                 pass
             except Exception:
@@ -356,14 +361,21 @@ class Playback(AudioStreamTrack):
             if not phrase and not self.audio and self.next_notice and time.monotonic() >= self.echo_until:
                 phrase = self.next_notice()
                 self.notice_job = bool(phrase)
+            tag = phrase[3] if phrase and len(phrase) > 3 and not self.notice_job else None
             if phrase and not self.notice_job and phrase[2] in FISH_VOICES:
                 part, rest = fish_phrase(phrase[0])
                 if rest:
-                    self.queue.appendleft((rest, *phrase[1:]))
+                    after = tag and (tag[0], tag[1], tag[2] + len(phrase[0]) - len(rest))
+                    self.queue.appendleft((rest, *phrase[1:3], *([after] if tag else [])))
+                if tag:
+                    tag = (tag[0], tag[1], tag[2], tag[2] + len(phrase[0]) - len(rest), bool(rest))
                 phrase = (part, *phrase[1:])
+            elif tag:
+                tag = (tag[0], tag[1], tag[2], tag[1], False)
             if phrase:
                 self.job_text = phrase[0]
-                self.job = asyncio.create_task(self.render(*phrase))
+                self.job_tag = tag
+                self.job = asyncio.create_task(self.render(*phrase[:3]))
                 if self.timing:
                     self.timing(self.job)
         frame = av.AudioFrame(format='s16', layout='mono', samples=960)
@@ -407,6 +419,7 @@ class Session:
         self.last_phase = None
         self.thinking = False
         self.playback.on_phase = self.phase
+        self.playback.on_start = self.started
 
     def phase(self):
         if self.barge is None:
@@ -427,6 +440,12 @@ class Session:
         if value != self.last_phase:
             self.last_phase = value
             self.send(type='phase', phase=value)
+
+    def started(self, tag, ms):
+        # A client phrase chunk starts playing: its exact duration and the part of the phrase text it covers.
+        sid, total, start, end, more = tag
+        if self.barge is not None and isinstance(sid, int):
+            self.send(type='phrase', index=sid, ms=ms, **{'from': start, 'to': end, 'chars': total, 'more': more})
 
     def reset(self):
         self.pending.clear()
@@ -534,7 +553,10 @@ class Session:
                     raise ValueError()
                 if '[QUIET]' not in text.upper():
                     self.thinking = False
-                    self.playback.queue.append((text.strip(), rate, voice))
+                    sid = msg.get('id')
+                    text = text.strip()
+                    tag = (sid, len(text), 0) if type(sid) is int and 0 <= sid < 1 << 31 else None
+                    self.playback.queue.append((text, rate, voice, tag) if tag else (text, rate, voice))
             else:
                 raise ValueError()
         except (ValueError, KeyError, TypeError, RecursionError):

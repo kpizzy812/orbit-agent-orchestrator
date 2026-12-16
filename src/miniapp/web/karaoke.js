@@ -4,6 +4,7 @@
 // Where the position comes from, best first:
 //   1. exact word timings        -> words(seg, [{ at, from, to }])        (ms from the start of the phrase)
 //   2. engine word boundaries    -> boundary(seg, charIndex)              (speechSynthesis `boundary` events)
+//   2b. WebRTC phrase events     -> chunk(id, { ms, from, to, chars })    (the server says when a phrase starts and how long it is)
 //   3. estimate                  -> characters / speed, from the real start, snapped to the real end
 // The estimate learns: every finished phrase (or finished speaking phase over WebRTC) corrects chars-per-second.
 const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
@@ -69,7 +70,14 @@ export function createKaraoke({
     }
     if (clock.running) {
       let elapsed = now() - clock.at - clock.paused - (clock.pausedAt ? now() - clock.pausedAt : 0), pos = 0;
-      for (const seg of clock.sent) {
+      const head = clock.sent[0];
+      if (head?.chunk) {
+        const c = head.chunk, paused = clock.paused + (clock.pausedAt ? now() - clock.pausedAt : 0) - c.pause0;
+        const done = clamp((now() - c.began - paused) / c.ms, 0, .97);
+        const spoken = (c.f0 + (c.f1 - c.f0) * done) * head.len - head.lead;
+        paint(head, place(head, spoken / spokenLength(head)));
+      }
+      for (const seg of head?.chunk ? [] : clock.sent) {
         const length = estimate(seg);
         if (elapsed >= length && seg !== clock.sent.at(-1)) { closed(seg); elapsed -= length; continue; }
         paint(seg, place(seg, Math.min(.97, elapsed / length)));
@@ -119,11 +127,23 @@ export function createKaraoke({
       closed(seg);
     },
     // WebRTC: the server speaks the phrases in order; only the phase tells when audio really plays.
-    sent(seg, rate = seg.rate) {
+    sent(seg, rate = seg.rate, id) {
       if (!seg || seg.closed) return;
       seg.rate = rate;
+      if (Number.isInteger(id)) seg.sid = id;
       clock.sent.push(seg);
       if (clock.running) ticking();
+    },
+    // WebRTC: the server reports the start of a phrase chunk. The phrase is exact, the words inside it stay estimated.
+    chunk(id, { ms, from = 0, to = chars, chars = 1 } = {}) {
+      const index = clock.sent.findIndex(seg => seg.sid === id);
+      if (index < 0 || !(ms > 0) || !(chars > 0)) return;
+      for (const old of clock.sent.splice(0, index)) closed(old); // earlier phrases are over
+      const seg = clock.sent[0];
+      if (!clock.running) { clock.running = true; clock.at = now(); clock.paused = clock.pausedAt = 0; }
+      const f0 = clamp(from / chars, 0, 1), f1 = clamp(to / chars, f0, 1);
+      seg.chunk = { began: now(), ms, f0, f1, pause0: clock.paused + (clock.pausedAt ? now() - clock.pausedAt : 0) };
+      ticking();
     },
     phase(name) {
       if (name === 'speaking') {

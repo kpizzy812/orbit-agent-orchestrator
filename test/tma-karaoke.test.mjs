@@ -186,3 +186,54 @@ test('row view: words glow, spoken ones are muted, the phrase is tinted, text is
   assert.equal(row.active, false);
   assert.equal(body.children.length, 1);
 });
+
+test('WebRTC phrase events anchor each phrase: exact start and duration, words inside still estimated', () => {
+  const { k, row, last, advance } = rig({ cps: 5 }); // a deliberately wrong speed: the event must win
+  const a = k.plan(row, 0, 50, { len: 50 }), b = k.plan(row, 50, 100, { len: 50 });
+  k.sent(a, 1, 1); k.sent(b, 1, 2);
+  advance(4000); // synthesizing
+  k.chunk(1, { ms: 2000, from: 0, to: 50, chars: 50 }); // no speaking phase needed to start
+  advance(1000);
+  assert.ok(Math.abs(last().pos - 25) < 2, String(last().pos)); // half of a 2 s phrase
+  advance(3000); // the phrase is over: hold at its end, never run into the next one
+  assert.ok(last().pos > 45 && last().pos <= 50 && last().from === 0, JSON.stringify(last()));
+  k.chunk(2, { ms: 1000, from: 0, to: 50, chars: 50 });
+  assert.equal(a.closed, true); // starting the next phrase closes the previous one
+  advance(500);
+  assert.ok(last().from === 50 && Math.abs(last().pos - 75) < 2, JSON.stringify(last()));
+  k.phase('listening');
+  advance(800);
+  assert.equal(last(), null);
+});
+
+test('WebRTC phrase events: chunks of one long phrase cover consecutive parts; pause freezes; unknown ids are ignored', () => {
+  const { k, row, last, advance } = rig();
+  const seg = k.plan(row, 0, 100, { len: 100 });
+  k.sent(seg, 1, 7);
+  k.chunk(99, { ms: 1000, from: 0, to: 10, chars: 10 }); // not ours
+  assert.equal(row.frames.length, 0);
+  k.chunk(7, { ms: 1000, from: 0, to: 50, chars: 100 });
+  advance(500);
+  assert.ok(Math.abs(last().pos - 25) < 2, String(last().pos));
+  k.phase('paused');
+  advance(2000);
+  const frozen = last().pos;
+  k.phase('speaking');
+  advance(500);
+  assert.ok(last().pos > frozen, 'resumes after the pause');
+  k.chunk(7, { ms: 1000, from: 50, to: 100, chars: 100 }); // second chunk of the same phrase
+  assert.equal(seg.closed, false);
+  advance(500);
+  assert.ok(Math.abs(last().pos - 75) < 2, String(last().pos));
+});
+
+test('WebRTC phrase events with an announcement prefix map spoken offsets to the row text', () => {
+  const { k, row, last, advance } = rig();
+  const seg = k.plan(row, 0, 20, { len: 30, lead: 10 });
+  k.sent(seg, 1, 1);
+  k.chunk(1, { ms: 1000, from: 0, to: 30, chars: 30 });
+  advance(50);
+  assert.equal(last().pos, 0); // the announcement is still being read
+  advance(1000);
+  assert.ok(last().pos > 18, String(last().pos));
+});

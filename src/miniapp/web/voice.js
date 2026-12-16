@@ -2,10 +2,59 @@ import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcClient, rtcSupported, rtcVoice } from './rtc.js';
 import { microphone } from './microphone.js';
+import { createKaraoke } from './karaoke.js';
 import { isSpeechNoise, sentenceEnd, speechText } from './speech.js';
 import { t, data as i18nData } from './i18n.js';
 
 const moderator = 'orchestrator';
+
+// Row view for karaoke: words become spans only while a reply is being followed. The word being spoken
+// glows violet, the rest of its phrase is tinted, what was already said is muted (all CSS, so it fades smoothly).
+export function karaokeRow(body, scroller) {
+  let text = '', words = [], frame = null, followed = true;
+  const touch = () => { followed = false; };
+  scroller?.addEventListener?.('wheel', touch, { passive:true });
+  scroller?.addEventListener?.('touchmove', touch, { passive:true });
+  function build() {
+    body.replaceChildren();
+    words = [];
+    let last = 0;
+    for (const m of text.matchAll(/\S+/gu)) {
+      if (m.index > last) body.append(text.slice(last, m.index));
+      const span = body.ownerDocument.createElement('span');
+      span.className = 'kw';
+      span.textContent = m[0];
+      body.append(span);
+      words.push({ span, a: m.index, b: m.index + m[0].length });
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) body.append(text.slice(last));
+  }
+  function paint() {
+    const now = words.findIndex(w => frame.pos < w.b);
+    const cur = now < 0 ? words.length - 1 : now;
+    words.forEach((w, i) => {
+      w.span.classList.toggle('k-done', i < cur);
+      w.span.classList.toggle('k-now', i === cur);
+      w.span.classList.toggle('k-phrase', i > cur && w.b > frame.from && w.a < frame.to);
+    });
+    const target = words[cur]?.span;
+    if (target && followed && scroller?.getBoundingClientRect) {
+      const box = target.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+      if (box.bottom > view.bottom - 28 || box.top < view.top + 28) scroller.scrollBy?.({ top: box.top - view.top - view.height * .4, behavior: 'smooth' });
+    }
+  }
+  return {
+    get active() { return frame !== null; },
+    set(value) { text = value; if (frame) { build(); paint(); } else body.textContent = value; },
+    get text() { return text; },
+    karaoke(next) {
+      if (!next) { frame = null; body.textContent = text; return; }
+      if (!frame) { followed = true; frame = next; build(); } else frame = next;
+      paint();
+    },
+  };
+}
 const endpoint = '/api/orchestra';
 const normalize = text => text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
@@ -128,10 +177,13 @@ export function turnReader(append, say, announce = () => true, webRtc = () => fa
       }
       if (!end) break;
       const phrase = rest.slice(0, end).trim();
+      const from = state.offset + (rest.length - rest.trimStart().length);
       state.offset += end;
       if (!phrase || /^[.!?…»”"]+$/u.test(phrase)) continue;
       if (!state.started && phrase.length >= 12 && /[.!?…][»”"]*$/u.test(phrase)) state.prefix = phrase;
-      say((state.started || !announce() ? '' : `${name.split(' · ')[0]}. `) + phrase, slot);
+      const lead = state.started || !announce() ? '' : `${name.split(' · ')[0]}. `;
+      // The row and the span of the text being spoken let the view follow the voice (karaoke).
+      say(lead + phrase, slot, { row: state.render, from, to: from + phrase.length, lead: lead.length });
       state.started = true;
     }
   }
@@ -153,7 +205,7 @@ const speechLang = () => i18nData('voice.speechLang', 'en-US');
 const localVoices = synth => synth?.getVoices().filter(v => v.lang.toLowerCase().split(/[-_]/)[0] === speechLang().split('-')[0].toLowerCase()) || [];
 const voiceId = v => v.voiceURI || v.name;
 
-export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}) {
+export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}, karaoke = null) {
   const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
   const synth = browser.speechSynthesis;
   const canSpeak = !!(synth && browser.SpeechSynthesisUtterance);
@@ -224,6 +276,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     // before the first reply audio job. A manual interrupt has no pending reply.
     if (phase === 'listening' && awaitingReply) phase = 'thinking';
     if (phase === 'synthesizing' || phase === 'speaking') awaitingReply = false;
+    karaoke?.phase(phase);
     if (issue) status(issue);
     else if (phase === 'listening') status(idle());
     else if (typeof phase === 'string' && Object.hasOwn(phases, phase)) status(phases[phase], phase);
@@ -250,6 +303,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     awaitingReply = !!rtc && forReply === true;
     if (!audioOnly) onInterrupt?.(provisional);
     queue.length = 0;
+    karaoke?.stop(); // speech is cut: stop following it
     rtc?.interrupt();
     if (rtc?.open) showPhase('listening');
     if (!current) return;
@@ -402,11 +456,14 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   function next() {
     if (current || !queue.length || !active || paused || userVoice) return;
     if (rtc) {
-      while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice)) queue.shift();
+      while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice)) {
+        const sent = queue.shift(); // never inside an optional call: it would be skipped without karaoke
+        karaoke?.sent(sent.seg, rate);
+      }
       return;
     }
-    if (!canSpeak) { queue.length = 0; return; }
-    const { text, slot } = queue.shift();
+    if (!canSpeak) { queue.length = 0; karaoke?.stop(); return; }
+    const { text, slot, seg } = queue.shift();
     const line = new browser.SpeechSynthesisUtterance(text);
     const voices = localVoices(synth);
     line.lang = speechLang();
@@ -415,8 +472,11 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     line.pitch = [1, .85, 1.15, .95, 1.25][slot];
     echo = `${playback().trimEnd()} ${normalize(text)} `.slice(-600);
     current = line;
+    line.onstart = () => karaoke?.start(seg, rate);
+    line.onboundary = e => { if (line === current && e?.name !== 'sentence') karaoke?.boundary(seg, e.charIndex); };
     line.onend = () => {
       if (line !== current) return;
+      karaoke?.end(seg);
       current = null;
       echoUntil = Date.now() + 900;
       status(idle());
@@ -426,6 +486,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     // the microphone keeps listening and the rest of the queue continues.
     line.onerror = () => {
       if (line !== current) return;
+      karaoke?.end(seg, false);
       current = null;
       echoUntil = Date.now() + 900;
       status(idle());
@@ -488,10 +549,24 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       if (!muted) listen();
     },
     stop, interrupt, pause,
-    say(text, slot) {
+    say(text, slot, range) {
       if (!active || paused || (!canSpeak && !rtc)) return;
       // Keep utterances short for mobile synthesis engines.
-      for (const part of speechText(text).match(/[\s\S]{1,180}(?:\s|$)|[\s\S]{1,180}/gu) || []) queue.push({ text: part, slot });
+      const parts = speechText(text).match(/[\s\S]{1,180}(?:\s|$)|[\s\S]{1,180}/gu) || [];
+      const total = Math.max(1, parts.reduce((sum, part) => sum + part.length, 0) - (range?.lead || 0));
+      let used = 0;
+      parts.forEach((part, i) => {
+        let seg;
+        if (karaoke && range?.row) {
+          // Spread the phrase's span of the row text over its parts in proportion to what is spoken.
+          const lead = i === 0 ? Math.min(range.lead || 0, part.length - 1) : 0;
+          const at = n => range.from + Math.round(Math.max(0, n) / total * (range.to - range.from));
+          const from = at(used), to = i === parts.length - 1 ? range.to : at(used + part.length - lead);
+          seg = karaoke.plan(range.row, from, Math.max(to, from), { len: part.length, lead, rate });
+          used += part.length - lead;
+        }
+        queue.push({ text: part, slot, seg });
+      });
       next();
     },
   };
@@ -695,7 +770,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     if (!voice.active && minimized) dispose();
     else controls();
-  }, api, interruptTurn, hidden, text => { liveRow.textContent = text; liveRow.hidden = !text; });
+  }, api, interruptTurn, hidden, text => { liveRow.textContent = text; liveRow.hidden = !text; }, createKaraoke());
   const playback = setupPlayback(panel, voice, controls);
   const silence = find('.silence-ms');
   try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }
@@ -808,18 +883,23 @@ export function mountVoice(body, api, initial, tg, reopen) {
     if (name === t('Me')) item.className = 'outgoing';
     const author = document.createElement('strong');
     author.textContent = name;
-    const content = document.createTextNode(text || '');
+    const content = document.createElement('div');
+    content.className = 'kbody';
+    const row = karaokeRow(content, log);
+    row.set(text || '');
     const head = document.createElement('header');
-    head.append(author, replayButton(api, () => content.data, playbackOptions));
+    head.append(author, replayButton(api, () => row.text, playbackOptions));
     item.append(head, content);
     log.append(item);
     if (log.childElementCount > 61) visual.nextElementSibling.remove();
     log.scrollTop = log.scrollHeight;
     const render = value => {
-      content.data = value;
-      log.scrollTop = log.scrollHeight;
+      row.set(value);
+      // While the voice is being followed the view scrolls to the spoken word, not to the end of the stream.
+      if (!row.active) log.scrollTop = log.scrollHeight;
     };
-    render.interrupted = () => { const mark = ` · ${t('interrupted')}`; if (content.data && !content.data.endsWith(mark)) content.data += mark; };
+    render.karaoke = row.karaoke;
+    render.interrupted = () => { const mark = ` · ${t('interrupted')}`; if (row.text && !row.text.endsWith(mark)) row.set(row.text + mark); };
     return render;
   }
   async function send(text) {

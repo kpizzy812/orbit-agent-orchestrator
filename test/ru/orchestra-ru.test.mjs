@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 const skip = !fs.existsSync(new URL('../../src/locales/ru', import.meta.url));
 const run = (code) => {
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', code], {
-    cwd: new URL('../../', import.meta.url).pathname, env: { ...process.env, ORBIT_LANG: 'ru' }, encoding: 'utf8',
+    cwd: new URL('../../', import.meta.url), env: { ...process.env, ORBIT_LANG: 'ru' }, encoding: 'utf8',
   });
   assert.equal(r.status, 0, r.stderr);
   return JSON.parse(r.stdout);

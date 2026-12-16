@@ -21,6 +21,8 @@ function files(dir, out = []) {
 test('Mini App / Vast / RTC translation keys exist in the Russian catalogs', { skip }, async () => {
   const sources = [...files(path.join(root, 'miniapp')), ...files(path.join(root, 'vast')), path.join(root, 'voice/rtc/probe.mjs')];
   const catalog = {
+    // Attachment prompts are shared with Telegram. Node loads both catalogs.
+    ...(await import(pathToFileURL(path.join(root, 'locales/ru/bot.mjs')).href)).default,
     ...(await import(pathToFileURL(path.join(root, 'locales/ru/miniapp.mjs')).href)).default,
     ...(await import(pathToFileURL(path.join(root, 'locales/ru/vast.mjs')).href)).default,
   };
@@ -30,7 +32,7 @@ test('Mini App / Vast / RTC translation keys exist in the Russian catalogs', { s
   for (const file of sources) {
     const text = readFileSync(file, 'utf8');
     const keys = new Set();
-    for (const m of text.matchAll(/(?<![\w.$])(?:t|data|i18nData)\(\s*'((?:[^'\\\n]|\\.)*)'/g)) keys.add(m[1].replace(/\\'/g, "'"));
+    for (const m of text.matchAll(/(?<![\w.$])(?:t|data|i18nData)\(\s*'((?:[^'\\\n]|\\.)*)'/g)) keys.add(m[1].replace(/\\'/g, "'").replace(/\\n/g, '\n'));
     if (file.endsWith('.html')) {
       for (const m of text.matchAll(/<([a-z0-9]+)\b[^>]*\bdata-i18n(?:\s[^>]*)?>([^<]*)</g)) keys.add(m[2].trim());
       for (const m of text.matchAll(/<[^>]*data-i18n-attrs="([^"]+)"[^>]*>/g)) {

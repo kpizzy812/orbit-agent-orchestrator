@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const catalogFile = new URL('../../src/locales/ru/core.mjs', import.meta.url);
 const skip = !fs.existsSync(new URL('../../src/locales/ru', import.meta.url));
-const root = new URL('../../', import.meta.url).pathname;
+const root = path.resolve(import.meta.dirname, '../..');
 const files = [
   ...fs.readdirSync(path.join(root, 'src/bot')).filter(f => f.endsWith('.mjs') && f !== 'bot.mjs').map(f => `src/bot/${f}`),
   ...fs.readdirSync(path.join(root, 'src/agents')).map(f => `src/agents/${f}`),

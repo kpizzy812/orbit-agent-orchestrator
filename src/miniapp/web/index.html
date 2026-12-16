@@ -66,7 +66,12 @@
     <footer id="dock">
       <div id="cards-chat" class="acards" hidden></div>
       <div id="replay-notice" data-i18n hidden>Replaying sends the text to Fish Audio</div>
+      <div id="att-tray" hidden></div>
       <form id="composer" autocomplete="off">
+        <button id="attach" type="button" aria-label="Attach a photo or file" title="Attach a photo or file" data-i18n-attrs="aria-label title">
+          <svg viewBox="0 0 24 24"><path d="M20 11.5l-7.8 7.8a4.6 4.6 0 01-6.5-6.5l8.2-8.2a3 3 0 014.3 4.3l-8.3 8.3a1.4 1.4 0 01-2-2l7.6-7.6"/></svg>
+        </button>
+        <input id="file" type="file" multiple hidden>
         <textarea id="input" rows="1" placeholder="Message" data-i18n-attrs="placeholder" enterkeyhint="send"></textarea>
         <button id="send" type="submit" aria-label="Send" data-i18n-attrs="aria-label" disabled>
           <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>

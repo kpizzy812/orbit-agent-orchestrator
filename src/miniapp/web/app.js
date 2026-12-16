@@ -7,6 +7,7 @@ import { voiceEntry } from './launch.js';
 import { mountVoice } from './voice.js';
 import { renderMarkdown } from './markdown.js';
 import { createCards } from './cards.js';
+import { createTray, renderTray } from './attach.js';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -109,7 +110,7 @@ async function api(path, body, { stream = false, audio = false, signal, keepaliv
     return res.body;
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(data.error || t('Error {status}', { status: res.status })), { replayMessage:data.error });
+  if (!res.ok) throw Object.assign(new Error(data.error || t('Error {status}', { status: res.status })), { replayMessage:data.error, status:res.status });
   return data;
 }
 function toast(text) {
@@ -434,7 +435,7 @@ function updateThinking() {
   const q = $('queued'); q.hidden = !S.run.queued; q.textContent = S.run.queued ? t('Queued: {n}', { n: S.run.queued }) : '';
   el.send.classList.toggle('running', run);
   el.input.placeholder = run ? t('Agent is busy · you can interrupt') : t('Message');
-  el.send.disabled = !el.input.value.trim() && !run;
+  el.send.disabled = !el.input.value.trim() && !tray.ready.length && !run;
 }
 function confirmPending() {
   if (!S.pending.length) return;
@@ -454,25 +455,76 @@ el.listScroll.addEventListener('scroll', () => el.listBar.classList.toggle('scro
 el.jump.onclick = () => { haptic(); S.stick = true; scrollBottom(true); };
 
 /* ---------- actions ---------- */
+function uploadFile(file, { name, progress, signal }) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/attach');
+    xhr.setRequestHeader('authorization', `tma ${tg?.initData || ''}`);
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(name));
+    xhr.setRequestHeader('content-type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) progress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status === 200 && data.id) return resolve(data);
+      reject(new Error(data.error || (xhr.status === 413 ? t('The file is too large (limit {mb} MB)', { mb: 20 }) : t('Error {status}', { status: xhr.status }))));
+    };
+    xhr.onerror = () => reject(new Error(t('Upload failed')));
+    signal?.addEventListener('abort', () => { xhr.abort(); reject(new Error('aborted')); });
+    xhr.send(file);
+  });
+}
+const tray = createTray({
+  upload: uploadFile, t,
+  discard: (ids) => { api('/api/attach/discard', { ids }).catch(() => {}); },
+  change: () => { renderTray($('att-tray'), tray, { t }); autosize(); },
+  error: (message) => { toast(message); haptic('heavy'); },
+  preview: (file) => URL.createObjectURL(file), release: (url) => URL.revokeObjectURL(url),
+});
+function attachFiles(files) { if (S.cur && files?.length) { haptic('light'); tray.add(files); } }
+$('attach').onclick = () => $('file').click();
+$('file').onchange = (e) => { attachFiles(e.target.files); e.target.value = ''; };
+el.input.addEventListener('paste', (e) => {
+  const files = [...(e.clipboardData?.files || [])];
+  if (files.length) { e.preventDefault(); attachFiles(files); }
+});
+{
+  let depth = 0;
+  const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
+  el.chatView.addEventListener('dragenter', (e) => { if (hasFiles(e)) { e.preventDefault(); depth++; el.chatView.classList.add('dropping'); } });
+  el.chatView.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  el.chatView.addEventListener('dragleave', () => { if (--depth <= 0) { depth = 0; el.chatView.classList.remove('dropping'); } });
+  el.chatView.addEventListener('drop', (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault(); depth = 0; el.chatView.classList.remove('dropping');
+    attachFiles(e.dataTransfer.files);
+  });
+}
 async function sendMessage(text) {
   text = text.trim();
-  if (!text || !S.cur) return;
+  if (tray.busy) return toast(t('Wait for the upload to finish'));
+  if (tray.failed) return toast(t('Remove or retry the files that failed'));
+  const attachments = tray.ids();
+  if ((!text && !attachments.length) || !S.cur) return;
   haptic('light');
   const gen = S.gen;
-  S.pending.push({ text, at: Date.now(), baseTotal: S.total });
+  const shown = text || tray.ready.map((i) => `📎 ${i.name}`).join(', ');
+  S.pending.push({ text: shown, at: Date.now(), baseTotal: S.total });
   S.stick = true;
   el.input.value = ''; autosize();
   appendOnly(S.entries.length); renderHeader(); updateThinking(); scrollBottom(true);
   try {
-    const r = await api('/api/send', { text, target: { project: S.cur.project, agent: S.cur.agent, conv: S.cur.conv } });
+    const r = await api('/api/send', { text, attachments, target: { project: S.cur.project, agent: S.cur.agent, conv: S.cur.conv } });
+    if (attachments.length) tray.clear(); // the server owns the files now
     if (r.queued) {
       // The server now owns this message (it sits in the queue with its own actions): drop the optimistic copy.
-      S.pending = S.pending.filter((p) => p.text !== text);
+      S.pending = S.pending.filter((p) => p.text !== shown);
       el.feed.querySelectorAll('.msg.user.pending').forEach((n) => n.remove());
     }
   } catch (e) {
-    S.pending = S.pending.filter((p) => p.text !== text);
+    S.pending = S.pending.filter((p) => p.text !== shown);
     el.feed.querySelectorAll('.msg.user.pending').forEach((n) => n.remove());
+    if (e.status === 409) tray.clear(); // an attachment expired: the user attaches again
     el.input.value = text; autosize(); toast(e.message); haptic('heavy');
   }
   await loadChat(gen); loadSessions();
@@ -485,10 +537,10 @@ async function stopRun() {
 }
 el.composer.addEventListener('submit', (e) => {
   e.preventDefault();
-  if (el.send.classList.contains('running') && !el.input.value.trim()) return stopRun();
+  if (el.send.classList.contains('running') && !el.input.value.trim() && !tray.ready.length) return stopRun();
   sendMessage(el.input.value);
 });
-function autosize() { el.input.style.height = 'auto'; el.input.style.height = `${Math.min(el.input.scrollHeight, 168)}px`; el.send.disabled = !el.input.value.trim() && !isRunning(); }
+function autosize() { el.input.style.height = 'auto'; el.input.style.height = `${Math.min(el.input.scrollHeight, 168)}px`; el.send.disabled = !el.input.value.trim() && !tray.ready.length && !isRunning(); }
 el.input.addEventListener('input', autosize);
 el.input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing && matchMedia('(hover: hover)').matches) { e.preventDefault(); el.composer.requestSubmit(); }

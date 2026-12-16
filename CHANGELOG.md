@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Added
 - First public release of Orbit: Telegram control of Claude Code, Codex, Gemini CLI and Antigravity on your own server.
 - Orchestrator with memory (goals, tasks, lessons), timers, delegation across sessions and owner approvals for outward actions.
+- Orchestrator runs independent tasks in parallel: a new task for a busy session starts a new session in its own git worktree instead of waiting in a queue. `send` with `continue:true` explicitly continues the same context (and queues); owner-approved operations and reply routes keep their session.
 - Forum topics as parallel sessions, git branches and worktrees per task, forwarded-message batches.
 - Optional Telegram Mini App with voice mode.
 - Hosted mode: outbound-only `orbit-runner` with `/connect`, `/doctor`, `/disconnect`; optional hash pinning in the installer.

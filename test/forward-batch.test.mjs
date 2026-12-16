@@ -71,7 +71,7 @@ console.log(JSON.stringify({ event: 'result', result: { response: text, status: 
 `, { mode: 0o700 });
   const envFile = path.join(home, '.env');
   fs.writeFileSync(envFile, `DEFAULT_AGENT=agy\nAGY_BIN=${fakeAgent}\n`);
-  const child = spawn(process.execPath, [path.resolve('bot.mjs')], {
+  const child = spawn(process.execPath, [path.resolve('src/bot/bot.mjs')], {
     cwd: home,
     env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_ADMIN_ENV_FILE: envFile,
       AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'agy', AGY_BIN: fakeAgent, AGY_TEST_PROMPTS: captured },

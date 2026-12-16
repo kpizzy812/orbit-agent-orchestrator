@@ -47,4 +47,5 @@ test('requires a delivered callback and file for each worker', () => {
   assert.equal(authorize('downloadFile', { file_path: 'files/my-file' }), true);
   assert.equal(authorize('downloadFile', { file_path: 'files/other-file' }), false);
   assert.deepEqual(collectFileIds({ photo: [{ file_id: 'a' }], voice: { file_id: 'b' }, document: { file_id: 'c' } }), ['a', 'b', 'c']);
+  assert.deepEqual(collectFileIds({ video: { file_id: 'v' }, video_note: { file_id: 'n' }, animation: { file_id: 'g' } }), ['v', 'n', 'g']);
 });

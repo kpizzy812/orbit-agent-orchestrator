@@ -33,7 +33,7 @@ export function authorizeWorkerRequest(userId, method, payload, allowedFiles, al
 
 export function collectFileIds(message) {
   const ids = [];
-  for (const file of [...(message.photo || []), message.voice, message.audio, message.document]) {
+  for (const file of [...(message.photo || []), message.voice, message.audio, message.document, message.video, message.video_note, message.animation]) {
     if (typeof file?.file_id === 'string') ids.push(file.file_id);
   }
   return ids;

@@ -2,15 +2,16 @@ import { t } from './i18n.js';
 
 // One permission request per conversation. Rotate short self-contained recordings
 // on silence, not the MediaStream (Android WebView asks again for a new stream).
-export function microphone(browser, api, receive, interrupt, status, fail, playback = () => '', pause = fail, ready = () => {}, silenceMs = () => 1500) {
+export function microphone(browser, api, receive, interrupt, status, fail, playback = () => '', pause = fail, ready = () => {}, silenceMs = () => 1500, nothing = () => status(t('Nothing recognized · repeat'))) {
   const Recorder = browser.MediaRecorder;
   const Context = browser.AudioContext || browser.webkitAudioContext;
   const devices = browser.navigator?.mediaDevices;
-  let stream, context, timer, rec, stopped = false;
+  let stream, context, timer, rec, stopped = false, closing = false, busy = false, heard = false;
   const pending = [];
   let failures = 0;
   const controller = new AbortController();
   async function transcribe() {
+    busy = true;
     try {
       while (!stopped && pending.length) {
         const { blob, echo, more, release, chain, cont } = pending[0];
@@ -30,10 +31,13 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
         if (stopped) return;
         pending.shift();
         if (!release && chain && !String(text || '').trim()) lost = true;
+        if (text) heard = true;
+        else if (closing && !release && !chain) nothing();
         if (text || release || lost) receive(text || '', echo, more === true, lost, cont === true);
       }
-      if (!stopped && !playback()) status(t('Listening…'));
+      if (!stopped && !closing && !playback()) status(t('Listening…'));
     } catch (e) { if (!stopped) fail(e.message || t('Recognition error')); }
+    finally { busy = false; }
   }
   const release = s => s?.getTracks().forEach(t => t.stop());
   function abort() {
@@ -62,7 +66,7 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
       rec = new Recorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond:64000 });
       let chunks, since, lastVoice, count, voiced, echo, cut = false, held = false;
       function begin() {
-        if (stopped) return;
+        if (stopped || closing) return;
         chunks = [];
         echo = '';
         since = performance.now();
@@ -84,12 +88,13 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
             if (pending.length >= 6) status(t('Recognition cannot keep up · repeat the phrase'));
             else pending.push({ blob, echo, more, chain:more || held, cont:held });
           } else if (held) pending.push({ release:true, echo:'' });
+          else if (closing && voiced > 0) nothing(); // something was heard but too little to recognise
           // The part ended by the length limit is held until the continuation (or its absence) is known.
           if (submit || held) held = more;
           cut = false;
           // Restart capture before uploading. Serialize STT to preserve speech order.
-          begin();
-          if ((submit || pending.at(-1)?.release) && pending.length === 1) transcribe();
+          if (!closing) begin();
+          if ((submit || pending.at(-1)?.release) && pending.length === 1 && !busy) transcribe();
         } catch { if (!stopped) fail(t('Recording error')); }
       };
       const track = stream.getAudioTracks()[0];
@@ -140,5 +145,17 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
       }, 30);
     } catch { if (!stopped) fail(t('Could not turn on the microphone. Check the Telegram permission.')); }
   }
-  return { supported:!!(Recorder && Context && devices?.getUserMedia), start, abort };
+  // Graceful stop for "microphone off": cut the phrase being spoken, let it (and anything already queued)
+  // reach recognition and `receive`, then release the devices. abort() is for a hang-up and drops everything.
+  async function finish(timeoutMs = 15000) {
+    if (stopped || closing) return;
+    closing = true;
+    clearInterval(timer);
+    if (rec?.state === 'recording') rec.stop();
+    const deadline = Date.now() + timeoutMs;
+    // onstop is asynchronous: wait for the recorder, then for the serialized recognition queue.
+    while (!stopped && (rec?.state === 'recording' || busy || pending.length) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
+    abort();
+  }
+  return { finish, supported:!!(Recorder && Context && devices?.getUserMedia), start, abort };
 }

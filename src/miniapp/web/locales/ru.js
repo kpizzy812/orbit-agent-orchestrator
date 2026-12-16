@@ -228,6 +228,7 @@ export default {
   'app.dateLocale': 'ru-RU',
   'app.thinkingAction': 'Думаю...',
   'Could not recognize · repeat': 'Не удалось распознать · повторите',
+  'Nothing recognized · repeat': 'Ничего не распознано · повторите',
   'Recognition cannot keep up · repeat the phrase': 'Распознавание не успевает · повторите фразу',
   'Simplified mode · {state}': 'Упрощённый режим · {state}',
   'Very long · 3.5 s': 'Очень длинные · 3,5 с',

@@ -217,6 +217,55 @@ test('server STT records during upload, rejects delayed echo and aborts pending 
 });
 
 
+test('microphone off right after the last word: the phrase is recognised and sent, an empty result is reported', async t => {
+  t.mock.timers.enable({ apis:['setInterval'] });
+  let now = 0, power = 0;
+  t.mock.method(performance, 'now', () => now);
+  const track = { stop() {} };
+  const requests = [], sent = [], statuses = [];
+  const browser = {
+    navigator:{ mediaDevices:{ getUserMedia:async () => ({ getTracks:() => [track], getAudioTracks:() => [track] }) } },
+    AudioContext:class {
+      async resume() {}
+      async close() {}
+      createAnalyser() { return { getFloatTimeDomainData: samples => samples.fill(power) }; }
+      createMediaStreamSource() { return { connect() {} }; }
+    },
+    MediaRecorder:class {
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; this.ondataavailable({ data:new Blob([new Uint8Array(1200)]) }); this.onstop(); }
+    },
+    SpeechSynthesisUtterance:class {},
+    speechSynthesis:{ speak() {}, getVoices:() => [], cancel() {} },
+  };
+  const api = (path, blob, { signal }) => new Promise(resolve => requests.push({ signal, resolve }));
+  const voice = speech(browser, text => sent.push(text), line => statuses.push(line), api);
+  const speak = ms => { for (let i = 0; i < ms / 50; i++) { power = .1; now += 50; t.mock.timers.tick(50); } };
+  voice.useServer(true);
+  voice.start();
+  await new Promise(resolve => setImmediate(resolve));
+  speak(600); // still talking when the owner taps "microphone off"
+  voice.toggleMute();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(requests.length, 1, 'the unfinished recording is uploaded');
+  assert.equal(requests[0].signal.aborted, false, 'recognition is not cancelled');
+  requests[0].resolve({ text:'send this please' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['send this please']);
+  assert.equal(voice.muted, true);
+  // Unmute, speak, mute again: this time nothing is recognised and the owner is told so.
+  voice.toggleMute();
+  await new Promise(resolve => setImmediate(resolve));
+  speak(600);
+  voice.toggleMute();
+  await new Promise(resolve => setImmediate(resolve));
+  requests[1].resolve({ text:'' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(sent, ['send this please']);
+  assert.ok(statuses.some(line => /Nothing recognized/.test(line)), statuses.join('|'));
+});
+
+
 test('numeric and string turn IDs, replayed sentence and polling share one spoken row', () => {
   const rows=[], spoken=[];
   const reader=turnReader(()=>{

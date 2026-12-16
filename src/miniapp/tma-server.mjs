@@ -83,7 +83,7 @@ function readBody(req) {
 
 /**
  * api: {
- *   snapshot(), chats(project, agent), transcript(convId, project, agent),
+ *   snapshot(), chats(project, agent), transcript(convId, project, agent, jobId),
  *   send(text), stop(), select({ project, agent, conv, newChat })
  * }
  */
@@ -239,7 +239,7 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         case 'GET /api/chats':
           return json(res, 200, { chats: await api.chats(q.get('project'), q.get('agent')) });
         case 'GET /api/transcript':
-          return json(res, 200, await api.transcript(q.get('conv'), q.get('project'), q.get('agent')));
+          return json(res, 200, await api.transcript(q.get('conv'), q.get('project'), q.get('agent'), q.get('job')));
         case 'POST /api/send': {
           const body = await readBody(req);
           const text = String(body.text || '').trim().slice(0, 20000);

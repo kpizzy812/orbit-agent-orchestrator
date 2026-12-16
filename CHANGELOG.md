@@ -5,6 +5,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- Several Claude subscriptions (`CLAUDE_SUBSCRIPTIONS`, per-account `CLAUDE_CONFIG_DIR` or OAuth token): new sessions go to the least busy account (round-robin on a tie), a session stays on its account for resume, an account that hits its usage limit is skipped until the reset, and `/status` shows which session runs on which account. A single account works as before.
 - First public release of Orbit: Telegram control of Claude Code, Codex, Gemini CLI and Antigravity on your own server.
 - Orchestrator with memory (goals, tasks, lessons), timers, delegation across sessions and owner approvals for outward actions.
 - Orchestrator runs independent tasks in parallel: a new task for a busy session starts a new session in its own git worktree instead of waiting in a queue. `send` with `continue:true` explicitly continues the same context (and queues); owner-approved operations and reply routes keep their session.

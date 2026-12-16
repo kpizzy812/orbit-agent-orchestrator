@@ -28,7 +28,8 @@ const store = { get: (k, d) => { try { return JSON.parse(localStorage.getItem(k)
 
 const S = {
   sessions: [], current: null, snap: null, branch: '',
-  cur: null,            // { project, agent, conv, title, projectLabel, agentShort }
+  cur: null,            // { project, agent, conv, job, title, projectLabel, agentShort }; job: id of a running session that has no conv yet
+  openThink: new Set(), // reasoning blocks the user has expanded (by position), kept across live redraws
   entries: [], total: 0, pending: [], run: { running: false, runningSince: 0, action: '', queued: 0, queue: [] },
   sig: '', gen: 0, chatBusy: -1, listBusy: false, stick: true, sheet: null, authError: false,
   filter: 'all', q: '', seen: store.get('seen', null), prevRunning: new Set(), chatOpen: false,
@@ -295,7 +296,7 @@ $('btn-back').onclick = closeChat;
 
 async function openSession(s) {
   const gen = ++S.gen;
-  S.cur = { project: s.project, agent: s.agent, conv: s.id.startsWith('new:') ? null : s.id, title: s.title, projectLabel: s.projectLabel, agentShort: s.agentShort };
+  S.cur = { project: s.project, agent: s.agent, conv: s.id.startsWith('new:') ? null : s.id, job: s.id.startsWith('new:') ? s.id.slice(4) : null, title: s.title, projectLabel: s.projectLabel, agentShort: s.agentShort };
   resetChat();
   markSeen(s);
   showChat(true);
@@ -308,7 +309,7 @@ async function openSession(s) {
 }
 async function newChat(project, agent, meta = {}) {
   const gen = ++S.gen;
-  S.cur = { project, agent, conv: null, title: t('New chat'), projectLabel: meta.projectLabel || project, agentShort: meta.agentShort || agent };
+  S.cur = { project, agent, conv: null, job: null, title: t('New chat'), projectLabel: meta.projectLabel || project, agentShort: meta.agentShort || agent };
   resetChat();
   showChat(true);
   try {
@@ -319,7 +320,7 @@ async function newChat(project, agent, meta = {}) {
 }
 function resetChat() {
   stopReplay();
-  S.branch = ''; S.entries = []; S.total = 0; S.pending = []; S.sig = ''; S.stick = true; S.run = { running: false, runningSince: 0, action: '', queued: 0, queue: [] };
+  S.branch = ''; S.entries = []; S.total = 0; S.openThink.clear(); S.pending = []; S.sig = ''; S.stick = true; S.run = { running: false, runningSince: 0, action: '', queued: 0, queue: [] };
   el.feed.replaceChildren(thinkingNode(), queueNode(), skeleton());
   renderHeader(); updateThinking();
 }
@@ -331,7 +332,12 @@ async function loadChat(gen) {
   S.chatBusy = gen;
   try {
     let data;
-    if (!c.conv) {
+    if (!c.conv && c.job) {
+      // A session started by the orchestrator has no conversation id until the CLI reports one: follow it by job.
+      data = await api(`/api/transcript?job=${encodeURIComponent(c.job)}&project=${encodeURIComponent(c.project)}&agent=${encodeURIComponent(c.agent)}`);
+      if (gen !== S.gen) return;
+      if (data.convId) { c.conv = data.convId; c.job = null; }
+    } else if (!c.conv) {
       const snap = await api('/api/state');
       if (gen !== S.gen) return;
       S.snap = snap;
@@ -352,12 +358,14 @@ function applyChat(data) {
   const first = S.sig === '';
   const prevLen = S.entries.length;
   const wasRunning = S.run.running;
+  const prevLast = S.entries.at(-1)?.text.length;
   S.run = { running: data.running, runningSince: data.runningSince, action: data.action, queued: data.queued || 0, queue: data.queue || [] };
   S.entries = data.entries; S.total = data.total;
   confirmPending();
   const sig = `${data.convId}|${data.total}|${data.entries.at(-1)?.text.length || 0}`;
   if (first || sig !== S.sig) {
-    const append = !first && data.entries.length > prevLen && S.sig.startsWith(`${data.convId}|`);
+    // The last entry of a running turn grows while the agent writes: only a feed whose old entries are unchanged can be appended to.
+    const append = !first && data.entries.length > prevLen && S.sig.startsWith(`${data.convId}|`) && data.entries[prevLen - 1]?.text.length === prevLast;
     S.sig = sig;
     if (append) {
       appendOnly(prevLen);
@@ -395,6 +403,20 @@ function aiNode(text, last) {
   n._text = text;
   return n;
 }
+function thoughtNode(text, index) {
+  const n = document.createElement('details');
+  n.className = 'msg thought';
+  n.open = S.openThink.has(index);
+  const sum = document.createElement('summary');
+  sum.textContent = t('Reasoning');
+  const body = document.createElement('div');
+  body.className = 'thought-body';
+  body.textContent = text;
+  n.append(sum, body);
+  n.addEventListener('toggle', () => { if (n.open) S.openThink.add(index); else S.openThink.delete(index); });
+  return n;
+}
+const entryNode = (e, i) => e.role === 'user' ? userNode(e.text) : e.role === 'thinking' ? thoughtNode(e.text, i) : aiNode(e.text, i === S.entries.length - 1);
 function userNode(text, pending) {
   const n = document.createElement('div');
   n.className = `msg user${pending ? ' pending' : ''}`;
@@ -447,7 +469,7 @@ function renderFeed() {
   const queueEl = $('queue') || queueNode();
   const frag = document.createDocumentFragment();
   if (!S.entries.length && !S.pending.length) frag.append(emptyNode());
-  S.entries.forEach((e, i) => frag.append(e.role === 'user' ? userNode(e.text) : aiNode(e.text, i === S.entries.length - 1)));
+  S.entries.forEach((e, i) => frag.append(entryNode(e, i)));
   S.pending.forEach((p) => frag.append(userNode(p.text, true)));
   frag.append(thinking, queueEl);
   el.feed.replaceChildren(frag);
@@ -457,7 +479,7 @@ function appendOnly(from) {
   const thinking = $('thinking');
   el.feed.querySelectorAll('.msg.user.pending, #skel').forEach((n) => n.remove());
   const frag = document.createDocumentFragment();
-  for (let i = from; i < S.entries.length; i++) frag.append(S.entries[i].role === 'user' ? userNode(S.entries[i].text) : aiNode(S.entries[i].text, i === S.entries.length - 1));
+  for (let i = from; i < S.entries.length; i++) frag.append(entryNode(S.entries[i], i));
   S.pending.forEach((p) => frag.append(userNode(p.text, true)));
   $('empty')?.remove();
   el.feed.insertBefore(frag, thinking);

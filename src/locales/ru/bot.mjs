@@ -531,4 +531,9 @@ export default {
   'voice message': 'голосовое',
   'audio': 'аудио',
   'Pause unavailable': 'Пауза недоступна',
+  '🔑 <b>Claude subscriptions</b>': '🔑 <b>Подписки Claude</b>',
+  'limit reached, {reset}': 'лимит исчерпан, {reset}',
+  'available': 'доступна',
+  '  • <code>{id}</code>: {active} running, {sessions} sessions · {state}': '  • <code>{id}</code>: запущено {active}, сессий {sessions} · {state}',
+  '  Current chat is on <code>{id}</code>': '  Текущий чат на подписке <code>{id}</code>',
 };

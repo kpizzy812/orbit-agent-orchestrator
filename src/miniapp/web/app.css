@@ -96,6 +96,13 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .tool { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; color: var(--text-3); }
 .tool:active { background: var(--fill); color: var(--text); } .tool svg { width: 17px; height: 17px; }
 
+/* the agent's reasoning of a running turn: collapsed by default */
+.msg.thought { color: var(--text-3); font-size: 14px; margin-left: 38px; }
+.msg.thought summary { cursor: pointer; padding: 4px 0; list-style: none; }
+.msg.thought summary::-webkit-details-marker { display: none; }
+.msg.thought summary::before { content: '▸ '; } .msg.thought[open] summary::before { content: '▾ '; }
+.thought-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; border-left: 2px solid var(--fill); padding-left: 10px; }
+
 /* thinking */
 .think { display: flex; align-items: center; gap: 12px; color: var(--text-2); font-size: 15px; }
 .think .avatar { animation: breathe 1.8s ease-in-out infinite; }

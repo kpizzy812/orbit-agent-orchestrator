@@ -240,7 +240,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       rec.continuous = true;
       rec.interimResults = true;
       rec.onresult = e => {
-        if (rec !== drafter) return;
+        if (rec !== drafter || muted) return; // a result that arrives after "microphone off" is never painted
         let text = '';
         for (let i = 0; i < e.results.length; i++) text += ' ' + e.results[i][0].transcript;
         const words = normalize(text);
@@ -536,6 +536,9 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       muted = !muted;
       if (rtc) {
         rtc.mute(muted);
+        // The live draft listens to the microphone on its own, apart from the call: it must stop with the mute
+        // (otherwise it keeps painting what it hears, the bot's own voice included) and resume with the unmute.
+        if (muted) stopDraft(); else if (rtc.open) startDraft();
         if (rtc && !rtc.open) showPhase(rtcPhase);
         return;
       }

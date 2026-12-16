@@ -39,6 +39,10 @@ const haptic = (kind = 'light') => { try { kind === 'ok' ? tg?.HapticFeedback?.n
 // Fullscreen (Bot API 8.0+). Unsupported clients, a refused request and a voice launch keep the normal header.
 // The system insets arrive as CSS variables from Telegram; they are mirrored here from the API values so the layout
 // also works where the variables are missing, and on every change (rotation, entering or leaving fullscreen).
+// telegram-web-app.js restores `isFullscreen` from sessionStorage, so that flag can be stale on a fresh load: the
+// request is therefore always sent, and the layout switches only once the client has confirmed fullscreen. The
+// request can be dropped when it is sent before the client finishes opening the app, so it is repeated once after
+// a short delay and once more on the first touch (a user gesture), and the outcome is kept in data-fs for diagnosis.
 function setupFullscreen() {
   const supported = typeof tg.requestFullscreen === 'function' && (tg.isVersionAtLeast?.('8.0') ?? false);
   const root = document.documentElement.style;
@@ -47,18 +51,53 @@ function setupFullscreen() {
     const d = tg.safeAreaInset || {}, c = tg.contentSafeAreaInset || {};
     for (const side of ['top', 'right', 'bottom', 'left']) { px(`--tg-safe-area-inset-${side}`, d[side]); px(`--tg-content-safe-area-inset-${side}`, c[side]); }
   };
+  // A launch with mode=fullscreen (or the BotFather default) reports itself in the launch parameters.
+  let confirmed = /[#&?]tgWebAppFullscreen=(1|true)\b/.test(location.hash + location.search);
+  let answered = false, toasted = false;
+  const mark = (state) => { document.documentElement.dataset.fs = state; };
   const apply = () => {
     insets();
-    const on = Boolean(supported && tg.isFullscreen);
+    const on = Boolean(supported && confirmed && tg.isFullscreen);
     document.body.classList.toggle('fs', on);
     if (on && !(parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tg-content-safe-area-inset-top')) > 0)) root.setProperty('--tg-content-safe-area-inset-top', '44px');
+  };
+  const request = () => {
+    if (!supported || voiceEntry() || (confirmed && tg.isFullscreen)) return;
+    try { tg.requestFullscreen(); } catch (e) { mark(`error:${e?.message || e}`); }
   };
   const run = (id) => () => $(id)?.click();
   $('fs-theme').onclick = run('theme');
   $('fs-voice').onclick = () => $(S.chatOpen ? 'voice-new' : 'voice-compose').click();
   $('fs-new').onclick = () => $(S.chatOpen ? 'btn-new' : 'btn-compose').click();
-  for (const name of ['fullscreenChanged', 'fullscreenFailed', 'safeAreaChanged', 'contentSafeAreaChanged']) tg.onEvent(name, apply);
-  if (supported && !voiceEntry() && !tg.isFullscreen) { try { tg.requestFullscreen(); } catch { /* stays windowed */ } }
+  tg.onEvent('fullscreenChanged', () => { answered = true; confirmed = Boolean(tg.isFullscreen); mark(confirmed ? 'on' : 'off'); apply(); });
+  tg.onEvent('fullscreenFailed', (e) => {
+    answered = true;
+    const error = e?.error || 'unknown';
+    confirmed = error === 'ALREADY_FULLSCREEN'; // the client says it already is fullscreen
+    mark(confirmed ? 'on' : `failed:${error}`);
+    if (!confirmed) console.warn('[orbit] requestFullscreen failed:', error);
+    apply();
+  });
+  for (const name of ['safeAreaChanged', 'contentSafeAreaChanged']) tg.onEvent(name, apply);
+  if (!supported) mark(`unsupported:${tg.version || '?'}/${tg.platform || '?'}`);
+  else {
+    mark('pending');
+    request();
+    setTimeout(() => { if (!answered) request(); }, 600);
+    // The first touch is a user gesture: request again unless the client has refused for good (UNSUPPORTED).
+    const gesture = () => {
+      if (document.documentElement.dataset.fs === 'failed:UNSUPPORTED') return;
+      if (!(confirmed && tg.isFullscreen)) request();
+    };
+    addEventListener('pointerup', gesture, { once: true, capture: true });
+  }
+  // Tell the owner once why the normal header stays, so the cause is visible without a debugger.
+  setTimeout(() => {
+    const state = document.documentElement.dataset.fs || '';
+    if (toasted || voiceEntry() || (confirmed && tg.isFullscreen) || store.get('orbit.fsnote', '') === state) return;
+    toasted = true; store.set('orbit.fsnote', state); // once per distinct outcome, not on every launch
+    toast(`Fullscreen unavailable: ${state.replace(/^failed:/, '') || 'no reply'} (Telegram ${tg.version || '?'}, ${tg.platform || '?'})`);
+  }, 4000);
   apply();
 }
 function setupTelegram() {

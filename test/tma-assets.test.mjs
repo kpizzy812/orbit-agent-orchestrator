@@ -214,3 +214,13 @@ test('fullscreen: the top row controls exist, hide the header duplicates only in
   assert.match(app, /isVersionAtLeast\?\.\('8\.0'\)/); // unsupported clients never get the fullscreen layout
   for (const event of ['fullscreenChanged', 'fullscreenFailed', 'safeAreaChanged', 'contentSafeAreaChanged']) assert.ok(app.includes(event), event);
 });
+
+test('fullscreen: stale isFullscreen is not trusted, the request is repeated and the outcome stays diagnosable', () => {
+  const app = readFileSync(new URL('../src/miniapp/web/app.js', import.meta.url), 'utf8');
+  assert.doesNotMatch(app, /supported && !voiceEntry\(\) && !tg\.isFullscreen/); // a restored flag must not skip the request
+  assert.match(app, /supported && confirmed && tg\.isFullscreen/); // layout only after the client confirmed
+  assert.match(app, /error === 'ALREADY_FULLSCREEN'/);
+  assert.match(app, /setTimeout\(\(\) => \{ if \(!answered\) request\(\); \}, 600\)/);
+  assert.match(app, /addEventListener\('pointerup', gesture/);
+  assert.match(app, /dataset\.fs = state/);
+});

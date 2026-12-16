@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createTopicWorktree, removeTopicWorktree, worktreeList } from '../src/agents/git-workspaces.mjs';
-import { createAgentRegistry } from '../src/agents/agents.mjs';
+import { createAgentRegistry, prewarmModels } from '../src/agents/agents.mjs';
 
 const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
 
@@ -1081,7 +1081,7 @@ rl.on('close', () => {
   assert.equal(events.filter((e) => e.event === 'stdin').length, 3);
 });
 
-test('codex.listModels handles large (>1MB) debug models JSON and surfaces gpt-6.3-astra', (t) => {
+test('codex.listModels handles large (>1MB) debug models JSON and surfaces gpt-6.3-astra', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-codex-models-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const fakeCodex = path.join(dir, 'fake-codex.mjs');
@@ -1099,6 +1099,8 @@ if (process.argv[2] === 'debug' && process.argv[3] === 'models') {
 `, { mode: 0o700 });
   const reg = createAgentRegistry({ CODEX_BIN: fakeCodex, CODEX_CLAUDE_PROXY_URL: 'http://127.0.0.1:15721' });
   const codex = reg.getExact('codex');
+  assert.deepEqual(codex.listModels(codex.resolvedBin), [], 'first call must not block: returns cache (empty) and refreshes in background');
+  await prewarmModels(reg);
   assert.deepEqual(codex.listModels(codex.resolvedBin), [
     { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' },
     { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' },

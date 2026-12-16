@@ -8,6 +8,7 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
   const devices = browser.navigator?.mediaDevices;
   let stream, context, timer, rec, stopped = false;
   const pending = [];
+  let failures = 0;
   const controller = new AbortController();
   async function transcribe() {
     try {
@@ -19,9 +20,12 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
           try { ({ text } = await api('/api/orchestra/stt', blob, { signal:controller.signal })); }
           catch (e) {
             // Inside a split utterance a failed or empty part is a gap, never an excuse to send the rest.
-            if (stopped || !chain) throw e;
-            lost = true;
+            // A single failed upload skips that phrase; only repeated failures end the call.
+            if (stopped || (!chain && ++failures >= 3)) throw e;
+            lost = chain;
+            if (!chain) { text = ''; status(t('Could not recognize · repeat')); }
           }
+          if (text) failures = 0;
         }
         if (stopped) return;
         pending.shift();
@@ -45,7 +49,7 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
     try {
       context = new Context();
       const unlocked = context.resume().then(() => true, () => false);
-      const capture = devices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true } });
+      const capture = devices.getUserMedia({ audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true, channelCount:1 } });
       stream = await capture;
       if (stopped) return release(stream);
       if (!await unlocked) throw Error('Audio unavailable');
@@ -55,7 +59,7 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
       context.createMediaStreamSource(stream).connect(analyser);
       const samples = new Float32Array(analyser.fftSize);
       const mimeType = ['audio/webm;codecs=opus','audio/mp4','audio/ogg;codecs=opus'].find(m => Recorder.isTypeSupported?.(m));
-      rec = new Recorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond:32000 });
+      rec = new Recorder(stream, { ...(mimeType ? { mimeType } : {}), audioBitsPerSecond:64000 });
       let chunks, since, lastVoice, count, voiced, echo, cut = false, held = false;
       function begin() {
         if (stopped) return;
@@ -76,8 +80,9 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
           const submit = voiced >= 5 && blob.size >= 1000;
           const more = submit && cut;
           if (submit) {
-            if (pending.length >= 6) return fail(t('Recognition cannot keep up. Please repeat.'));
-            pending.push({ blob, echo, more, chain:more || held, cont:held });
+            // Overloaded: drop this phrase but keep recording.
+            if (pending.length >= 6) status(t('Recognition cannot keep up · repeat the phrase'));
+            else pending.push({ blob, echo, more, chain:more || held, cont:held });
           } else if (held) pending.push({ release:true, echo:'' });
           // The part ended by the length limit is held until the continuation (or its absence) is known.
           if (submit || held) held = more;
@@ -89,8 +94,22 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
       };
       const track = stream.getAudioTracks()[0];
       const interrupted = () => { if (!stopped) pause(t('Microphone paused')); };
-      track.onended = track.onmute = interrupted;
-      context.onstatechange = () => { if (context.state !== 'running') interrupted(); };
+      // Reply playback briefly mutes the track / suspends the context on mobile
+      // WebViews. Give it a moment to recover before pausing the dialog.
+      let grace;
+      const settle = () => {
+        clearTimeout(grace);
+        if (stopped) return;
+        if (context.state === 'suspended') context.resume().catch(() => {});
+        grace = setTimeout(() => {
+          if (stopped) return;
+          if (track.readyState === 'ended' || track.muted || (context.state && context.state !== 'running')) interrupted();
+        }, playback() ? 2500 : 800);
+      };
+      track.onended = interrupted;
+      track.onmute = settle;
+      track.onunmute = () => clearTimeout(grace);
+      context.onstatechange = () => { if (context.state === 'running') clearTimeout(grace); else settle(); };
       if (track.muted || track.readyState === 'ended' || (context.state && context.state !== 'running')) return interrupted();
       begin();
       timer = setInterval(() => {
@@ -101,8 +120,11 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
         for (const x of samples) power += x * x;
         const playing = playback();
         const guard = playing && !lastVoice;
-        if (power / samples.length > (guard ? .045 : .018) ** 2) {
-          if (++count >= (guard ? 5 : 3)) {
+        // Once the phrase has started, a softer level and a single tick keep it alive:
+        // short pauses and quiet words must not start the end-of-speech countdown.
+        const speaking = lastVoice > 0;
+        if (power / samples.length > (speaking ? .008 : guard ? .032 : .018) ** 2) {
+          if (++count >= (speaking ? 1 : guard ? 4 : 3)) {
             // Keep the playback reference until this recording's STT completes.
             if (playing && !echo.includes(playing)) echo += playing;
             if (!lastVoice) interrupt();

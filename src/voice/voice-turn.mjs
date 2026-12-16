@@ -50,11 +50,20 @@ export const voiceTarget = meta => meta?.leader ? 'orchestrator' : meta?.target;
 // the client and is measured by rtc/latency.py.
 export function voiceTiming(task, log, now = Date.now) {
   const startedAt = now(), queuedAt = Number.isFinite(task.queuedAt) ? task.queuedAt : startedAt;
+  const tr = task.orchestra?.trace, num = v => Number.isFinite(v) ? v : null;
   let first = null;
   return event => {
     if (first === null && event.text) first = now();
     if (!event.done) return;
-    log({ event:'voice.timing', wait_ms:Math.max(0, startedAt - queuedAt),
-      first_text_ms:first === null ? null : first - startedAt, generation_ms:now() - startedAt });
+    const doneAt = now(), receivedAt = num(tr?.receivedAt);
+    log({ event:'voice.timing', ...(task.id !== undefined ? {task:task.id} : {}), wait_ms:Math.max(0, startedAt - queuedAt),
+      first_text_ms:first === null ? null : first - startedAt, generation_ms:doneAt - startedAt,
+      ...(tr ? {
+        stt_provider:tr.provider || null, stt_model:tr.model || null,
+        stt_ms:receivedAt !== null && num(tr.sttEndAt) !== null ? tr.sttEndAt - receivedAt : null,
+        stt_to_queue_ms:num(tr.sttEndAt) !== null ? Math.max(0, queuedAt - tr.sttEndAt) : null,
+        total_ms:receivedAt !== null ? doneAt - receivedAt : null,
+      } : {}),
+      ...(task.orchestra?.merged ? {merged:task.orchestra.merged} : {}) });
   };
 }

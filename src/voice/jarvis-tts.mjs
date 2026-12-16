@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { shareWorkerCode } from './rtc-files.mjs';
 
 const script = fileURLToPath(new URL('./rtc/shortcut_tts.py', import.meta.url));
 const error = (status, message) => Object.assign(new Error(message), { status });
@@ -12,6 +13,7 @@ export function createShortcutTts({ python, espeak, piperDir } = {}) {
   try {
     for (const bin of [python, espeak]) accessSync(bin, constants.X_OK);
     accessSync(script, constants.R_OK);
+    shareWorkerCode();
     for (const voice of ['dmitri', 'irina']) {
       const model = resolve(piperDir, `ru_RU-${voice}-medium.onnx`);
       accessSync(model, constants.R_OK);

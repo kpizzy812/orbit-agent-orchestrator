@@ -15,7 +15,7 @@ function section(start, end) {
 }
 const code = [
   section('const clientMode', 'function getProjectDir'),
-  section('const PROJECT_NAME', 'function githubPayload'),
+  section('const PROJECT_NAME', 'async function githubPayload'),
   `async function newProjectClick(data) {${section("  if (data === 'new_project') {", "  if (data === 'new_topic')").replace(/^  if \(data === 'new_project'\)/, 'if (data === \'new_project\')')} return 'unhandled'; }`,
   `async function nameEntered(rawText) { const pending = state.pendingAction[ctx.key]; ${section("    if (pending.type === 'new_project_empty') {", "    if (pending.type === 'new_topic') {")} return 'unhandled'; }`,
   `async function cancel() { ${section("  if (data === 'cancel_pending') {", "  if (data === 'new_chat')")} }`,

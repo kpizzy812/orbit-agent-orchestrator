@@ -253,3 +253,79 @@ test('header-only chunks never create a bubble or speech, even before markdown c
   assert.deepEqual(rows,['Already done. All fine.']);
   assert.deepEqual(spoken,['Already done.','All fine.']);
 });
+
+test('provisional voice activity mutes speech and never marks the streaming reply row; a real interrupt marks it and keeps the text', () => {
+  const rows = [], spoken = [], removed = [];
+  const reader = turnReader(() => { const r = text => rows.push(text); r.interrupted = () => removed.push(1); return r; }, text => spoken.push(text));
+  reader.select('req');
+  const push = (text, done = false) => reader.update({ target:'a', turn:'1', text, done, requestId:'req' }, 'a', 1);
+  push('Start of the reply');
+  reader.interrupt(true);
+  assert.deepEqual(removed, []);
+  push('Start of the reply. Continuation.', true);
+  assert.equal(rows.at(-1), 'Start of the reply. Continuation.');
+  assert.deepEqual(spoken, []);
+  push('New');
+  reader.update({ target:'a', turn:'2', text:'Second reply', done:false, requestId:'req' }, 'a', 1);
+  reader.interrupt();
+  assert.deepEqual(removed, [1]);
+});
+
+test('SpeechRecognition interim results are streamed to the live callback and cleared on final', () => {
+  let rec; const lives = [], sent = [];
+  class R { constructor() { rec = this; } start() { this.onstart?.(); } abort() {} }
+  const v = speech({ SpeechRecognition:R }, t => sent.push(t), () => {}, null, () => {}, () => false, t => lives.push(t));
+  v.start();
+  const res = (text, isFinal) => Object.assign([{ transcript:text }], { isFinal });
+  rec.onresult({ resultIndex:0, results:[res('hello how', false)] });
+  rec.onresult({ resultIndex:0, results:[res('hello how are', true)] });
+  assert.deepEqual(lives, ['hello how', '']);
+  assert.deepEqual(sent, ['hello how are']);
+});
+
+test('a TTS error skips the phrase and keeps the call listening', () => {
+  const lines = [], statuses = [];
+  class R { start() {} abort() {} }
+  class U { constructor(text) { this.text = text; lines.push(this); } }
+  const synth = { getVoices:() => [], speak() {}, cancel() {} };
+  const v = speech({ SpeechRecognition:R, speechSynthesis:synth, SpeechSynthesisUtterance:U }, () => {}, m => statuses.push(m), null);
+  v.start();
+  v.say('First.', 0);
+  v.say('Second.', 0);
+  lines[0].onerror();
+  assert.equal(v.active, true);
+  assert.equal(v.paused, false);
+  assert.equal(lines.length, 2);
+});
+
+test('a reply is not spoken while the user is talking and resumes after the utterance', () => {
+  let rec; const spoken = [];
+  class R { constructor() { rec = this; } start() {} abort() {} }
+  class U { constructor(text) { this.text = text; } }
+  const synth = { getVoices:() => [], speak(l) { spoken.push(l.text); }, cancel() {} };
+  const v = speech({ SpeechRecognition:R, speechSynthesis:synth, SpeechSynthesisUtterance:U }, () => {}, () => {}, null);
+  v.start();
+  const res = (text, isFinal) => Object.assign([{ transcript:text }], { isFinal });
+  rec.onresult({ resultIndex:0, results:[res('so I want', false)] });
+  v.say('Reply.', 0);
+  assert.deepEqual(spoken, []);
+  rec.onresult({ resultIndex:0, results:[res('so I want to ask', true)] });
+  v.say('New reply.', 0);
+  assert.deepEqual(spoken, ['New reply.']);
+});
+
+test('recognition "aborted" (audio focus taken by playback) keeps the microphone on', () => {
+  let rec; const messages = [];
+  class R { constructor() { rec = this; } start() {} abort() {} }
+  const v = speech({ SpeechRecognition:R }, () => {}, m => messages.push(m), null);
+  v.start();
+  rec.onerror({ error:'aborted' });
+  assert.equal(v.active, true);
+  assert.equal(v.paused, false);
+});
+
+test('live draft is on by default only when the browser can recognize speech', () => {
+  class R { start() {} abort() {} }
+  assert.equal(speech({ SpeechRecognition:R }, () => {}, () => {}, null).drafting, true);
+  assert.equal(speech({}, () => {}, () => {}, null).drafting, false);
+});

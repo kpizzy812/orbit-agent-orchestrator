@@ -24,6 +24,10 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
         changed = true;
       }
     }
+    for (const a of records) {
+      // Confirmed-and-queued grants outlive expiresAt, but not a reconfigured orchestrator.
+      if (a.status === 'queued' && (!enabled() || a.generation !== s.generation || a.owner !== owner)) { a.status = 'cancelled'; changed = true; }
+    }
     if (changed) save();
   }
   function pending() {
@@ -79,6 +83,41 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     }
     return {id:a.id,status:a.status,expiresAt:a.expiresAt};
   }
+  async function launch(a) {
+    const dest = a.target ? resolve({leader:true}, a.target) : {project:a.project,agent:a.agent,id:null};
+    check(dest.agent === a.agent && dest.project === a.project && (dest.workdir || null) === a.workdir &&
+      (a.target || projects().includes(a.project)), t('The recipient changed.'));
+    const ownerApproval = {id:a.id,summary:a.summary,approvedAt:a.approvedAt};
+    const result = await dispatch(dest, a.text, {...a.meta, ownerApproval});
+    delete a.error;
+    if (result?.delivery) a.delivery = result.delivery;
+    delete a.queuedAt;
+  }
+  function fail(a, error) {
+    const reason = safeReason(error);
+    log({event:'orchestra.approval.error', id:a.id, kind:a.kind || 'task', code:error?.code || null, reason});
+    if (error?.code === 'WORKSPACE_BUSY' && a.kind !== 'post' && a.taskId == null) {
+      // Confirmed grant is kept: it waits for the folder and starts by itself (see drain).
+      a.status = 'queued';
+      a.queuedAt ||= now();
+      delete a.error;
+    } else { a.status = 'failed'; a.error = reason; delete a.queuedAt; }
+  }
+  // Start confirmed requests whose folder was busy; called from the orchestrator tick.
+  let draining = false;
+  async function drain() {
+    if (draining || !enabled()) return;
+    draining = true;
+    try {
+      expire();
+      for (const a of records.filter(x => x.status === 'queued')) {
+        a.status = 'approved'; // verify() needs it while the task is bound
+        try { await launch(a); } catch (error) { fail(a, error); }
+        save();
+        if (a.status !== 'queued') await Promise.resolve(updateCard?.(a)).catch(() => {});
+      }
+    } finally { draining = false; }
+  }
   async function decide(id, approve, actor, method='telegram') {
     check(Number.isSafeInteger(owner) && actor === owner, t('Owner only.'));
     expire();
@@ -104,24 +143,9 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
         save();
         return {record:a,changed:true};
       }
-      const dest = a.target ? resolve({leader:true}, a.target) : {project:a.project,agent:a.agent,id:null};
-      check(dest.agent === a.agent && dest.project === a.project && (dest.workdir || null) === a.workdir &&
-        (a.target || projects().includes(a.project)), t('The recipient changed.'));
-      const ownerApproval = {id:a.id,summary:a.summary,approvedAt:a.approvedAt};
-      const result = await dispatch(dest, a.text, {...a.meta, ownerApproval});
-      delete a.error;
-      if (result?.delivery) a.delivery = result.delivery;
+      await launch(a);
     } catch (error) {
-      const reason = safeReason(error);
-      log({event:'orchestra.approval.error', id:a.id, kind:a.kind || 'task', code:error?.code || null, reason});
-      a.error = reason;
-      if (error?.code === 'WORKSPACE_BUSY' && a.kind !== 'post' && a.taskId == null) {
-        // Nothing started: the grant was not used, so the owner may press again.
-        a.status = 'pending';
-        delete a.approvedAt;
-        delete a.approvalMethod;
-        a.error = t('{reason} Press "Confirm" again once the folder is free.', { reason });
-      } else a.status = 'failed';
+      fail(a, error);
     }
     save();
     return {record:a, changed:true};
@@ -131,7 +155,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     const proof = meta?.ownerApproval;
     if (!proof || !enabled() || meta.generation !== s.generation || meta.from !== 'orchestrator' || meta.leader) return null;
     const a = records.find(x => x.id === proof.id);
-    if (!a || a.owner !== owner || a.status !== 'approved' || a.generation !== s.generation || a.expiresAt <= now() ||
+    if (!a || a.owner !== owner || a.status !== 'approved' || a.generation !== s.generation ||
         a.summary !== proof.summary || a.approvedAt !== proof.approvedAt || a.target !== meta.target ||
         a.project !== task.projectKey || a.agent !== task.agentId || a.text !== task.prompt ||
         (a.workdir && a.workdir !== task.workdir) || a.taskId !== task.id || task.id == null || a.boundKey !== task.jobKey || (a.target && a.target !== task.explicitConvId)) return null;
@@ -151,5 +175,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, pending, holder, decide, expire, verify, bind, enableVoice, handleVoice:codes.handle};
+  return {request, requestPost, pending, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
 }

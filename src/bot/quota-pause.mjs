@@ -1,7 +1,7 @@
 // Pause on an exhausted CLI quota: stores metadata only (no prompt, stderr or secrets).
-// Continuing is manual only, as a new task in the same conversation; no auto-retry and no provider switch.
-import { t, data } from '../i18n.mjs';
-const QUOTA = /(usage|rate|quota)[ _-]*(limit|exceeded|exhausted)|quota[^\n]{0,40}(exceeded|exhausted|reached)|(exceeded|exhausted|reached)[^\n]{0,40}quota|out of (credits|usage|quota)|RESOURCE_EXHAUSTED|insufficient[_ ]quota|limit reached|\b429\b[^\n]{0,60}(too many|limit|quota)/i;
+// Continuing is a button press, as a new task in the same conversation; no provider switch.
+import { t, data, locale } from '../i18n.mjs';
+const QUOTA = /\bhit (?:your|the|our)\b[^\n]{0,40}\blimit\b|(usage|rate|quota)[ _-]*(limit|exceeded|exhausted)|quota[^\n]{0,40}(exceeded|exhausted|reached)|(exceeded|exhausted|reached)[^\n]{0,40}quota|out of (credits|usage|quota)|RESOURCE_EXHAUSTED|insufficient[_ ]quota|limit reached|\b429\b[^\n]{0,60}(too many|limit|quota)/i;
 const KEEP_MS = 3 * 24 * 3600 * 1000;
 const MAX_PAUSES = 20;
 export const continuePrompt = () => t('The CLI limit has been reset. Continue the interrupted work in this conversation: first check the current state of the files and do not repeat what is already done. Do not re-run operations that need confirmation and do not treat old approvals as still valid: ask for confirmation again.');
@@ -36,6 +36,58 @@ const UNIT_MS = { s: 1e3, m: 6e4, h: 36e5, d: 864e5 };
 const unitOf = (u) => (/^(?:s|sec|secs|seconds?)$/i.test(u) ? 's' : /^(?:m|min|mins|minutes?)$/i.test(u) ? 'm'
   : /^(?:h|hr|hrs|hours?)$/i.test(u) ? 'h' : /^(?:d|days?)$/i.test(u) ? 'd' : null);
 
+
+// Human CLI format: "resets 12:30am (Europe/Berlin)", "resets at 3 PM (UTC)", "resets Dec 16, 3am (Europe/Berlin)".
+// A zone is required (IANA or UTC/GMT/Z); without one the time is not guessed.
+const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+const HUMAN_RESET = /\bresets?\b(?:\s+at)?\s+(?:(?:on\s+)?([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\.?\s*\(\s*([A-Za-z][A-Za-z0-9_+\-\/]{0,40})\s*\)/i;
+
+function zoneParts(ms, zone) {
+  const parts = {};
+  for (const { type, value } of new Intl.DateTimeFormat('en-US', { timeZone: zone, hourCycle: 'h23', year: 'numeric', month: 'numeric',
+    day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' }).formatToParts(new Date(ms))) parts[type] = Number(value);
+  return parts;
+}
+const zoneOffset = (ms, zone) => { const q = zoneParts(ms, zone); return Date.UTC(q.year, q.month - 1, q.day, q.hour % 24, q.minute, q.second) - Math.floor(ms / 1000) * 1000; };
+
+// Zone-local time -> UTC (two iterations cover a daylight-saving change).
+function zonedToUtc(y, mo, d, h, mi, zone) {
+  const guess = Date.UTC(y, mo - 1, d, h, mi);
+  let at = guess - zoneOffset(guess, zone);
+  at = guess - zoneOffset(at, zone);
+  const q = zoneParts(at, zone);
+  return q.year === y && q.month === mo && q.day === d && q.hour === h && q.minute === mi ? at : null; // nonexistent local time
+}
+
+export function parseHumanReset(text, now = Date.now()) {
+  const m = String(text).match(HUMAN_RESET);
+  if (!m) return null;
+  let hour = Number(m[3]);
+  const minute = Number(m[4] || 0);
+  if (hour < 1 || hour > 12 || minute > 59) return null;
+  hour = hour % 12 + (m[5].toLowerCase() === 'p' ? 12 : 0);
+  const zone = /^(?:z|utc|gmt)$/i.test(m[6]) ? 'UTC' : m[6];
+  try {
+    const today = zoneParts(now, zone);
+    if (m[1]) {
+      const mo = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
+      const day = Number(m[2]);
+      if (!mo || day < 1 || day > 31) return null;
+      for (const year of [today.year, today.year + 1]) {
+        const at = zonedToUtc(year, mo, day, hour, minute, zone);
+        if (at != null && at > now) return at;
+      }
+      return null;
+    }
+    for (let add = 0; add < 3; add++) { // today, otherwise the nearest future occurrence
+      const d = new Date(Date.UTC(today.year, today.month - 1, today.day + add));
+      const at = zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hour, minute, zone);
+      if (at != null && at > now) return at;
+    }
+  } catch { /* unknown zone */ }
+  return null;
+}
+
 // The reset time only if it is unambiguous: ISO with a zone, epoch, "in 2h 30m" or "at 3pm UTC".
 // A time without a zone, "tomorrow", weekdays and anything else are not guessed (returns null).
 export function parseResetAt(source, now = Date.now()) {
@@ -61,6 +113,7 @@ export function parseResetAt(source, now = Date.now()) {
       if (ok && total > 0) at = now + total;
     }
   }
+  if (at == null) at = parseHumanReset(text, now);
   if (at == null) {
     m = text.match(/(?:resets?|try again|retry|available again)\b[^\n]{0,20}?\bat\s+(\d{1,2})(?::(\d\d))?\s*(am|pm)?\s*(?:UTC|GMT)\b/i);
     if (m) {
@@ -102,7 +155,7 @@ export function quotaPauses(state) {
   return state.quotaPauses;
 }
 
-export function recordQuotaPause(state, task, { convId, resetHint = null, project, now = Date.now(), id = `${task.chatId}-${task.id}` }) {
+export function recordQuotaPause(state, task, { convId, resetHint = null, until = null, project, now = Date.now(), id = `${task.chatId}-${task.id}` }) {
   const all = quotaPauses(state);
   for (const [key, p] of Object.entries(all)) { // one waiting pause per queue
     if (p.jobKey === task.jobKey && p.status === 'waiting') delete all[key];
@@ -111,7 +164,7 @@ export function recordQuotaPause(state, task, { convId, resetHint = null, projec
   all[id] = {
     id, status: 'waiting', at: now, chatId: task.chatId, threadId: task.threadId ?? 0, jobKey: task.jobKey,
     projectKey: task.projectKey, workdir: task.workdir ?? null, agentId: task.agentId, convId: convId || null,
-    project, resetHint,
+    project, resetHint, until: Number.isSafeInteger(until) && until > now ? until : null,
   };
   for (const key of Object.keys(all).slice(0, Math.max(0, Object.keys(all).length - MAX_PAUSES))) delete all[key];
   return all[id];
@@ -130,9 +183,10 @@ export function claimQuotaPause(state, id, chatId, threadId, now = Date.now()) {
 
 // A persisted pending claim also blocks replay after a crash. Only a definite
 // pre-admission refusal may reopen the button, never a transport/persistence error.
-export async function continueQuota(state, id, ctx, isForumChat, saveState, enqueueTask, answer) {
-  const { pause: p, error } = claimQuotaPause(state, id, ctx.chatId, ctx.threadId);
-  if (error) return answer(error === 'used' ? t('Retry blocked') : t('Pause unavailable'));
+// Returns { text, ok, rejected }; the caller decides how to show the result.
+async function resumePause(state, id, ctx, isForumChat, saveState, enqueueTask, now = Date.now()) {
+  const { pause: p, error } = claimQuotaPause(state, id, ctx.chatId, ctx.threadId, now);
+  if (error) return { text: error === 'used' ? t('Retry blocked') : t('Pause unavailable'), ok: false };
   saveState(state);
   let result;
   try {
@@ -148,16 +202,83 @@ export async function continueQuota(state, id, ctx, isForumChat, saveState, enqu
   if (result?.rejected === true) {
     p.status = 'waiting';
     saveState(state);
-    return answer(t('Task not accepted. You can retry manually.'));
+    return { text: t('Task not accepted. You can retry manually.'), ok: false, rejected: true };
   }
-  if (!result?.taskId) return answer(t('Task acceptance not confirmed. Retry blocked.'));
+  if (!result?.taskId) return { text: t('Task acceptance not confirmed. Retry blocked.'), ok: false };
   p.status = 'continued';
   p.continuedAt = Date.now();
+  delete p.autoAt;
   saveState(state);
-  return answer(result.queued ? t('Continuation queued') : t('Continuing'));
+  return { text: result.queued ? t('Continuation queued') : t('Continuing'), ok: true };
 }
 
-export function quotaMessage(p) {
-  const when = p.resetHint ? ` ${t('Reset, per the CLI: {hint}.', { hint: p.resetHint })}` : '';
-  return `${t('⏸ CLI limit exhausted — the task is paused ({project}).', { project: p.project })}${when}\n${t('There is no auto-retry or provider switch. After the limit resets, press the button: I will continue in the same conversation as a new task and ask again for operations that need confirmation.')}`;
+export async function continueQuota(state, id, ctx, isForumChat, saveState, enqueueTask, answer) {
+  return answer((await resumePause(state, id, ctx, isForumChat, saveState, enqueueTask)).text);
+}
+
+const AUTO_SLACK_MS = 60_000;   // small margin after the announced reset
+const AUTO_RETRY_MS = 10 * 60_000;
+const AUTO_MAX_TRIES = 3;
+
+// The "Continue when the limit resets" button: schedules an automatic resume at the reset time.
+export function scheduleQuotaAutoResume(state, id, chatId, threadId, now = Date.now()) {
+  const p = quotaPauses(state)[id];
+  if (!p || p.chatId !== chatId || p.threadId !== (threadId ?? 0)) return { error: 'missing' };
+  if (p.status !== 'waiting') return { error: 'used' };
+  if (now - p.at > KEEP_MS) return { error: 'expired' };
+  if (!p.convId) return { error: 'noconv' };
+  if (!(p.until > 0)) return { error: 'nountil' };
+  p.autoAt = p.until + AUTO_SLACK_MS;
+  p.autoTries = 0;
+  return { pause: p, at: p.autoAt };
+}
+
+export function cancelQuotaAutoResume(state, id, chatId, threadId) {
+  const p = quotaPauses(state)[id];
+  if (!p || p.chatId !== chatId || p.threadId !== (threadId ?? 0) || p.autoAt == null) return false;
+  delete p.autoAt;
+  return true;
+}
+
+export function dueQuotaAutoResumes(state, now = Date.now()) {
+  return Object.values(quotaPauses(state)).filter(p => p.status === 'waiting' && p.autoAt != null && p.autoAt <= now && now - p.at <= KEEP_MS);
+}
+
+// Called by the periodic tick: resumes auto-scheduled pauses whose time has come.
+// Nothing starts before then; on a refused intake it retries after a delay and, past the retry limit, leaves it to the manual button.
+export async function runQuotaAutoResumes(state, deps, now = Date.now()) {
+  const { saveState, enqueueTask, notify } = deps;
+  const results = [];
+  for (const p of dueQuotaAutoResumes(state, now)) {
+    const ctx = { chatId: p.chatId, threadId: p.threadId, projectKey: p.projectKey };
+    const r = await resumePause(state, p.id, ctx, p.threadId > 0, saveState, enqueueTask, now);
+    if (!r.ok && r.rejected) {
+      p.autoTries = (p.autoTries || 0) + 1;
+      if (p.autoTries >= AUTO_MAX_TRIES) { delete p.autoAt; saveState(state); r.gaveUp = true; }
+      else { p.autoAt = now + AUTO_RETRY_MS; saveState(state); }
+    }
+    else if (!r.ok) { delete p.autoAt; saveState(state); } // not "rejected": must not be retried blindly
+    results.push({ id: p.id, ...r });
+    try { await notify?.(p, r); } catch (err) { console.error('Quota auto-resume notify failed:', err); }
+  }
+  return results;
+}
+
+const fmtZone = (ms, tz = 'UTC') => new Date(ms).toLocaleString(locale() === 'ru' ? 'ru-RU' : 'en-GB', { timeZone: tz, hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+
+export function quotaMessage(p, tz = 'UTC') {
+  const when = p.until ? ` ${t('Reset: {time} ({tz}).', { time: fmtZone(p.until, tz), tz })}` : p.resetHint ? ` ${t('Reset, per the CLI: {hint}.', { hint: p.resetHint })}` : '';
+  const tail = p.until
+    ? t('There is no auto-retry or provider switch unless you choose one. Press "Continue when the limit resets" and I will resume on my own in the same conversation after the reset (I will ask again for operations that need confirmation), or continue manually.')
+    : t('There is no auto-retry or provider switch; the reset time is unknown, so auto-resume is unavailable. After the reset, press the button: I will continue in the same conversation as a new task and ask again for operations that need confirmation.');
+  return `${t('⏸ CLI limit exhausted — the task is paused ({project}).', { project: p.project })}${when}\n${tail}`;
+}
+
+export function quotaButtons(p) {
+  const row = [{ text: t('▶️ Continue now'), callback_data: `qp:${p.id}` }];
+  return { inline_keyboard: p.until ? [[{ text: t('⏰ Continue when the limit resets'), callback_data: `qa:${p.id}` }], row] : [row] };
+}
+
+export function quotaAutoMessage(p, tz = 'UTC') {
+  return t('⏰ Auto-resume scheduled for {time} ({tz}).', { time: fmtZone(p.autoAt, tz), tz });
 }

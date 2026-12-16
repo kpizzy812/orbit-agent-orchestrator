@@ -240,6 +240,7 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
       }
     } catch (err) {
       // Only deliberate API errors carry a status; anything else may contain paths or git output.
+      if (!err.status) console.error('Mini App API error:', err?.message || err);
       return json(res, err.status || 500, { error: err.status ? err.message || 'error' : 'internal error' });
     }
   }

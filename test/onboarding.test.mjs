@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { randomBytes } from 'node:crypto';
+import { isForwarded } from '../src/bot/forward-batch.mjs';
 import { t as translate, data as langData } from '../src/i18n.mjs';
 
 // Exercise the real handler gates without importing bot startup, env or transports.
@@ -13,7 +14,7 @@ function section(start, end) {
   return source.slice(a, b);
 }
 const handlers = [
-  section('const ONBOARD_AGENTS', 'function agyLoggedIn'),
+  section('const ONBOARD_AGENTS', 'async function agyLoggedIn'),
   section('function setupStatus()', 'function saveOnboardingCredential'),
   section('async function handleCallback', "  if (data === 'voice_private'"), 'throw Error("callback escaped"); }',
   section('async function handleMessage', "  if (cmd === '/jarvis')"), 'throw Error("message escaped"); }',
@@ -24,8 +25,8 @@ function worker(step, agentId = 'codex') {
   const state = { onboarding: { step, agentId }, currentAgent: agentId };
   const screens = [], calls = [], env = {};
   const api = runInNewContext(handlers, {
-    t: translate, langData, state, randomBytes, isForwarded:()=>false, CLIENT:true, ENV:{}, shortcutTts:null, fish:null, TMA_URL:null, readiness:x=>x, readinessText:()=>'', escapeHtml:x=>x, OWNER_ID: 1, WORKER_MODE: true, ADMIN_MODE: false,
-    getThreadId: () => 0, getCtx: () => ({}), saveState() {},
+    t: translate, langData, state, randomBytes, isForwarded, CLIENT:true, ENV:{}, shortcutTts:null, fish:null, TMA_URL:null, readiness:x=>x, readinessText:()=>'', escapeHtml:x=>x, OWNER_ID: 1, WORKER_MODE: true, ADMIN_MODE: false,
+    setTimeout, clearTimeout, CALLBACK_ACK_MS: 0, getThreadId: () => 0, getCtx: () => ({}), saveState() {},
     registry: { list:()=>[], getExact: id => ({ id, name: id, resolvedBin: true }) },
     tg: async (method, p) => {
       if (method === 'editMessageText') screens.push(p);
@@ -36,10 +37,11 @@ function worker(step, agentId = 'codex') {
     getJobsInContext: () => [{ jobId: 7, jobKey: 'local' }],
     startCodexLogin: () => calls.push('login'), mainMenuPayload: () => ({ text: 'menu' }),
     agentEnv: () => env, isClaudeConfigured: () => false,
+    addToBatch: (ctx, msg) => calls.push(`batch:${msg.text}`), resolveReplyTaskOpts: () => null,
   });
   const from = { id: 1 }, chat = { id: 1, type: 'private' };
   return { state, screens, calls, env, failure: api.clientLaunchFailure,
-    send: (text, target = chat) => api.handleMessage({ text, from, chat: target }),
+    send: (text, target = chat, extra = {}) => api.handleMessage({ text, from, chat: target, ...extra }),
     click: data => api.handleCallback({ from, message: { chat }, data }),
     button: action => screens.at(-1).reply_markup.inline_keyboard.flat()
       .find(b => b.callback_data.startsWith(`ob:${action}:`)).callback_data,
@@ -112,4 +114,20 @@ test('client launch failures classify without echoing diagnostics', () => {
     assert.match(result, expected);
     assert.doesNotMatch(result, /PRIVATE|\/new/);
   }
+});
+
+test('forwarded or via_bot commands are content for the agent, never owner commands', async () => {
+  const w = worker('done');
+  const fwd = { forward_origin: { type: 'hidden_user', sender_user_name: 'x' } };
+  for (const text of ['/stop', '/sh id', '!id', '/stopall']) await w.send(text, undefined, fwd);
+  await w.send('/stop', undefined, { via_bot: { id: 9, is_bot: true } });
+  await w.send('/stop', undefined, { forward_date: 1 });
+  assert.deepEqual(w.calls, ['batch:/stop', 'batch:/sh id', 'batch:!id', 'batch:/stopall', 'batch:/stop', 'batch:/stop']);
+  // While onboarding, forwards are dropped rather than queued for an agent that is not set up yet.
+  const o = worker('token', 'gemini');
+  await o.send('/stop', undefined, fwd);
+  assert.deepEqual(o.calls, []);
+  // The owner's own /stop still works.
+  await w.send('/stop');
+  assert.deepEqual(w.calls.slice(-2), ['loop', 'main']);
 });

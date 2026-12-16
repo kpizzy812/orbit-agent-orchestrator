@@ -7,6 +7,8 @@ import { randomUUID } from 'node:crypto';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 
 const LEAD = 'orchestrator';
+// Depth ceiling for worker-to-worker send chains (leader hops start a fresh chain, see tool()).
+const MAX_WORKER_CHAIN = 16;
 // Catch common omitted approval fields, including commands delegated with
 // a vague 'do it' after a concrete voice request. This is not a shell sandbox.
 const SENSITIVE_OP = /\b(?:push|merge|deploy(?:ment)?|release|publish|production|prod)\b/iu;
@@ -17,7 +19,9 @@ const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(me
 const clean = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').slice(0, 3200);
 
 // One instance per owner. Only trusted, in-process code can create a leader route.
-export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now }) {
+export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now,
+  // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
+  explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
@@ -77,7 +81,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   function dispatch(dest, text, meta = {}) {
     requireThat(enabled(), t('Enable /orchestrator on first.'));
     requireThat(typeof text === 'string' && text.trim() && text.length <= 8000, t('Expected text of up to 8000 characters.'));
-    requireThat(agents().includes(dest.agent), t('The agent is unavailable.'));
+    requireThat(agents().includes(dest.agent), explainAgent(dest.agent));
     // The hourly cap guards background agent chains only. A button press by the
     // owner, a direct Siri/voice turn or a hop the owner directed never consume it.
     const ownerInitiated = Boolean(meta.ownerApproval || meta.shortcutId || meta.ownerDirected || (meta.voice && meta.voiceScope));
@@ -95,6 +99,11 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   }
   async function tool(route, args) {
     const { action, target, text } = args;
+    // Check the agent before effort/model: an unknown id must not surface as an effort error.
+    if (action === 'delegate' && route.leader === true) {
+      requireThat(typeof args.agent === 'string' && agents().includes(args.agent), explainAgent(String(args.agent ?? '')));
+      if (typeof args.model === 'string') args = { ...args, model: resolveModel(args.agent, args.model) };
+    }
     if (Object.hasOwn(args,'effort')) {
       requireThat(action === 'delegate', t('effort is only available in delegate.'));
       validateDelegateEffort(args.agent,args.effort);
@@ -136,12 +145,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     }
     if (action === 'send' || action === 'delegate') {
       const notice = action === 'send' && target === LEAD && !route.leader;
-      // An approval request stops at an owner's Telegram button, so it cannot loop agents:
-      // the leader may file one even from an async worker callback (noForward / long chain).
-      // The approval check above already limits it to the leader's own (non-notice) route.
-      const approving = Object.hasOwn(args,'approval') && route.leader === true && !route.workerNotice;
-      const chain = approving ? [from] : [...(route.chain || []), from];
-      requireThat(from && (approving || (chain.length <= 4 && !route.noForward)), t('No sender address, or the chain limit was reached.'));
+      // The leader's turns are deliberate decisions, so a leader hop (send/delegate, with or without
+      // approval) starts a fresh chain rooted at the leader and is not limited by noForward or the
+      // depth of an async worker callback it is answering. delegate is leader-only, so it cannot
+      // loop between workers. Runaway leader<->worker ping-pong is still bounded by the hourly
+      // budget() in dispatch. Worker-to-worker send keeps the anti-loop rules: no noForward routes,
+      // no revisiting a chain member (below) and a depth ceiling of MAX_WORKER_CHAIN.
+      const leaderHop = route.leader === true && !route.workerNotice;
+      const chain = leaderHop ? [from] : [...(route.chain || []), from];
+      requireThat(from && (leaderHop || (chain.length <= MAX_WORKER_CHAIN && !route.noForward)), t('No sender address, or the chain limit was reached.'));
       let dest;
       if (action === 'delegate') {
         requireThat(route.leader && projects().includes(args.project), t('Delegation is only possible from the orchestrator into an existing project.'));
@@ -156,7 +168,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       const replyTo = action === 'delegate' || (args.reply === true && (!notice || s.peers !== 'off')) ? from : null;
       // Provenance of this hop, never an authorization supplied by the caller.
       const ownerDirected = route.leader === true && !route.automatic && !route.workerNotice &&
-        !route.from && !route.meeting && !route.deliveryId && chain.length === 1;
+        !route.from && !route.meeting && !route.deliveryId && !route.chain?.length && chain.length === 1;
       const meta = { chain, from, replyTo, automatic:true,
         // The worker may run in another project or topic. Pin its one-shot reply
         // to the originating leader route, not the selection at completion.
@@ -304,7 +316,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     requireThat(Array.isArray(targets) && targets.length && targets.length <= 4 && new Set(targets).size === targets.length, t('Pick 1–4 sessions.'));
     requireThat(typeof text === 'string' && text.trim() && text.length <= 8000, t('Invalid text.'));
     const dests = targets.map(id => resolve({leader:true}, id));
-    requireThat(dests.every(d => agents().includes(d.agent)), t('The agent is unavailable.'));
+    const missing = dests.find(d => !agents().includes(d.agent));
+    requireThat(!missing, missing && explainAgent(missing.agent));
     let latest = {};
     if (callId && targets.length === 1 && voiceQueue && Number.isSafeInteger(seq) && seq > 0 &&
         typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId)) {
@@ -312,6 +325,10 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (!prepared) return {ok:true,superseded:true};
       text = prepared.text;
       latest = {requestId,seq,receivedAt:prepared.receivedAt};
+    }
+    if (claim?.stt && targets.length === 1) {
+      const { receivedAt, sttEndAt, provider, model } = claim.stt;
+      latest.trace = { receivedAt, sttEndAt, provider, model, talkAt:now() };
     }
     if (voiceScope && claim?.tail && targets.length === 1) latest.unsaid = clean(claim.tail).slice(0,1000);
     let meeting;
@@ -382,6 +399,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   async function tick(running) {
     approvals.expire();
     if (!enabled()) return;
+    await approvals.drain();
     for (const m of s.meetings) if (now()-m.at > 600000) await summarize(m);
     scheduler.resumeDeferred?.(() => quotaHeldUntil(state, leader().agent, now()));
     await scheduler.tick(running, async ({ deliveryId, reason, trigger }) => {

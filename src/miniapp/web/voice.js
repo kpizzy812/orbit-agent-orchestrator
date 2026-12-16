@@ -135,10 +135,12 @@ export function turnReader(append, say, announce = () => true, webRtc = () => fa
       state.started = true;
     }
   }
-  function interrupt() {
+  // The text of an interrupted reply always stays in the history, marked as such.
+  // `provisional`: a voice-activity hit without a committed utterance (no mark).
+  function interrupt(provisional = false) {
     for (const state of turns.values()) {
       state.muted = true;
-      if (!state.done && state.requestId && state.requestId === latest) state.render?.remove?.();
+      if (!provisional && !state.done && state.requestId && state.requestId === latest) state.render?.interrupted?.();
     }
   }
   function reset() {
@@ -151,14 +153,67 @@ const speechLang = () => i18nData('voice.speechLang', 'en-US');
 const localVoices = synth => synth?.getVoices().filter(v => v.lang.toLowerCase().split(/[-_]/)[0] === speechLang().split('-')[0].toLowerCase()) || [];
 const voiceId = v => v.voiceURI || v.name;
 
-export function speech(browser, send, status, api, onInterrupt, hidden = () => false) {
+export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}) {
   const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
   const synth = browser.speechSynthesis;
   const canSpeak = !!(synth && browser.SpeechSynthesisUtterance);
   let active = false, listener, timer, current, echo = '', echoUntil = 0;
+  // While the user is talking no reply is started: phrases wait in the queue
+  // and are discarded if the utterance turns into a new request.
+  // Hybrid live text: a browser recognizer only paints a draft while the user talks;
+  // the final text always comes from Whisper and replaces it.
+  // On by default when the browser can recognize speech; dropped for the session on any conflict.
+  let draftOn = !!Recognition, drafter, draftAt = 0;
+  function dropDraft() {
+    if (!drafter && !draftOn) return;
+    draftOn = false;
+    stopDraft();
+  }
+  // A failure right after the second capture started points at a microphone conflict.
+  const conflict = () => { if (drafter && Date.now() - draftAt < 5000) dropDraft(); };
+  function stopDraft(again = false) {
+    const old = drafter;
+    drafter = null;
+    live('');
+    try { old?.abort(); } catch { /* Already ended. */ }
+    if (again && old) setTimeout(startDraft, 300);
+  }
+  function startDraft() {
+    if (!draftOn || !Recognition || drafter || !active || paused || muted || hidden()) return;
+    try {
+      const rec = drafter = new Recognition();
+      draftAt = Date.now();
+      rec.draft = true; // display-only; never produces requests
+      rec.lang = 'ru-RU';
+      rec.continuous = true;
+      rec.interimResults = true;
+      rec.onresult = e => {
+        if (rec !== drafter) return;
+        let text = '';
+        for (let i = 0; i < e.results.length; i++) text += ' ' + e.results[i][0].transcript;
+        const words = normalize(text);
+        live(words && !playback().includes(` ${words} `) ? text.trim() : '');
+      };
+      rec.onerror = e => {
+        if (rec !== drafter) return;
+        drafter = null;
+        if (!['no-speech', 'aborted'].includes(e?.error)) { draftOn = false; live(''); }
+      };
+      rec.onend = () => { if (rec === drafter) { drafter = null; setTimeout(startDraft, 300); } };
+      rec.start();
+    } catch { drafter = null; }
+  }
+  let userVoice = false, holdTimer;
+  function hold(ms) { userVoice = true; clearTimeout(holdTimer); holdTimer = setTimeout(release, ms); }
+  function release() {
+    clearTimeout(holdTimer);
+    if (!userVoice) return;
+    userVoice = false;
+    next();
+  }
   const queue = [];
   const supportsRtc = !!api && rtcSupported(browser);
-  let useRtc = false, rtc, neuralVoice, radio, bargeEnabled = true, silenceMs = 1500;
+  let useRtc = false, fellBack = false, rtc, neuralVoice, radio, bargeEnabled = true, silenceMs = 1500;
   let rtcPhase = 'listening', awaitingReply = false, capturing = false, issue = '';
   const phases = {
     recognizing:t('Recognizing…'), thinking:t('Thinking…'), synthesizing:t('Synthesizing…'),
@@ -177,7 +232,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   }
   let server = false, muted = false, paused = false, preferred = '', rate = 1;
   const idle = () => muted ? t('Microphone is off') : capturing ? t('Listening…') : t('Turning on the microphone…');
-  const failure = message => hidden() ? pause() : stop(message);
+  const failure = message => { conflict(); return hidden() ? pause() : stop(message); };
   const playback = () => current || Date.now() < echoUntil ? echo : '';
   const joiner = utteranceJoiner(text => send(text), 30000, () => {
     // One short request, spoken only while the call is live; nothing from the fragments is sent.
@@ -186,12 +241,13 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     if (canSpeak || rtc) { queue.push({ text:t('I did not catch the whole phrase. Please repeat.') }); next(); }
   });
   const capture = () => microphone(browser, api, (text, recordedEcho, more, lost, cont) => {
+    if (!more) stopDraft(true);
     const words = normalize(text);
     joiner.push(words && !isSpeechNoise(text) && !recordedEcho.includes(` ${words} `) ? text : '', more, lost, cont);
-  }, interrupt, status, failure, playback, pause, () => { capturing = true; }, () => silenceMs);
-  function interrupt(forReply = false, audioOnly = false) {
+  }, () => { hold(30000); interrupt(false, false, true); }, status, failure, playback, pause, () => { capturing = true; release(); }, () => silenceMs);
+  function interrupt(forReply = false, audioOnly = false, provisional = false) {
     awaitingReply = !!rtc && forReply === true;
-    if (!audioOnly) onInterrupt?.();
+    if (!audioOnly) onInterrupt?.(provisional);
     queue.length = 0;
     rtc?.interrupt();
     if (rtc?.open) showPhase('listening');
@@ -204,16 +260,20 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   function detach() {
     capturing = false;
     issue = '';
+    userVoice = false;
+    clearTimeout(holdTimer);
     clearTimeout(timer);
     rtc?.close();
     rtc = null;
     const old = listener;
     listener = null;
     joiner.reset();
+    stopDraft();
     try { old?.abort(); } catch { /* Already ended or failed to start. */ }
   }
   function pause(message) {
     if (!active || paused) return;
+    conflict();
     paused = true;
     detach();
     interrupt();
@@ -239,15 +299,16 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
         if (silenceMs !== 1500 && !rtc.vad(silenceMs)) return;
         capturing = true;
         issue = problem;
-        showPhase('listening'); next(); syncRadio();
+        showPhase('listening'); next(); syncRadio(); startDraft();
       },
       availability(problem) {
         issue = problem;
         showPhase(rtcPhase);
       },
-      transcript(text) { if (!isSpeechNoise(text)) send(text); },
+      transcript(text) { stopDraft(true); if (!isSpeechNoise(text)) send(text); },
       phase:showPhase,
       failed(error) {
+        stopDraft();
         rtc = null;
         awaitingReply = false;
         capturing = false;
@@ -258,7 +319,8 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
         if (error?.name === 'NotAllowedError') return stop(t('No microphone permission. You can type instead.'));
         if (!server && !Recognition) return pause(t('Could not connect'));
         useRtc = false;
-        status(t('WebRTC unavailable · {state}', { state: idle() }));
+        fellBack = true;
+        status(t('Simplified mode · {state}', { state: idle() }));
         listen();
         next(); // Only phrases not yet handed to the channel remain queued.
       },
@@ -272,6 +334,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     if (server) {
       listener = capture();
       listener.start();
+      startDraft();
       return;
     }
     try {
@@ -287,18 +350,23 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       rec.onresult = e => {
         if (rec !== listener) return;
         const finals = [];
+        let interim = '';
         for (let i = e.resultIndex; i < e.results.length; i++) {
           const result = e.results[i];
           const text = result[0].transcript.trim();
+          if (!result.isFinal && text) interim += (interim ? ' ' : '') + text;
           const words = normalize(text);
           if (!words || isSpeechNoise(text) || playback().includes(` ${words} `)) continue;
-          interrupt();
+          interrupt(false, false, !result.isFinal);
+          if (!result.isFinal) hold(2500);
           if (result.isFinal) finals.push(text);
         }
-        if (finals.length) send(finals.join(' '));
+        live(finals.length ? '' : interim);
+        if (finals.length) { send(finals.join(' ')); release(); }
       };
       rec.onerror = e => {
-        if (listener !== rec || e.error === 'no-speech') return;
+        // 'aborted' is raised when playback takes audio focus; onend restarts listening.
+        if (listener !== rec || e.error === 'no-speech' || e.error === 'aborted') return;
         failure(['not-allowed', 'service-not-allowed'].includes(e.error)
           ? t('No microphone permission. You can type instead.') : t('Recognition is unavailable. You can type instead.'));
       };
@@ -314,7 +382,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     } catch { stop(t('Could not turn on the microphone. You can type instead.')); }
   }
   function next() {
-    if (current || !queue.length || !active || paused) return;
+    if (current || !queue.length || !active || paused || userVoice) return;
     if (rtc) {
       while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice)) queue.shift();
       return;
@@ -336,7 +404,15 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       status(idle());
       next();
     };
-    line.onerror = () => { if (line === current) failure(t('Speech error. The reply is available as text.')); };
+    // A failed utterance (or one cancelled by the engine) skips that phrase only:
+    // the microphone keeps listening and the rest of the queue continues.
+    line.onerror = () => {
+      if (line !== current) return;
+      current = null;
+      echoUntil = Date.now() + 900;
+      status(idle());
+      next();
+    };
     status(muted ? t('Speaking · microphone is off') : t('Speaking · you can interrupt'));
     synth.speak(line);
   }
@@ -346,10 +422,12 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     get canSpeak() { return canSpeak || useRtc; },
     supportsRtc,
     get rtcEnabled() { return useRtc; },
+    get fallback() { return fellBack && !useRtc; },
+    get drafting() { return draftOn; },
     setSilence(ms) { silenceMs = ms; rtc?.vad(ms); },
     barge(enabled) { bargeEnabled = enabled; rtc?.barge(enabled); },
     useRtc(enabled) {
-      if (!active) useRtc = supportsRtc && enabled === true;
+      if (!active) { useRtc = supportsRtc && enabled === true; if (useRtc) fellBack = false; }
     },
     useServer(enabled) {
       if (!active) server = Boolean(enabled && api && capture().supported);
@@ -460,7 +538,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
     <b>${t('Settings')}</b>
     <div class="participants"></div>
     <small class="meeting"></small>
-    <label class="background rtc" hidden><input type="checkbox" autocomplete="off"><span>${t('WebRTC · two-way audio')}<small>${t('The microphone streams to the server continuously until turned off. On failure it falls back to the regular mode.')}</small></span></label>
     <small class="provider"></small>
     <div class="playback soul-setting" hidden>
       <label>${t('Orchestrator style · Telegram, calls and Siri')}<select class="soul-mode">
@@ -475,6 +552,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
           <option value="900">${t('Fast · 0.9 s')}</option>
           <option value="1500" selected>${t('Comfortable · 1.5 s')}</option>
           <option value="2200">${t('Long thoughts · 2.2 s')}</option>
+          <option value="3500">${t('Very long · 3.5 s')}</option>
+          <option value="5000">${t('Do not interrupt · 5 s')}</option>
         </select>
       </label>
     </div>
@@ -492,6 +571,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
         <label class="background no-barge" hidden>${t('Do not interrupt')}<input type="checkbox" role="switch" autocomplete="off"></label>
       </div>
       <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
+      <div class="live" role="status" aria-live="polite" hidden></div>
       <form autocomplete="off"><input aria-label="${t('Your message')}" placeholder="${t('Type a message')}" required><button aria-label="${t('Send')}">${icon('send')}</button></form>
       <small class="fish-notice" hidden>${t('Text to speak is sent to Fish Audio')}</small>
     </div>`;
@@ -532,9 +612,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   let targets = [initial || ''], names = new Map(), ready = false, disposed = false, timer, generation = 0;
   let controller, retry, callId, requestId, seq = 0;
-  function interruptTurn() {
-    turns.interrupt();
-    if (!requestId) return;
+  function interruptTurn(provisional = false) {
+    turns.interrupt(provisional);
+    // Noise or an unfinished phrase must not supersede the reply on the server.
+    if (provisional || !requestId) return;
     requestId = null;
     turns.select(null);
     api(`${endpoint}/interrupt`, {callId,target:targets[0],seq}).catch(()=>{});
@@ -555,7 +636,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     <button class="mute"></button><button class="stop">${t('Stop')}</button><button class="open">${t('Open')}</button></div>`;
   const noBarge = find('.no-barge input');
   const background = find('.keep-alive input');
-  const rtcChoice = find('.rtc input'), radioChoice = find('.radio input');
+  const radioChoice = find('.radio input'), liveRow = find('.live');
   let serverSpeech = false;
   const settings = find('.voice-settings');
   const gear = find('.settings-toggle');
@@ -576,14 +657,16 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   background.checked = preference('background');
   radioChoice.checked = preference('radio');
-  let preferRtc = preference('rtc');
   let minimized = false, deactivated = tg?.isActive === false;
   const hidden = () => document.hidden || deactivated;
+  let replyingNow = false;
   const voice = speech(window, text => {
-    if (!hidden() || background.checked) send(text);
+    if (hidden() && !background.checked) return;
+    send(text);
   }, (message, phase = '') => {
     if (!voice.active || voice.paused) { endCall(); if (replaying) stopReplay(); }
     if (disposed) return;
+    replyingNow = ['thinking', 'synthesizing', 'speaking'].includes(phase) || message.startsWith(t('Speaking'));
     for (const root of [panel, mini]) {
       const state = root.querySelector('.state');
       state.dataset.phase = phase || (message.startsWith(t('Listening')) ? 'listening' : message.startsWith(t('Speaking')) ? 'speaking' : '');
@@ -591,7 +674,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     if (!voice.active && minimized) dispose();
     else controls();
-  }, api, interruptTurn, hidden);
+  }, api, interruptTurn, hidden, text => { liveRow.textContent = text; liveRow.hidden = !text; });
   const playback = setupPlayback(panel, voice, controls);
   const silence = find('.silence-ms');
   try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }
@@ -611,13 +694,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
     remember('radio', radioChoice.checked);
     if (!replaying) voice.radio(radioChoice.checked, targets);
   };
-  rtcChoice.onchange = () => {
-    preferRtc = rtcChoice.checked;
-    remember('rtc', preferRtc);
-    voice.useRtc(!find('.rtc').hidden && rtcChoice.checked);
-    find('.state').textContent = voice.supported ? t('Microphone is off') : t('Recognition is unavailable. Use text.');
-    controls();
-  };
   function controls() {
     const valid = ready && validTargets(targets, names);
     find('.pause-setting').hidden = !voice.rtcEnabled && !serverSpeech;
@@ -627,11 +703,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
     const neural = find('.neural');
     notice.hidden = !isFishVoice(neural.value);
     choice.textContent = `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
-    rtcChoice.disabled = voice.active;
-    rtcChoice.checked = voice.rtcEnabled;
     find('.speaker').parentElement.hidden = voice.rtcEnabled || !voice.canSpeak;
     neural.parentElement.hidden = false;
     find('.provider').textContent = !notice.hidden ? t('The text to speak is sent to Fish Audio. You can choose local Piper in the settings.')
+      : voice.fallback ? t('Simplified mode: two-way audio is unavailable.')
       : voice.rtcEnabled ? t('WebRTC · server-side recognition and speech.')
       : serverSpeech ? t('Microphone → Groq Whisper. Phrases are sent after a pause.') : '';
     toggle.hidden = voice.active && !voice.paused;
@@ -661,7 +736,9 @@ export function mountVoice(body, api, initial, tg, reopen) {
       else mute.setAttribute('aria-pressed', String(voice.muted));
       root.querySelector('.stop').hidden = !voice.active;
     }
-    interrupt.hidden = !voice.active || voice.paused || !voice.canSpeak;
+    interrupt.hidden = !voice.active || voice.paused || !(voice.canSpeak || replyingNow);
+    // The way to cut in is prominent exactly while the assistant is answering.
+    panel.classList.toggle('replying-now', replyingNow && !interrupt.hidden);
     find('form button').disabled = !valid;
     add.disabled = !valid || targets.length >= Math.min(4, names.size);
   }
@@ -725,7 +802,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
       content.data = value;
       log.scrollTop = log.scrollHeight;
     };
-    render.remove = () => item.remove();
+    render.interrupted = () => { const mark = ` · ${t('interrupted')}`; if (content.data && !content.data.endsWith(mark)) content.data += mark; };
     return render;
   }
   async function send(text) {
@@ -809,14 +886,13 @@ export function mountVoice(body, api, initial, tg, reopen) {
       const updated = new Map([[moderator, t('Orchestrator')]]);
       for (const s of data.sessions) updated.set(s.id, `${s.title || s.id} · ${s.project} / ${s.agent}${s.running ? t(' · working') : ''}`);
       const available = data.rtc === true && voice.supportsRtc;
-      if (available && !voice.active) voice.useRtc(preferRtc);
+      if (available && !voice.active) voice.useRtc(true);
       if (!mode.disabled && revision === modeRevision && ['work','chill'].includes(data.soulMode)) {
         find('.soul-setting').hidden = false;
         mode.value = savedMode = data.soulMode;
       }
       playback.setFish(data.fish === true, data.fishStreet === true);
-      find('.rtc').hidden = !available;
-      if (find('.rtc').hidden && voice.rtcEnabled) {
+      if (!available && voice.rtcEnabled) {
         voice.stop();
         voice.useRtc(false);
         if (disposed) return;

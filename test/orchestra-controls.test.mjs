@@ -32,16 +32,43 @@ test('leader may file an approval from an async callback and the card goes to th
   assert.equal(tasks.length, 1);
 });
 
-test('async callbacks without approval stay blocked; approval safeguards remain', async () => {
+test('leader may send and delegate from an async callback with a long chain; approval safeguards remain', async () => {
   const { tasks, bus, leader } = fixture([{ id: 'w1', project: 'app', agent: 'agy' }]);
   const route = leader(callback);
-  await assert.rejects(bus.tool(route, { action: 'send', target: 'w1', text: 'go' }), /chain limit/);
-  await assert.rejects(bus.tool(route, { action: 'delegate', project: 'app', agent: 'agy', text: 'go' }), /chain limit/);
+  const r = await bus.tool(route, { action: 'send', target: 'w1', text: 'go' });
+  assert.ok(r);
+  const d = await bus.tool(route, { action: 'delegate', project: 'app', agent: 'agy', text: 'go' });
+  assert.ok(d);
+  assert.equal(tasks.length, 2);
+  // Leader hops start a fresh chain rooted at the leader, not the callback's long one.
+  assert.deepEqual(tasks.map(t => t.orchestra.chain), [['orchestrator'], ['orchestrator']]);
   await assert.rejects(bus.tool(route, { action: 'send', target: 'w1', text: 'go', approval: 'x'.repeat(241) }));
   await assert.rejects(bus.tool(route, { action: 'send', target: 'w1', text: 'go', approval: ' ' }));
   await assert.rejects(bus.tool(leader({ ...callback, workerNotice: true }), { action: 'send', target: 'w1', text: 'go', approval: 'Deploy' }), /approval|notification/i);
+  await assert.rejects(bus.tool(leader({ ...callback, workerNotice: true }), { action: 'send', target: 'w1', text: 'go' }), /notification/i);
   await assert.rejects(bus.tool({ generation: route.generation, projectKey: 'app', convId: 'w1', noForward: true }, { action: 'send', target: 'orchestrator', text: 'go', approval: 'Deploy' }), /Only the orchestrator/);
-  assert.equal(tasks.length, 0);
+  assert.equal(tasks.length, 2);
+});
+
+test('worker-to-worker send keeps anti-loop rules: noForward, cycles and depth ceiling', async () => {
+  const { tasks, state, bus } = fixture([
+    { id: 'w1', project: 'app', agent: 'agy' }, { id: 'w2', project: 'app', agent: 'agy' }, { id: 'w3', project: 'app', agent: 'agy' }]);
+  state.orchestra.peers = 'on';
+  const worker = extra => ({ generation: state.orchestra.generation, projectKey: 'app', convId: 'w1', ...extra });
+  const send = (route, target = 'w2') => bus.tool(route, { action: 'send', target, text: 'go' });
+  // Healthy hop: chain grows by the sender.
+  await send(worker({ chain: ['orchestrator'] }));
+  assert.deepEqual(tasks.at(-1).orchestra.chain, ['orchestrator', 'w1']);
+  // Cycle back into the chain is refused, however short the chain is.
+  await assert.rejects(send(worker({ chain: ['w2'] })), /Circular/);
+  // noForward routes cannot fan out.
+  await assert.rejects(send(worker({ noForward: true })), /chain limit/);
+  // Ceiling is 16 now (was 4) but still finite.
+  const ids = n => Array.from({ length: n }, (_, i) => `h${i}`);
+  await send(worker({ chain: ids(15) }), 'w3');
+  assert.equal(tasks.at(-1).orchestra.chain.length, 16);
+  await assert.rejects(send(worker({ chain: ids(16) }), 'w3'), /chain limit/);
+  await assert.rejects(bus.tool(worker({ chain: ['orchestrator'] }), { action: 'delegate', project: 'app', agent: 'agy', text: 'go' }), /Delegation is only possible/);
 });
 
 test('sessions show model and effort with defaults', async () => {

@@ -74,7 +74,7 @@ test('timer, automatic, meeting and peer routes cannot mark their messages as di
 
 test('worker notifications retain chain, generation, noForward and hourly budget checks',async t=>{
   const {bus,worker,ping,tasks,s}=setup(t);
-  for(const override of [{chain:['orchestrator']},{chain:['a','b','c','d']},{noForward:true},{generation:'old'}]) {
+  for(const override of [{chain:['orchestrator']},{chain:Array.from({length:16},(_,i)=>`h${i}`)},{noForward:true},{generation:'old'}]) {
     await assert.rejects(bus.tool({...worker,...override},ping));
   }
   s.spend=Array(40).fill(Date.now());

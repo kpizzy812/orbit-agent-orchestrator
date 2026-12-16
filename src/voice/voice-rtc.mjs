@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { isIPv4 } from 'node:net';
 import { fileURLToPath } from 'node:url';
+import { shareWorkerCode } from './rtc-files.mjs';
 import { createInterface } from 'node:readline';
 
 const worker = fileURLToPath(new URL('./rtc/worker.py', import.meta.url));
@@ -36,6 +37,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
   try {
     for (const bin of [python, espeak]) accessSync(bin, constants.X_OK);
     accessSync(worker, constants.R_OK);
+    shareWorkerCode(log);
   } catch { return null; }
   let current, draining, starting, attempts = [];
   const recentNotices = new Map();
@@ -88,7 +90,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
           const entry = recent.get(text);
           recent.delete(text);
           if (!valid() || !entry || entry.until <= Date.now()) return;
-          return entry.tail ? {scope,tail:entry.tail} : scope;
+          return entry.tail || entry.stt ? {scope, ...(entry.tail ? {tail:entry.tail} : {}), ...(entry.stt ? {stt:entry.stt} : {})} : scope;
         },
         challenge(text) {
           if (!valid() || !child.stdin.writable) return false;
@@ -103,7 +105,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
       const timeout = setTimeout(stop, 9000);
       const watchdog = setInterval(() => { if (!valid() || Date.now()-now >= 3600000) stop(); }, 1000);
       const lines = createInterface({input:child.stdout});
-      let pending = 0, queue = Promise.resolve(), held = null;
+      let pending = 0, queue = Promise.resolve(), held = null, sttFailures = 0;
       function stop() {
         if (current !== call) return;
         current = null;
@@ -146,6 +148,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
             typeof text === 'string' && text.trim() && [...text].length <= 1500 && !/\[QUIET\]/i.test(text) &&
             Number.isFinite(rate) && rate >= .5 && rate <= 2) {
           fishPending++;
+          const ttsStart = Date.now();
           try {
             const safe = speechText(text);
             const wav = safe && await fish(safe, rate, 'pcm', undefined, voice);
@@ -154,6 +157,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
             if (Buffer.isBuffer(wav) && wav.length > 44 && wav.length <= 11 * 1024 * 1024 &&
                 wav.toString('latin1',0,4) === 'RIFF' && wav.toString('latin1',8,12) === 'WAVE') {
               audio = wav.toString('base64');
+              log(JSON.stringify({event:'voice.tts', provider:'fish', tts_ms:Date.now() - ttsStart, chars:safe.length}));
             }
           } catch (err) {
             if (latestFish !== id) return;
@@ -213,20 +217,29 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
         if (msg?.type === 'fish') { fishRequest(msg).catch(stop); return; }
         if (msg?.type === 'radio') { radio = msg.enabled === true; return; }
         if (msg?.type === 'release') { queue = queue.then(() => flushHeld()).catch(stop); return; }
-        if (msg?.type !== 'speech' || typeof msg.audio !== 'string' || ++pending > 4) return stop();
+        if (msg?.type !== 'speech' || typeof msg.audio !== 'string') return stop();
+        // A backlog drops this phrase only; the call and the microphone stay up.
+        if (pending >= 4) { send({type:'transcript',id:msg.id,text:''}); return; }
+        pending++;
         queue = queue.then(async () => {
           if (current !== call || !valid()) return;
           // Tail of an utterance whose head was already rejected (timeout, lost part) or dropped: never a request alone.
           if (msg.cont === true && !held) { send({type:'transcript',id:msg.id,text:''}); return; }
           const chunks = [Buffer.from(msg.audio, 'base64')];
           chunks.headers = {'content-type':'audio/wav'};
-          let text, lost = false;
-          try { ({text} = await transcribe(chunks)); }
+          let text, lost = false, stt;
+          const receivedAt = Date.now();
+          try {
+            const res = await transcribe(chunks);
+            text = res.text; sttFailures = 0;
+            if (res.provider) stt = { receivedAt, sttEndAt:Date.now(), provider:res.provider, model:res.model };
+          }
           catch (err) {
             // Inside a split utterance a failed part is a gap, not a reason to drop the call.
             if (msg.more === true || held) { text = ''; lost = true; }
             else if (msg.interrupted) text = ''; // A failed classification must not discard paused audio.
-            else throw err;
+            else if (++sttFailures >= 3) throw err;
+            else text = ''; // One failed recognition never ends a live call.
           }
           if (current !== call || !valid()) return;
           if (msg.interrupted && isBackchannel(text)) {
@@ -253,7 +266,7 @@ export function createRtc({ python, espeak = '/usr/bin/espeak-ng', bind = '127.0
             if (text) {
               if (recent.size>=8) recent.delete(recent.keys().next().value);
               const tail = msg.interrupted && typeof msg.tail === 'string' ? msg.tail.slice(0,1000) : '';
-              recent.set(text.trim(),{until:Date.now()+10000,tail});
+              recent.set(text.trim(),{until:Date.now()+10000,tail,stt});
             }
             send({type:'transcript',id:msg.id,text});
           }

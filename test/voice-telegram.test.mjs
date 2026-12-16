@@ -8,6 +8,7 @@ import path from 'node:path';
 import { createStt } from '../src/voice/voice-stt.mjs';
 import { t as translate } from '../src/i18n.mjs';
 import { transcribeTelegramVoice } from '../src/voice/voice-telegram.mjs';
+import { voiceTranscriptPrefix } from '../src/bot/telegram-format.mjs';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgvoice-'));
 const file = (name, size = 2400) => { const f = path.join(dir, name); fs.writeFileSync(f, Buffer.alloc(size)); return f; };
@@ -73,7 +74,7 @@ for (const [label, admin, sender, key, allowed] of [
   const queue = [], uploads = [];
   let fallbacks = 0;
   const prompt = await worker.runInNewContext({
-    t: translate, queue, fs, path, Buffer, randomBytes, TMP_DIR: dir, cleanupOldTmp() {},
+    t: translate, queue, fs, path, Buffer, randomBytes, TMP_DIR: dir, cleanupOldTmp() {}, voiceTranscriptPrefix,
     WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42, ENV: { STT_API_KEY: key },
     msg: { voice: { file_id: 'id' }, from: { id: sender }, caption: '  details  ' },
     ctx: {}, newCtx: {}, isForumChat: false, agent: { supportsAudio: false },

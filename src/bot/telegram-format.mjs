@@ -35,3 +35,20 @@ export function formatMarkdownToHtml(md) {
   flush();
   return result.join('\n');
 }
+
+// Voice transcript line ("🎤 <what was heard>") as a Markdown blockquote followed by a blank line,
+// so the quote never merges with the reply body (a quote line without a blank line swallows the next line).
+export function quoteVoiceLead(text) {
+  const s = String(text ?? '');
+  if (!s.startsWith('🎤')) return s;
+  const nl = s.indexOf('\n');
+  const lead = nl < 0 ? s : s.slice(0, nl);
+  const rest = nl < 0 ? '' : s.slice(nl).replace(/^\n+/, '');
+  return `> ${lead}${rest ? `\n\n${rest}` : ''}`;
+}
+
+// Prefix for a transcript the bot itself produced (agents that cannot read audio): every line quoted.
+export function voiceTranscriptPrefix(transcript) {
+  const lines = `🎤 ${String(transcript ?? '').trim()}`.split(/\r?\n/);
+  return `${lines.map((line) => (line ? `> ${line}` : '>')).join('\n')}\n\n`;
+}

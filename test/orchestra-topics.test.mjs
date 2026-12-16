@@ -656,3 +656,65 @@ test('quota callback refuses a leader agent change instead of silently rerouting
   assert.equal(h.started.length, 0);
   assert.equal(h.queued.length, 0);
 });
+
+test('a new task for a busy session starts a parallel session in its own worktree; continue:true keeps the queue',async t=>{
+  const made=[];
+  let git=true;
+  const {cmd,tool,tasks,state,activeJobs,dm}=setup(t,undefined,undefined,undefined,{
+    isolate:(base,project)=>{ made.push([base,project]); return git ? `/wt/${project}-${made.length}` : null; },
+    log(){}});
+  await cmd('on',dm);
+  state.history['app:a']=[{id:'sess-1',workdir:'/projects/app'}];
+  // Idle session: the message continues it, no worktree.
+  await tool({action:'send',target:'sess-1',text:'first'});
+  assert.equal(made.length,0);
+  assert.equal(tasks[0].explicitConvId,'sess-1');
+  // The session becomes busy (running job with a queue address).
+  const key=tasks[0].jobKey;
+  state.jobs[key]={active:{...tasks[0],id:900,chatId:owner,threadId:0},queued:[]};
+  activeJobs.set(key,{cwd:'/projects/app',task:{},convId:'sess-1'});
+  const parallel=await tool({action:'send',target:'sess-1',text:'independent task'});
+  assert.deepEqual(made,[['/projects/app','app']]);
+  assert.equal(parallel.newSession,true);
+  assert.equal(tasks[1].workdir,'/wt/app-1');
+  assert.equal(tasks[1].explicitConvId,null);
+  assert.equal(tasks[1].orchestra.target,null);
+  assert.match(tasks[1].jobKey,/^orchestra:app:a:wt:[a-f0-9]{12}$/);
+  assert.notEqual(tasks[1].jobKey,key);
+  // Explicit continuation of the same context waits in that session's queue.
+  const queued=await tool({action:'send',target:'sess-1',text:'continue it',continue:true});
+  assert.equal(made.length,1);
+  assert.equal(queued.newSession,undefined);
+  assert.equal(tasks[2].jobKey,key);
+  assert.equal(tasks[2].explicitConvId,'sess-1');
+  assert.equal(tasks[2].workdir,'/projects/app');
+  // A non-git project cannot be isolated: the old queue behaviour remains.
+  git=false;
+  await tool({action:'send',target:'sess-1',text:'no git'});
+  assert.equal(tasks[3].jobKey,key);
+  // Delegate to a project/agent whose previous delegated session is still busy: parallel too.
+  git=true;
+  await tool({action:'delegate',project:'lib',agent:'b',text:'one'});
+  const delegated=tasks.at(-1);
+  state.jobs[delegated.jobKey]={active:{...delegated,chatId:owner,threadId:0},queued:[]};
+  await tool({action:'delegate',project:'lib',agent:'b',text:'two'});
+  assert.equal(tasks.at(-1).workdir,'/wt/lib-3');
+  assert.notEqual(tasks.at(-1).jobKey,delegated.jobKey);
+});
+
+test('continue is accepted only for send as a boolean and marks the hop as a continuation',async t=>{
+  const {cmd,tool,tasks,state,activeJobs,dm,api}=setup(t,undefined,undefined,undefined,{isolate:()=>{throw Error('must not isolate');},log(){}});
+  await cmd('on',dm);
+  state.history['app:a']=[{id:'sess-1',workdir:'/projects/app'}];
+  await assert.rejects(tool({action:'delegate',project:'app',agent:'a',text:'x',continue:true}),/only available in send/);
+  await assert.rejects(tool({action:'send',target:'sess-1',text:'x',continue:'yes'}),/only available in send/);
+  await tool({action:'send',target:'sess-1',text:'seed'});
+  const key=tasks[0].jobKey;
+  state.jobs[key]={active:{...tasks[0],id:901,chatId:owner,threadId:0},queued:[]};
+  activeJobs.set(key,{cwd:'/projects/app',task:{},convId:'sess-1'});
+  // An explicit continuation of a busy session never forks and never touches git.
+  await tool({action:'send',target:'sess-1',text:'ask',reply:true,continue:true});
+  const asked=tasks.at(-1);
+  assert.equal(asked.orchestra.continueSession,true);
+  assert.equal(asked.jobKey,key);
+});

@@ -97,7 +97,7 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, a
     publish();
   }
   async function connect() {
-    timer = setTimeout(lostTrack, 30000);
+    timer = setTimeout(() => fail({name:'PermissionTimeout'}), 30000); // an unanswered prompt: never re-prompt on our own
     stream = await browser.navigator.mediaDevices.getUserMedia({
       audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false,
     });

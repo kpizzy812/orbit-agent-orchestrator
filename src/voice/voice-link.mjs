@@ -14,7 +14,7 @@ export function voiceLink({ url, owner, chatId, bot, shortName }) {
   }
   if (!/^[\w]{5,32}$/.test(bot?.username || '')) return { text:t('🎙 Call in private chat'), callback_data:'voice_private' };
   const base = `https://t.me/${bot.username}`;
-  if (/^[\w]{3,30}$/.test(shortName || '')) return { text, url:`${base}/${shortName}?startapp=voice` };
-  if (bot.has_main_web_app) return { text, url:`${base}?startapp=voice` };
+  if (/^[\w]{3,30}$/.test(shortName || '')) return { text, url:`${base}/${shortName}?startapp=voice&mode=compact` };
+  if (bot.has_main_web_app) return { text, url:`${base}?startapp=voice&mode=compact` };
   return { text:t('🎙 Speak · in private chat'), url:`${base}?start=voice` };
 }

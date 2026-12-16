@@ -277,7 +277,7 @@ test('permission pending, temporary device mute and ICE recovery do not lie abou
   f.voice.stop();
 });
 
-test('permanent track/transport loss pauses without a second mic prompt and permits explicit resume', async t => {
+test('track or transport loss reconnects on its own with backoff; only repeated failure waits for a manual Resume', async t => {
   t.mock.timers.enable({apis:['setTimeout']});
   for (const event of ['ended','muted','ice','channel']) {
     const f = fixture();
@@ -287,16 +287,34 @@ test('permanent track/transport loss pauses without a second mic prompt and perm
     if (event === 'muted') { f.track.muted = true; f.track.onmute(); }
     if (event === 'ice') { old.connectionState='disconnected'; old.onconnectionstatechange(); }
     if (event === 'channel') f.channel.onclose();
-    t.mock.timers.tick(7000);
-    assert.ok(f.voice.paused && f.voice.rtcEnabled && !f.voice.listening);
-    assert.ok(f.track.stopped && old.closed);
-    assert.equal(f.listeners.length,0);
-    f.track.muted = false;
-    f.voice.start(); await flush(); await f.pc.gather(); f.channel.onopen();
-    old.connectionState='failed'; old.onconnectionstatechange();
-    assert.ok(f.voice.listening && !f.pc.closed);
+    t.mock.timers.tick(6000);   // detection (muted: 6 s)
+    t.mock.timers.tick(1000);   // the first retry delay
+    assert.ok(old.closed && f.track.stopped, 'the lost session is released');
+    assert.ok(!f.voice.paused, 'never paused by the app');
+    await flush();
+    assert.notEqual(f.pc, old, `${event}: a new session was started without a manual tap (${f.states.at(-1)})`);
+    f.track.muted = false; f.track.stopped = false;
+    await f.pc.gather(); f.channel.onopen();
+    assert.ok(f.voice.listening && !f.voice.paused);
     f.voice.stop();
   }
+});
+
+test('repeated loss gives up after five attempts and waits for Resume; a good connection resets the counter', async t => {
+  t.mock.timers.enable({apis:['setTimeout']});
+  const f = fixture();
+  await f.start(); await f.pc.gather(); f.channel.onopen();
+  for (let i = 0; i < 5; i++) {
+    f.track.onended();
+    t.mock.timers.tick(1000 * 2 ** i); await flush();
+    assert.ok(!f.voice.paused, `attempt ${i + 1} reconnects`);
+    f.pc.iceGatheringState = 'complete';
+  }
+  f.track.onended();
+  assert.ok(f.voice.paused, 'sixth failure in a row stops reconnecting');
+  f.voice.start(); await flush(); await f.pc.gather(); f.channel.onopen();
+  assert.ok(f.voice.listening);
+  f.voice.stop();
 });
 
 test('permission deadline releases a late track; late answer closes only its own RTC id', async t => {

@@ -258,6 +258,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     status(idle());
   }
   function detach() {
+    clearTimeout(recoverTimer);
     capturing = false;
     issue = '';
     userVoice = false;
@@ -288,6 +289,21 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   function syncRadio() {
     if (radio !== undefined) rtc?.radio(radio.enabled, radio.targets, rate, neuralVoice);
   }
+  // The call is never paused by the app itself (minimising, visibility, silence). When the platform takes the
+  // microphone or the transport away, reconnect on our own; give up (a manual Resume) only after repeated failures.
+  let recoveries = 0, recoverTimer;
+  function recover(reason) {
+    if (!active || paused) return;
+    if (recoveries >= 5) return pause(reason);
+    const delay = 1000 * 2 ** recoveries++;
+    status(t('{message} · reconnecting…', { message: reason }));
+    clearTimeout(recoverTimer);
+    recoverTimer = setTimeout(function retry() {
+      if (!active || paused || rtc) return;
+      if (browser.document?.hidden) { recoverTimer = setTimeout(retry, 1000); return; } // wait for the screen, do not burn attempts
+      startRtc();
+    }, delay);
+  }
   function startRtc() {
     rtcPhase = 'listening';
     issue = t('Connecting WebRTC…');
@@ -297,6 +313,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       bargeEnabled,
       ready(problem) {
         if (silenceMs !== 1500 && !rtc.vad(silenceMs)) return;
+        recoveries = 0;
         capturing = true;
         issue = problem;
         showPhase('listening'); next(); syncRadio(); startDraft();
@@ -313,9 +330,9 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
         awaitingReply = false;
         capturing = false;
         issue = '';
-        if (hidden()) return pause();
-        if (error?.name === 'TrackEnded') return pause(t('Microphone unavailable'));
-        if (error?.name === 'ConnectionLost') return pause(t('Connection lost'));
+        if (error?.name === 'PermissionTimeout') return pause(t('Microphone unavailable'));
+        if (error?.name === 'TrackEnded') return recover(t('Microphone unavailable'));
+        if (error?.name === 'ConnectionLost') return recover(t('Connection lost'));
         if (error?.name === 'NotAllowedError') return stop(t('No microphone permission. You can type instead.'));
         if (!server && !Recognition) return pause(t('Could not connect'));
         useRtc = false;
@@ -330,7 +347,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   }
   function listen() {
     if (!active || muted || paused) return;
-    if (hidden()) return pause(); // Never reacquire a microphone in the background.
+    if (hidden()) return pause(); // Only when the host says so; the Mini App never does.
     if (server) {
       listener = capture();
       listener.start();
@@ -557,7 +574,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
         </select>
       </label>
     </div>
-    <label class="background keep-alive"><input type="checkbox" autocomplete="off"><span>${t('Keep the call going in the background')}<small>${t('The microphone and phrase sending stay on as long as the OS allows.')}</small></span></label>
     <label class="background radio" hidden><input type="checkbox" autocomplete="off"><span>${t('Walkie-talkie')}<small>${t('Speak important orchestrator messages during the call.')}</small></span></label>
     <small>${t('After you start, speech is sent for recognition automatically. Use headphones to avoid echo.')}</small>
     <button class="settings-done">${t('Done')}</button>
@@ -635,7 +651,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
   mini.innerHTML = `<div class="state" role="status"></div><div class="controls">
     <button class="mute"></button><button class="stop">${t('Stop')}</button><button class="open">${t('Open')}</button></div>`;
   const noBarge = find('.no-barge input');
-  const background = find('.keep-alive input');
   const radioChoice = find('.radio input'), liveRow = find('.live');
   let serverSpeech = false;
   const settings = find('.voice-settings');
@@ -655,13 +670,13 @@ export function mountVoice(body, api, initial, tg, reopen) {
   function remember(key, value) {
     try { localStorage.setItem('voice.' + key, String(value)); } catch { /* private browsing */ }
   }
-  background.checked = preference('background');
   radioChoice.checked = preference('radio');
   let minimized = false, deactivated = tg?.isActive === false;
-  const hidden = () => document.hidden || deactivated;
+  // Only for the indicator. The call is never paused, muted or refused because the app is minimised, hidden or inactive.
+  const inBackground = () => document.hidden || deactivated;
+  const hidden = () => false;
   let replyingNow = false;
   const voice = speech(window, text => {
-    if (hidden() && !background.checked) return;
     send(text);
   }, (message, phase = '') => {
     if (!voice.active || voice.paused) { endCall(); if (replaying) stopReplay(); }
@@ -695,6 +710,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
     if (!replaying) voice.radio(radioChoice.checked, targets);
   };
   function controls() {
+    // While a call is live, ask before Telegram closes the app (a swipe or the close button).
+    try { voice.active ? tg?.enableClosingConfirmation?.() : tg?.disableClosingConfirmation?.(); } catch { /* Old client */ }
     const valid = ready && validTargets(targets, names);
     find('.pause-setting').hidden = !voice.rtcEnabled && !serverSpeech;
     find('.no-barge').hidden = !voice.rtcEnabled;
@@ -712,13 +729,13 @@ export function mountVoice(body, api, initial, tg, reopen) {
     toggle.hidden = voice.active && !voice.paused;
     toggle.disabled = !valid || !voice.supported || hidden();
     const startText = voice.paused ? t('Resume') : t('Start call');
-    const backgroundText = background.checked ? t(' · microphone in background') : '';
+    const backgroundText = voice.listening && inBackground() ? t(' · microphone in background') : '';
     if (toggle.textContent !== startText + backgroundText) {
       toggle.innerHTML = icon('mic') + startText + `<span>${backgroundText}</span>`;
     }
     panel.classList.toggle('mic-off', voice.active && voice.muted && !voice.paused);
     panel.classList.toggle('listening', voice.listening);
-    panel.classList.toggle('in-background', background.checked && voice.listening);
+    panel.classList.toggle('in-background', inBackground() && voice.listening);
     for (const root of [panel, mini]) {
       const mute = root.querySelector('.mute');
       mute.hidden = !voice.active || (voice.paused && root === panel);
@@ -982,15 +999,12 @@ export function mountVoice(body, api, initial, tg, reopen) {
   find('.state').textContent = !voice.supported ? t('Recognition is unavailable. Use text.') : !voice.canSpeak ? t('No speech output · replies will appear as text.') : t('Microphone is off');
   controls();
   poll();
-  function visibility() {
-    if (hidden() && !background.checked) { stopReplay(); voice.pause(); }
-    controls();
-  }
+  // Minimising or hiding only updates the indicator. Telegram may still shrink the sheet from the header;
+  // swipes inside the content stay disabled so a gesture cannot collapse a live call.
+  function visibility() { tg?.disableVerticalSwipes?.(); controls(); }
   const deactivate = () => { deactivated = true; visibility(); };
   const activate = () => { deactivated = false; visibility(); };
-  background.onchange = () => { remember('background', background.checked); visibility(); };
   document.addEventListener('visibilitychange', visibility);
-  window.addEventListener('pagehide', voice.pause);
   tg?.onEvent?.('deactivated', deactivate);
   tg?.onEvent?.('activated', activate);
   function dispose() {
@@ -1002,7 +1016,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
     clearTimeout(timer);
     voice.stop();
     document.removeEventListener('visibilitychange', visibility);
-    window.removeEventListener('pagehide', voice.pause);
     tg?.offEvent?.('deactivated', deactivate);
     tg?.offEvent?.('activated', activate);
     playback?.dispose();

@@ -1119,6 +1119,19 @@ function cleanupOldTmp() {
   } catch {}
 }
 
+const TELEGRAM_BOT_DOWNLOAD_LIMIT = 20 * 1024 * 1024;
+
+function telegramVideo(m) {
+  if (m?.video) return { media: m.video, ext: '.mp4' };
+  if (m?.video_note) return { media: m.video_note, ext: '.mp4' };
+  if (m?.animation) return { media: m.animation, ext: '.mp4' };
+  return null;
+}
+
+function fileSizeMb(bytes) {
+  return Math.round((Number(bytes) || 0) / 1_048_576);
+}
+
 async function downloadTelegramFile(fileId, fallbackExt = '.bin', customName = '', forceExt = false) {
   cleanupOldTmp();
   const info = await tg('getFile', { file_id: fileId });
@@ -4134,7 +4147,12 @@ async function describeBatchMessage(m) {
   };
   if (m.voice) await grabAudio(m.voice, '.ogg', t('voice message'));
   if (m.audio) await grabAudio(m.audio, path.extname(m.audio.file_name || '') || '.mp3', t('audio'));
-  const other = ['video', 'video_note', 'sticker', 'animation', 'location', 'contact', 'poll'].find((k) => m[k]);
+  const video = telegramVideo(m);
+  if (video && !m.document) { // a GIF animation also carries `document`, already grabbed above
+    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) parts.push(t('[video: {mb} MB, over the 20 MB bot download limit - ask for a cloud link]', { mb: fileSizeMb(video.media.file_size) }));
+    else await grab(video.media.file_id, video.ext, t('video'), video.media.file_name || '');
+  }
+  const other = ['sticker', 'location', 'contact', 'poll'].find((k) => m[k]);
   if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
   return { forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
 }
@@ -4198,7 +4216,7 @@ async function handleMessage(msg) {
   }
   if (!msg.text && msg.rich_message) msg.text = richBlocksPlain(msg.rich_message.blocks);
   // Ignore Telegram service messages (topic created/closed/reopened etc.)
-  if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.document) return;
+  if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.document && !telegramVideo(msg)) return;
 
   const chatId = msg.chat.id;
   const threadId = getThreadId(msg);
@@ -4881,6 +4899,32 @@ async function handleMessage(msg) {
       }, 800);
     } else {
       await handlePhotos([msg]);
+    }
+    return;
+  }
+
+  // Video (regular video, round video note, GIF animation). Telegram lets bots download only up to 20 MB.
+  const video = telegramVideo(msg);
+  if (video) {
+    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) {
+      await tgSend(chatId, threadId, t('🎬 The video is {mb} MB, but Telegram lets bots download at most 20 MB. Send a link to a cloud folder (Google Drive, Yandex Disk) or a shorter/compressed clip.', { mb: fileSizeMb(video.media.file_size) }));
+      return;
+    }
+    try {
+      const filePath = await downloadTelegramFile(video.media.file_id, video.ext, video.media.file_name || '');
+      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
+      const prompt = caption
+        ? t('The user sent a video ({filePath}) with the request:\n{caption}\n\nWatch the video and carry out the request.', { filePath, caption })
+        : t('The user sent a video ({filePath}). Watch it and briefly answer what is in it / how you can help.', { filePath });
+      await enqueueTask(ctx, {
+        prompt,
+        displayTitle: `🎬 ${caption || video.media.file_name || t('Video')}`,
+        isForumChat,
+        userMsgId: msg.message_id,
+        ...extra,
+      });
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not download the video: {message}', { message: err.message }));
     }
     return;
   }

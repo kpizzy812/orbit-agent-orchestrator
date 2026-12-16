@@ -5,7 +5,7 @@ import { speech, turnReader } from '../src/miniapp/web/voice.js';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
-  const calls = [], messages = [], sent = [], spoken = [], listeners = [], drafts = [];
+  const calls = [], messages = [], sent = [], spoken = [], listeners = [], drafts = [], lives = [];
   const track = { stop() { this.stopped = true; } };
   const stream = { getTracks:() => [track], getAudioTracks:() => [track] };
   const channel = {
@@ -13,7 +13,7 @@ function fixture() {
     receive(event) { this.onmessage({ data:JSON.stringify(event) }); },
     close() { this.onclose(); },
   };
-  const f = { states:[], calls, messages, sent, spoken, listeners, drafts, track, stream, channel };
+  const f = { states:[], lives, calls, messages, sent, spoken, listeners, drafts, track, stream, channel };
   const browser = {
     navigator:{ mediaDevices:{ getUserMedia:async () => stream } },
     Audio:class {
@@ -51,7 +51,7 @@ function fixture() {
   f.voice = speech(browser, text => {
     f.voice.interrupt(true); // Same commit point as the panel's send().
     sent.push(text);
-  }, message => f.states.push(message), api, turns.interrupt, () => f.hidden);
+  }, message => f.states.push(message), api, turns.interrupt, () => f.hidden, text => lives.push(text));
   f.start = async () => { f.voice.useRtc(true); f.voice.start(); await flush(); };
   return f;
 }
@@ -417,4 +417,27 @@ test('server phrase events reach the karaoke with the id the client sent', async
   assert.deepEqual(f.messages.filter(m => m.type === 'say').map(m => m.id), [1, 2]);
   assert.deepEqual(seen, [['sent', 1], ['sent', 2], ['chunk', 2, 900]]);
   f.voice.stop();
+});
+
+test('microphone off stops the live draft recognizer, late results are not painted, unmute resumes it', async () => {
+  const f = fixture();
+  await f.start();
+  await f.pc.gather();
+  f.channel.onopen();
+  assert.equal(f.drafts.length, 1);
+  const [draft] = f.drafts;
+  const hear = text => draft.onresult({ resultIndex:0, results:[{ 0:{ transcript:text }, isFinal:false }] });
+  hear('hello there');
+  assert.equal(f.lives.at(-1), 'hello there');
+  f.voice.toggleMute();
+  assert.equal(f.voice.muted, true);
+  assert.equal(f.lives.at(-1), '', 'the painted draft is cleared');
+  const before = f.lives.length;
+  hear('the bot is speaking now'); // a late event of the aborted recognizer
+  assert.equal(f.lives.length, before);
+  draft.onend?.();
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(f.drafts.length, 1, 'no new recognizer while muted');
+  f.voice.toggleMute();
+  assert.equal(f.drafts.length, 2, 'unmute resumes the draft');
 });

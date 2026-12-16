@@ -20,8 +20,9 @@ test('orchestrator delegates via CLI, injects memory and resumes on reply', asyn
   // task may launch, even with a valid project now selected in the DM.
   const stale = projectKey => ({jobKey:'stale', chatId:123, threadId:0, agentId:'agy',
     projectKey, workdir:path.join(projects,projectKey), prompt:'stale', displayTitle:'stale'});
+  const missingTree = {...stale('demo'), workdir:path.join(home,'removed-worktree')};
   fs.writeFileSync(stateFile, JSON.stringify({currentProject:'control',onboarding:{step:'done'},
-    jobs:{stale:{active:stale('removed'), queued:[stale('_root')]}}}));
+    jobs:{stale:{active:stale('removed'), queued:[stale('_root'),missingTree]}}}));
   const cli = path.join(home,'cli.mjs');
   fs.writeFileSync(cli, `#!/usr/bin/env node
 import { execFileSync } from 'node:child_process';

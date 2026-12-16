@@ -2545,7 +2545,12 @@ async function runTaskBody(task) {
   // Queued and restored tasks must not inherit getProjectDir's root fallback.
   if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
   const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
-  const cwd = registeredWorktree(base, task.workdir) || base;
+  const cwd = !task.workdir || task.workdir === base ? base : registeredWorktree(base, task.workdir);
+  if (!cwd) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId, threadId, t('Continuation cancelled: the original dialog, agent or directory is unavailable.'));
+    return;
+  }
   if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return skipUnstartedTask(jobKey);
   const launchBranch = branchName(cwd);
   const label = getProjectLabel(projectKey);

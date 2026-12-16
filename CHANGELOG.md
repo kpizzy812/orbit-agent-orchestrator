@@ -4,6 +4,8 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-16
+
 ### Added
 - Update notices for self-hosted installs: daily and at-start check of the latest GitHub Release (anonymous, read-only), one Telegram message per version with changelog and update command, a Mini App banner; `ORBIT_UPDATE_CHECK=off` disables it, `ORBIT_UPDATE_REPO` points it at a fork. Release procedure: `docs/releasing.md`.
 - Several Claude subscriptions (`CLAUDE_SUBSCRIPTIONS`, per-account `CLAUDE_CONFIG_DIR` or OAuth token): new sessions go to the least busy account (round-robin on a tie), a session stays on its account for resume, an account that hits its usage limit is skipped until the reset, and `/status` shows which session runs on which account. A single account works as before.

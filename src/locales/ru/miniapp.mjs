@@ -31,4 +31,11 @@ export default {
   "Open session": "Открыть сессию",
   "Open project": "Открыть проект",
   "Open result": "Открыть результат",
+  "The file is empty": "Файл пустой",
+  "The file is too large (limit {mb} MB)": "Файл слишком большой (лимит {mb} МБ)",
+  "Too many files waiting. Send the message first.": "Слишком много файлов в ожидании. Сначала отправьте сообщение.",
+  "Too many attachments (up to {count})": "Слишком много вложений (не больше {count})",
+  "An attachment expired. Attach it again.": "Вложение устарело. Прикрепите его снова.",
+  "The user sent {length} files ({list}). Study all of them and {action}": "Пользователь прислал файлов: {length} ({list}). Изучи их все и {action}",
+  "Files ×{length}": "Файлы ×{length}",
 };

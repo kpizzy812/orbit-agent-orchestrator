@@ -237,4 +237,12 @@ export default {
   'Do not interrupt · 5 s': 'Не перебивать · 5 с',
   'Simplified mode: two-way audio is unavailable.': 'Упрощённый режим: двустороннее аудио недоступно.',
   'interrupted': 'прервано',
+  'Attach a photo or file': 'Прикрепить фото или файл',
+  'Upload failed': 'Не удалось загрузить',
+  'Remove': 'Убрать',
+  'Wait for the upload to finish': 'Дождитесь окончания загрузки',
+  'Remove or retry the files that failed': 'Уберите файлы с ошибкой или повторите загрузку',
+  'The file is empty': 'Файл пустой',
+  'The file is too large (limit {mb} MB)': 'Файл слишком большой (лимит {mb} МБ)',
+  'Too many attachments (up to {count})': 'Слишком много вложений (не больше {count})',
 };

@@ -14,6 +14,7 @@ const MIME = {
 };
 const MAX_AGE_SEC = 24 * 3600;
 const MAX_BODY = 64 * 1024;
+const MAX_UPLOAD = 20 * 1024 * 1024;
 
 /** Validate Telegram Mini App initData. Returns the user object or null. */
 export function validateInitData(initData, botToken, now = Date.now(), maxAge = MAX_AGE_SEC) {
@@ -38,6 +39,22 @@ export function validateInitData(initData, botToken, now = Date.now(), maxAge = 
   } catch {
     return null;
   }
+}
+
+function readRaw(req, limit = MAX_UPLOAD) {
+  return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > limit) return reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1048576) })), { status: 413 }));
+    let size = 0;
+    const chunks = [];
+    req.on('data', (c) => {
+      size += c.length;
+      if (size > limit) { reject(Object.assign(new Error(t('The file is too large (limit {mb} MB)', { mb: Math.floor(limit / 1048576) })), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => resolve(Buffer.concat(chunks)));
+    req.on('error', reject);
+  });
 }
 
 function readBody(req) {
@@ -226,9 +243,17 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         case 'POST /api/send': {
           const body = await readBody(req);
           const text = String(body.text || '').trim().slice(0, 20000);
-          if (!text) return json(res, 400, { error: 'empty message' });
-          return json(res, 200, await api.send(text, body.target));
+          if (!text && !(Array.isArray(body.attachments) && body.attachments.length)) return json(res, 400, { error: 'empty message' });
+          return json(res, 200, await api.send(text, body.target, body.attachments));
         }
+        case 'POST /api/attach': {
+          // The body is the file itself; the name travels in a header. The same initData check as every other route.
+          let name = '';
+          try { name = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { /* keep the default name */ }
+          return json(res, 200, await api.attach({ name, data: await readRaw(req) }));
+        }
+        case 'POST /api/attach/discard':
+          return json(res, 200, await api.discardAttachments((await readBody(req)).ids));
         case 'GET /api/actions':
           return json(res, 200, api.actions.cards());
         case 'POST /api/actions/run':

@@ -43,6 +43,7 @@ import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
 import { tidySessions } from '../miniapp/session-list.mjs';
+import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
@@ -4857,6 +4858,7 @@ async function handleMessage(msg) {
 }
 
 // --- Telegram Mini App (TMA) ---
+const tmaAttachments = createAttachments({ dir: TMP_DIR });
 const TMA_URL = (!WORKER_MODE || ADMIN_MODE) && /^https:\/\//.test(ENV.TMA_URL || '') ? ENV.TMA_URL : '';
 
 function tmaListChats(projectKey, agentId) {
@@ -5093,10 +5095,14 @@ const tmaApi = {
     }
     return tmaApi.snapshot();
   },
-  async send(text, target) {
+  attach(file) { return tmaAttachments.save(file); },
+  discardAttachments(ids) { tmaAttachments.discard(Array.isArray(ids) ? ids.slice(0, 40) : []); return { ok: true }; },
+  async send(text, target, attachments) {
+    const files = Array.isArray(attachments) && attachments.length ? tmaAttachments.take(attachments) : [];
     if (target && typeof target === 'object') tmaApi.select({ project: target.project, agent: target.agent, conv: target.conv || undefined, newChat: !target.conv && undefined });
     const ctx = getCtx(OWNER_ID, 0);
-    const result = await enqueueTask(ctx, { prompt: text, displayTitle: text, isForumChat: false, quiet: true });
+    const media = files.length ? attachmentTask(files, text) : { prompt: text, displayTitle: text };
+    const result = await enqueueTask(ctx, { ...media, isForumChat: false, quiet: true });
     return { ok: true, queued: Boolean(result?.queued), taskId: result?.taskId ?? null };
   },
   queueAction({ id, action }) {

@@ -118,8 +118,8 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 /* composer */
 #dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4; padding: 24px 12px calc(10px + var(--sab));
   background: linear-gradient(to top, var(--bg) 62%, transparent); pointer-events: none; }
-#composer { pointer-events: auto; max-width: 740px; margin: 0 auto; display: flex; align-items: flex-end; gap: 6px;
-  background: var(--surface); border: 1px solid var(--line); border-radius: 26px; padding: 6px 6px 6px 18px; box-shadow: var(--shadow);
+#composer { pointer-events: auto; max-width: 740px; margin: 0 auto; display: flex; align-items: flex-end; gap: 4px;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 26px; padding: 6px 6px 6px 8px; box-shadow: var(--shadow);
   transition: border-color .2s, box-shadow .2s; }
 #composer:focus-within { border-color: var(--fill-2); }
 #input { flex: 1; min-width: 0; resize: none; border: 0; outline: 0; background: none; color: var(--text); font: 16px/22px var(--sans);
@@ -469,3 +469,20 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
   body.fs #theme, body.fs #voice-compose, body.fs #btn-compose, body.fs #voice-new, body.fs #btn-new { display:none; }
 }
 @media (max-width:360px) { #fs-bar { --fs-side:88px; } #fs-bar .icon-btn { width:36px; height:36px; } }
+
+/* attachments */
+#attach { width: 36px; height: 36px; border-radius: 18px; display: grid; place-items: center; flex: none; color: var(--text-2); }
+#attach svg { width: 20px; height: 20px; } #attach:active { background: var(--fill); }
+#att-tray { pointer-events: auto; max-width: 740px; margin: 0 auto 6px; display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 4px; scrollbar-width: none; }
+.att { position: relative; flex: none; display: flex; align-items: center; gap: 8px; max-width: 220px; padding: 6px 28px 6px 6px; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
+.att img, .att-ico { width: 36px; height: 36px; border-radius: 9px; object-fit: cover; flex: none; background: var(--fill); display: grid; place-items: center; font-size: 17px; }
+.att-meta { display: grid; min-width: 0; line-height: 1.25; }
+.att-meta b { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-meta small { font-size: 11px; color: var(--text-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.att-bar { position: absolute; left: 0; bottom: 0; height: 3px; background: var(--accent); transition: width .15s; }
+.att.ready .att-bar { opacity: 0; }
+.att.error { border-color: var(--danger); } .att.error small { color: var(--danger); }
+.att-x { position: absolute; top: 2px; right: 2px; width: 24px; height: 24px; border-radius: 12px; font-size: 18px; line-height: 22px; color: var(--text-2); }
+.att-x:active { background: var(--fill); }
+#chat-view.dropping #scroller { outline: 2px dashed var(--violet); outline-offset: -10px; }

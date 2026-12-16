@@ -6,7 +6,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const trees = new Set('deploy docs examples example lib public rtc runner scripts src test tests tma vast'.split(' '));
 const ignored = /^(?:node_modules|dist|build|coverage|vendor|__pycache__|data|state|logs?|runtime|tmp|cache|sessions?|secrets?|credentials?|keys?|backups?|uploads?|storage|worktrees?)$/i;
 
-export const privateOverlay = /^(?:src\/locales\/(?!en\/)|test\/ru\/|docs\/ru\/|docs\/SOUL\.default\.ru\.md$|src\/miniapp\/web\/locales\/)/;
+export const localeFile = /^(?:src\/locales\/(?!en\/)|test\/ru\/|docs\/ru\/|docs\/SOUL\.default\.ru\.md$|src\/miniapp\/web\/locales\/)/;
 export const hasNonEnglish = (line) => /[\u0400-\u04FF]/.test(line);
 
 export function inScope(path) {
@@ -30,8 +30,8 @@ const fake = /^(?:fake|test|example|dummy|fixture|placeholder|your)[_-]|^(.)\1+$
 // Keep only rule names, never the matched text or surrounding source.
 export function rulesFor(line, path = '') {
   const rules = new Set();
-  // The public repository is English only. Non-English catalogs and tests live in private overlays the export drops.
-  if (hasNonEnglish(line) && !privateOverlay.test(path) && path !== 'README.md') rules.add('non-English text');
+  // Code and docs are English. Russian lives only in locale catalogs, their tests and the translated docs.
+  if (hasNonEnglish(line) && !localeFile.test(path) && path !== 'README.md') rules.add('non-English text');
   const test = /^(?:tests?\/)|(?:\.test\.|\/test_)/.test(path);
   for (const [, handle] of line.matchAll(/(?:(?<![\w.])@|\bt\.me\/(?:s\/)?|(?<!['"])(?:channel|username)\s*[:=]\s*["'`]|^\s*[A-Z_]*(?:CHANNEL|USERNAME)=)([a-z][\w-]{3,31})\b/gi)) {
     if (!placeholders.test(handle) && !(test && fakeHandles.test(handle))) rules.add('personal handle');

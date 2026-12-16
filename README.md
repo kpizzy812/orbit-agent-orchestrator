@@ -217,7 +217,7 @@ Found a vulnerability? Please report it privately: [SECURITY.md](SECURITY.md) (h
 
 **Is it safe to forward messages from strangers?** Yes as far as Orbit is concerned: forwarded content is never parsed as a command. It does become part of the agent's prompt, so the usual prompt-injection caution applies; outward actions still need your approval.
 
-**Can I translate the bot?** Every user-facing string goes through `t('English text')` (`src/i18n.mjs`). To add a language, drop a catalog into `src/locales/<lang>/` (an object that maps the English text to your translation) and set `ORBIT_LANG=<lang>`; see [CONTRIBUTING.md](CONTRIBUTING.md#translations).
+**Can I translate the bot?** Russian is built in (`ORBIT_LANG=ru`). Every user-facing string goes through `t('English text')` (`src/i18n.mjs`). To add a language, drop a catalog into `src/locales/<lang>/` (an object that maps the English text to your translation) and set `ORBIT_LANG=<lang>`; see [CONTRIBUTING.md](CONTRIBUTING.md#translations).
 
 **Can I add another agent CLI?** Yes, through `agents.custom.json` (see [docs/advanced.md](docs/advanced.md)) or a small adapter in `src/agents/agents.mjs`.
 

@@ -28,7 +28,7 @@ See the layout in the [README](README.md#repository-layout). Code lives in `src/
 
 ## Translations
 
-The repository is English only: code, comments, docs, tests and every user-facing string. Wrap text that people read in `t('English text {name}', { name })` (`src/i18n.mjs`); the English text is the key, so nothing else is needed for English. Language-specific word lists and regexes go through `data('area.name', englishValue)`. To add a language, create `src/locales/<lang>/<area>.mjs` with `export default { 'English text': 'translation' }` and run with `ORBIT_LANG=<lang>` (add the code to `LOCALES` in `src/i18n.mjs`). `npm run privacy` rejects non-English text outside `src/locales/<lang>/`, `test/<lang>/` and `docs/<lang>/`.
+The code base is English: code, comments, docs, tests and every user-facing string in code. Russian ships as a regular locale (`ORBIT_LANG=ru`). Wrap text that people read in `t('English text {name}', { name })` (`src/i18n.mjs`); the English text is the key, so nothing else is needed for English. Language-specific word lists and regexes go through `data('area.name', englishValue)`. To add a language, create `src/locales/<lang>/<area>.mjs` with `export default { 'English text': 'translation' }` and run with `ORBIT_LANG=<lang>` (add the code to `LOCALES` in `src/i18n.mjs`). `npm run privacy` rejects non-English text outside `src/locales/<lang>/`, `test/<lang>/` and `docs/<lang>/`.
 
 ## Rules
 

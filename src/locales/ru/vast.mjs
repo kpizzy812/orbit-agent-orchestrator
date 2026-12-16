@@ -1,0 +1,16 @@
+export default {
+  'Answer in one word: ready?': 'Ответь одним словом: готов?',
+  'Model response check: HTTP {status}': 'Проверка ответа модели: HTTP {status}',
+  'The model returned no text': 'Модель не вернула текст',
+  'Unknown Vast preset: {preset}': 'Неизвестный preset Vast: {preset}',
+  'The Vast limit must be between $1 and $100': 'Лимит Vast должен быть от $1 до $100',
+  'Vast {active} is already running. Stop it first.': 'Уже запущен Vast {active}. Сначала останови его.',
+  'Vast start cancelled': 'Запуск Vast отменён',
+  'The Vast service stopped before it was ready': 'Служба Vast остановилась до готовности',
+  'The Vast limit was exhausted before the model was ready': 'Лимит Vast исчерпан до готовности модели',
+  'The model did not come up in time': 'Модель не поднялась до истечения времени',
+  '✅ Vast is ready: {preset}{gpu}. You can now write a prompt in this chat.': '✅ Vast готов: {preset}{gpu}. Теперь можно писать промпт в этот чат.',
+  '❌ Vast failed to start: {error}': '❌ Vast не поднялся: {error}',
+  'Vast {active} is already running. Stop it first with /vast stop.': 'Уже запущен Vast {active}. Сначала /vast stop.',
+  'Stop failed: {error}': 'Остановка не удалась: {error}',
+};

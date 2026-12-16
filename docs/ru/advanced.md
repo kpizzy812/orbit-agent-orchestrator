@@ -1,0 +1,141 @@
+# Orbit: дополнительные возможности
+
+[Быстрый старт](../README.md) · Пути в командах указаны от корня репозитория.
+
+## Поддерживаемые агенты
+Переключение в 1 тап через `/agent` (или `ag -a <агент>` в терминале):
+- **Antigravity (`agy`)** — текст, ГС (нативно), картинки, файлы, выбор модели и effort, подхват чатов и истории из `tmux`/компа
+- **Claude Code (`claude`)** — текст, картинки, ГС (авторасшифровка через `agy`/`gemini`), выбор модели
+- **Codex CLI (`codex`)** — текст, картинки (`--image`), ГС (авторасшифровка через `agy`/`gemini`), выбор модели
+- **Codex через MCP-мост Claude Code** — отдельная экспериментальная функция. Для новых пользователей выключена; доступна только после настройки и авторизации Claude Code и подтверждения рисков в личном чате: `/agent` → «Codex в Claude Code». Claude может передать Codex запросы и данные проекта в другой сервис, возможны отдельные расходы, а генерация изображений записывает PNG. Доверенный root-администратор сохраняет прежнее состояние «включено» при настроенном Claude Code. Прямой выбор `/agent codex` от этого переключателя не зависит.
+- **Gemini CLI (`gemini`)** — текст, ГС (нативно), картинки, файлы, выбор модели
+- **Любой свой CLI** — через опциональный файл `agents.custom.json`
+
+## Возможности
+- **Личный режим:** доступ только по `OWNER_ID` (группа тоже поддерживается, но её участники могут видеть ответы). **Общий режим:** доступ только перечисленным Telegram ID, каждому — отдельный Linux-пользователь и личный чат.
+- **Параллельная работа и Топики (Форум; только личный режим):**
+  - Создай приватную группу с темами (Topics), добавь бота админом с правом «Управление темами» и введи `/sync` — бот сам создаст отдельный топик для каждого проекта.
+  - Каждый топик хранит свой проект, агента, модель и чат — задачи в разных топиках (и разных проектах в личке) выполняются **параллельно**.
+  - **Гибридная параллельная работа по одному проекту:**
+    - Быстрая параллель прямо в том же топике: кнопка **`🔀 Параллельно здесь`** (когда агент занят) или команда **`/bg <задача>`**. У каждой сессии свой живой статус и тег `#xxxx`, а продолжить её можно простым **Reply** на ответ агента.
+    - Долгая отдельная ветка: кнопка **`⚡ Временный топик`** (или `/parallel`). Внизу ответов и в меню есть кнопки **`🔒 Закрыть топик`** и **`🗑 Удалить топик`** (`/close`, `/deltopic`) — история диалога при этом остаётся в `/chats` и `/history`.
+  - Если две параллельные задачи запущены в одной папке — бот предупреждает пользователя и напоминает агенту использовать отдельный `git worktree`.
+- **📖 История сессии (`/history`):** постраничный просмотр сообщений `👤 Ты` / `🤖 Агент` (включая чаты, начатые на компе в `tmux`) + выгрузка всей истории в `.md` файл
+- **⚡ Перебить на лету:** кнопка `⚡ Перебить сейчас` (или `/steer <текст>` / `>> <текст>`) прерывает текущий шаг и сразу шлёт новую инструкцию в тот же чат
+- **🎛 Выбор модели и effort (`/model`):** живой список моделей из `agy models` + пресеты для `claude`/`codex`/`gemini`
+- **🔗 Общие чаты с `tmux`/компом (`/chats`):** читает базу `conversation_summaries.db` Antigravity CLI
+- **📝 `/diff` и `!команда`:** мгновенный `git status`/`git diff` (и выгрузка `.diff` файлом) + выполнение bash-команд через `!git log -5` без траты токенов
+- **📊 `/usage`:** статистика токенов (input / output / thinking / cache) по чату, за день и за неделю
+- Проброс агентских слэш-команд (`/plan`, `/compact`, `/goal`, `/boost`, `/btw`)
+- Голосовые сообщения (ГС), фото/скриншоты и документы
+- Пуш-уведомления в Telegram при завершении ответа в `tmux` (`src/bot/notify-hook.mjs` + `~/.gemini/config/hooks.json`)
+- Интерактивный `tmux`-лаунчер `scripts/ag`
+
+## Общий бот для команды (пилот)
+
+[Изоляция и Mini App](tenant-security.md) · [Управление клиентами и doctor](tenant-cli.md)
+
+Один бот и один Telegram-токен: каждый обычный пользователь получает отдельный процесс под **своим непривилегированным Linux UID**, личный `HOME`, проекты и историю. Шлюз — единственный процесс, читающий Telegram updates; токен не передаётся обычным пользователям. Для них работают **только личные чаты** (`chat.id === Telegram user ID`). Необязательный **доверенный администратор** может сохранить прежнее root-окружение, сессии и групповые топики при переходе с личного бота (см. ниже). Root-администратор имеет доступ ко всем окружениям и токену на диске; это не сквозное шифрование.
+
+**Защита сети:** шлюз до запуска работников применяет правила `nftables` по UID (блокирует loopback, частные и link-local диапазоны, а также адреса самого хоста; исключение — DNS на `127.0.0.53:53`). Если правила установить не удалось, шлюз не стартует. Требуются root и `nft`. Правила сохраняются после остановки шлюза: это намеренный fail-closed; UID удалённого пользователя остаётся в списке блокировки до ручной очистки администратором. Это **не** полноценный сетевой sandbox: публичные внутренние сервисы, новые адреса хоста, unix-сокеты и другие сети нужно проверять отдельно. Если CLI использует локальный прокси для авторизации, заблокированный localhost потребует другой способ входа. Проверь доступ из-под каждого UID до подключения коллег.
+
+1. Размести чистую копию репозитория в `/opt/orbit` (каталог и файлы доступны на чтение обычным Linux-пользователям; **не копируй туда личный `.env`, `data/` или ключи**). Подстрой путь в `deploy/orbit-gateway.service`, если расположение иное.
+2. Создай `/etc/agy-bot` с правами `0700` и файл `/etc/agy-bot/users.json` с содержимым `[]` и правами `0600` (владелец root). Создай `/etc/agy-bot/gateway.env` с `BOT_TOKEN`, `AGY_INVITER_ID` и при необходимости адресом чеклиста (см. [пример](../deploy/gateway.env.example)) и правами `0600`. Не пересылай ключи CLI в Telegram и не добавляй их в конфиг шлюза.
+3. Сначала останови личный экземпляр с тем же токеном; затем установи `deploy/orbit-gateway.service` как `/etc/systemd/system/orbit-gateway.service`, выполни `systemctl daemon-reload` и `systemctl enable --now orbit-gateway`. На этом этапе шлюз отвечает только на `/id`, `/setup` и `/start` от ещё не добавленных клиентов, а задачи никому не запускает.
+4. Приглашать может владелец ID из `AGY_INVITER_ID` без создания root-воркера или доверенный root-администратор. Каждый человек получает свой Telegram ID командой `/id` боту в личку. Доверенный администратор отправляет `/invite <Telegram-ID>` боту **в личке**: шлюз создаст отдельного Linux-пользователя с приватными `HOME` и `HOME/projects`, применит защиту сети для его UID и откроет доступ без перезапуска. Не выдавай этим системным пользователям `sudo`, доступ к Docker или другим привилегированным службам.
+5. Установи доступные пользователям CLI-агенты (в общем PATH, а не только в домашней папке администратора) и GitHub CLI `gh`. Приглашённый пишет `/start` в личном чате, выбирает подписку и проходит вход в CLI через бота. Для приватных репозиториев он открывает `/git`, вводит одноразовый код на сайте GitHub и использует свой GitHub-аккаунт; пароль и токен в Telegram не отправляются. Начни с 2–3 доверенных коллег и проверь доступ под каждым UID.
+
+### Сохранить текущую root-сессию администратора при переходе
+
+Это необязательный режим для существующего привилегированного аккаунта, не для клиентов. **До запуска шлюза** подготовь приватные (0700) системный HOME UID 0 и `projects/` внутри него. Создай приватную директорию данных (0700) и файл параметров (0600) внутри этого HOME, либо используй уже имеющиеся. Добавь в `gateway.env`:
+
+```text
+AGY_ADMIN_ID=<личный Telegram ID администратора>
+AGY_ADMIN_DATA_DIR=<абсолютный путь к каталогу data>
+AGY_ADMIN_ENV_FILE=<абсолютный путь к файлу настроек администратора>
+```
+
+Для публикаций задавай `TELEGRAM_POST_CHANNEL` именно в `gateway.env`. По умолчанию публикации запрещены.
+
+В `users.json` добавь запись `{ "telegramId": <тот же ID>, "uid": 0, "gid": 0, "home": "<системный HOME UID 0>", "admin": true }`. Это исключение доступно только для ID из `AGY_ADMIN_ID`, и только для корневого аккаунта с системным домашним каталогом UID 0; прежние проекты, `state.json`, история, CLI-контекст и топики остаются на месте. Не добавляй таким образом коллег: root-работник является доверенным администратором и **не изолирован** от их данных. Токен шлюза и старый `.env` должны оставаться недоступными обычным UID. При переключении не запускай старый и новый poller одновременно.
+
+Шлюз сохраняет Telegram offset в `/var/lib/agy-bot-gateway/offset.json` между перезапусками. Это не транзакционная очередь: при аварии прямо во время выполнения задача может выполниться повторно или не успеть завершиться. Не поручай пилотному боту необратимые операции без ручной проверки.
+
+Проверка: администратор сверяет `systemctl status orbit-gateway`, коллега пишет `/start` боту **в личке**, выбирает свой проект через `/projects` и пробует тестовую задачу. Убедись, что им видны только их проекты и история, а другой пользователь не может прочитать их файлы. Не давай агенту доступ к корпоративным репозиториям, пока не проверишь права окружения и авторизацию CLI для каждого человека.
+
+В общем режиме `tmux`-уведомления через `src/bot/notify-hook.mjs` пока не подключены: хук рассчитан на личный экземпляр. Интерактивные команды бота и история его сессий работают внутри своего пользователя.
+
+**Важно:** корневой шлюз и системный администратор остаются доверенными. Изоляция не защитит пользователей от злонамеренного администратора или компрометации самого шлюза. Публикация репозитория сама по себе не запускает этот режим: установка на Сатурне — отдельное действие.
+
+## Открытая модель на Vast (только доверенный администратор)
+
+В личном чате или топике: `/vast coder 10`, `/vast eco 5` или `/vast max 20` (число — лимит расходов в USD; без числа $10). Бот арендует GPU в фоне и пришлёт сообщение в тот же чат после реального ответа модели. После этого текущий чат автоматически выбирает агента `vast`; следующие сообщения выполняются в уже выбранной папке проекта и собственной истории сессии. `/vast status` показывает состояние и расход, `/vast stop` прекращает аренду. Одновременно работает один пресет на весь бот. Действуют выбранный лимит расходов и предел службы 3 часа.
+
+Репозитории в Vast-настройках не перечисляются: используется текущий `PROJECTS_DIR`, проект и worktree топика. Для новой разработки выбери общий каталог или создай папку через «➕ Проект», затем попроси агента клонировать указанный Git-репозиторий либо создать новый через уже настроенный `gh` на сервере.
+
+Установка на сервере (администратором, после проверки кода):
+
+```bash
+python3 -m venv /opt/orbit/.venv-vast
+/opt/orbit/.venv-vast/bin/pip install -r /opt/orbit/src/vast/proxy/requirements.txt
+install -m 600 deploy/vast.env.example /etc/agy-bot/vast.env
+# Заполни VAST_API_KEY в /etc/agy-bot/vast.env без отправки его в Telegram.
+install -m 644 deploy/orbit-vast@.service /etc/systemd/system/orbit-vast@.service
+systemctl daemon-reload
+```
+
+Служба не включается при загрузке системы: бот стартует её только по команде. `ExecStopPost` удаляет только инстанс с меткой `agy-vast-<preset>`; локальный Workbench с другими метками не затрагивается. При рестарте gateway ожидание готовности подхватывается из сохранённого состояния; работающая модель остаётся в отдельной systemd-службе.
+
+## Telegram Mini App
+
+Set `TMA_URL` (public HTTPS, reverse-proxied to `127.0.0.1:${TMA_PORT:-8787}`) in `.env` and restart the bot.
+The bot sets the chat menu button and adds "✨ Открыть приложение" to `/menu`.
+The app (`src/miniapp/web/`, no build step) shows the current chat, lets you send messages, stop a run, switch
+chats/projects/agents, and renders markdown and code blocks. API access is owner-only (Telegram `initData` HMAC).
+Replies are still mirrored to the Telegram chat.
+
+Orbit pins the orchestrator above project sessions. The orbit icon in a project returns to it without
+starting the microphone. The theme button overrides the Telegram palette (dark outside Telegram).
+Message replay synthesizes the displayed text, not the original microphone recording. The voice and
+speed come from call settings. Fish Audio sends cleaned text off-device; choose Dmitri or Irina for
+local Piper (`RTC_PYTHON`, `RTC_ESPEAK`, `RTC_PIPER_DIR`). Replay does not silently change providers.
+The authenticated replay route takes at most 1,200 characters per segment, up to 24 requests/minute
+per bot, with two simultaneous syntheses and a five-minute, 16 MiB in-memory audio cache.
+
+For the browser smoke test, set `TMA_TEST_PLAYWRIGHT` to the Playwright module path and supply the
+three local Piper variables above. `node --test test/orbit.test.mjs` uses signed test data and a
+simulated Telegram host. Set `ORBIT_PREVIEW_DIR` to an existing directory to save the screenshots.
+
+## Worktrees
+
+Branch workspaces created by the bot live in `~/.local/share/agy/worktrees/<project>/` (override with
+`AGY_WORKTREES_DIR` in the service environment), not in `PROJECTS_DIR`. Linked worktrees and `*-archive-*` folders inside `PROJECTS_DIR`
+are hidden from the project and session lists. A background janitor (at start, then every 30 min) removes a
+managed worktree when it is unreferenced and idle for 6 h, or when its branch is merged into `origin`'s default
+branch and idle for 24 h. Removal is refused if there are uncommitted or untracked files, or ignored files that are
+not regenerable caches (e.g. `.env`); `node_modules`, `.next`, `dist`, `*.tsbuildinfo` and similar never block it.
+In the Mini App, tap the branch chip in the chat header to switch or create a branch.
+
+### Keeping agents from littering worktrees
+
+- Claude-based agents get a system-prompt rule (other agents get it on the first prompt of a new chat), the native
+  `EnterWorktree` tool is disabled, and a `PreToolUse` hook (`scripts/worktree-guard.mjs`) rejects `git worktree add`
+  outside `AGY_WORKTREES_DIR` (exported to agents).
+- As a safety net the janitor also removes worktrees agents made on their own (e.g. `PROJECTS_DIR/<name>-x`,
+  `.claude/worktrees`) when they are clean, every commit is already on a remote, no process runs inside them and they
+  have been idle for 48 h. New wizard installations disable this last step (`AGY_FOREIGN_WORKTREE_SWEEP=0`).
+
+## Обновление существующей установки после переезда кода в `src/`
+
+Код перенесён из корня в `src/<модуль>/`; `.env`, `data/` и `tmp/` остаются в корне, менять их не нужно.
+
+| Было | Стало |
+|---|---|
+| `node bot.mjs` | `node src/bot/bot.mjs` (или `npm start`) |
+| `node gateway.mjs` | `node src/gateway/gateway.mjs` |
+| `notify-hook.mjs` | `src/bot/notify-hook.mjs` |
+| `tma/` | `src/miniapp/web/` |
+| `rtc/` | `src/voice/rtc/` |
+| `vast/` | `src/vast/proxy/` |
+
+Для systemd: поправь `ExecStart` (см. `deploy/*.service`), выполни `systemctl daemon-reload` и перезапусти сервис. Если копируешь код в `/opt/...` через `rsync`, добавь `--delete` (кроме `.env`, `data/`, `tmp/`, `.venv*`), чтобы не осталось старых файлов из корня.

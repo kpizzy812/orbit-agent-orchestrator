@@ -458,13 +458,7 @@ el.feed.addEventListener('click', async (e) => {
     try { await navigator.clipboard.writeText(text); } catch {
       const ta = Object.assign(document.createElement('textarea'), { value: text }); document.body.append(ta); ta.select(); document.execCommand('copy'); ta.remove();
     }
-    haptic('ok'); toast(t('Copied'));
-    if (copy) { // inline confirmation on the button itself
-      const label = copy.querySelector('span:last-child'), was = copy.dataset.label ||= label.textContent;
-      copy.classList.add('done'); label.textContent = t('Copied');
-      clearTimeout(copy._t); copy._t = setTimeout(() => { copy.classList.remove('done'); label.textContent = was; }, 1500);
-    }
-    return;
+    haptic('light'); toast(t('Copied')); return;
   }
   const a = e.target.closest('a[href]');
   if (a && tg?.openLink) { e.preventDefault(); tg.openLink(a.href); }

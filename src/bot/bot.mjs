@@ -44,6 +44,7 @@ import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
 import { tidySessions } from '../miniapp/session-list.mjs';
+import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
@@ -1285,6 +1286,7 @@ function resolveReplyTaskOpts(msg, ctx) {
 let jobSeq = Date.now();
 let taskSeq = Date.now();
 const activeJobs = new Map(); // jobKey -> job object
+const liveTranscript = createLiveTranscript(); // the running turn of each job, for the Mini App
 const startingJobs = new Set();
 const queues = new Map();     // jobKey -> task[]
 const loopTimers = new Map();
@@ -2734,6 +2736,19 @@ async function runTaskBody(task) {
   if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }
 
   const initialUserUuid = useLiveStdin ? randomUUID() : null;
+  // The Mini App shows the running turn: the brief at once, then the agent's messages and reasoning (see live-transcript.mjs).
+  const showLive = !task.orchestra?.leader && !task.orchestra?.shortcutId && !task.orchestra?.superseded;
+  const brief = String((task.orchestra && !task.audioPath ? task.prompt : displayTitle || task.prompt) || '');
+  let briefLogged = false;
+  const logBrief = (id) => {
+    if (briefLogged || !id || !brief) return;
+    briefLogged = true;
+    appendLocalTranscript(DATA_DIR, id, 'user', brief);
+  };
+  if (showLive) {
+    liveTranscript.start(jobId, { conv: convId, brief });
+    logBrief(convId);
+  }
   const jobObj = {
     jobId,
     jobKey,
@@ -2798,8 +2813,11 @@ async function runTaskBody(task) {
     usage: null,
     subagents: jobObj.subagents,
     onTextDelta: spoken?.delta,
+    onThinking: (text) => liveTranscript.thinking(jobId, text),
     onInit(id) {
       jobObj.convId = id;
+      liveTranscript.bind(jobId, id);
+      if (showLive) logBrief(id);
       subLease?.bind(id);
       orchestra.initLeader(task.orchestra, id);
       const route = agentFileRoutes.get(fileToken);
@@ -2945,6 +2963,7 @@ async function runTaskBody(task) {
       try {
         const before = acc.streamed.length;
         agent.parseLine(line, acc);
+        if (acc.streamed.length > before) liveTranscript.assistant(jobId, acc.streamed.slice(before), { append: Boolean(agent.streamsDeltas) });
         if (spoken && acc.streamed.length > before) spoken.block(acc.streamed);
         if (usesClaudeFramework && acc.streamed.length > before) scheduleLiveReply(acc.streamed.slice(before));
         updateStatus();
@@ -3000,6 +3019,7 @@ async function runTaskBody(task) {
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
+  liveTranscript.finish(jobId);
   const topicKey = makeCtxKey(chatId, threadId);
   const topic = state.contexts[topicKey];
   if (topic?.closed || state.pendingWorktreeCleanup?.[topicKey]?.length) {
@@ -3072,7 +3092,7 @@ async function runTaskBody(task) {
   } else {
     const body = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim() || t('(reply is empty)');
     if (acc.convId) {
-      appendLocalTranscript(DATA_DIR, acc.convId, 'user', displayTitle || prompt);
+      logBrief(acc.convId); // normally written at the start; this covers a conversation id that only appeared at the end
       appendLocalTranscript(DATA_DIR, acc.convId, 'assistant', body);
     }
     const statusIcon = exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? '⚠️' : '✅';
@@ -5087,18 +5107,23 @@ const tmaApi = {
     const agent = agentId && registry.get(agentId) ? agentId : ctx.agentId;
     return tmaListChats(project, agent);
   },
-  transcript(convId, projectKey, agentId) {
+  transcript(convId, projectKey, agentId, jobParam) {
     const ctx = getCtx(OWNER_ID, 0);
     const project = projectKey || ctx.projectKey;
     const agent = agentId && registry.get(agentId) ? agentId : ctx.agentId;
-    const id = convId && /^[\w.-]{1,80}$/.test(convId) ? convId : null;
-    const all = id ? loadTranscript(id, DATA_DIR, false) : [];
+    const jobId = /^\d{1,20}$/.test(String(jobParam ?? '')) ? Number(jobParam) : null;
+    // A session without a conversation id yet is addressed by its job; the id appears once the CLI reports it.
+    const live = liveTranscript.find({ jobId: convId ? null : jobId, conv: convId || null });
+    const job = jobId != null && !convId ? tmaJobs().find((j) => j.jobId === jobId && j.project === project && j.agent === agent) : null;
+    const id = [convId, live?.conv, job?.conv].find((c) => c && /^[\w.-]{1,80}$/.test(c)) || null;
+    const all = mergeLive(id ? loadTranscript(id, DATA_DIR, false) : [], live);
     const sameCtx = project === ctx.projectKey && agent === ctx.agentId;
     return {
       convId: id,
+      jobId: live ? live.jobId : null,
       total: all.length,
       entries: all.slice(-300).map((e) => ({ role: e.role, text: e.text, ts: e.ts || '' })),
-      ...tmaRunInfo(project, agent, id),
+      ...(job ? { running: true, runningSince: job.startedAt, action: job.action, queue: [] } : tmaRunInfo(project, agent, id)),
       queued: sameCtx ? getQueue(getJobKey(ctx)).length : 0,
     };
   },

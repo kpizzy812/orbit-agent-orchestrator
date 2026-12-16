@@ -185,6 +185,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
   const builtin = [
     {
       id: 'agy',
+      streamsDeltas: true,
       name: 'Antigravity (agy)',
       shortName: 'agy',
       bin: env.AGY_BIN || 'agy',
@@ -306,6 +307,8 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
                 });
               }
               acc.action = formatToolAction(block.name, block.input);
+            } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+              acc.onThinking?.(block.thinking);
             } else if (block.type === 'text' && typeof block.text === 'string') {
               acc.streamed += (acc.streamed ? '\n' : '') + block.text;
               acc.action = t('✍️ Writing the reply...');
@@ -427,6 +430,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     },
     {
       id: 'gemini',
+      streamsDeltas: true,
       name: 'Gemini CLI',
       shortName: 'gemini',
       bin: env.GEMINI_BIN || 'gemini',
@@ -542,6 +546,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
             id: String(item.id),
             name: String(item.name || item.id),
             shortName: String(item.shortName || item.id),
+            streamsDeltas: true,
             bin: String(item.bin),
             installHint: String(item.installHint || t('Install the {bin} binary', { bin: item.bin })),
             tmuxCmd: String(item.tmuxCmd || item.bin),

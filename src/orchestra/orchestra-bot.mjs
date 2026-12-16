@@ -6,6 +6,7 @@ import { createOrchestra } from './orchestra.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
 import { createTopicWorktree } from '../agents/git-workspaces.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
+import { relayTitle } from '../miniapp/session-list.mjs';
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
@@ -177,7 +178,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       log({event:'orchestra.worktree', project:dest.project, workdir});
     }
     const result = await enqueueTask(ctx, {
-      prompt:text, displayTitle:meta.automatic ? `↪ ${meta.from || t('Orchestrator')}` : text.slice(0,100),
+      prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
       workdirOverride:workdir, preserveMainConv:true, quiet:true,
       orchestra:{ ...meta, target:dest.id, delivery },

@@ -110,7 +110,7 @@ test('RTC queues until open, mutes locally and remotely, and barge-in silences t
   assert.deepEqual(f.sent, ['question']);
   assert.deepEqual(messages, [
     { type:'barge', enabled:true },
-    { type:'mute', muted:true }, { type:'say', text:'A. One.', rate:1.25, voice:'irina' },
+    { type:'mute', muted:true }, { type:'say', text:'A. One.', rate:1.25, voice:'irina', id:1 },
     { type:'mute', muted:false }, { type:'interrupt' },
   ]);
   assert.deepEqual(f.spoken, []);
@@ -356,7 +356,7 @@ test('Fish voice reaches offer, radio and speech with live speed changes', async
     {type:'barge', enabled:true},
     {type:'radio', enabled:true, targets, rate:1, voice:'fish'},
     {type:'radio', enabled:true, targets, rate:1.5, voice:'fish'},
-    {type:'say', text:'Hello', rate:1.5, voice:'fish'},
+    {type:'say', text:'Hello', rate:1.5, voice:'fish', id:1},
   ]);
   f.voice.stop();
 });
@@ -398,4 +398,23 @@ test('automatic WebRTC turns remain visible but silent across stream, polling an
   turns.update({...event, turn:'4', done:true}, 'A');
   turns.update({...event, turn:'5', text:'[QUIET]', done:true}, 'A');
   assert.deepEqual(spoken, ['News.', 'News.']);
+});
+
+test('server phrase events reach the karaoke with the id the client sent', async () => {
+  const f = fixture();
+  const seen = [];
+  const k = { plan: () => ({}), start() {}, boundary() {}, end() {}, phase() {}, stop() {}, forget() {},
+    sent: (seg, rate, id) => seen.push(['sent', id]), chunk: (id, event) => seen.push(['chunk', id, event.ms]) };
+  f.voice = speech(f.browser, () => {}, message => f.states.push(message), async () => ({ type:'answer', sdp:'remote' }), undefined, () => f.hidden, undefined, k);
+  await f.start();
+  await f.pc.gather();
+  f.channel.onopen();
+  f.voice.say('First.', 0, { row:{}, from:0, to:6, lead:0 });
+  f.voice.say('Second.', 0, { row:{}, from:6, to:13, lead:0 });
+  f.channel.receive({ type:'phrase', index:2, ms:900, from:0, to:7, chars:7, more:false });
+  f.channel.receive({ type:'phrase', index:'x', ms:900 }); // malformed: dropped
+  f.channel.receive({ type:'phrase', index:1, ms:'bad' });
+  assert.deepEqual(f.messages.filter(m => m.type === 'say').map(m => m.id), [1, 2]);
+  assert.deepEqual(seen, [['sent', 1], ['sent', 2], ['chunk', 2, 900]]);
+  f.voice.stop();
 });

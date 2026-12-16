@@ -15,7 +15,7 @@ export function rtcSupported(browser) {
 }
 
 // One lifetime per call. Signalling is non-trickle: the POST includes all host candidates.
-export function rtcClient(browser, api, { ready, transcript, phase = () => {}, availability = () => {}, failed, voice, bargeEnabled = true }) {
+export function rtcClient(browser, api, { ready, transcript, phase = () => {}, chunk = () => {}, availability = () => {}, failed, voice, bargeEnabled = true }) {
   let pc, channel, stream, track, audio, timer, finishIce, rtcId, disconnectTimer, trackTimer;
   let disconnected = false;
   const lost = () => fail({name:'ConnectionLost'});
@@ -72,6 +72,7 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, a
     try { event = JSON.parse(data); } catch { return; }
     if (event?.type === 'error') return fail();
     if (event?.type === 'phase') return phase(event.phase);
+    if (event?.type === 'phrase') return Number.isInteger(event.index) && Number.isFinite(event.ms) ? chunk(event) : undefined;
     if (muted || track?.muted) return;
     // Voice activity is provisional. Only a transcript commits an interruption.
     if (event?.type === 'speaking') return phase('paused');
@@ -156,7 +157,7 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, a
     start() { connect().catch(fail); }, close, mute, barge,
     vad: silenceMs => send({ type:'vad', silenceMs }),
     get open() { return open; },
-    say: (text, rate, voice) => send({ type:'say', text, rate, voice }),
+    say: (text, rate, voice, id) => send({ type:'say', text, rate, voice, ...(Number.isInteger(id) ? { id } : {}) }),
     radio: (enabled, targets, rate, voice) => send({ type:'radio', targets, enabled, rate, voice }),
     interrupt: () => send({ type:'interrupt' }),
   };

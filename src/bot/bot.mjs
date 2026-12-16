@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { APP_ROOT, WEB_DIR } from '../paths.mjs';
 import { loadEnv, validOwner, validToken } from '../config.mjs';
-import { t, data as langData } from '../i18n.mjs';
+import { t, data as langData, localeFromTelegram, setDefaultLocale, withLocale } from '../i18n.mjs';
 import fs from 'node:fs';
 import { readiness, readinessText } from './readiness.mjs';
 import os from 'node:os';
@@ -318,6 +318,7 @@ function loadState() {
 
 // Persistence is debounced + async (state-store.mjs); the write is flushed synchronously on exit.
 let state = loadState();
+setDefaultLocale(state.ownerLocale);
 const stateStore = createStateStore(STATE_PATH, () => state);
 function saveState() { stateStore.save(); }
 // Cross-process consumers (gateway approval checks) must see these writes immediately: write through.
@@ -3093,6 +3094,18 @@ async function runTaskBody(task) {
 const CALLBACK_ACK_MS = 120;
 
 // --- Handlers ---
+
+// The reply language follows the sender's Telegram language_code (ORBIT_LANG forces one). The owner's language is
+// also the default for background work that has no request (timers, reports, voice).
+function inLanguage(from, fn) {
+  const lang = localeFromTelegram(from?.language_code);
+  if (from?.id === OWNER_ID && from.language_code) {
+    setDefaultLocale(lang);
+    if (state.ownerLocale !== lang) { state.ownerLocale = lang; saveState(state); }
+  }
+  return withLocale(lang, fn);
+}
+
 async function handleCallback(cq) {
   if (cq.from?.id !== OWNER_ID) {
     console.error(`Blocked callback from unauthorized user: ${cq.from?.id}`);
@@ -5198,9 +5211,9 @@ async function pollLoop() {
       for (const u of updates) {
         offset = u.update_id + 1;
         if (u.callback_query) {
-          handleCallback(u.callback_query).catch((e) => console.error('callback err:', e));
+          inLanguage(u.callback_query.from, () => handleCallback(u.callback_query)).catch((e) => console.error('callback err:', e));
         } else if (u.message) {
-          handleMessage(u.message).catch((e) => console.error('message err:', e));
+          inLanguage(u.message.from, () => handleMessage(u.message)).catch((e) => console.error('message err:', e));
         }
       }
     } catch (err) {
@@ -5299,11 +5312,11 @@ if (WORKER_MODE) {
     const update = message.update;
     if (update?.message?.from?.id === OWNER_ID && update.message.chat?.id != null &&
         (ADMIN_MODE || (update.message.chat?.type === 'private' && update.message.chat.id === OWNER_ID))) {
-      handleMessage(update.message).catch((e) => console.error('message err:', e));
+      inLanguage(update.message.from, () => handleMessage(update.message)).catch((e) => console.error('message err:', e));
     } else if (update?.callback_query?.from?.id === OWNER_ID &&
         update.callback_query.message?.chat?.id != null &&
         (ADMIN_MODE || (update.callback_query.message.chat.type === 'private' && update.callback_query.message.chat.id === OWNER_ID))) {
-      handleCallback(update.callback_query).catch((e) => console.error('callback err:', e));
+      inLanguage(update.callback_query.from, () => handleCallback(update.callback_query)).catch((e) => console.error('callback err:', e));
     }
   });
   recoverJobs();

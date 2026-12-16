@@ -1,14 +1,29 @@
-// Orbit is English by default. Other languages are optional catalogs (Russian ships in the repo; select it with ORBIT_LANG=ru):
+// Orbit is English by default. Other languages are optional catalogs (Russian ships in the repo). The language follows the user's Telegram language_code; ORBIT_LANG=<lang> forces one:
 // src/locales/<lang>/*.mjs, each `export default { 'English text': 'translation', ... }`.
 // Use t('English text {name}', { name }) for anything a person reads (chat replies, buttons, prompts).
 // The English text itself is the key, so without a catalog (or with ORBIT_LANG unset) t() returns it unchanged.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, readdirSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const LOCALES = Object.freeze(['en', 'ru']);
 
+// Language resolution, most specific first:
+//   1. ORBIT_LANG in the environment: an explicit operator override, applies to everyone.
+//   2. The language of the user whose update is being handled (withLocale, from Telegram's language_code).
+//   3. The last language seen from this process's owner (setDefaultLocale), for background work without a request.
+//   4. English.
+const scope = new AsyncLocalStorage();
+let fallback = 'en';
+export const localeFromTelegram = (code) => /^ru(?:[_-]|$)/i.test(String(code || '').trim()) ? 'ru' : 'en';
+export const withLocale = (lang, fn) => scope.run(LOCALES.includes(lang) ? lang : 'en', fn);
+export function setDefaultLocale(lang) { if (LOCALES.includes(lang)) fallback = lang; }
+
 export function locale(env = process.env) {
-  return /^ru(?:[_-]|$)/i.test(String(env?.ORBIT_LANG || '').trim()) ? 'ru' : 'en';
+  const forced = String(env?.ORBIT_LANG || '').trim();
+  if (forced) return localeFromTelegram(forced);
+  // A caller that passes its own env object (config checks, tests) never inherits the request language.
+  return env === process.env ? (scope.getStore() || fallback) : 'en';
 }
 
 const LOCALES_DIR = fileURLToPath(new URL('./locales/', import.meta.url));

@@ -7,8 +7,12 @@ import { readiness, readinessText } from './readiness.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
-import { formatMarkdownToHtml } from './telegram-format.mjs';
+import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './telegram-format.mjs';
+import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
+import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
+import { createStateStore } from './state-store.mjs';
+import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
 import { createVoiceStream } from '../voice/voice-stream.mjs';
 import { validFishVoiceId, createFishTts, shortcutSpeech } from '../voice/fish-tts.mjs';
 import { signVoicePost } from '../voice/voice-approval.mjs';
@@ -17,8 +21,8 @@ import { createShortcutTts } from '../voice/jarvis-tts.mjs';
 import { createReplay } from '../voice/voice-replay.mjs';
 import { createRtc } from '../voice/voice-rtc.mjs';
 import { voiceLink } from '../voice/voice-link.mjs';
-import { createVoiceQueue, placeVoiceTask } from '../voice/voice-queue.mjs';
-import { clearQuotaHold, continueQuota, detectQuota, recordQuotaHold, quotaMessage, recordQuotaPause } from './quota-pause.mjs';
+import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
@@ -32,7 +36,7 @@ import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { createAgentRegistry, findBinary, isClaudeConfigured, SEARCH_PATH } from '../agents/agents.mjs';
+import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../vast/vast-session.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
@@ -151,6 +155,7 @@ if ((!WORKER_MODE && !validToken(BOT_TOKEN)) || !validOwner(ENV.OWNER_ID)) {
 }
 
 const registry = createAgentRegistry(ENV, BOT_DIR);
+setTimeout(() => prewarmModels(registry).catch(() => {}), 20_000).unref(); // off the startup path
 const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
 const FILE_BASE = `https://api.telegram.org/file/bot${BOT_TOKEN}`;
 const AGENT_FILE_SOCKET = path.join(DATA_DIR, 'agent-files.sock');
@@ -311,13 +316,13 @@ function loadState() {
   }
 }
 
-function saveState(s) {
-  const tmp = STATE_PATH + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(s, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, STATE_PATH);
-}
-
+// Persistence is debounced + async (state-store.mjs); the write is flushed synchronously on exit.
 let state = loadState();
+const stateStore = createStateStore(STATE_PATH, () => state);
+function saveState() { stateStore.save(); }
+// Cross-process consumers (gateway approval checks) must see these writes immediately: write through.
+function saveStateNow() { stateStore.save(); stateStore.flushSync(); }
+process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 startAgentFileSocket();
 const vastService = createVastSession();
 const vastCoordinator = createVastCoordinator({
@@ -332,6 +337,7 @@ const vastCoordinator = createVastCoordinator({
 });
 if (['device', 'agy_launch', 'agy_code', 'agy_wait'].includes(state.onboarding.step)) state.onboarding.step = 'auth';
 saveState(state);
+stateStore.flushSync(); // startup only: the file must exist before the first update
 
 // --- Context & Topic helpers ---
 function getThreadId(msg) {
@@ -585,20 +591,19 @@ const ONBOARD_AGENTS = ['agy', 'claude', 'codex', 'gemini'];
 const ONBOARD_KEYS = { claude: 'CLAUDE_CODE_OAUTH_TOKEN', gemini: 'GEMINI_API_KEY' };
 let authSession = null;
 
-function agyLoggedIn(agent) {
+async function agyLoggedIn(agent) {
   try {
-    const output = execFileSync(agent.resolvedBin, ['models'], {
+    const { stdout: output } = await execFileAsync(agent.resolvedBin, ['models'], {
       cwd: HOME, env: agentEnv({}, 'agy'), encoding: 'utf8', timeout: 8000,
-      stdio: ['ignore', 'pipe', 'ignore'],
     });
     return /^[a-z0-9._-]+\t+\S+/im.test(output);
   } catch { return false; }
 }
 
-function codexLoggedIn(agent) {
+async function codexLoggedIn(agent) {
   try {
-    execFileSync(agent.resolvedBin, ['login', 'status'], {
-      cwd: HOME, env: agentEnv({}, 'codex'), timeout: 8000, stdio: ['ignore', 'pipe', 'ignore'],
+    await execFileAsync(agent.resolvedBin, ['login', 'status'], {
+      cwd: HOME, env: agentEnv({}, 'codex'), timeout: 8000,
     });
     return true;
   } catch { return false; }
@@ -676,11 +681,11 @@ function startAgyLogin(chatId, agent) {
   child.stdout.on('data', collect);
   child.stderr.on('data', collect);
   child.on('error', () => {});
-  child.on('close', () => {
+  child.on('close', async () => {
     clearTimeout(session.timeout);
     if (authSession !== session) return;
     authSession = null;
-    const success = agyLoggedIn(agent);
+    const success = await agyLoggedIn(agent);
     state.onboarding.step = 'auth';
     saveState(state);
     tgSend(chatId, 0, success
@@ -710,10 +715,10 @@ function githubEnvironment() {
   return env;
 }
 
-function githubStatus(gh) {
+async function githubStatus(gh) {
   try {
-    execFileSync(gh, ['auth', 'status', '--hostname', 'github.com'], {
-      cwd: HOME, env: githubEnvironment(), timeout: 8000, stdio: 'ignore',
+    await execFileAsync(gh, ['auth', 'status', '--hostname', 'github.com'], {
+      cwd: HOME, env: githubEnvironment(), timeout: 8000,
     });
     return true;
   } catch { return false; }
@@ -756,11 +761,11 @@ function startGitLogin(chatId, gh) {
   child.stdout.on('data', collect);
   child.stderr.on('data', collect);
   child.on('error', () => {});
-  child.on('close', (code) => {
+  child.on('close', async (code) => {
     clearTimeout(session.timeout);
     if (gitAuthSession !== session) return;
     gitAuthSession = null;
-    if (code !== 0 || !session.sent || !githubStatus(gh)) {
+    if (code !== 0 || !session.sent || !(await githubStatus(gh))) {
       tgSend(chatId, 0, t('GitHub sign-in did not finish. Run /git and try again.')).catch(() => {});
       return;
     }
@@ -818,7 +823,7 @@ async function showProjectRepositories(chatId, threadId, ctx, editOrSend) {
       reply_markup: { inline_keyboard: [[{ text: t('📁 Empty project'), callback_data: 'project_empty' }], [{ text: t('❌ Cancel'), callback_data: 'cancel_pending' }]] } });
     return;
   }
-  if (!githubStatus(gh)) {
+  if (!(await githubStatus(gh))) {
     const canLogin = WORKER_MODE && chatId === OWNER_ID && !threadId;
     const hint = canLogin ? t('Sign in through the browser with a one-time code, and your repositories will appear here.') :
       !WORKER_MODE ? t('Connect GitHub CLI for the server account and repeat the project creation.') :
@@ -890,9 +895,9 @@ async function finishNewProject(chatId, threadId, ctx, projectKey, pending, clon
   await tgSend(chatId, threadId, t('✅ {kind} <code>{targetDir}</code> is ready, switched to project <b>{projectKey}</b>.\n\n{text}', { kind, targetDir: escapeHtml(targetDir), projectKey: escapeHtml(projectKey), text: p.text }), { parse_mode: 'HTML', reply_markup: p.reply_markup });
 }
 
-function githubPayload() {
+async function githubPayload() {
   const gh = findBinary('gh', ENV.GH_BIN);
-  const connected = gh && githubStatus(gh);
+  const connected = gh && await githubStatus(gh);
   return {
     text: t('<b>GitHub for your server account</b>\n\n{status}\nA connection is needed for private repositories and push; it is not needed for local Git. Signing in only grants access to repositories your GitHub account already has rights to. Do not send your password or token to Telegram.', { status: connected ? t('✅ Signed in.') : gh ? t('Not connected.') : t('GitHub CLI is not installed on the server; ask the administrator to install gh.') }),
     reply_markup: { inline_keyboard: [
@@ -1040,7 +1045,10 @@ function splitText(text, maxLen = 3600) {
   return chunks;
 }
 
-async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null) {
+const copyStore = createCopyStore();
+
+async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '') {
+  replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText) : replyMarkup;
   const chunks = splitText(rawText.trim() || t('(empty reply)'), 12000);
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
@@ -1080,7 +1088,10 @@ async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined,
   return sentIds;
 }
 
+let lastTmpCleanup = 0;
 function cleanupOldTmp() {
+  if (Date.now() - lastTmpCleanup < 10 * 60 * 1000) return;
+  lastTmpCleanup = Date.now();
   const cutoff = Date.now() - 24 * 60 * 60 * 1000;
   try {
     for (const f of fs.readdirSync(TMP_DIR)) {
@@ -1103,11 +1114,11 @@ async function downloadTelegramFile(fileId, fallbackExt = '.bin', customName = '
 
   if (WORKER_MODE) {
     const encoded = await gatewayCall('downloadFile', { file_path: remotePath });
-    fs.writeFileSync(localPath, Buffer.from(encoded, 'base64'), { mode: 0o600 });
+    await fs.promises.writeFile(localPath, Buffer.from(encoded, 'base64'), { mode: 0o600 });
   } else {
     const res = await fetch(`${FILE_BASE}/${remotePath}`);
     if (!res.ok) throw new Error(`File download failed: ${res.status}`);
-    fs.writeFileSync(localPath, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
+    await fs.promises.writeFile(localPath, Buffer.from(await res.arrayBuffer()), { mode: 0o600 });
   }
   return localPath;
 }
@@ -1287,7 +1298,7 @@ const posts = {
 const orchestra = connectOrchestra({
   client: clientMode(),
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
-  notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveState(state),
+  notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
   activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, voiceButton,
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
@@ -1297,6 +1308,18 @@ setInterval(() => {
     .map(j => ({ target: j.convId || `new:${j.task.id}`, startedAt: j.startedAt }));
   orchestra.tick(running).catch(err => console.error('Orchestra tick:', err.message));
 }, 15000).unref();
+
+const QUOTA_TZ = process.env.QUOTA_DISPLAY_TZ || 'Europe/Berlin';
+let quotaResuming = false;
+setInterval(async () => {
+  if (drainingForRestart || quotaResuming) return;
+  quotaResuming = true;
+  try {
+    await runQuotaAutoResumes(state, { saveState, enqueueTask, notify: (p, r) => tgSend(p.chatId, p.threadId,
+      r.ok ? t('⏰ The limit has reset — continuing the interrupted task.') : r.gaveUp ? t('⚠️ Auto-resume failed. Press "Continue now".') : `⚠️ ${r.text}`) });
+  } catch (err) { console.error('Quota auto-resume tick:', err); }
+  finally { quotaResuming = false; }
+}, 30000).unref();
 
 function stopLoop(jobKey) {
   clearTimeout(loopTimers.get(jobKey));
@@ -1339,8 +1362,12 @@ function getQueue(jobKey) {
 
 async function deploymentStatus(watch) {
   if (watch.kind === 'github-run') {
-    const { stdout } = await execFileAsync('gh', ['run', 'view', watch.target, '--json', 'status,conclusion'], {
-      cwd: getProjectDir(watch.projectKey), env: agentEnv(), timeout: 10000,
+    let projectDir = null;
+    try { projectDir = getProjectDir(watch.projectKey); } catch {}
+    const cwd = ghRunCwd([watch.workdir, projectDir]);
+    if (!cwd && !watch.repo) throw new Error('gh run view needs a git repo cwd or -R; none found for this watch');
+    const { stdout } = await execFileAsync('gh', ghRunArgs(watch), {
+      cwd: cwd || PROJECTS_DIR, env: agentEnv(), timeout: 10000,
     });
     const run = JSON.parse(stdout);
     return run.status === 'completed' ? (run.conclusion || 'completed') : null;
@@ -1390,9 +1417,15 @@ async function checkDeploymentWatches() {
         saveState(state);
         continue;
       }
+      if (watch.retryAt && watch.retryAt > Date.now()) continue;
       let outcome;
-      try { outcome = await deploymentStatus(watch); }
-      catch (err) { console.error(`Deployment watch ${id}:`, err.message); continue; }
+      try { outcome = await deploymentStatus(watch); delete watch.failures; delete watch.retryAt; }
+      catch (err) {
+        const b = watchBackoff(watch);
+        watch.failures = b.failures; watch.retryAt = b.retryAt;
+        if (b.logIt) console.error(`Deployment watch ${id} (failure #${b.failures}):`, err.message);
+        continue;
+      }
       if (state.deploymentWatches[id] !== watch) continue;
       if (isTopicCtx(watch.threadId) && (!state.contexts[makeCtxKey(watch.chatId, watch.threadId)] || state.contexts[makeCtxKey(watch.chatId, watch.threadId)].closed)) {
         delete state.deploymentWatches[id];
@@ -1902,23 +1935,20 @@ function usageText(ctx) {
   ].filter(Boolean).join('\n');
 }
 
-function getDiffSummary(cwd) {
-  try {
-    execSync('git rev-parse --is-inside-work-tree', { cwd, stdio: 'ignore' });
-  } catch {
-    return { isRepo: false };
-  }
-  const branch = execSync('git status -sb', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
-  const unstaged = execSync('git diff --stat', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
-  const staged = execSync('git diff --cached --stat', { cwd, encoding: 'utf8', timeout: 5000 }).trim();
-  const fullDiff = execSync('git diff HEAD 2>/dev/null || git diff', { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 5 * 1024 * 1024 });
-  return { isRepo: true, branch, unstaged, staged, fullDiff };
+async function getDiffSummary(cwd) {
+  const git = async (args) => (await execFileAsync('git', args, { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 5 * 1024 * 1024 })).stdout;
+  try { await git(['rev-parse', '--is-inside-work-tree']); } catch { return { isRepo: false }; }
+  const [branch, unstaged, staged, fullDiff] = await Promise.all([
+    git(['status', '-sb']), git(['diff', '--stat']), git(['diff', '--cached', '--stat']),
+    git(['diff', 'HEAD']).catch(() => git(['diff'])),
+  ]);
+  return { isRepo: true, branch: branch.trim(), unstaged: unstaged.trim(), staged: staged.trim(), fullDiff };
 }
 
-function diffPayload(ctx) {
+async function diffPayload(ctx) {
   const cwd = getCtxWorkdir(ctx);
   const label = getProjectLabel(ctx.projectKey);
-  const info = getDiffSummary(cwd);
+  const info = await getDiffSummary(cwd);
   if (!info.isRepo) {
     return {
       text: t('📝 <b>Diff · {label}</b>\n\nThe folder <code>{cwd}</code> is not a git repository.', { label: escapeHtml(label), cwd: escapeHtml(cwd) }),
@@ -2394,8 +2424,8 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
       return;
     }
     const q = getQueue(jobKey);
-    if (task.orchestra?.voice) task.queuedAt = Date.now();
-    placeVoiceTask(q, task);
+    if (ownerTurn(task)) task.queuedAt = Date.now();
+    placeVoiceTask(q, task, { onMerge: (t, folded) => console.log(JSON.stringify({ event:'orchestra.owner_merge', task:t.id, merged:folded.length, queue:q.length })) });
     persistJob(jobKey);
     if (task.quotaContinuation) return { queued: true, taskId: task.id };
     // One quiet, content-free hint: the live turn is waiting behind running work. Never spoken.
@@ -2588,6 +2618,7 @@ async function runTaskBody(task) {
   } catch {}
 
   let transcriptPrefix = '';
+  const voiceTask = Boolean(audioPath || task.hasVoice);
   if (audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId)) {
     // Owner-only Orbit STT first (no agent subscription needed); other agents' transcriber is the fallback.
     const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
@@ -2599,7 +2630,7 @@ async function runTaskBody(task) {
       skipUnstartedTask(jobKey);
       return;
     }
-    transcriptPrefix = `🎤 ${transcript}\n\n`;
+    transcriptPrefix = voiceTranscriptPrefix(transcript);
     prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript, caption }) : transcript;
   }
 
@@ -2824,7 +2855,8 @@ async function runTaskBody(task) {
       const first = liveTexts.length === 0;
       const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const header = t('⏳ [{convId}] {elapsed}s\n🌿 Start: {launchBranch} · {cwd}', { convId: formatTag(acc.convId), elapsed, launchBranch, cwd });
-      const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${body}`, replyMarkup(true), first ? replyToMsgId : null);
+      const shown = voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body;
+      const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
       if (!ids.length) return;
       liveTexts.push(body);
       if (acc.convId) recordMsgRoutes(chatId, ids, acc.convId, projectKey, agent.id, cwd, jobKey);
@@ -2978,12 +3010,10 @@ async function runTaskBody(task) {
   } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim() &&
       detectQuota(exitCode, stderrBuf) && (acc.convId || convId)) {
     const quota = detectQuota(exitCode, stderrBuf);
-    const pause = recordQuotaPause(state, { ...task, workdir: cwd, agentId: agent.id }, { convId: acc.convId || convId, resetHint: quota.resetHint,
+    const pause = recordQuotaPause(state, { ...task, workdir: cwd, agentId: agent.id }, { convId: acc.convId || convId, resetHint: quota.resetHint, until: quota.until,
       project: safeProject(projectKey) });
     saveState(state);
-    await tgSend(chatId, threadId, quotaMessage(pause), {
-      reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue after reset'), callback_data: `qp:${pause.id}` }]] },
-    }).catch(() => null);
+    await tgSend(chatId, threadId, quotaMessage(pause, QUOTA_TZ), { reply_markup: quotaButtons(pause) }).catch(() => null);
   } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim()) {
     const errSnippet = stderrBuf.trim().slice(-800) || t('Exit code: {exitCode}', { exitCode });
     const failure = WORKER_MODE && !ADMIN_MODE
@@ -3009,8 +3039,8 @@ async function runTaskBody(task) {
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
     const full = alreadyDelivered
       ? `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`
-      : `${transcriptPrefix}${body}\n\n${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`;
-    const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId);
+      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`;
+    const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
   }
 
@@ -3060,6 +3090,8 @@ async function runTaskBody(task) {
   scheduleLoop(jobKey);
 }
 
+const CALLBACK_ACK_MS = 120;
+
 // --- Handlers ---
 async function handleCallback(cq) {
   if (cq.from?.id !== OWNER_ID) {
@@ -3071,10 +3103,29 @@ async function handleCallback(cq) {
   const isForumChat = Boolean(cq.message?.chat?.is_forum);
   const msgId = cq.message?.message_id;
   let data = cq.data || '';
-  const quickAnswer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status'].includes(data)
-    ? tg('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {}) : null;
+  // Ack first: Telegram shows a spinner on the button until answerCallbackQuery. Plain navigation is
+  // acked at once; handlers that answer with a toast text cancel the short timer and answer themselves.
+  let acked = null;
+  const ack = (text) => {
+    if (!acked) acked = tg('answerCallbackQuery', text ? { callback_query_id: cq.id, text } : { callback_query_id: cq.id }).catch(() => {});
+    return acked;
+  };
+  const ackTimer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status'].includes(data) ? (ack(), null)
+    : setTimeout(() => ack(), CALLBACK_ACK_MS);
+  const answer = (text = '') => { clearTimeout(ackTimer); return ack(text); };
   const ctx = getCtx(chatId, threadId);
-  const answer = (text = '') => quickAnswer || tg('answerCallbackQuery', { callback_query_id: cq.id, text }).catch(() => {});
+
+  if (data.startsWith('cp:')) {
+    const full = copyStore.get(data) || (cq.message?.text || cq.message?.caption || '').trim();
+    if (!full) return answer(t('The text is outdated — copy it from the message itself'));
+    await answer();
+    if (full.length <= COPY_CODE_LIMIT) {
+      await tgSend(chatId, threadId, `<pre>${escapeHtml(full)}</pre>`, { parse_mode: 'HTML' }).catch(() => {});
+    } else {
+      await tgSendDocument(chatId, threadId, 'reply.md', full, t('📋 Full reply text')).catch(() => {});
+    }
+    return;
+  }
 
   const editOrSend = async (payload) => {
     await tg('editMessageText', {
@@ -3123,7 +3174,7 @@ async function handleCallback(cq) {
     } else if (data === 'ob:agy_verify' && ['agy_code', 'agy_wait'].includes(state.onboarding.step) &&
         state.onboarding.agentId === 'agy') {
       const agent = registry.getExact('agy');
-      if (!agyLoggedIn(agent)) {
+      if (!(await agyLoggedIn(agent))) {
         await answer(t('Sign-in is not confirmed yet'));
         return;
       }
@@ -3157,12 +3208,12 @@ async function handleCallback(cq) {
         await editOrSend(onboardingPayload());
         return;
       }
-      if (agent.id === 'codex' && !codexLoggedIn(agent)) {
+      if (agent.id === 'codex' && !(await codexLoggedIn(agent))) {
         await answer(t('Finish the Codex sign-in first'));
         await editOrSend(onboardingPayload());
         return;
       }
-      if (agent.id === 'agy' && !agyLoggedIn(agent)) {
+      if (agent.id === 'agy' && !(await agyLoggedIn(agent))) {
         await answer(t('Finish the Antigravity sign-in first'));
         await editOrSend(onboardingPayload());
         return;
@@ -3196,6 +3247,13 @@ async function handleCallback(cq) {
     await answer(t('Open a private chat with the bot'));
     return sendVoiceLaunch();
   }
+  if (data.startsWith('qa:')) {
+    const r = scheduleQuotaAutoResume(state, data.slice(3), ctx.chatId, ctx.threadId);
+    if (r.error) return answer(r.error === 'nountil' ? t('The reset time is unknown') : t('Pause unavailable'));
+    saveState(state);
+    await answer(t('Auto-resume scheduled'));
+    return tgSend(ctx.chatId, ctx.threadId, quotaAutoMessage(r.pause, QUOTA_TZ)).catch(() => null);
+  }
   if (data.startsWith('qp:')) {
     return continueQuota(state, data.slice(3), ctx, isForumChat, saveState, enqueueTask, answer);
   }
@@ -3213,7 +3271,7 @@ async function handleCallback(cq) {
     if (data === 'git:cancel') {
       stopGitLogin();
       await answer(t('Sign-in cancelled'));
-      await editOrSend(githubPayload());
+      await editOrSend(await githubPayload());
     } else if (data === 'git:login') {
       if (!gh) { await answer(t('GitHub CLI is not installed')); return; }
       if (gitAuthSession) { await answer(t('Sign-in is already in progress')); return; }
@@ -3223,7 +3281,7 @@ async function handleCallback(cq) {
         reply_markup: { inline_keyboard: [[{ text: t('Cancel sign-in'), callback_data: 'git:cancel' }]] } });
     } else if (data === 'git:check') {
       await answer();
-      await editOrSend(githubPayload());
+      await editOrSend(await githubPayload());
     } else await answer(t('Unknown action'));
     return;
   }
@@ -3447,7 +3505,7 @@ async function handleCallback(cq) {
         return;
       }
       const gh = findBinary('gh', ENV.GH_BIN);
-      if (!gh || !githubStatus(gh)) { await answer(t('Connect GitHub again')); return; }
+      if (!gh || !(await githubStatus(gh))) { await answer(t('Connect GitHub again')); return; }
       pending.type = 'cloning_project';
       saveState(state);
       await answer(t('Cloning the repository'));
@@ -3781,13 +3839,13 @@ async function handleCallback(cq) {
 
   if (data === 'diff') {
     await answer();
-    await editOrSend(diffPayload(ctx));
+    await editOrSend(await diffPayload(ctx));
     return;
   }
 
   if (data === 'diff_file') {
     await answer(t('Sending diff...'));
-    const info = getDiffSummary(getProjectDir(ctx.projectKey));
+    const info = await getDiffSummary(getProjectDir(ctx.projectKey));
     if (info.isRepo && info.fullDiff.trim()) {
       await tgSendDocument(chatId, threadId, `${getProjectLabel(ctx.projectKey)}.diff`, info.fullDiff, `git diff (${getProjectLabel(ctx.projectKey)})`).catch(() => {});
     }
@@ -3969,6 +4027,7 @@ function richBlocksPlain(blocks) {
   }).filter(Boolean).join('\n\n');
 }
 
+let transcribeAudioFile = async () => null; // wired once the STT client exists (below)
 const batches = new Map(); // ctx.key -> { msgs, timer, manual, replyOpts, isForumChat, chatId, threadId }
 
 async function describeBatchMessage(m) {
@@ -3986,8 +4045,17 @@ async function describeBatchMessage(m) {
   };
   if (Array.isArray(m.photo) && m.photo.length) await grab(m.photo.at(-1).file_id, '.jpg', photoLabel);
   if (m.document) await grab(m.document.file_id, path.extname(m.document.file_name || '') || '.bin', t('file {name}', { name: m.document.file_name || '' }).trim(), m.document.file_name || '');
-  if (m.voice) await grab(m.voice.file_id, '.ogg', t('voice message, listen to it'));
-  if (m.audio) await grab(m.audio.file_id, path.extname(m.audio.file_name || '') || '.mp3', t('audio, listen to it'));
+  // Forwarded voice/audio goes through the same STT pipeline as direct voice: the orchestrator gets
+  // text; the raw file path is only a fallback when nothing could transcribe it.
+  const grabAudio = async (media, ext, kind) => {
+    let file;
+    try { file = await downloadTelegramFile(media.file_id, ext); }
+    catch (err) { parts.push(t('[{kind}: download failed - {error}]', { kind, error: err.message })); return; }
+    const transcript = await transcribeAudioFile(file);
+    parts.push(transcript ? t('[{kind}, transcript: {transcript}]', { kind, transcript }) : t('[{kind}, could not transcribe, listen to it: {file}]', { kind, file }));
+  };
+  if (m.voice) await grabAudio(m.voice, '.ogg', t('voice message'));
+  if (m.audio) await grabAudio(m.audio, path.extname(m.audio.file_name || '') || '.mp3', t('audio'));
   const other = ['video', 'video_note', 'sticker', 'animation', 'location', 'contact', 'poll'].find((k) => m[k]);
   if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
   return { forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
@@ -4001,7 +4069,7 @@ async function flushBatch(key) {
   const msgs = [...b.msgs].sort((x, y) => x.message_id - y.message_id);
   try {
     const items = [];
-    for (const m of msgs) items.push(await describeBatchMessage(m));
+    items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m))));
     const { prompt, count, instruction } = buildBatchPrompt(items);
     if (count === 0 && !instruction) return;
     const images = items.flatMap((i) => i.photoPaths);
@@ -4012,6 +4080,7 @@ async function flushBatch(key) {
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
+      ...(msgs.some((m) => m.voice || m.audio) ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });
   } catch (err) {
@@ -4173,7 +4242,7 @@ async function handleMessage(msg) {
   if (['/orchestrator', '/o', '/memory'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
 
   if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
-    const p = githubPayload();
+    const p = await githubPayload();
     await tgSend(chatId, 0, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
   }
@@ -4448,7 +4517,7 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/diff') {
-    const p = diffPayload(ctx);
+    const p = await diffPayload(ctx);
     await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
   }
@@ -4865,6 +4934,7 @@ function tmaSessions() {
 
 const voiceStream = createVoiceStream();
 const transcribeVoice = createStt(ENV.STT_API_KEY, fetch, ENV.STT_MODEL);
+transcribeAudioFile = createAudioTranscriber({ stt: ENV.STT_API_KEY ? transcribeVoice : null, fallback: transcribeAudioViaFallback });
 const fish = TMA_URL && ENV.FISH_API_KEY ? createFishTts({key:ENV.FISH_API_KEY,model:ENV.FISH_MODEL,voiceId:ENV.FISH_VOICE_ID,streetVoiceId:ENV.FISH_STREET_VOICE_ID,temperature:ENV.FISH_TEMPERATURE,topP:ENV.FISH_TOP_P}) : null;
 const rtc = TMA_URL && ENV.STT_API_KEY && ENV.RTC_PYTHON ? createRtc({
   handleVoice:orchestra.approvals.handleVoice, fish, python:ENV.RTC_PYTHON, espeak:ENV.RTC_ESPEAK, bind:ENV.RTC_BIND_IP, port:ENV.RTC_PORT, piperDir:ENV.RTC_PIPER_DIR, transcribe:transcribeVoice,

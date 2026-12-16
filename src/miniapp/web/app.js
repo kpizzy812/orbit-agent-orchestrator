@@ -3,6 +3,7 @@ import { t, data as i18nData } from './i18n.js';
 import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcVoice } from './rtc.js';
+import { voiceEntry } from './launch.js';
 import { mountVoice } from './voice.js';
 import { renderMarkdown } from './markdown.js';
 
@@ -35,8 +36,14 @@ const S = {
 const haptic = (kind = 'light') => { try { kind === 'ok' ? tg?.HapticFeedback?.notificationOccurred('success') : tg?.HapticFeedback?.impactOccurred(kind); } catch {} };
 function setupTelegram() {
   if (!tg) return;
-  tg.ready(); tg.expand();
-  try { tg.disableVerticalSwipes?.(); } catch {}
+  // A voice launch keeps the height Telegram chose (half-screen for a compact link or a keyboard button); the rest of
+  // the app opens full height. Telegram has no API to set an intermediate height, so we only avoid forcing expand().
+  tg.ready();
+  if (!voiceEntry()) tg.expand();
+  // Vertical swipes in the content would minimise or close the app and cut a live call. The header drag still works
+  // (documented Telegram behaviour). Re-apply on viewport and activity changes in case the client resets it.
+  const noSwipes = () => { try { tg.disableVerticalSwipes?.(); } catch {} };
+  noSwipes(); tg.onEvent('viewportChanged', noSwipes); tg.onEvent('activated', noSwipes);
   function theme() {
     const mode = store.get('orbit.theme', 'auto');
     const light = mode === 'light' || (mode === 'auto' && tg.colorScheme === 'light');
@@ -616,10 +623,7 @@ if (!tg?.initData) { S.authError = true; showAuthError(); }
 else {
   // Telegram may pass the launch hint via signed initData, the fragment or the URL.
   // These hints select a screen only. API authorization still requires signed initData.
-  const query = new URLSearchParams(location.search);
-  const voiceLaunch = query.get('voice') === '1' || [tg.initDataUnsafe?.start_param,
-    new URLSearchParams(tg.initData).get('start_param'), query.get('startapp'), query.get('tgWebAppStartParam'),
-    new URLSearchParams(location.hash.slice(1)).get('tgWebAppStartParam')].includes('voice');
+  const voiceLaunch = voiceEntry();
   if (voiceLaunch) openVoice('orchestrator');
   loadSessions().then(async () => {
     schedule();

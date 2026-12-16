@@ -100,7 +100,7 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       assert.equal(await page.locator('.neural option[value="fish"]').count(), delay ? 0 : 1);
       assert.equal(await page.locator('.neural option[value="fish-street"]').count(), delay ? 0 : 1);
       if (!delay) assert.match(await page.textContent('.provider'), /sent to Fish Audio.*local Piper/);
-      for (const selector of ['.radio input','.keep-alive input','.rtc input']) assert.ok(await page.isChecked(selector));
+      for (const selector of ['.radio input','.rtc input']) assert.ok(await page.isChecked(selector));
       assert.ok(await page.isVisible('.radio input'));
       assert.ok(await page.isVisible('.no-barge input'));
       assert.equal(await page.isChecked('.no-barge input'), false);
@@ -185,7 +185,7 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       await page.selectOption('.speed', '1.25');
       assert.equal(await page.isVisible('.fish-notice'), false);
       await page.check('.no-barge input');
-      for (const selector of ['.radio input','.keep-alive input','.rtc input']) await page.uncheck(selector);
+      for (const selector of ['.radio input','.rtc input']) await page.uncheck(selector);
       assert.equal(await page.isVisible('.radio input'),false);
       assert.equal(await page.isVisible('.no-barge input'),false);
       // Changing only the fragment does not reload the call page.
@@ -194,7 +194,7 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       await page.waitForSelector('#call .settings-toggle');
       await page.click('.settings-toggle');
       await page.waitForSelector('.rtc input');
-      for (const selector of ['.radio input','.keep-alive input','.rtc input']) assert.equal(await page.isChecked(selector),false);
+      for (const selector of ['.radio input','.rtc input']) assert.equal(await page.isChecked(selector),false);
       await page.check('.rtc input');
       assert.ok(await page.isChecked('.no-barge input'));
       assert.equal(await page.inputValue('.neural'), 'irina');

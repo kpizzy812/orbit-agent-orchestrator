@@ -101,6 +101,7 @@ export default {
   'This month': 'В этом месяце',
   'Earlier': 'Раньше',
   'Disabled': 'Отключён',
+  'Version {version} is available': 'Доступна версия {version}',
   '✓ Done: {title}': '✓ Готово: {title}',
   'All': 'Все',
   'Working now': 'Работают сейчас',

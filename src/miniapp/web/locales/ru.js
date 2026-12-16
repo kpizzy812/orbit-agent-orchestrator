@@ -115,6 +115,7 @@ export default {
   'What shall we work on?': 'Чем займёмся?',
   'Thinking…': 'Думаю…',
   'Agent is thinking…': 'Думает…',
+  'Reasoning': 'Рассуждения',
   'Agent is busy — your message is queued': 'Агент занят — сообщение ждёт в очереди',
   '💬 Add to run': '💬 Дослать',
   '⚡ Interrupt': '⚡ Перебить',

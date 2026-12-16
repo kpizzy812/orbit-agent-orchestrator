@@ -1,0 +1,172 @@
+// A pool of Claude Code subscriptions: new sessions go to the least-loaded account, a session stays on the
+// account it started on, and an account that hit its usage limit is skipped until its reset time.
+//
+// Configuration (.env, literal KEY=value):
+//   CLAUDE_SUBSCRIPTIONS=work,personal        ids, comma-separated ([a-z0-9_-], up to 24 characters)
+//   CLAUDE_SUB_<ID>_CONFIG_DIR=/abs/path      separate CLAUDE_CONFIG_DIR (log in once with: CLAUDE_CONFIG_DIR=<dir> claude /login)
+//   CLAUDE_SUB_<ID>_OAUTH_TOKEN=...           or a long-lived token from `claude setup-token`
+// <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
+// service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
+import fs from 'node:fs';
+import path from 'node:path';
+
+const ID = /^[a-z0-9][a-z0-9_-]{0,23}$/;
+const DEFAULT_ID = 'default';
+const HOLD_MAX_MS = 7 * 24 * 3600 * 1000;
+const MAX_PINS = 2000;
+const envKey = (id, suffix) => `CLAUDE_SUB_${id.toUpperCase().replace(/-/g, '_')}_${suffix}`;
+
+// Returns { subs, errors }. Messages carry variable names only, never values.
+export function parseSubscriptions(env = {}) {
+  const raw = String(env.CLAUDE_SUBSCRIPTIONS || '').split(',').map(s => s.trim()).filter(Boolean);
+  if (!raw.length) return { subs: [{ id: DEFAULT_ID, configDir: null, token: null }], errors: [] };
+  const subs = [], errors = [], seen = new Set();
+  for (const id of raw) {
+    if (!ID.test(id)) { errors.push('CLAUDE_SUBSCRIPTIONS: invalid id'); continue; }
+    if (seen.has(id)) { errors.push(`CLAUDE_SUBSCRIPTIONS: duplicate id ${id}`); continue; }
+    seen.add(id);
+    const configDir = (env[envKey(id, 'CONFIG_DIR')] || '').trim() || null;
+    const token = (env[envKey(id, 'OAUTH_TOKEN')] || '').trim() || null;
+    if (configDir && (!path.isAbsolute(configDir) || /[\x00-\x1f]/.test(configDir))) {
+      errors.push(`${envKey(id, 'CONFIG_DIR')}: an absolute path is required`);
+      continue;
+    }
+    subs.push({ id, configDir: configDir && path.resolve(configDir), token });
+  }
+  if (!subs.length) subs.push({ id: DEFAULT_ID, configDir: null, token: null });
+  return { subs, errors };
+}
+
+// Environment for one CLI process on the given subscription. `base` already holds the ambient credentials.
+export function applySubscription(base, sub) {
+  const e = { ...base };
+  if (!sub || (!sub.configDir && !sub.token)) return e;
+  // Another account must never inherit the ambient credentials: they would override the account's own login.
+  delete e.CLAUDE_CODE_OAUTH_TOKEN;
+  delete e.ANTHROPIC_API_KEY;
+  delete e.ANTHROPIC_AUTH_TOKEN;
+  if (sub.configDir) e.CLAUDE_CONFIG_DIR = sub.configDir; else delete e.CLAUDE_CONFIG_DIR;
+  if (sub.token) e.CLAUDE_CODE_OAUTH_TOKEN = sub.token;
+  return e;
+}
+
+export function sessionFileExists(configDir, convId, fsApi = fs) {
+  if (!configDir || !convId || /[\\/]|\.\./.test(convId)) return false;
+  const base = path.join(configDir, 'projects');
+  try {
+    return fsApi.readdirSync(base).some(entry => fsApi.existsSync(path.join(base, entry, `${convId}.jsonl`)));
+  } catch { return false; }
+}
+
+// state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n } lives in the bot state.
+export function createClaudePool({ subs, getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
+  const list = subs.length ? subs : [{ id: DEFAULT_ID, configDir: null, token: null }];
+  const byId = new Map(list.map(s => [s.id, s]));
+  const leases = new Map(); // lease -> sub id; in-flight processes (in memory only, they die with the bot)
+  const store = () => {
+    const state = getState();
+    const p = state.claudePool;
+    if (!p || typeof p !== 'object' || Array.isArray(p)) state.claudePool = { pins: {}, exhausted: {}, cursor: 0 };
+    const q = state.claudePool;
+    for (const key of ['pins', 'exhausted']) if (!q[key] || typeof q[key] !== 'object' || Array.isArray(q[key])) q[key] = {};
+    if (!Number.isSafeInteger(q.cursor) || q.cursor < 0) q.cursor = 0;
+    return q;
+  };
+  const loadOf = id => { let n = 0; for (const v of leases.values()) if (v === id) n++; return n; };
+  const exhaustedUntil = id => {
+    const s = store();
+    const hold = s.exhausted[id];
+    if (!hold) return 0;
+    if (!(hold.until > now()) || hold.until - now() > HOLD_MAX_MS) { delete s.exhausted[id]; save(); return 0; }
+    return hold.until;
+  };
+  const dirOf = sub => sub.configDir || (homeDir ? path.join(homeDir, '.claude') : null);
+
+  // Legacy sessions (started before the pool) have no pin: find the account whose folder holds the session file.
+  function locate(convId) {
+    const hits = list.filter(s => sessionFileExists(dirOf(s), convId, fsApi));
+    return (hits.find(s => s.id === DEFAULT_ID) || hits[0] || null)?.id || null;
+  }
+
+  function pickNew() {
+    const s = store();
+    const open = list.filter(x => !exhaustedUntil(x.id));
+    const pool = open.length ? open : [...list].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id)).slice(0, 1);
+    const min = Math.min(...pool.map(x => loadOf(x.id)));
+    const tied = pool.filter(x => loadOf(x.id) === min);
+    // Round-robin among equals: the first tied account at or after the cursor.
+    let chosen = tied[0];
+    for (let i = 0; i < list.length; i++) {
+      const cand = list[(s.cursor + i) % list.length];
+      if (tied.includes(cand)) { chosen = cand; break; }
+    }
+    s.cursor = (list.indexOf(chosen) + 1) % list.length;
+    return { sub: chosen, allExhausted: !open.length };
+  }
+
+  function pin(convId, id) {
+    if (!convId || !byId.has(id)) return;
+    const s = store();
+    if (s.pins[convId] === id) return;
+    delete s.pins[convId];
+    s.pins[convId] = id;
+    const keys = Object.keys(s.pins);
+    for (const old of keys.slice(0, Math.max(0, keys.length - MAX_PINS))) delete s.pins[old];
+    save();
+  }
+
+  return {
+    subs: list,
+    multi: list.length > 1,
+    get: id => byId.get(id) || null,
+
+    // Choose the account for a CLI process. convId is the session being resumed (null for a new one).
+    acquire({ convId = null } = {}) {
+      let sub = null, how = 'new', allExhausted = false;
+      if (convId) {
+        const pinned = store().pins[convId];
+        if (pinned && byId.has(pinned)) { sub = byId.get(pinned); how = 'pinned'; }
+        else {
+          const found = locate(convId);
+          if (found) { sub = byId.get(found); how = 'located'; }
+        }
+      }
+      if (!sub) ({ sub, allExhausted } = pickNew());
+      if (convId) pin(convId, sub.id);
+      const lease = { id: sub.id, convId, released: false };
+      leases.set(lease, sub.id);
+      return {
+        sub, how, allExhausted: how === 'new' ? allExhausted : Boolean(exhaustedUntil(sub.id)),
+        // A new session learns its id from the CLI: bind it as soon as it is known.
+        bind(id) { lease.convId = id; pin(id, sub.id); },
+        release() { leases.delete(lease); lease.released = true; },
+      };
+    },
+
+    markExhausted(id, until = null) {
+      if (!byId.has(id)) return null;
+      const t0 = now();
+      const at = Number.isSafeInteger(until) && until > t0 && until - t0 <= HOLD_MAX_MS ? until : t0 + cooldownMs;
+      store().exhausted[id] = { until: at, at: t0 };
+      save();
+      return at;
+    },
+    clearExhausted(id) {
+      const s = store();
+      if (!s.exhausted[id]) return false;
+      delete s.exhausted[id];
+      save();
+      return true;
+    },
+    exhaustedUntil,
+
+    // Status view. Never includes tokens or folders.
+    snapshot() {
+      const s = store();
+      const sessions = new Map(list.map(x => [x.id, 0]));
+      for (const id of Object.values(s.pins)) if (sessions.has(id)) sessions.set(id, sessions.get(id) + 1);
+      return list.map(x => ({ id: x.id, active: loadOf(x.id), sessions: sessions.get(x.id), exhaustedUntil: exhaustedUntil(x.id) || null }));
+    },
+    pinnedTo: convId => store().pins[convId] || null,
+  };
+}

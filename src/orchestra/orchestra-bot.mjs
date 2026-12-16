@@ -200,7 +200,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     save();
   }
 
-  async function finish(task, convId, answer, ok) {
+  async function finish(task, convId, answer, ok, outcome) {
     // persistJob copies the queue array, but shares its task objects with the live queue.
     // Bind every waiting message, not just the first one shifted by runTaskBody.
     const pending = `new:${task.id}`;
@@ -210,7 +210,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       else next.orchestra.generation = null; // skip instead of silently starting an unrelated session
     }
     if (task.orchestra?.leader && convId && !s.leaderIds?.includes(convId)) initLeader(task.orchestra, convId);
-    return bus.finish(task, convId, answer, ok);
+    return bus.finish(task, convId, answer, ok, outcome);
   }
 
   function prepare(ctx, data) {

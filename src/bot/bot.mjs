@@ -2952,7 +2952,7 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok)
+    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined)
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);

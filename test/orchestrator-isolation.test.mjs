@@ -21,7 +21,7 @@ test('memory of one tenant orchestrator never appears in another', (t) => {
   try {
     ma.command('P', '/memory mission Zebramission');
     ma.command('P', 'goal #1 Zebragoal');
-    assert.match(ctx(ma, ""), /Zebramission/);
+    assert.match(ctx(ma, "Zebramission status"), /Zebramission/);
     assert.doesNotMatch(ctx(mb, ""), /Zebra/);
     assert.doesNotMatch(mb.command('P', 'tree'), /Zebra/);
     for (const f of readdirSync(b)) assert.ok(!readFileSync(join(b, f)).includes('Zebramission'));

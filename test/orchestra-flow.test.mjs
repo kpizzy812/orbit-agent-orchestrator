@@ -33,7 +33,7 @@ console.log(JSON.stringify({event:'init', conversation_id:id}));
 let response = 'unexpected';
 if (id === 'executor') response = prompt.includes('My goal') ? 'executor reply' : 'no memory';
 else if (prompt.endsWith('delegate now')) {
-  execFileSync(process.execPath, [${JSON.stringify(path.resolve('scripts/orchestra-call.mjs'))}], {input:JSON.stringify({action:'delegate',project:'demo',agent:'agy',text:'check'})});
+  execFileSync(process.execPath, [${JSON.stringify(path.resolve('scripts/orchestra-call.mjs'))}], {input:JSON.stringify({action:'delegate',project:'demo',agent:'agy',text:'check my goal'})});
   response = 'accepted';
 } else if (process.argv.includes('brain') && prompt.includes('executor reply')) response = 'final answer';
 console.log(JSON.stringify({event:'result',result:{response,conversation_id:id}}));

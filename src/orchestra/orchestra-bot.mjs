@@ -494,6 +494,15 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
     await Promise.allSettled(copies.filter(v=>v.id).map(v=>editApproval(v.chatId,v.id,card)));
   }
+  // The Mini App buttons go through the very same decide() as the Telegram ones; the Telegram cards are updated too.
+  async function decideApproval(id, approve) {
+    if (!bus.enabled() || !connected()) throw Object.assign(new Error(t('Orchestration is off or has changed.')), { status: 409 });
+    let decided;
+    try { decided = await bus.approvals.decide(id, approve, owner, 'miniapp'); }
+    catch (error) { throw Object.assign(new Error(safeReason(error)), { status: 400 }); }
+    if (decided.changed && decided.record) await updateCard(decided.record);
+    return decided;
+  }
   async function notifyApproval(a) {
     const view = approvalCard(a);
     notifyVoice?.(a.kind === 'post' ? t('The publication is waiting for your confirmation.') : t('There is a new approval. Check the card in Telegram.'));
@@ -725,5 +734,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator timers | cancel ID | audit | memory list`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
+  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
 }

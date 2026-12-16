@@ -41,6 +41,7 @@ import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../vast/vast-ses
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
+import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
@@ -4984,7 +4985,11 @@ const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID
       }));
   })});
 if (shortcutTts) process.once('exit',()=>shortcutTts.shutdown());
+// Interactive chat buttons of the Mini App: one registry, the approval provider decides through the same path as Telegram.
+const chatActions = createChatActions({ providers: [approvalProvider({
+  approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() })] });
 const tmaApi = {
+  actions: chatActions,
   jarvis,
   replay: createReplay({ fish, piper:shortcutTts }),
   interruptVoice:voiceQueue.interrupt,

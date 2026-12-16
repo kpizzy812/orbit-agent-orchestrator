@@ -11,7 +11,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Optional Telegram Mini App with voice mode.
 - Hosted mode: outbound-only `orbit-runner` with `/connect`, `/doctor`, `/disconnect`; optional hash pinning in the installer.
 - Multi-user gateway for trusted teams with per-user Unix accounts and network policy.
-- English-only codebase with an optional translation layer (`t()` catalogs in `src/locales/<lang>/`, `ORBIT_LANG`).
+- English codebase with a translation layer (`t()` catalogs in `src/locales/<lang>/`, `ORBIT_LANG`); Russian is included.
 - Community files, CI (check, tests, privacy lint) and a public export tool.
 
 ### Changed

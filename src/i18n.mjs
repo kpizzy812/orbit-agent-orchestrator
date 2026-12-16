@@ -1,4 +1,4 @@
-// Orbit is English. Other languages are optional catalogs that live OUTSIDE the public export:
+// Orbit is English by default. Other languages are optional catalogs (Russian ships in the repo; select it with ORBIT_LANG=ru):
 // src/locales/<lang>/*.mjs, each `export default { 'English text': 'translation', ... }`.
 // Use t('English text {name}', { name }) for anything a person reads (chat replies, buttons, prompts).
 // The English text itself is the key, so without a catalog (or with ORBIT_LANG unset) t() returns it unchanged.

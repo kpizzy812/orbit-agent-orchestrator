@@ -330,10 +330,11 @@ class SmartBargeIn(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(s.playback.audio or s.playback.queue or s.playback.paused)
         self.assertEqual(messages[-2], dict(type='phase', phase='thinking'))
         self.assertEqual(messages[-1], dict(type='transcript', text='What is this about?'))
+        # Full duplex: a client that asks to be deaf during playback is ignored; speech still reaches the dialog.
         s, output, messages = await self.drive(False)
-        self.assertFalse(output or s.playback.paused)
-        self.assertTrue(s.playback.audio)
-        self.assertFalse(any(e['type']=='speaking' for e in messages))
+        self.assertTrue(s.barge)
+        self.assertTrue(output, 'the utterance spoken over the reply is still transcribed')
+        self.assertTrue(any(e['type']=='speaking' for e in messages))
         s.message('{"type":"interrupt"}')
         self.assertFalse(s.playback.audio)
 

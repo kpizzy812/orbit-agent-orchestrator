@@ -102,8 +102,6 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       if (!delay) assert.match(await page.textContent('.provider'), /sent to Fish Audio.*local Piper/);
       for (const selector of ['.radio input','.rtc input']) assert.ok(await page.isChecked(selector));
       assert.ok(await page.isVisible('.radio input'));
-      assert.ok(await page.isVisible('.no-barge input'));
-      assert.equal(await page.isChecked('.no-barge input'), false);
       await page.click('.settings-done');
       assert.equal(await settings.isVisible(),false);
     }
@@ -184,10 +182,8 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       await page.selectOption('.neural', 'irina');
       await page.selectOption('.speed', '1.25');
       assert.equal(await page.isVisible('.fish-notice'), false);
-      await page.check('.no-barge input');
       for (const selector of ['.radio input','.rtc input']) await page.uncheck(selector);
       assert.equal(await page.isVisible('.radio input'),false);
-      assert.equal(await page.isVisible('.no-barge input'),false);
       // Changing only the fragment does not reload the call page.
       await page.goto('about:blank');
       await page.goto(base);
@@ -196,7 +192,6 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       await page.waitForSelector('.rtc input');
       for (const selector of ['.radio input','.rtc input']) assert.equal(await page.isChecked(selector),false);
       await page.check('.rtc input');
-      assert.ok(await page.isChecked('.no-barge input'));
       assert.equal(await page.inputValue('.neural'), 'irina');
       assert.equal(await page.inputValue('.speed'), '1.25');
       await page.selectOption('.neural', 'fish');

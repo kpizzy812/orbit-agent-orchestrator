@@ -187,7 +187,6 @@ export default {
   'Conversation': 'Разговор',
   'Replaying · microphone is off': 'Переслушиваю · микрофон выключен',
   'Configure voice': 'Настроить голос',
-  'Do not interrupt': 'Не перебивать',
   'Interrupt': 'Перебить',
   'Type a message': 'Написать текстом',
   'Text to speak is sent to Fish Audio': 'Текст озвучки передаётся Fish Audio',

@@ -498,10 +498,9 @@ class Session:
             msg = json.loads(raw)
             kind = msg['type']
             if kind == 'barge' and isinstance(msg.get('enabled'), bool):
-                self.barge = msg['enabled']
-                if not self.barge and self.playback.paused:
-                    self.reset()
-                    self.playback.paused = False
+                # Full duplex: the microphone stays open while the reply is generated and spoken, so speech can
+                # always interrupt it. A client asking to be deaf during playback ('enabled': false) is ignored.
+                self.barge = True
                 self.phase()
             elif kind == 'vad':
                 ms = msg.get('silenceMs')

@@ -442,7 +442,8 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     get fallback() { return fellBack && !useRtc; },
     get drafting() { return draftOn; },
     setSilence(ms) { silenceMs = ms; rtc?.vad(ms); },
-    barge(enabled) { bargeEnabled = enabled; rtc?.barge(enabled); },
+    // Full duplex: the microphone is never deaf while a reply is generated or spoken, so this is always on.
+    barge() { bargeEnabled = true; rtc?.barge(true); },
     useRtc(enabled) {
       if (!active) { useRtc = supportsRtc && enabled === true; if (useRtc) fellBack = false; }
     },
@@ -584,7 +585,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
     <div class="voice-dock">
       <div class="modes">
         <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
-        <label class="background no-barge" hidden>${t('Do not interrupt')}<input type="checkbox" role="switch" autocomplete="off"></label>
       </div>
       <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
       <div class="live" role="status" aria-live="polite" hidden></div>
@@ -650,7 +650,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
   mini.className = 'voice voice-mini';
   mini.innerHTML = `<div class="state" role="status"></div><div class="controls">
     <button class="mute"></button><button class="stop">${t('Stop')}</button><button class="open">${t('Open')}</button></div>`;
-  const noBarge = find('.no-barge input');
   const radioChoice = find('.radio input'), liveRow = find('.live');
   let serverSpeech = false;
   const settings = find('.voice-settings');
@@ -699,12 +698,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     remember('silenceMs', silence.value);
     voice.setSilence(Number(silence.value));
   };
-  noBarge.checked = !preference('barge');
-  voice.barge(!noBarge.checked);
-  noBarge.onchange = () => {
-    remember('barge', !noBarge.checked);
-    voice.barge(!noBarge.checked);
-  };
+  voice.barge();
   radioChoice.onchange = () => {
     remember('radio', radioChoice.checked);
     if (!replaying) voice.radio(radioChoice.checked, targets);
@@ -714,7 +708,6 @@ export function mountVoice(body, api, initial, tg, reopen) {
     try { voice.active ? tg?.enableClosingConfirmation?.() : tg?.disableClosingConfirmation?.(); } catch { /* Old client */ }
     const valid = ready && validTargets(targets, names);
     find('.pause-setting').hidden = !voice.rtcEnabled && !serverSpeech;
-    find('.no-barge').hidden = !voice.rtcEnabled;
     find('.radio').hidden = !voice.rtcEnabled || targets.length !== 1 || targets[0] !== moderator;
     const notice = find('.fish-notice');
     const neural = find('.neural');

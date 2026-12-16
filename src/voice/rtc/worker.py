@@ -118,6 +118,10 @@ class Segment:
             self.floor = .95 * self.floor + .05 * min(1250, power**.5)
         guard = playing and not self.data
         threshold = max(1750 if guard else 550, self.floor * (4 if guard else 2.4))
+        if self.data:
+            # Inside an utterance trailing/soft syllables still count as speech, so a
+            # breath or a quiet word never starts the end-of-speech countdown.
+            threshold = max(350, self.floor * 1.6)
         loud = speech and power >= threshold**2
         if not self.data:
             self.history.append(block)
@@ -501,7 +505,7 @@ class Session:
                 self.phase()
             elif kind == 'vad':
                 ms = msg.get('silenceMs')
-                if type(ms) is int and ms in (900, DEFAULT_SILENCE_MS, 2200):
+                if type(ms) is int and ms in (900, DEFAULT_SILENCE_MS, 2200, 3500, 5000):
                     self.silence_ms = self.segment.silence_ms = ms
             elif kind == 'radio':
                 self.configure_radio(msg)

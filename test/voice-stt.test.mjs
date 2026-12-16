@@ -36,7 +36,10 @@ test('STT checks configuration, size and MIME before proxying audio', async () =
   });
   await assert.rejects(stt(audio('video/mp4')), {status:415});
   await assert.rejects(stt(audio('audio/mp4', 512001)), {status:413});
-  assert.deepEqual(await stt(audio('audio/webm;codecs=opus')), {text:'test'});
+  const res = await stt(audio('audio/webm;codecs=opus'));
+  assert.equal(res.text, 'test');
+  assert.equal(res.provider, 'groq');
+  assert.ok(Number.isFinite(res.stt_ms));
 });
 
 test('Groq receives the full Whisper model or STT_MODEL override and a static RU+EN glossary', async t => {
@@ -55,7 +58,7 @@ test('Groq receives the full Whisper model or STT_MODEL override and a static RU
   assert.deepEqual(forms.map(f => f.get('model')), ['whisper-large-v3','whisper-large-v3-turbo','whisper-large-v3']);
   for (const form of forms) {
     const prompt = form.get('prompt');
-    assert.equal(prompt, 'English speech with technical terms: Orbit, Codex, Claude, Opus, Sonnet, Telegram, worktree, deploy, orchestrator.');
+    assert.equal(prompt, 'Hello! This is an ordinary conversation in English with technical terms: Orbit, Codex, Claude, Opus, Sonnet, Telegram, worktree, deploy, orchestrator.');
     assert.equal(form.get('language'), 'en');
     assert.equal(form.get('response_format'), 'verbose_json');
   }

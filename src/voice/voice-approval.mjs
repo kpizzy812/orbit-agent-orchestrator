@@ -93,7 +93,7 @@ export function voiceApprovals({now=Date.now, decide, enabled, update, random=ra
     if (record.status==='rejected') return t('Cancelled.');
     if (record.status==='published') return t('Code accepted. The post was published to {channel}.', { channel: record.channel });
     if (record.status==='pending') return t('The project folder is busy. The request is waiting; confirm with the Telegram button later.');
-    if (record.status!=='approved') return t('Code accepted, but the service did not confirm the operation. Check Telegram.');
+    if (!['approved','queued'].includes(record.status)) return t('Code accepted, but the service did not confirm the operation. Check Telegram.');
     return t('Code accepted, handing it over to work: {summary}.', { summary: record.summary });
   }
   return {issue,handle,prune,remove:scope=>live.delete(scope),clear:()=>live.clear()};

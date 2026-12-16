@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execFile } from 'node:child_process';
 import { t } from '../i18n.mjs';
 
 const commonEfforts = ['low', 'medium', 'high', 'xhigh'];
@@ -43,7 +43,21 @@ const SEARCH_PATH = [
   process.env.PATH || '',
 ].filter(Boolean).join(':');
 
+// registry.list()/get() resolve binaries on every call (menus, status, job start). Missing binaries
+// fall back to a synchronous `which` fork, so results are cached briefly.
+const BINARY_TTL_MS = 30_000;
+const binaryCache = new Map();
+export function clearBinaryCache() { binaryCache.clear(); }
 export function findBinary(cmd, envOverride) {
+  const key = `${cmd}\0${envOverride || ''}`;
+  const hit = binaryCache.get(key);
+  if (hit && Date.now() - hit.at < BINARY_TTL_MS) return hit.value;
+  const value = findBinaryUncached(cmd, envOverride);
+  binaryCache.set(key, { value, at: Date.now() });
+  return value;
+}
+
+function findBinaryUncached(cmd, envOverride) {
   if (envOverride && fs.existsSync(envOverride)) return envOverride;
   if (cmd.includes('/')) return fs.existsSync(cmd) ? cmd : null;
   for (const dir of SEARCH_PATH.split(':')) {
@@ -66,7 +80,17 @@ export function findBinary(cmd, envOverride) {
   }
 }
 
+const claudeStatusCache = new Map();
 export function isClaudeConfigured(env = process.env) {
+  const key = `${env.CLAUDE_BIN || ''}\0${env.HOME || ''}\0${Boolean(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN)}`;
+  const hit = claudeStatusCache.get(key);
+  if (hit && Date.now() - hit.at < BINARY_TTL_MS) return hit.value;
+  const value = isClaudeConfiguredUncached(env);
+  claudeStatusCache.set(key, { value, at: Date.now() });
+  return value;
+}
+
+function isClaudeConfiguredUncached(env = process.env) {
   const bin = findBinary(env.CLAUDE_BIN || 'claude');
   if (!bin) return false;
   if (env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN) return true;
@@ -101,52 +125,60 @@ function formatToolAction(name, params) {
   return `🔧 ${name}`;
 }
 
-let agyModelsCache = { fetchedAt: 0, models: [] };
+let agyModelsCache = { bin: '', fetchedAt: 0, models: [] };
 let codexModelsCache = { bin: '', fetchedAt: 0, models: [] };
 
-function fetchCodexModels(resolvedBin) {
-  if (!resolvedBin) return [];
-  const now = Date.now();
-  if (codexModelsCache.bin === resolvedBin && codexModelsCache.models.length && now - codexModelsCache.fetchedAt < 5 * 60 * 1000) return codexModelsCache.models;
-  try {
-    const out = execFileSync(resolvedBin, ['debug', 'models'], {
+const MODELS_TTL_MS = 10 * 60 * 1000;
+const modelRefreshes = new Map();
+
+function runAsync(bin, args, timeout) {
+  return new Promise((resolve, reject) => {
+    execFile(bin, args, {
       encoding: 'utf8', env: { ...process.env, HOME: process.env.HOME || os.homedir(), PATH: SEARCH_PATH },
-      timeout: 8000, maxBuffer: 16 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const data = JSON.parse(out);
-    const models = (Array.isArray(data) ? data : data.models || [])
-      .filter((m) => m && m.visibility === 'list' && typeof m.slug === 'string')
-      .map((m) => ({ id: m.slug, label: typeof m.display_name === 'string' ? m.display_name : m.slug }));
-    if (models.length) codexModelsCache = { bin: resolvedBin, fetchedAt: now, models };
-  } catch {}
-  return codexModelsCache.bin === resolvedBin ? codexModelsCache.models : [];
+      timeout, maxBuffer: 16 * 1024 * 1024,
+    }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
+  });
 }
 
-function fetchAgyModels(resolvedBin) {
+// Never blocks the event loop: returns the cached list at once and refreshes it in the background
+// when missing/stale (menus show the default entry until the first refresh lands).
+function cachedModels(cache, resolvedBin, refresh) {
   if (!resolvedBin) return [];
-  const now = Date.now();
-  if (agyModelsCache.models.length > 0 && now - agyModelsCache.fetchedAt < 10 * 60 * 1000) {
-    return agyModelsCache.models;
+  const fresh = cache.bin === resolvedBin && cache.models.length && Date.now() - cache.fetchedAt < MODELS_TTL_MS;
+  if (!fresh && !modelRefreshes.has(resolvedBin + refresh.name)) {
+    const task = refresh(resolvedBin).catch(() => {}).finally(() => modelRefreshes.delete(resolvedBin + refresh.name));
+    modelRefreshes.set(resolvedBin + refresh.name, task);
   }
-  try {
-    const out = execFileSync(resolvedBin, ['models'], {
-      encoding: 'utf8',
-      env: { ...process.env, HOME: process.env.HOME || os.homedir(), PATH: SEARCH_PATH },
-      timeout: 8000,
-      maxBuffer: 16 * 1024 * 1024,
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    const parsed = [];
-    for (const line of out.split('\n')) {
-      const m = line.match(/^([a-z0-9._-]+)\t+(.+)$/i);
-      if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
-    }
-    if (parsed.length > 0) {
-      agyModelsCache = { fetchedAt: now, models: parsed };
-      return parsed;
-    }
-  } catch {}
-  return agyModelsCache.models;
+  return cache.bin === resolvedBin ? cache.models : [];
+}
+
+async function refreshCodexModels(resolvedBin) {
+  const data = JSON.parse(await runAsync(resolvedBin, ['debug', 'models'], 8000));
+  const models = (Array.isArray(data) ? data : data.models || [])
+    .filter((m) => m && m.visibility === 'list' && typeof m.slug === 'string')
+    .map((m) => ({ id: m.slug, label: typeof m.display_name === 'string' ? m.display_name : m.slug }));
+  if (models.length) codexModelsCache = { bin: resolvedBin, fetchedAt: Date.now(), models };
+}
+
+async function refreshAgyModels(resolvedBin) {
+  const out = await runAsync(resolvedBin, ['models'], 8000);
+  const parsed = [];
+  for (const line of out.split('\n')) {
+    const m = line.match(/^([a-z0-9._-]+)\t+(.+)$/i);
+    if (m) parsed.push({ id: m[1].trim(), label: m[2].trim() });
+  }
+  if (parsed.length > 0) agyModelsCache = { bin: resolvedBin, fetchedAt: Date.now(), models: parsed };
+}
+
+function fetchCodexModels(resolvedBin) { return cachedModels(codexModelsCache, resolvedBin, refreshCodexModels); }
+function fetchAgyModels(resolvedBin) { return cachedModels(agyModelsCache, resolvedBin, refreshAgyModels); }
+
+export async function prewarmModels(registry) {
+  for (const id of ['agy', 'codex']) {
+    const a = registry.getExact(id);
+    if (a?.resolvedBin) a.listModels(a.resolvedBin);
+  }
+  await Promise.all(modelRefreshes.values());
 }
 
 export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
@@ -519,7 +551,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
             listModels() { return Array.isArray(item.models) ? item.models : []; },
             buildArgs({ prompt, convId }) {
               return templateArgs
-                .map((a) => String(a).replace('{prompt}', prompt).replace('{convId}', convId || ''))
+                .map((a) => (a === '{prompt}' ? promptArg(prompt) : String(a).replace('{prompt}', prompt).replace('{convId}', convId || '')))
                 .filter((a, idx, arr) => !(a === '' && idx > 0 && /^--?(resume|conversation|session)/.test(arr[idx - 1])));
             },
             parseLine(line, acc) {

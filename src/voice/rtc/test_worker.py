@@ -114,6 +114,16 @@ class Unit(unittest.TestCase):
                 self.assertEqual(events[-1], 'speaking')
                 self.assertEqual(vad.data, b''.join(quiet[-18:] + speech))
 
+    def test_soft_speech_inside_an_utterance_does_not_start_the_silence_countdown(self):
+        vad = worker.Segment(1500)
+        loud, soft = b'\x00\x10' * 320, b'\x00\x03' * 320  # rms ~4096 vs ~768
+        with patch.object(vad.vad, 'is_speech', return_value=True):
+            events = [vad.push(loud) for _ in range(14)]
+            self.assertEqual([e for e in events if e], ['speaking'])
+            # 2 s of quiet-but-voiced speech must not end the phrase (hangover is 1.5 s).
+            self.assertTrue(all(vad.push(soft) is None for _ in range(100)))
+        self.assertEqual(vad.quiet, 0)
+
     def test_noise_and_barge_in(self):
         vad = worker.Segment()
         for _ in range(3000):

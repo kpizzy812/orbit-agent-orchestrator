@@ -83,7 +83,7 @@ async function exerciseGitAuth(t, adminMode) {
   } } });
   await waitFor(() => fs.existsSync(path.join(projects, 'sample-app', 'cloned')));
   await waitFor(() => messages.some((request) => request.payload?.text?.includes('switched to project')));
-  assert.equal(JSON.parse(fs.readFileSync(path.join(data, 'state.json'), 'utf8')).currentProject, 'sample-app');
+  await waitFor(() => JSON.parse(fs.readFileSync(path.join(data, 'state.json'), 'utf8')).currentProject === 'sample-app');
   const before = messages.length;
   child.send({ type: 'update', update: { callback_query: {
     id: 'new-empty', from: { id: 123 }, data: 'new_project', message: { chat, message_id: 100 },

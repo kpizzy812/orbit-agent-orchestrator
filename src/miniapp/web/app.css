@@ -420,3 +420,8 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
   .voice form { margin-top:4px; }
 }
 @media (prefers-reduced-motion: reduce) { *::before,*::after { animation:none!important; transition:none!important; } }
+
+/* Prominent "Interrupt" while the assistant is answering. */
+.voice.replying-now .controls .interrupt { background:var(--accent); color:#fff; box-shadow:0 0 0 3px var(--accent-soft); animation:interrupt-pulse 1.6s ease-in-out infinite; }
+@keyframes interrupt-pulse { 50% { box-shadow:0 0 0 6px transparent; } }
+@media (prefers-reduced-motion: reduce) { .voice.replying-now .controls .interrupt { animation:none; } }

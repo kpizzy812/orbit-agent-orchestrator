@@ -5,7 +5,7 @@ import { speech, turnReader } from '../src/miniapp/web/voice.js';
 
 const flush = () => new Promise(resolve => setImmediate(resolve));
 function fixture() {
-  const calls = [], messages = [], sent = [], spoken = [], listeners = [];
+  const calls = [], messages = [], sent = [], spoken = [], listeners = [], drafts = [];
   const track = { stop() { this.stopped = true; } };
   const stream = { getTracks:() => [track], getAudioTracks:() => [track] };
   const channel = {
@@ -13,7 +13,7 @@ function fixture() {
     receive(event) { this.onmessage({ data:JSON.stringify(event) }); },
     close() { this.onclose(); },
   };
-  const f = { states:[], calls, messages, sent, spoken, listeners, track, stream, channel };
+  const f = { states:[], calls, messages, sent, spoken, listeners, drafts, track, stream, channel };
   const browser = {
     navigator:{ mediaDevices:{ getUserMedia:async () => stream } },
     Audio:class {
@@ -36,7 +36,7 @@ function fixture() {
       async setRemoteDescription(desc) { this.remote = desc; }
       close() { this.closed = true; }
     },
-    SpeechRecognition:class { start() { listeners.push(this); } abort() {} },
+    SpeechRecognition:class { start() { (this.draft ? drafts : listeners).push(this); } abort() {} },
     SpeechSynthesisUtterance:class { constructor(text) { this.text = text; } },
     speechSynthesis:{ getVoices:() => [], speak:line => spoken.push(line.text), cancel() {} },
   };
@@ -177,7 +177,8 @@ test('channel error switches to legacy speech without replaying SSE or polling p
   f.channel.onopen();
   f.update('One.');
   f.channel.receive({ type:'error' });
-  assert.ok(f.track.stopped && !f.voice.rtcEnabled);
+  assert.ok(f.track.stopped && !f.voice.rtcEnabled && f.voice.fallback);
+  assert.match(f.states.at(-1), /^Simplified mode/);
   assert.equal(f.listeners.length, 1);
   f.update('One. Two.', true);
   f.update('One. Two.', true);

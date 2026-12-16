@@ -29,7 +29,8 @@ export function filterTranscript(data, metrics, max = 4000) {
 
 // Authenticated TMA only. Never persist audio or forward Telegram credentials.
 // This prompt accompanies every recording sent to Groq. Never include project or account names.
-const VOCABULARY = 'English speech with technical terms: Orbit, Codex, Claude, Opus, Sonnet, Telegram, worktree, deploy, orchestrator.';
+// A natural sentence conditions Whisper's style and spelling better than a bare list.
+const VOCABULARY = 'Hello! This is an ordinary conversation in English with technical terms: Orbit, Codex, Claude, Opus, Sonnet, Telegram, worktree, deploy, orchestrator.';
 const ARTIFACT = /^(?:thanks for watching|thank you(?: for (?:watching|listening))?|bye|to be continued|(?:subtitles?|captions?)(?: by .*)?)$/;
 
 export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
@@ -38,6 +39,7 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
   let attempts = [], busy = false;
   return async function transcribe(req, { full = false } = {}) {
     if (!key?.trim()) fail(503, t('Recognition is disabled'));
+    const startedAt = Date.now();
     const mime = req.headers['content-type']?.split(';')[0];
     if (!['audio/mp4', 'audio/ogg', 'audio/webm', 'audio/wav'].includes(mime)) fail(415, t('Unsupported audio'));
     const parts = [];
@@ -69,7 +71,8 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
       if (!response.ok) throw Error();
       const data = await response.json();
       const text = filterTranscript(data, metrics, full ? Infinity : 4000);
-      return full ? { text, tooLong: text.length > 4000 } : { text };
+      const meta = { provider:'groq', model:modelId, stt_ms:Date.now() - startedAt };
+      return full ? { text, tooLong: text.length > 4000, ...meta } : { text, ...meta };
     } catch { fail(502, t('Could not recognize the speech')); }
     finally { busy = false; }
   };

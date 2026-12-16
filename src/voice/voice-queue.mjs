@@ -51,13 +51,43 @@ export function createVoiceQueue({jobs, queue, persist, now = Date.now}) {
   };
 }
 
-// A live owner turn goes ahead of queued text and background work, FIFO among
-// live turns. It never preempts the task that is already running.
-export function placeVoiceTask(queue, task) {
-  const m = task?.orchestra;
-  const live = x => x?.orchestra?.voice && !x.orchestra.automatic && !x.orchestra.meeting && !x.orchestra.from;
-  if (!live(task)) { queue.push(task); return queue.length - 1; }
-  let at = queue.findIndex(x => !live(x));
+// Owner turn = a message the owner wrote or said (voice or text) to the orchestrator or a session.
+// Automatic reports, meetings, approvals and session-to-session traffic are not.
+export function ownerTurn(x) {
+  const m = x?.orchestra;
+  return Boolean(m && (m.voice || m.leader) && !m.automatic && !m.meeting && !m.from && !m.ownerApproval &&
+    !m.shortcutId && !x.quotaContinuation);
+}
+
+const MERGE_MAX = 8000;
+const mergeable = (a, b) => ownerTurn(a) && ownerTurn(b) && a.orchestra.target && a.orchestra.target === b.orchestra.target &&
+  a.jobKey === b.jobKey && Boolean(a.orchestra.voice) === Boolean(b.orchestra.voice) &&
+  a.orchestra.callId === b.orchestra.callId && !a.audioPath && !b.audioPath && !a.attachments && !b.attachments &&
+  typeof a.prompt === 'string' && typeof b.prompt === 'string';
+
+// An owner turn goes ahead of queued automatic work, FIFO among owner turns. It never preempts the
+// running task. Owner turns still waiting in the queue for the same lane are folded into the new one
+// ("stream of thoughts": one turn answers the whole burst); returns the index and the merged count.
+export function placeVoiceTask(queue, task, { onMerge } = {}) {
+  if (!ownerTurn(task)) { queue.push(task); return queue.length - 1; }
+  const folded = []; let firstAt = -1;
+  for (let i = 0; i < queue.length;) {
+    const prev = queue[i];
+    if (mergeable(prev, task) && prev.prompt.length + task.prompt.length + 1 <= MERGE_MAX) { if (firstAt < 0) firstAt = i; folded.push(prev); queue.splice(i, 1); }
+    else i++;
+  }
+  if (folded.length) {
+    task.prompt = [...folded.map(x => x.prompt), task.prompt].join('\n');
+    if (task.displayTitle) task.displayTitle = task.prompt.slice(0, 100);
+    const first = folded.map(x => x.queuedAt).find(Number.isFinite);
+    if (Number.isFinite(first)) task.queuedAt = first;
+    const rcv = folded.map(x => x.orchestra.receivedAt).find(Number.isFinite);
+    if (Number.isFinite(rcv)) task.orchestra = { ...task.orchestra, receivedAt: rcv };
+    task.orchestra = { ...task.orchestra, merged: folded.length + (task.orchestra.merged || 0), mergedIds: folded.map(x => x.id) };
+    onMerge?.(task, folded);
+  }
+  // A folded turn keeps the place of the earliest fragment, so owner order is preserved.
+  let at = firstAt >= 0 ? firstAt : queue.findIndex(x => !ownerTurn(x));
   if (at < 0) at = queue.length;
   queue.splice(at, 0, task);
   return at;

@@ -45,7 +45,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 #title-sub { min-width:0; grid-column: 1; font-size: 12px; color: var(--text-2); line-height: 14px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 #scroller { position: absolute; inset: 0; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; scroll-behavior: auto;
-  padding: calc(60px + var(--sat) + var(--tg-top)) 0 calc(118px + var(--sab)); }
+  padding: calc(60px + var(--sat) + var(--tg-top)) 0 calc(118px + var(--sab) + var(--cards-h, 0px)); }
 #feed { max-width: 740px; margin: 0 auto; padding: 0 16px; display: flex; flex-direction: column; gap: 22px; min-height: 100%; }
 
 #home, #brand { color:var(--accent); }
@@ -434,3 +434,26 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 .voice.replying-now .controls .interrupt { background:var(--accent); color:#fff; box-shadow:0 0 0 3px var(--accent-soft); animation:interrupt-pulse 1.6s ease-in-out infinite; }
 @keyframes interrupt-pulse { 50% { box-shadow:0 0 0 6px transparent; } }
 @media (prefers-reduced-motion: reduce) { .voice.replying-now .controls .interrupt { animation:none; } }
+
+/* Interactive cards (approvals and other actions): Orbit surfaces, violet accent, aqua primary action. */
+.acards { display:flex; flex-direction:column; gap:10px; margin:0 auto 12px; max-width:740px; pointer-events:auto; }
+#cards-chat { max-height:42vh; overflow-y:auto; margin-bottom:8px; }
+#cards-list { padding:0 16px; }
+.acard { background:var(--surface); border:1px solid var(--line); border-left:3px solid var(--violet); border-radius:16px; padding:12px 14px; box-shadow:var(--shadow);
+  animation:rise .28s var(--spring); }
+.acard.working { opacity:.7; }
+.acard.approved, .acard.published { border-left-color:var(--accent); }
+.acard.rejected, .acard.failed, .acard.expired, .acard.cancelled { border-left-color:var(--danger); }
+.acard-head { display:flex; justify-content:space-between; gap:10px; font-size:12px; font-weight:600; color:var(--violet); }
+.acard-time { color:var(--text-3); font-weight:400; }
+.acard-fields { display:flex; flex-wrap:wrap; gap:4px 14px; margin:6px 0 0; font-size:12px; color:var(--text-2); }
+.acard-fields div { display:flex; gap:5px; } .acard-fields dt { color:var(--text-3); } .acard-fields dd { margin:0; }
+.acard-summary { margin:8px 0 0; font-size:15px; font-weight:600; line-height:1.4; overflow-wrap:anywhere; }
+.acard-detail { margin-top:6px; font-size:12px; color:var(--text-2); }
+.acard-detail pre { margin:6px 0 0; padding:8px 10px; background:var(--code-bg); border-radius:10px; white-space:pre-wrap; overflow-wrap:anywhere; max-height:160px; overflow:auto; font:12px/1.5 var(--mono); }
+.acard-error { margin:8px 0 0; font-size:13px; color:var(--danger); }
+.acard-buttons { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+.abtn { flex:1 1 auto; min-height:40px; padding:0 14px; border-radius:12px; font-size:14px; font-weight:600; background:var(--fill); color:var(--text); }
+.abtn.primary { background:var(--btn); color:var(--on-btn); }
+.abtn.danger { background:transparent; color:var(--danger); box-shadow:inset 0 0 0 1px var(--danger); }
+.abtn:disabled { opacity:.5; }

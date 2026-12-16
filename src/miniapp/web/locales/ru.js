@@ -130,6 +130,8 @@ export default {
   'The app is available only to the bot owner and only inside Telegram.': 'Приложение доступно только владельцу бота и только внутри Telegram.',
   'Stopped': 'Остановлено',
   'Copied': 'Скопировано',
+  'Details': 'Подробности',
+  'Action not accepted': 'Действие не принято',
   'Agent': 'Агент',
   'Project': 'Проект',
   'Voice call': 'Голосовой разговор',

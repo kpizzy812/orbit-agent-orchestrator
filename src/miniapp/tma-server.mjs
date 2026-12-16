@@ -229,6 +229,10 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
           if (!text) return json(res, 400, { error: 'empty message' });
           return json(res, 200, await api.send(text, body.target));
         }
+        case 'GET /api/actions':
+          return json(res, 200, api.actions.cards());
+        case 'POST /api/actions/run':
+          return json(res, 200, await api.actions.run(await readBody(req)));
         case 'POST /api/queue':
           return json(res, 200, await api.queueAction(await readBody(req)));
         case 'POST /api/stop':

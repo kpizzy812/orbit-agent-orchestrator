@@ -6,6 +6,7 @@ import { isFishVoice, rtcVoice } from './rtc.js';
 import { voiceEntry } from './launch.js';
 import { mountVoice } from './voice.js';
 import { renderMarkdown } from './markdown.js';
+import { createCards } from './cards.js';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -88,6 +89,28 @@ async function api(path, body, { stream = false, audio = false, signal, keepaliv
 function toast(text) {
   el.toast.textContent = text; el.toast.hidden = false;
   clearTimeout(toast.t); toast.t = setTimeout(() => { el.toast.hidden = true; }, 2600);
+}
+/* ---------- interactive cards (approvals and other actions) ---------- */
+function navigate(nav) {
+  if (nav?.type === 'session' && nav.conv) {
+    const known = S.sessions.find((x) => x.id === nav.conv && x.project === nav.project && x.agent === nav.agent);
+    openSession(known || { id: nav.conv, project: nav.project, agent: nav.agent, title: nav.conv.slice(0, 8), projectLabel: nav.project, agentShort: nav.agent, updatedAt: 0 });
+  } else if (nav?.type === 'project' && nav.project) {
+    if (S.chatOpen) closeChat();
+    S.q = nav.project; $('search').value = S.q; renderList();
+  } else if (nav?.type === 'url' && /^https:\/\/t\.me\//.test(nav.url)) {
+    (tg?.openTelegramLink || tg?.openLink)?.call(tg, nav.url);
+  }
+}
+const cardDeps = { api: (path, body) => api(path, body), navigate, haptic: (k) => haptic(k), toast: (m) => toast(m), t, onChange: (what) => { syncCards(); if (what === 'refresh') loadCards(); } };
+const listCards = createCards($('cards-list'), cardDeps), chatCards = createCards($('cards-chat'), cardDeps);
+function syncCards() { $('chat-view').style.setProperty('--cards-h', `${$('cards-chat').hidden ? 0 : $('cards-chat').offsetHeight + 8}px`); }
+async function loadCards() {
+  try {
+    const { cards } = await api('/api/actions');
+    listCards.update(cards); chatCards.update(cards);
+    if (S.stick && S.chatOpen) scrollBottom();
+  } catch { /* The list and chat polls report auth problems. */ }
 }
 const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const h = (html) => Object.assign(document.createElement('div'), { innerHTML: html }).firstElementChild;
@@ -608,14 +631,14 @@ function schedule() {
   const ms = S.chatOpen && isRunning() ? 1200 : anyLive ? 2500 : 5000;
   schedule.t = setTimeout(async () => {
     if (!document.hidden) {
-      const tasks = [loadSessions()];
+      const tasks = [loadSessions(), loadCards()];
       if (S.chatOpen) tasks.push(loadChat(S.gen));
       await Promise.all(tasks);
     }
     schedule();
   }, ms);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadSessions(); if (S.chatOpen) loadChat(S.gen); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { loadSessions(); loadCards(); if (S.chatOpen) loadChat(S.gen); } });
 setInterval(() => {
   if (document.hidden) return;
   if (S.chatOpen && isRunning()) updateThinking();
@@ -631,6 +654,7 @@ else {
   // These hints select a screen only. API authorization still requires signed initData.
   const voiceLaunch = voiceEntry();
   if (voiceLaunch) openVoice('orchestrator');
+  loadCards();
   loadSessions().then(async () => {
     schedule();
     if (!voiceLaunch && !S.sheet && wide() && S.current) {

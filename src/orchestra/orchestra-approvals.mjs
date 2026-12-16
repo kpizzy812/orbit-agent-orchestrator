@@ -38,6 +38,12 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     expire();
     return records.filter(a => a.status === 'pending');
   }
+  // Pending requests plus the latest decided ones (so a card keeps its result for a while), newest first.
+  function list(recent = 5, maxAge = DAY) {
+    expire();
+    const closed = records.filter(a => a.status !== 'pending' && a.createdAt > now() - maxAge).slice(-recent);
+    return [...records.filter(a => a.status === 'pending'), ...closed].sort((a, b) => b.createdAt - a.createdAt);
+  }
   // Folder identity from structured fields only: an explicit workdir, else a known project's root.
   // Unknown or unresolved folders return null so they never block a whole project.
   function folderOf({ project, workdir }) {
@@ -164,7 +170,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
         a.summary !== proof.summary || a.approvedAt !== proof.approvedAt || a.target !== meta.target ||
         a.project !== task.projectKey || a.agent !== task.agentId || a.text !== task.prompt ||
         (a.workdir && a.workdir !== task.workdir) || a.taskId !== task.id || task.id == null || a.boundKey !== task.jobKey || (a.target && a.target !== task.explicitConvId)) return null;
-    return {id:a.id,summary:a.summary,approvedAt:a.approvedAt,...(a.approvalMethod==='voice'?{method:'voice'}:{})};
+    return {id:a.id,summary:a.summary,approvedAt:a.approvedAt,...(a.approvalMethod==='voice'||a.approvalMethod==='miniapp'?{method:a.approvalMethod}:{})};
   }
   function bind(task) {
     if (!task.orchestra?.ownerApproval) return;
@@ -180,5 +186,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, pending, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
+  return {request, requestPost, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
 }

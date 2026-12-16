@@ -42,6 +42,7 @@ import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
+import { tidySessions } from '../miniapp/session-list.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
@@ -4943,7 +4944,7 @@ function tmaSessions() {
     };
   });
   list.sort((a, b) => (Number(b.running) - Number(a.running)) || (b.running ? b.runningSince - a.runningSince : (b.updatedAt || 0) - (a.updatedAt || 0)));
-  return list.slice(0, 200);
+  return tidySessions(list).slice(0, 200);
 }
 
 const voiceStream = createVoiceStream();

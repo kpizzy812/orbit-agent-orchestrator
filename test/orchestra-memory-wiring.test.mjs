@@ -12,7 +12,11 @@ function fixture(t) {
   const memory = {
     context: () => '',
     finish: event => calls.finish.push(event),
-    tool: (project, args) => { calls.recall.push(project); return { ok: true, items: [`#1 knowledge v1: card of ${project}`] }; },
+    tool: (project, args, taskId) => {
+      if (args.action === 'suggest') { calls.suggestTask = taskId; return { ok: true }; }
+      calls.recall.push(project);
+      return { ok: true, items: [`#1 knowledge v1: card of ${project}`] };
+    },
   };
   const state = { onboarding: { step: 'done' } };
   const bus = createOrchestra({ dir, state, memory, sessions: () => [], agents: () => ['agy'], projects: () => ['demo', 'other'], save: () => {},
@@ -29,6 +33,12 @@ test('an owner stop reaches memory as its own outcome', async t => {
   assert.equal(calls.finish[0].outcome, 'stopped');
   assert.equal(calls.finish[0].ok, false);
   assert.equal(calls.finish[1].outcome, undefined);
+});
+
+test('suggest uses the task identity on the route', async t => {
+  const {bus, calls, generation} = fixture(t);
+  await bus.tool({generation, projectKey:'demo', taskId:7}, {action:'suggest', text:'Check output', taskId:42});
+  assert.equal(calls.suggestTask, 7);
 });
 
 test('the leader also recalls the cards of the current project, not only its own', t => {

@@ -112,9 +112,9 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     return [...out.values()].filter(x => !blocked.has(x.id)).sort((a,b) => Number(b.running)-Number(a.running));
   }
 
-  function checkQueue(key) {
+  function checkQueue(key, parallel = false) {
     if (activeJobs.get(key)?.stopped) throw Error(t('The task is being stopped. Try again later.'));
-    if (state.jobs[key]?.queued?.length >= 12) throw Error(t('The queue is full.'));
+    if (!parallel && state.jobs[key]?.queued?.length >= 12) throw Error(t('The queue is full.'));
   }
 
   function workspaceBusy(key, workdir) {
@@ -170,12 +170,12 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     if (client && meta.leader) dest = { ...dest, project:meta.returnProject ?? ctx.projectKey };
     let workdir = dest.workdir || getProjectDir(dest.project);
     let key = lane ? callPrefix + meta.callId : meta.leader ? leadKey : dest.jobKey || (dest.ctx ? getJobKey(ctx) : `orchestra:${conv || dest.project + ':' + dest.agent}`);
-    checkQueue(key);
     // Parallel by default: a new task for a busy session starts its own session in its own git
     // worktree instead of waiting in that session's queue. Only an explicit continuation
     // (continueSession: same context), the replies that return to a session and owner-approved
     // operations bound to their session keep the queue.
     const parallel = meta.automatic && !meta.leader && !meta.continueSession && !meta.ownerApproval && jobBusy(key);
+    checkQueue(key, parallel);
     let target = dest.id, parallelSession = false;
     if (meta.automatic && !meta.leader && (parallel || workspaceBusy(key, workdir))) {
       // The new task may run beside the busy one in its own git worktree.
@@ -194,8 +194,10 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
         log({event:'orchestra.worktree', project:dest.project, workdir, parallel});
       } else if (!parallel || workspaceBusy(key, workdir)) {
         throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
+      } else {
+        // Isolation was unavailable, so the original queue limit applies.
+        checkQueue(key);
       }
-      // Not a git project and the folder is free: keep the old behaviour and wait in the queue.
     }
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),

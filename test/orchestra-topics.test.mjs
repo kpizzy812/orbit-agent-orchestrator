@@ -702,6 +702,23 @@ test('a new task for a busy session starts a parallel session in its own worktre
   assert.notEqual(tasks.at(-1).jobKey,delegated.jobKey);
 });
 
+test('a full queue blocks only work that must join it', async t => {
+  let canIsolate = true;
+  const { cmd, tool, dm, state, tasks } = setup(t, undefined, undefined, undefined, {
+    isolate: () => canIsolate ? '/wt/app' : null, log() {},
+  });
+  await cmd('on', dm);
+  const active = { ...dm, id:7, jobKey:'job', workdir:'/projects/app', explicitConvId:'s1' };
+  state.jobs.job = { active, queued:Array.from({length:12}, (_,i) => ({...active,id:8+i})) };
+  const send = {action:'send',target:'s1',text:'Write a summary'};
+  await assert.rejects(tool({...send,continue:true}), /queue is full/i);
+  assert.equal((await tool(send)).newSession, true);
+  assert.equal(tasks[0].workdir, '/wt/app');
+  canIsolate = false;
+  await assert.rejects(tool(send), /queue is full/i);
+  assert.equal(tasks.length, 1);
+});
+
 test('continue is accepted only for send as a boolean and marks the hop as a continuation',async t=>{
   const {cmd,tool,tasks,state,activeJobs,dm,api}=setup(t,undefined,undefined,undefined,{isolate:()=>{throw Error('must not isolate');},log(){}});
   await cmd('on',dm);

@@ -22,7 +22,7 @@ import { createReplay } from '../voice/voice-replay.mjs';
 import { createRtc } from '../voice/voice-rtc.mjs';
 import { voiceLink } from '../voice/voice-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
-import { clearQuotaHold, continueQuota, detectQuota, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
@@ -36,6 +36,7 @@ import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../vast/vast-session.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
@@ -108,7 +109,7 @@ function worktreeRules() {
   return t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
 }
 
-function agentEnv(extra = {}, agentId = '') {
+function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ...extra };
   for (const key of ['CODEX_BIN','CLAUDE_BIN','AGY_BIN']) if (ENV[key]) e[key] = ENV[key];
   if (ENV.TELEGRAM_POST_CHANNEL) e.TELEGRAM_POST_CHANNEL = ENV.TELEGRAM_POST_CHANNEL;
@@ -144,6 +145,7 @@ function agentEnv(extra = {}, agentId = '') {
     if (agentId === 'gemini' && credentials.GEMINI_API_KEY) e.GEMINI_API_KEY = credentials.GEMINI_API_KEY;
   }
   e.AGY_CODEX_BRIDGE_ENABLED = state.codexBridgeEnabled ? '1' : '0';
+  if (agentId === 'claude' && claudeSub && !ccSwitchRoute) return applySubscription(e, claudeSub);
   return agentId === 'vast' ? vastAgentEnv(e) : e;
 }
 const BOT_TOKEN = ENV.BOT_TOKEN;
@@ -328,6 +330,15 @@ function saveState() { stateStore.save(); }
 // Cross-process consumers (gateway approval checks) must see these writes immediately: write through.
 function saveStateNow() { stateStore.save(); stateStore.flushSync(); }
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
+
+// Several Claude subscriptions: sessions are balanced by load and pinned to the account they started on.
+// Client workers always use their own single login.
+const claudeSubs = CLIENT ? { subs: parseSubscriptions({}).subs, errors: [] } : parseSubscriptions(ENV);
+for (const error of claudeSubs.errors) console.error(`Claude subscriptions: ${error}`);
+const claudePool = createClaudePool({
+  subs: claudeSubs.subs, getState: () => state, save: () => saveState(), homeDir: HOME,
+  cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
+});
 startAgentFileSocket();
 const vastService = createVastSession();
 const vastCoordinator = createVastCoordinator({
@@ -2260,6 +2271,18 @@ function chatsMenuPayload(ctx) {
   };
 }
 
+// Claude subscriptions in /status: load, sessions pinned to each, reset time of an exhausted one.
+function claudeSubscriptionLines(ctx) {
+  if (!claudePool.multi) return [];
+  const rows = claudePool.snapshot().map((sub) => {
+    const state = sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil) }) : t('available');
+    return t('  • <code>{id}</code>: {active} running, {sessions} sessions · {state}', { id: escapeHtml(sub.id), active: sub.active, sessions: sub.sessions, state: escapeHtml(state) });
+  });
+  const current = ctx.convId ? claudePool.pinnedTo(ctx.convId) : null;
+  return [t('🔑 <b>Claude subscriptions</b>'), ...rows,
+    ...(current ? [t('  Current chat is on <code>{id}</code>', { id: escapeHtml(current) })] : [])];
+}
+
 function statusPayload(ctx) {
   let tmuxOut = t('(none)');
   try { tmuxOut = execSync('tmux ls 2>/dev/null || true', { encoding: 'utf8' }).trim() || t('(none)'); } catch {}
@@ -2278,7 +2301,8 @@ function statusPayload(ctx) {
     const sec = Math.round((Date.now() - job.startedAt) / 1000);
     const parTag = job.parallelInTopic ? '🔀 ' : '';
     const convShort = job.convId ? ` #${job.convId.slice(0, 4)}` : '';
-    const lbl = `${parTag}${getProjectLabel(job.projectKey)} · ${job.agentId}${convShort}`;
+    const subTag = claudePool.multi && job.subscription ? ` 🔑${job.subscription}` : '';
+    const lbl = `${parTag}${getProjectLabel(job.projectKey)} · ${job.agentId}${convShort}${subTag}`;
     activeLines.push(`• <code>${escapeHtml(lbl)}</code> (${sec}s) · 🌿 ${escapeHtml(branchName(job.cwd))}\n  <code>${escapeHtml(job.cwd)}</code> — ${escapeHtml(job.latestAction.slice(0, 40))}`);
     for (const helper of job.subagents?.values() || []) {
       activeLines.push(`  ↳ ${escapeHtml(helper.name)} · ${escapeHtml(helper.model)} · ${escapeHtml(helper.effort)} — ${escapeHtml(helper.action.slice(0, 70))}`);
@@ -2297,6 +2321,7 @@ function statusPayload(ctx) {
     ...Object.entries(state.loops).filter(([, loop]) => loop.chatId === ctx.chatId && loop.threadId === ctx.threadId)
       .map(([key, loop]) => t('🔁 Loop {project} · {agent}: {runCount} passes, {state}', { project: escapeHtml(getProjectLabel(loop.projectKey)), agent: escapeHtml(loop.agentId), runCount: loop.runCount, state: activeJobs.has(key) ? t('running') : t('next in {seconds}s', { seconds: Math.max(0, Math.ceil((loop.nextAt - Date.now()) / 1000)) }) })),
     activeLines.length ? activeLines.join('\n') : '',
+    ...claudeSubscriptionLines(ctx),
     t('⏰ Waiting for events: <b>{length}</b> · /watches', { length: Object.values(state.deploymentWatches).filter((watch) => watch.chatId === ctx.chatId && watch.threadId === ctx.threadId).length }),
     t('🔔 tmux pushes: {state}', { state: state.tmuxNotify !== false ? t('ON') : t('OFF') }),
     memOut ? `🧠 RAM: <code>${escapeHtml(memOut)}</code>` : '',
@@ -2689,9 +2714,11 @@ async function runTaskBody(task) {
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
+  // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
+  const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
   const launchOptions = token => ({
     cwd,
-    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(agent.env || {}) }, agent.id),
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   const warm = warmAgy.run({call:warmCall,conv:convId,prompt,
@@ -2704,6 +2731,7 @@ async function runTaskBody(task) {
   agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
+  if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }
 
   const initialUserUuid = useLiveStdin ? randomUUID() : null;
   const jobObj = {
@@ -2716,6 +2744,7 @@ async function runTaskBody(task) {
     projectKey,
     agentId: agent.id,
     convId,
+    subscription: subLease?.sub.id || null,
     parallelInTopic: Boolean(parallelInTopic),
     stopped: false,
     resetConvOnExit: false,
@@ -2771,6 +2800,7 @@ async function runTaskBody(task) {
     onTextDelta: spoken?.delta,
     onInit(id) {
       jobObj.convId = id;
+      subLease?.bind(id);
       orchestra.initLeader(task.orchestra, id);
       const route = agentFileRoutes.get(fileToken);
       if (route) route.convId = id;
@@ -2933,6 +2963,7 @@ async function runTaskBody(task) {
   });
 
   clearInterval(typingInterval);
+  if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
   pendingLive.clear();
   await liveSendQueue; // don't let the footer overtake the last live response
@@ -2943,7 +2974,14 @@ async function runTaskBody(task) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
     const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
-    if (quota?.until && recordQuotaHold(state, agent.id, quota.until)) saveState(state);
+    // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
+    if (subLease && quota) {
+      claudePool.markExhausted(subLease.sub.id, quota.until);
+      console.log(`Claude subscription ${subLease.sub.id}: limit reached`);
+    } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
+    // Automatic ticks of the agent pause only when no other account can take them.
+    const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.exhaustedUntil);
+    if (quota?.until && agentHeld && recordQuotaHold(state, agent.id, quota.until)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
   if (!wasSteered && !drainingForRestart && !task.orchestra?.superseded) {

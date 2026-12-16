@@ -21,7 +21,7 @@ function rig(t, texts) {
     }
   }
   const track = { muted:false, readyState:'live' };
-  const got = [], calls = [];
+  const got = [], calls = [], nothing = [];
   const mic = microphone({
     MediaRecorder:Recorder,
     AudioContext:class {
@@ -33,13 +33,14 @@ function rig(t, texts) {
     },
     navigator:{ mediaDevices:{ getUserMedia:async () => ({ getTracks:() => [], getAudioTracks:() => [track] }) } },
   }, async () => { calls.push(clock); let x = texts.shift(); if (typeof x === 'function') x = await x(); if (x instanceof Error) throw x; return { text:x }; },
-  (text, echo, more, lost, cont) => got.push([text, more, Boolean(lost), Boolean(cont)]), () => {}, () => {}, e => assert.fail(e));
+  (text, echo, more, lost, cont) => got.push([text, more, Boolean(lost), Boolean(cont)]), () => {}, () => {}, e => assert.fail(e),
+  undefined, undefined, undefined, undefined, () => nothing.push(1));
   const run = async (ms, level) => {
     loud = level;
     for (let i = 0; i < ms / 30; i++) { clock += 30; mock.timers.tick(30); await Promise.resolve(); }
     for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
   };
-  return { mic, got, calls, run, abort:() => mic.abort() };
+  return { mic, got, calls, nothing, run, abort:() => mic.abort() };
 }
 
 test('breath-length pauses never split an utterance; the length limit marks parts as continued', async t => {
@@ -154,4 +155,54 @@ test('joiner drops a tail whose head timed out or was reset and passes the next 
     j.push('part', true); j.push('end', false, false, true);
     assert.deepEqual(sent.at(-1), 'part end', 'a real continuation still joins');
   } finally { mock.timers.reset(); }
+});
+
+test('turning the microphone off right after the last word still recognises and delivers the phrase', async t => {
+  const r = rig(t, ['last words before mute']);
+  await r.mic.start();
+  await r.run(600, true); // speaking, the silence countdown has not even started
+  assert.deepEqual(r.got, []);
+  const done = r.mic.finish();
+  await r.run(300, false); // timers tick while recognition is awaited
+  await done;
+  assert.deepEqual(r.got, [['last words before mute', false, false, false]]);
+  assert.equal(r.calls.length, 1, 'the in-progress recording was uploaded, not dropped');
+  assert.deepEqual(r.nothing, []);
+});
+
+test('finish waits for a phrase already being recognised and keeps the order', async t => {
+  let release;
+  const r = rig(t, [() => new Promise(res => { release = () => res('first phrase'); }), 'second phrase']);
+  await r.mic.start();
+  await r.run(300, true);
+  await r.run(1700, false); // natural end: the first phrase is uploaded and pending
+  await r.run(300, true);
+  const done = r.mic.finish();
+  await r.run(200, false);
+  assert.deepEqual(r.got, [], 'nothing is lost while the first upload is still running');
+  release();
+  await r.run(300, false);
+  await done;
+  assert.deepEqual(r.got.map(x => x[0]), ['first phrase', 'second phrase']);
+});
+
+test('an empty recognition result after turning the microphone off is reported, not swallowed', async t => {
+  const r = rig(t, ['']);
+  await r.mic.start();
+  await r.run(600, true);
+  const done = r.mic.finish();
+  await r.run(300, false);
+  await done;
+  assert.deepEqual(r.got, [['', false, false, false]].slice(0, 0));
+  assert.equal(r.nothing.length, 1);
+});
+
+test('a hang-up (abort) still drops everything immediately', async t => {
+  const r = rig(t, ['never']);
+  await r.mic.start();
+  await r.run(600, true);
+  r.abort();
+  await r.run(300, false);
+  assert.deepEqual(r.got, []);
+  assert.equal(r.calls.length, 0);
 });

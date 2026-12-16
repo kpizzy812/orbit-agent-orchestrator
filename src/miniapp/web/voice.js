@@ -244,7 +244,8 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     if (!more) stopDraft(true);
     const words = normalize(text);
     joiner.push(words && !isSpeechNoise(text) && !recordedEcho.includes(` ${words} `) ? text : '', more, lost, cont);
-  }, () => { hold(30000); interrupt(false, false, true); }, status, failure, playback, pause, () => { capturing = true; release(); }, () => silenceMs);
+  }, () => { hold(30000); interrupt(false, false, true); }, status, failure, playback, pause, () => { capturing = true; release(); }, () => silenceMs,
+    () => status(t('Nothing recognized · repeat')));
   function interrupt(forReply = false, audioOnly = false, provisional = false) {
     awaitingReply = !!rtc && forReply === true;
     if (!audioOnly) onInterrupt?.(provisional);
@@ -476,7 +477,13 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
         if (rtc && !rtc.open) showPhase(rtcPhase);
         return;
       }
-      if (muted) detach();
+      if (muted) {
+        // Turning the microphone off is not a hang-up: the phrase just spoken must still be recognised and sent.
+        const old = listener;
+        if (!rtc && old?.finish) { listener = null; capturing = false; stopDraft(); old.finish().catch(() => {}); }
+        else if (!rtc && !server && typeof old?.stop === 'function') { try { old.stop(); } catch { detach(); } } // final result still arrives via onresult
+        else detach();
+      }
       status(current ? (muted ? t('Speaking · microphone is off') : t('Speaking · you can interrupt')) : idle());
       if (!muted) listen();
     },

@@ -28,7 +28,7 @@ export function drift(prev, next) {
 // A model reply is data: keep one short line without quotes or markup.
 export function cleanTitle(raw, words = 6, limit = 48) {
   let line = norm(String(raw || '').split('\n').find(l => l.trim()) || '').replace(/^[#*>\-\s"'«“`]+|[\s"'»”`.]+$/gu, '');
-  line = line.replace(/^(title|название)\s*[:：]\s*/iu, '');
+  line = line.replace(/^(title|\u043d\u0430\u0437\u0432\u0430\u043d\u0438\u0435)\s*[:：]\s*/iu, '');
   const list = line.split(' ').filter(Boolean);
   if (!list.length) return '';
   line = list.slice(0, words).join(' ');

@@ -146,7 +146,7 @@
     "test/delegate-effort.test.mjs": "dfe32e2396ca3cf3134ee2fae9ac28b25e21fbd08be5a3b139c61ca77fb239bc",
     "test/export-public.test.mjs": "9c17b8894c49286f3eabac268e9242cfa3c97a8d06cd4443ceb8e7eec428aab2",
     "test/fish-tts.test.mjs": "d73049910521430376384b84d875724a531849daeae82405a7857480d407acb9",
-    "test/forward-batch.test.mjs": "1be7094732d43200e2afe25e0095baab77451e153220daef1c2d234dd52b9568",
+    "test/forward-batch.test.mjs": "996775fd2056b7bfe1f5a4a007ce874b922202d09f9eaddeac96c3dfe88cc8e8",
     "test/gateway-integration.test.mjs": "ece4170d40f1b38afa8da393a879a2857cf62e17328d9d64420d1045cae8d3b3",
     "test/gateway-policy.test.mjs": "2b0ff15481b1bd3bfaadc33abc4c70f679074992f11e661ab930e6c02165042e",
     "test/git-auth.test.mjs": "72d6f1d511dd17aa2d6cbd755d12fc4718d134d44d84bfc1f2ed22ee2caf4fc0",

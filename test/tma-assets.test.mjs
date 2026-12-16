@@ -200,3 +200,17 @@ test('voice deep link stays open during session refresh on narrow and wide layou
     await page.close();
   }
 });
+
+test('fullscreen: the top row controls exist, hide the header duplicates only in fullscreen and keep a windowed fallback', () => {
+  const web = new URL('../src/miniapp/web/', import.meta.url);
+  const html = readFileSync(new URL('index.html', web), 'utf8');
+  const css = readFileSync(new URL('app.css', web), 'utf8');
+  const app = readFileSync(new URL('app.js', web), 'utf8');
+  for (const id of ['fs-bar', 'fs-theme', 'fs-voice', 'fs-new']) assert.match(html, new RegExp(`id="${id}"`));
+  assert.doesNotMatch(html, /id="fs-bar"[^>]*hidden/); // `hidden` would beat the stylesheet
+  assert.match(css, /body\.fs #fs-bar\s*\{\s*display:flex/);
+  assert.match(css, /body\.fs #theme[^{]*#btn-new\s*\{\s*display:none/);
+  assert.match(css, /@media \(min-width:301px\)/); // very small screens keep the normal header
+  assert.match(app, /isVersionAtLeast\?\.\('8\.0'\)/); // unsupported clients never get the fullscreen layout
+  for (const event of ['fullscreenChanged', 'fullscreenFailed', 'safeAreaChanged', 'contentSafeAreaChanged']) assert.ok(app.includes(event), event);
+});

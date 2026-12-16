@@ -35,12 +35,38 @@ const S = {
 
 /* ---------- Telegram ---------- */
 const haptic = (kind = 'light') => { try { kind === 'ok' ? tg?.HapticFeedback?.notificationOccurred('success') : tg?.HapticFeedback?.impactOccurred(kind); } catch {} };
+// Fullscreen (Bot API 8.0+). Unsupported clients, a refused request and a voice launch keep the normal header.
+// The system insets arrive as CSS variables from Telegram; they are mirrored here from the API values so the layout
+// also works where the variables are missing, and on every change (rotation, entering or leaving fullscreen).
+function setupFullscreen() {
+  const supported = typeof tg.requestFullscreen === 'function' && (tg.isVersionAtLeast?.('8.0') ?? false);
+  const root = document.documentElement.style;
+  const px = (name, value) => { if (Number.isFinite(value)) root.setProperty(name, `${value}px`); };
+  const insets = () => {
+    const d = tg.safeAreaInset || {}, c = tg.contentSafeAreaInset || {};
+    for (const side of ['top', 'right', 'bottom', 'left']) { px(`--tg-safe-area-inset-${side}`, d[side]); px(`--tg-content-safe-area-inset-${side}`, c[side]); }
+  };
+  const apply = () => {
+    insets();
+    const on = Boolean(supported && tg.isFullscreen);
+    document.body.classList.toggle('fs', on);
+    if (on && !(parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--tg-content-safe-area-inset-top')) > 0)) root.setProperty('--tg-content-safe-area-inset-top', '44px');
+  };
+  const run = (id) => () => $(id)?.click();
+  $('fs-theme').onclick = run('theme');
+  $('fs-voice').onclick = () => $(S.chatOpen ? 'voice-new' : 'voice-compose').click();
+  $('fs-new').onclick = () => $(S.chatOpen ? 'btn-new' : 'btn-compose').click();
+  for (const name of ['fullscreenChanged', 'fullscreenFailed', 'safeAreaChanged', 'contentSafeAreaChanged']) tg.onEvent(name, apply);
+  if (supported && !voiceEntry() && !tg.isFullscreen) { try { tg.requestFullscreen(); } catch { /* stays windowed */ } }
+  apply();
+}
 function setupTelegram() {
   if (!tg) return;
   // A voice launch keeps the height Telegram chose (half-screen for a compact link or a keyboard button); the rest of
   // the app opens full height. Telegram has no API to set an intermediate height, so we only avoid forcing expand().
   tg.ready();
   if (!voiceEntry()) tg.expand();
+  setupFullscreen();
   // Vertical swipes in the content would minimise or close the app and cut a live call. The header drag still works
   // (documented Telegram behaviour). Re-apply on viewport and activity changes in case the client resets it.
   const noSwipes = () => { try { tg.disableVerticalSwipes?.(); } catch {} };

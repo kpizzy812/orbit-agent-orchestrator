@@ -174,7 +174,8 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 #brand { display:flex; }
 #brand svg { width:30px; height:30px; }
 #list-bar { position:static; flex:none; height:calc(68px + var(--sat) + var(--tg-top)); padding-bottom:10px; gap:5px; }
-#btn-compose { background:var(--btn); color:var(--on-btn); margin-right:8px; }
+#btn-compose, #fs-new { background:var(--btn); color:var(--on-btn); margin-right:8px; }
+#fs-new { margin:0 0 0 4px; }
 #hub { position:relative; isolation:isolate; display:flex; align-items:center; flex:none; text-align:left; gap:14px; margin:4px 16px 0;
   padding:15px 16px 15px 12px; border:1px solid #60e7e94f; border-radius:23px; box-shadow:inset 0 1px #ffffff12,0 8px 26px #001c272b;
   background:radial-gradient(ellipse at 10% 110%,#28ecdf24,transparent 58%),linear-gradient(112deg,var(--surface),var(--accent-soft) 64%,#9284ff20); overflow:hidden; }
@@ -457,3 +458,14 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 .abtn.primary { background:var(--btn); color:var(--on-btn); }
 .abtn.danger { background:transparent; color:var(--danger); box-shadow:inset 0 0 0 1px var(--danger); }
 .abtn:disabled { opacity:.5; }
+
+/* Fullscreen: the controls move into the free middle of Telegram's top row, between "Close" (left) and "..." (right).
+   The row sits below the device safe area and is as tall as Telegram's own controls (content safe area). */
+#fs-bar { position:fixed; z-index:20; left:0; right:0; top:var(--sat); height:var(--tg-top); min-height:44px;
+  display:none; align-items:center; justify-content:center; gap:2px; padding:0 var(--fs-side,104px); pointer-events:none; }
+#fs-bar .icon-btn { pointer-events:auto; width:40px; height:40px; border-radius:20px; flex:none; }
+@media (min-width:301px) {
+  body.fs #fs-bar { display:flex; }
+  body.fs #theme, body.fs #voice-compose, body.fs #btn-compose, body.fs #voice-new, body.fs #btn-new { display:none; }
+}
+@media (max-width:360px) { #fs-bar { --fs-side:88px; } #fs-bar .icon-btn { width:36px; height:36px; } }

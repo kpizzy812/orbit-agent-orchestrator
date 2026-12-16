@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
-import { placeVoiceTask } from '../src/voice/voice-queue.mjs';
+import { placeVoiceTask, ownerTurn } from '../src/voice/voice-queue.mjs';
 import { voiceTarget } from '../src/voice/voice-turn.mjs';
 
 const owner = 42, forum = -100123, leadKey = 'orchestra:leader';
@@ -523,7 +523,7 @@ test('delegate into a busy git project runs in its own worktree; free or non-git
   assert.equal(tasks.length,2);
 });
 
-test('busy workspace returns an approval to pending with a visible reason; other failures are logged and shown',async t=>{
+test('busy workspace queues a confirmed approval and starts it automatically; other failures are logged and shown',async t=>{
   const {cmd,tool,api,tasks,s,hooks,activeJobs,dm}=setup(t,undefined,undefined,undefined,{isolate:()=>null,log(){}});
   await cmd('on',dm);
   let card;
@@ -536,18 +536,21 @@ test('busy workspace returns an approval to pending with a visible reason; other
   console.error=line=>errors.push(String(line));
   t.after(()=>{console.error=original;});
   await api.callback(dm,clickData(card,'Confirm'),p=>{view=p;},owner,12);
-  assert.equal(s.approvals[0].status,'pending');
-  assert.equal(s.approvals[0].approvedAt,undefined);
-  assert.match(view.text,/Awaiting a decision/);
-  assert.match(view.text,/Not started: .*folder is busy.*Confirm.*again/);
-  assert.ok(clickData(view,'Confirm'));
+  assert.equal(s.approvals[0].status,'queued');
+  assert.ok(s.approvals[0].approvedAt);
+  assert.match(view.text,/Confirmed, queued/);
+  assert.doesNotMatch(view.text,/Not started/);
+  assert.equal(view.reply_markup.inline_keyboard.flat().some(b=>/Confirm/.test(b.text)),false); // no second press needed
   assert.ok(errors.some(l=>/orchestra.approval.error/.test(l) && /WORKSPACE_BUSY/.test(l)));
+  assert.equal(tasks.length,0);
+  await api.tick([]); // folder still busy: stays queued
+  assert.equal(s.approvals[0].status,'queued');
+  s.approvals[0].expiresAt=0; // expiry after confirmation must not kill it
   activeJobs.clear();
-  await api.callback(dm,clickData(view,'Confirm'),p=>{view=p;},owner,12);
+  await api.tick([]);
   assert.equal(s.approvals[0].status,'approved');
   assert.equal(s.approvals[0].error,undefined);
   assert.equal(tasks.length,1);
-  assert.doesNotMatch(view.text,/⚠️/);
   // A different failure is terminal and its reason appears on the card, secrets hidden.
   await tool({...deployRequest,approval:'Second deploy'});
   api.approvals.pending()[0].project='gone';
@@ -582,7 +585,7 @@ function quotaHarness(t) {
     getProjectDir: key => `/projects/${key}`, registeredWorktree: (_, dir) => dir,
     getQueue: () => queued, persistJob: () => env.persist?.(), drainingForRestart: false,
     runNextTask: async task => { started.push(task); }, clientProjectGate: async () => false,
-    placeVoiceTask, voiceTarget, voiceStream: { publish() {} },
+    placeVoiceTask, ownerTurn, voiceTarget, voiceStream: { publish() {} },
   };
   const queue = source.slice(source.indexOf('function quotaRouteAvailable('), source.indexOf('async function runNextTask('));
   const enqueue = Function(...Object.keys(deps), `let taskSeq = 1; ${queue}; return enqueueTask`)(...Object.values(deps));

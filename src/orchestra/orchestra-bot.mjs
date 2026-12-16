@@ -14,12 +14,36 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   const memory = createMemory(dir);
   const scheduler = createScheduler(dir);
   const agents = () => registry.list().filter(a => a.resolvedBin && (trusted || a.id !== 'vast')).map(a => a.id);
+  // Models a CLI reports for this host/account (cached; empty until the first fetch finishes).
+  const modelsOf = entry => { try { return (entry?.resolvedBin && entry.listModels?.(entry.resolvedBin)) || []; } catch { return []; } };
+  // Short alias -> the first listed model whose id ends in "-<alias>". CLIs list models newest/priority first.
+  const aliasOf = (entry, alias) => {
+    const a = String(alias).toLowerCase();
+    return modelsOf(entry).find(m => m.id.toLowerCase() === a)?.id || modelsOf(entry).find(m => m.id.toLowerCase().endsWith(`-${a}`))?.id;
+  };
+  const resolveModel = (agent, model) => (aliasOf(registry.getExact?.(agent), model) || model);
+  // A precise reason for the orchestrator instead of a bare "agent unavailable".
+  function explainAgent(id) {
+    const ready = agents();
+    const list = t('Available: {list}.', { list: ready.join(', ') || t('none') });
+    const entry = registry.getExact?.(id);
+    if (!entry) {
+      for (const a of registry.list().filter(x => ready.includes(x.id))) {
+        const model = id && aliasOf(a, id);
+        if (model) return t('"{id}" is not an agent but a {agent} model. Delegate like this: agent:"{agent}", model:"{model}". {list}', { id, agent: a.id, model, list });
+      }
+      return t('Agent "{id}" is not registered in the bot (not in the registry or agents.custom.json). {list}', { id, list });
+    }
+    if (!entry.resolvedBin) return t('Agent "{id}" is not installed on the host: binary {bin} was not found in PATH ({hint}). {list}', { id, bin: String(entry.bin).split('/').pop(), hint: entry.installHint, list });
+    if (id === 'vast' && !trusted) return t('The vast agent is available only to the instance owner. {list}', { list });
+    return t('Agent "{id}" is unavailable. {list}', { id, list });
+  }
   const leadKey = 'orchestra:leader';
   // Each live call gets its own lane and CLI session: voice never waits behind
   // the leader's text or background queue and never writes to the leader convId.
   const callPrefix = 'orchestra:call:';
   const callSessions = new Map(), endedCalls = new Set();
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, projects:listProjects, getProjectDir, submit,
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit,
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
@@ -414,7 +438,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
   }
 
   function approvalCard(a, page = null) {
-    const labels = {pending:t('Awaiting a decision'), approved:t('Confirmed'), rejected:t('Rejected'), failed:t('Not sent. Create a new request.'), expired:t('Expired'),cancelled:t('Cancelled')};
+    const labels = {pending:t('Awaiting a decision'), approved:t('Confirmed'), queued:t('Confirmed, queued - it will start by itself when the folder is free'), rejected:t('Rejected'), failed:t('Not sent. Create a new request.'), expired:t('Expired'),cancelled:t('Cancelled')};
     const lines = [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
       t('Project: <code>{project}</code> · {agent}', { project: html(a.project), agent: html(a.agent) }),
       t('Session: <code>{session}</code>', { session: html(a.target || t('new')) }),

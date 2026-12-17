@@ -558,4 +558,12 @@ export default {
   "auto-stop in {minutes} min": "автоостановка через {minutes} мин",
   "Voice is off in private orchestrator mode: speech goes through cloud services.": "В режиме приватного оркестратора голос выключен: речь идёт через облачные сервисы.",
   "Private projects and the private orchestrator": "Приватные проекты и приватный оркестратор",
+  "🗑 Drop the queue": "🗑 Сбросить очередь",
+  "⏸ Claude limit until {time} ({tz}): the task is queued and will start by itself after the reset.": "⏸ Лимит Claude до {time} ({tz}): задача в очереди и стартует сама после сброса.",
+  "⏸ The Claude limit is on: the task is queued and will start by itself after the reset.": "⏸ Лимит Claude активен: задача в очереди и стартует сама после сброса.",
+  "Continue after the limit reset": "Продолжение после сброса лимита",
+  "Checking the limit and continuing": "Проверяю лимит и продолжаю",
+  "Nothing is paused": "Ничего не на паузе",
+  "Dropped: {n}": "Сброшено: {n}",
+  "▶️ Continue now": "▶️ Продолжить сейчас",
 };

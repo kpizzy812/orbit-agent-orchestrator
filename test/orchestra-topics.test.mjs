@@ -581,7 +581,7 @@ function quotaHarness(t) {
   const source = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
   const queued = [], started = [], answers = [], snapshots = [];
   const deps = {
-    state: env.state, orchestra: env.api, activeJobs: env.activeJobs, startingJobs: new Set(),
+    state: env.state, orchestra: env.api, activeJobs: env.activeJobs, startingJobs: new Set(), limitHeld: new Map(),
     registry: { getExact: id => ({ id, resolvedBin: true }) },
     getProjectDir: key => `/projects/${key}`, registeredWorktree: (_, dir) => dir,
     getQueue: () => queued, persistJob: () => env.persist?.(), drainingForRestart: false,

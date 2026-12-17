@@ -111,7 +111,7 @@ export function priorityOf(task) {
 const probeKey = (e) => `${e.agentId}:${e.sub || ''}`;
 const readyAtOf = (until, opts = LIMIT_DEFAULTS) => until + opts.slackMs;
 
-export function holdEntry(state, task, { convId = null, until, limitKind = 'usage', source = 'text', sub = null, project = '', kind = 'resume', now = Date.now(), opts = LIMIT_DEFAULTS }) {
+export function holdEntry(state, task, { convId = null, until, limitKind = 'usage', source = 'text', sub = null, project = '', kind = 'resume', title = null, now = Date.now(), opts = LIMIT_DEFAULTS }) {
   const q = limitStore(state);
   if (!waitingEntries(state).length) q.episodeAt = now; // a new pause episode: the summary counts from here
   const prior = q.entries[task.jobKey];
@@ -120,7 +120,7 @@ export function holdEntry(state, task, { convId = null, until, limitKind = 'usag
     at: prior?.status === 'waiting' ? prior.at : now, attempts: (prior?.attempts || 0) + (prior && kind === 'resume' ? 1 : 0), tries: 0,
     chatId: task.chatId, threadId: task.threadId ?? 0, projectKey: task.projectKey, project, agentId: task.agentId, sub,
     convId, workdir: task.workdir ?? null,
-    title: String(task.displayTitle || task.prompt || '').replace(/\s+/g, ' ').slice(0, 160),
+    title: String(title || task.displayTitle || task.prompt || '').replace(/\s+/g, ' ').slice(0, 160),
     limitKind, source, until, readyAt: readyAtOf(until, opts),
   };
   q.entries[task.jobKey] = entry;
@@ -158,6 +158,7 @@ export function limitSummary(state, now = Date.now()) {
   };
 }
 
+export const clockText = (ms, tz = 'UTC', now = Date.now()) => fmtClock(ms, tz, now);
 const fmtClock = (ms, tz, now) => {
   const f = (opts) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', ...opts });
   const day = (x) => f({ year: 'numeric', month: '2-digit', day: '2-digit' }).format(x);

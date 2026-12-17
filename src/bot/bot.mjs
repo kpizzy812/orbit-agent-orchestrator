@@ -22,6 +22,7 @@ import { createReplay } from '../voice/voice-replay.mjs';
 import { createRtc } from '../voice/voice-rtc.mjs';
 import { voiceLink } from '../voice/voice-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
+import { clockText, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
@@ -1425,6 +1426,132 @@ setInterval(async () => {
   finally { quotaResuming = false; }
 }, 30000).unref();
 
+// ---- Subscription limit: paused sessions come back by themselves (limit-queue.mjs) ----
+// A session cut off by "You've hit your 5-hour limit" stays in state.jobs as the head of its queue (limitHeld), so
+// a restart loses nothing; after the reset a light probe call confirms the limit is gone and the sessions go back
+// in waves. LIMIT_AUTORESUME=0 turns it off (the old per-session "Continue" button is used then).
+const LIMIT_ON = ENV.LIMIT_AUTORESUME !== '0';
+const LIMIT_CFG = {
+  ...(Number(ENV.LIMIT_WAVE_SIZE) >= 1 ? { waveSize: Math.floor(Number(ENV.LIMIT_WAVE_SIZE)) } : {}),
+  ...(Number(ENV.LIMIT_WAVE_PAUSE_MIN) >= 1 ? { wavePauseMs: Number(ENV.LIMIT_WAVE_PAUSE_MIN) * 60_000 } : {}),
+  ...(Number(ENV.LIMIT_WAVE_MAX_UTIL) > 0 && Number(ENV.LIMIT_WAVE_MAX_UTIL) <= 1 ? { maxUtil: Number(ENV.LIMIT_WAVE_MAX_UTIL) } : {}),
+};
+const limitHeld = new Map(); // jobKey -> the paused task (also persisted as state.jobs[jobKey].active)
+let limitTicking = false;
+let limitPublishTimer = null;
+
+// Only plain chat/worker work is paused. Calls, Siri, timers' wake-ups, approved operations and loops stay as before.
+function limitParkable(task) {
+  const m = task.orchestra;
+  return !task.loopRun && !(m && (m.voice || m.shortcutId || m.callLane || m.callId || m.meeting || m.deliveryId || m.workerNotice || m.superseded || m.ownerApproval));
+}
+
+function holdForLimit(task, { convId, until, limitKind, source, sub, kind, label, title = null }) {
+  limitHeld.set(task.jobKey, task);
+  startingJobs.delete(task.jobKey);
+  persistJob(task.jobKey, task);
+  holdEntry(state, task, { convId, until, limitKind, source, sub, kind, title, project: label });
+  saveStateNow();
+  scheduleLimitSummary();
+}
+
+function releaseLimitHold(jobKey) {
+  const had = limitHeld.delete(jobKey);
+  if (limitStore(state).entries[jobKey]) delete limitStore(state).entries[jobKey];
+  return had;
+}
+
+function scheduleLimitSummary(delayMs = 3000) {
+  if (limitPublishTimer) return;
+  limitPublishTimer = setTimeout(() => { limitPublishTimer = null; publishLimitSummary().catch((err) => console.error('Limit summary:', err.message)); }, delayMs);
+  limitPublishTimer.unref?.();
+}
+
+// One message for the whole pause, edited as it changes: sessions that fail together are one notification.
+async function publishLimitSummary() {
+  const q = limitStore(state);
+  const text = summaryText(state, QUOTA_TZ);
+  const waiting = waitingEntries(state).length;
+  if (!waiting && !q.summary) return;
+  if (q.summary?.text === text) return;
+  const markup = waiting ? { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } : { inline_keyboard: [] };
+  if (q.summary?.messageId) {
+    const edited = await tg('editMessageText', { chat_id: OWNER_ID, message_id: q.summary.messageId, text, reply_markup: markup }).catch(() => null);
+    if (edited) { q.summary.text = text; if (!waiting) q.summary = null; saveState(state); return; }
+  }
+  if (!waiting) { q.summary = null; return; }
+  const sent = await tgSend(OWNER_ID, 0, text, { reply_markup: markup }).catch(() => null);
+  q.summary = sent?.message_id ? { messageId: sent.message_id, text } : null;
+  saveState(state);
+}
+
+// A light call (the cheapest model, one turn, nothing saved) that tells whether the limit is over and brings the
+// current usage windows. Only Claude has one; other agents are resumed on the clock alone.
+function probeLimit(entry) {
+  if (entry.agentId !== 'claude') return Promise.resolve({ ok: true });
+  const agent = registry.getExact('claude');
+  if (!agent?.resolvedBin) return Promise.resolve({ ok: false });
+  const sub = entry.sub ? claudePool.get(entry.sub) : null;
+  return new Promise((resolve) => {
+    let out = '', err = '', done = false;
+    const child = spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, '-p', 'ok', '--output-format', 'stream-json', '--verbose',
+      '--model', 'haiku', '--max-turns', '1', '--no-session-persistence'], {
+      cwd: DATA_DIR, env: agentEnv({ AGY_BOT_SILENT: '1' }, 'claude', sub), stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const finish = (code) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      let rateLimit = null, result = null;
+      for (const line of out.split('\n')) {
+        if (!line.startsWith('{')) continue;
+        try {
+          const evt = JSON.parse(line);
+          if (evt.type === 'rate_limit_event' && evt.rate_limit_info) rateLimit = evt.rate_limit_info;
+          else if (evt.type === 'result') result = evt;
+        } catch {}
+      }
+      if (result && !result.is_error && code === 0) return resolve({ ok: true, rateLimit });
+      const text = String(result?.result || '');
+      const limit = detectLimit({ exitCode: code || 1, status: 'ERROR', stderr: err.slice(-1500), text: text.length < 600 ? text : '', rateLimit });
+      resolve({ ok: false, rateLimit, until: limit && limit.source !== 'fallback' ? limit.until : null });
+    };
+    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish(124); }, 90_000);
+    child.stdout.on('data', (c) => { out += c.toString('utf8'); if (out.length > 200_000) out = out.slice(-200_000); });
+    child.stderr.on('data', (c) => { err += c.toString('utf8'); if (err.length > 4000) err = err.slice(-4000); });
+    child.on('close', finish);
+    child.on('error', (e) => { err += e.message; finish(1); });
+  });
+}
+
+async function resumeLimited(entry) {
+  const task = limitHeld.get(entry.jobKey);
+  if (!task || task.id !== entry.taskId || state.jobs[entry.jobKey]?.active?.id !== task.id) { limitHeld.delete(entry.jobKey); return { gone: true }; }
+  if (activeJobs.has(entry.jobKey) || startingJobs.has(entry.jobKey)) return { rejected: true };
+  limitHeld.delete(entry.jobKey);
+  runNextTask(task).catch((err) => console.error('Limit resume failed:', err));
+  return { ok: true };
+}
+
+async function limitTick() {
+  if (!LIMIT_ON || drainingForRestart || limitTicking) return;
+  limitTicking = true;
+  try {
+    // A held task that no longer exists (restart after the reset, the owner stopped it) is not waited for.
+    for (const e of waitingEntries(state)) {
+      if (!limitHeld.has(e.jobKey) && !startingJobs.has(e.jobKey) && state.jobs[e.jobKey]?.active?.id !== e.taskId) delete limitStore(state).entries[e.jobKey];
+    }
+    const out = await runLimitTick(state, {
+      cfg: LIMIT_CFG, save: () => saveStateNow(), probe: probeLimit, resume: resumeLimited,
+      probeOk: (e) => { if (e.sub) claudePool.clearExhausted(e.sub); clearQuotaHold(state, e.agentId); },
+    });
+    if (out.resumed.length || out.failed.length || out.probed.length) scheduleLimitSummary(500);
+    await publishLimitSummary();
+  } catch (err) { console.error('Limit tick:', err); }
+  finally { limitTicking = false; }
+}
+if (LIMIT_ON) setInterval(limitTick, 30000).unref();
+
 function stopLoop(jobKey) {
   clearTimeout(loopTimers.get(jobKey));
   loopTimers.delete(jobKey);
@@ -1753,6 +1880,12 @@ function stopJob(jobKey, clearQueue = true) {
     stopLoop(jobKey);
   }
   const job = activeJobs.get(jobKey);
+  if (!job && clearQueue && limitHeld.has(jobKey)) { // an explicit stop also ends a pause for the limit
+    releaseLimitHold(jobKey);
+    persistJob(jobKey, null);
+    scheduleLimitSummary(500);
+    return true;
+  }
   if (!job) return false;
   job.stopped = true;
   persistJob(jobKey, null);
@@ -2546,7 +2679,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
   if (task.explicitConvId === undefined) task.explicitConvId = ctx.convId || null;
   orchestra.approvals.bind(task);
 
-  if (activeJobs.has(jobKey) || startingJobs.has(jobKey)) {
+  if (activeJobs.has(jobKey) || startingJobs.has(jobKey) || limitHeld.has(jobKey)) {
     const activeJob = activeJobs.get(jobKey);
     if (immediateSteer && activeJob) {
       const outcome = triggerSteer(jobKey, task);
@@ -2565,6 +2698,17 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     placeVoiceTask(q, task, { onMerge: (t, folded) => console.log(JSON.stringify({ event:'orchestra.owner_merge', task:t.id, merged:folded.length, queue:q.length })) });
     persistJob(jobKey);
     if (task.quotaContinuation) return { queued: true, taskId: task.id };
+    if (limitHeld.has(jobKey) && !activeJob && !startingJobs.has(jobKey)) {
+      // This queue is paused by the subscription limit: the task is kept and starts after the reset.
+      if (!task.quiet && !task.orchestra) {
+        const until = limitStore(state).entries[jobKey]?.until;
+        await tgSend(ctx.chatId, ctx.threadId, until
+          ? t('⏸ Claude limit until {time} ({tz}): the task is queued and will start by itself after the reset.', { time: clockText(until, QUOTA_TZ), tz: QUOTA_TZ })
+          : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
+        task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+      }
+      return { queued: true, taskId: task.id, limit: true };
+    }
     // One quiet, content-free hint: the live turn is waiting behind running work. Never spoken.
     if (task.orchestra?.voice && !task.orchestra.automatic && !task.orchestra.meeting && !task.orchestra.shortcutId) {
       const target = voiceTarget(task.orchestra);
@@ -2741,6 +2885,18 @@ async function runTaskBody(task) {
   if (!task.quotaContinuation && agent.id === 'codex' && agent.claudeFramework && convId &&
       fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(convId)) {
     convId = null;
+  }
+  // The subscription is known to be limited: the task waits for the reset in its own queue instead of failing.
+  if (LIMIT_ON && agent.id === 'claude' && limitParkable(task)) {
+    const lim = claudePool.limitFor({ convId });
+    if (lim.until > Date.now()) {
+      holdForLimit(task, { convId, until: lim.until, limitKind: 'usage', source: 'event', sub: lim.subId, kind: task.quotaContinuation ? 'resume' : 'task', label });
+      if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
+        await tgSend(chatId, threadId, t('⏸ Claude limit until {time} ({tz}): the task is queued and will start by itself after the reset.', { time: clockText(lim.until, QUOTA_TZ), tz: QUOTA_TZ }),
+          replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+      }
+      return;
+    }
   }
   const formatTag = (cid) => {
     if (!parallelInTopic) return baseTag;
@@ -3117,29 +3273,35 @@ async function runTaskBody(task) {
   const wasStopped = jobObj.stopped;
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
+  if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit); saveState(state); } // windows reported by the CLI
+  let limitHold = null;
   if (!wasSteered && !wasStopped && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
     const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
+    // Any of the limit wordings ("5-hour", weekly, Opus ...): the exact reset from the CLI event, else the text, else +5 h.
+    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: stderrBuf, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
+    if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task)) limitHold = limit;
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
-    if (subLease && quota) {
-      claudePool.markExhausted(subLease.sub.id, quota.until);
+    if (subLease && (quota || limitHold)) {
+      claudePool.markExhausted(subLease.sub.id, limitHold?.until ?? quota.until);
       console.log(`Claude subscription ${subLease.sub.id}: limit reached`);
     } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
     // Automatic ticks of the agent pause only when no other account can take them.
     const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.exhaustedUntil);
-    if (quota?.until && agentHeld && recordQuotaHold(state, agent.id, quota.until)) saveState(state);
+    if ((limitHold?.until || quota?.until) && agentHeld && recordQuotaHold(state, agent.id, limitHold?.until ?? quota.until)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
   if (!wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
     const failed = (typeof exitCode === 'number' && exitCode !== 0) || Boolean(acc.status && acc.status !== 'SUCCESS');
     const done = exitCode === 0 && !failed && Boolean((acc.finalText || acc.streamed).trim());
-    const outcome = wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
+    const outcome = limitHold ? null : wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
     if (outcome) { recordOutcome(state.restartLog, task, outcome); saveState(state); }
   }
   agentFileRoutes.delete(fileToken);
   spoken?.finish(wasStopped || wasSteered ? t('Stopped') : (acc.finalText || acc.streamed).trim() || t('CLI error'));
-  if (!wasSteered && !task.orchestra?.superseded) {
+  // A limit pause is not a result: nothing goes to the orchestrator, its memory or the delivery route one by one.
+  if (!wasSteered && !task.orchestra?.superseded && !limitHold) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
@@ -3195,6 +3357,8 @@ async function runTaskBody(task) {
     return;
   } else if (task.orchestra?.superseded || task.orchestra?.shortcutId) {
     // Keep session and usage bookkeeping, not the obsolete Telegram response.
+  } else if (limitHold) {
+    // The owner gets one edited summary for all paused sessions instead of a message from each of them.
   } else if (wasStopped) {
     const sent = await tgSend(chatId, threadId, t('⏹ [{tag}] Stopped ({totalSec}s).', { tag, totalSec }), {
       ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
@@ -3238,6 +3402,22 @@ async function runTaskBody(task) {
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
   }
 
+  if (limitHold) {
+    // The paused session becomes the head of its queue; whatever waits behind it stays behind it.
+    const { ownerApproval, ...route } = task.orchestra || {};
+    const resumeConv = acc.convId || convId;
+    const cont = {
+      id: taskSeq++, jobKey, chatId, threadId, projectKey, agentId: agent.id, workdir: cwd,
+      prompt: limitContinuePrompt(), displayTitle: t('Continue after the limit reset'),
+      explicitConvId: resumeConv, quotaContinuation: true, quiet: true, preserveMainConv: true, isForumChat: task.isForumChat,
+      parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
+      ...(task.orchestra ? { orchestra: route } : {}),
+    };
+    holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
+      sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
+    console.log(JSON.stringify({ event: 'limit.hold', jobKey, until: limitHold.until, source: limitHold.source, kind: limitHold.kind }));
+    return;
+  }
   if (wasStopped) {
     if (activeJobs.has(jobKey) || startingJobs.has(jobKey)) return;
     if (drainingForRestart) {
@@ -3462,6 +3642,21 @@ async function handleCallback(cq) {
   }
   if (data.startsWith('qp:')) {
     return continueQuota(state, data.slice(3), ctx, isForumChat, saveState, enqueueTask, answer);
+  }
+  if (data === 'lq:now' || data === 'lq:drop') {
+    if (data === 'lq:now') {
+      const n = forceNow(state);
+      saveStateNow();
+      await answer(n ? t('Checking the limit and continuing') : t('Nothing is paused'));
+      limitTick().catch(() => {});
+    } else {
+      const dropped = dropWaiting(state);
+      for (const e of dropped) { limitHeld.delete(e.jobKey); queues.delete(e.jobKey); persistJob(e.jobKey, null); }
+      saveStateNow();
+      await answer(t('Dropped: {n}', { n: dropped.length }));
+      scheduleLimitSummary(200);
+    }
+    return;
   }
   if (data.startsWith('orch:')) {
     await answer();
@@ -4841,6 +5036,13 @@ async function handleMessage(msg) {
     for (const part of restartReportParts(state.restartLog, state.jobs, { chatId: scope.chatId, threadId: scope.threadId, scopeLabel: scope.label, watches })) {
       await tgSend(chatId, threadId, part);
     }
+    return;
+  }
+
+  if (cmd === '/limit') {
+    const waiting = waitingEntries(state).length;
+    const text = [summaryText(state, QUOTA_TZ), waiting ? '' : usageLine(limitStore(state).usage)].filter(Boolean).join('\n');
+    await tgSend(chatId, threadId, text, waiting ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } } : {});
     return;
   }
 

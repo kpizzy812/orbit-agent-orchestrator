@@ -86,6 +86,19 @@ systemctl daemon-reload
 
 The service is not enabled at boot: the bot starts it only on command. `ExecStopPost` removes only the instance labeled `agy-vast-<preset>`; a local Workbench with other labels is not affected. When the gateway restarts, the wait for readiness is resumed from the saved state; the running model stays in a separate systemd service.
 
+## Subscription limit
+
+When a Claude session ends with "You've hit your 5-hour limit · resets 4:20pm (Europe/Berlin)" (or the weekly or Opus limit), the bot does not lose the work:
+
+- the session stays at the head of its queue and is saved in `state.json` (`limitQueue`): session id, project, last task title, chat. Nothing else is stored, no prompt text;
+- you get one message, edited as things change: "Claude limit until 16:20, N tasks on pause". Errors from workers are not forwarded to the orchestrator one by one. `/limit` shows the same and has "Continue now" and "Drop the queue";
+- new Claude tasks that arrive during the limit wait in the same queue;
+- 90 seconds after the reset time the bot sends a one-turn Haiku probe. If the limit is still on, it retries after 2, 4, 8, 16 and then every 30 minutes;
+- then it continues sessions in the same conversation, 5 at a time, 15 minutes between waves: the orchestrator first, then tasks you started yourself, then the rest. The continuation text asks the agent to run `git status`, commit locally and bring the task to a report; it does not push, merge or deploy;
+- the CLI reports its usage windows (`rate_limit_event`: 5 hours and week, as shares of the limit). While the 5-hour window is above 90% full (or the week above 97%) a new wave is held back. There is no `claude usage` command for scripts, `/usage` exists only in the interactive CLI, so the bot uses this event.
+
+If the reset time cannot be read (no time zone in the text), the bot assumes 5 hours plus a margin and the probe corrects it. Variables: `LIMIT_AUTORESUME=0` (off), `LIMIT_WAVE_SIZE`, `LIMIT_WAVE_PAUSE_MIN`, `LIMIT_WAVE_MAX_UTIL`. Other agents (Codex, Gemini) use the same queue and the reset time from their text, but have no probe: they resume on the clock. There is no switch to another agent.
+
 ## Telegram Mini App
 
 Set `TMA_URL` (public HTTPS, reverse-proxied to `127.0.0.1:${TMA_PORT:-8787}`) in `.env` and restart the bot.

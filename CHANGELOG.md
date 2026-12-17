@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Subscription limit queue: a session cut off by "You've hit your 5-hour limit / weekly limit / Opus limit" (reset time with a time zone, am/pm, 24-hour, weekday or date; unreadable time counts as 5 hours plus a margin) is kept as the head of its queue and saved to disk with its session id, project, last task title and delivery chat. The owner gets one edited summary ("Claude limit until 16:20, N tasks on pause") instead of a message per session, and limit errors are no longer forwarded to the orchestrator one by one. After the reset (+90 s) a light Haiku probe checks the limit is gone, with 2/4/8/16/30 minute backoff, then sessions resume in the same conversation in waves of 5 with 15 minutes between waves (orchestrator first, then the owner's own tasks, then the rest). New Claude tasks that arrive during a limit wait in the same queue. The usage windows reported by the CLI (`rate_limit_event`) hold a wave back while the 5-hour window is above 90% full. `/limit` shows the state; `LIMIT_AUTORESUME=0` turns it off.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

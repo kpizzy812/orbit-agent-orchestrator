@@ -8,10 +8,27 @@ import { createTopicWorktree } from '../agents/git-workspaces.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
+import { quotaHeldUntil } from '../bot/quota-pause.mjs';
+
+let ownerResetLoader = null;
+async function defaultFormatOwnerReset(epochMs) {
+  if (!ownerResetLoader) {
+    ownerResetLoader = import('../quota-owner-time.mjs')
+      .then(m => (typeof m?.formatOwnerReset === 'function' ? m.formatOwnerReset : null))
+      .catch(err => {
+        if (err?.code === 'ERR_MODULE_NOT_FOUND') return null;
+        ownerResetLoader = null;
+        throw err;
+      });
+  }
+  const fn = await ownerResetLoader;
+  return fn ? fn(epochMs) : null;
+}
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
-  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null, usage = null,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, editLimitNotice = null, now, voiceButton = () => null, usage = null,
+  formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const scheduler = createScheduler(dir);
@@ -255,6 +272,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
 
   function disable() {
     screens.clear();
+    limitNotice = null;
     bus.disable();
     stopJob(leadKey, true);
     for (const key of Object.keys(state.jobs)) if (key.startsWith(callPrefix)) stopJob(key, true);
@@ -439,6 +457,108 @@ Applies to the leader's next text run (including /o and timers); a reply already
     return sendView(ctx, menu(ctx, forum));
   }
 
+  function availableProviders(ctx) {
+    const tNow = typeof now === 'function' ? now() : Date.now();
+    const project = client ? ctx?.projectKey || getCtx(s.chatId, s.threadId)?.projectKey : '_root';
+    return agents().filter(id => {
+      if (id === s.agent) return false;
+      if (privacy.leaderPrivate(s.agent) && !privacy.isPrivateAgent(id)) return false;
+      if (project && project !== '_root' && !privacy.check({ project, agent: id }).ok) return false;
+      if (id === 'vast' && state.vastSession?.phase !== 'ready') return false;
+      if (quotaHeldUntil(state, id, tNow) > 0) return false;
+      if (providerLimited?.(id, tNow)) return false;
+      return true;
+    });
+  }
+
+  function agentsPage(ctx, list = agents()) {
+    const button = keyboard(ctx);
+    const rows = list.length
+      ? list.map(id => [button(`${id === s.agent ? '✓ ' : ''}${id}`, 'agent', id)])
+      : [];
+    const text = list.length
+      ? t(`Pick the leader. Changing the agent resets the leader's current dialog and queue.`)
+      : t('No other allowed provider is available right now.');
+    return payload(text, [...rows, [button(t('‹ Back'), 'menu')]]);
+  }
+
+  let limitNotice = null;
+  let limitNoticeInFlight = null;
+
+  async function notifyLimit(ctx, { agentId = null, limitKind = 'usage', until = null, episodeAt = null, replyToMsgId = null, actor = null } = {}) {
+    if (!bus.enabled() || !isLeader(ctx) || actor !== owner) return { sent: false };
+    const tNow = typeof now === 'function' ? now() : Date.now();
+    const id = agentId || s.agent;
+    const normUntil = Number.isFinite(until) && until > 0 ? until : null;
+    const sameEpisode = (prev) => Boolean(
+      prev &&
+      prev.chatId === ctx.chatId &&
+      prev.threadId === ctx.threadId &&
+      prev.generation === s.generation &&
+      prev.agentId === id &&
+      (episodeAt != null ? prev.episodeAt === episodeAt : prev.until === normUntil)
+    );
+    if (sameEpisode(limitNoticeInFlight)) return { sent: false, suppressed: true };
+    const flight = { chatId: ctx.chatId, threadId: ctx.threadId, generation: s.generation, agentId: id, episodeAt: episodeAt ?? null, until: normUntil };
+    limitNoticeInFlight = flight;
+    try {
+      const entry = registry.getExact?.(id) || registry.list().find(a => a.id === id);
+      const provider = entry?.shortName || entry?.name || id;
+      const reasonMap = {
+        five_hour: t('{provider} 5-hour limit', { provider }),
+        weekly: t('{provider} weekly limit', { provider }),
+        opus: t('{provider} Opus limit', { provider }),
+      };
+      const reason = reasonMap[limitKind] || t('{provider} limit', { provider });
+      let reset = null;
+      if (normUntil && typeof formatReset === 'function') {
+        try {
+          const formatted = await formatReset(normUntil);
+          if (typeof formatted === 'string' && formatted.trim()) reset = formatted.trim();
+        } catch {}
+      }
+      const alternatives = availableProviders(ctx);
+      const lines = [
+        reset
+          ? t('⏸ Message queued ({reason}; reset: {reset}). It will start automatically after the reset.', { reason, reset })
+          : t('⏸ Message queued ({reason}; reset time unknown). It will start automatically after the reset.', { reason }),
+      ];
+      if (alternatives.length) lines.push(t('The provider is not switched automatically — you can pick another one below.'));
+      const text = lines.join('\n');
+      const reply_markup = alternatives.length
+        ? { inline_keyboard: [[{ text: t('🤖 Switch leader provider'), callback_data: 'orch:agents' }]] }
+        : { inline_keyboard: [] };
+      const markupKey = alternatives.length ? 'agents' : 'none';
+      if (sameEpisode(limitNotice) && tNow - limitNotice.sentAt < limitCooldownMs) {
+        if (limitNotice.text === text && limitNotice.markupKey === markupKey) {
+          return { sent: false, suppressed: true };
+        }
+        if (limitNotice.messageId && editLimitNotice) {
+          const edited = await editLimitNotice(ctx.chatId, limitNotice.messageId, text, reply_markup).catch(() => null);
+          if (edited) {
+            limitNotice = { ...limitNotice, text, markupKey, until: normUntil };
+            return { sent: false, edited: true };
+          }
+        }
+        return { sent: false, suppressed: true };
+      }
+      const opts = {
+        ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+        ...(alternatives.length ? { reply_markup } : {}),
+      };
+      const sent = await tgSend(ctx.chatId, ctx.threadId, text, opts).catch(() => null);
+      if (!sent) return { sent: false };
+      limitNotice = {
+        chatId: ctx.chatId, threadId: ctx.threadId, generation: s.generation, agentId: id,
+        episodeAt: episodeAt ?? null, until: normUntil, text, markupKey,
+        messageId: sent?.message_id || null, sentAt: tNow,
+      };
+      return { sent: true, messageId: sent?.message_id || null };
+    } finally {
+      if (limitNoticeInFlight === flight) limitNoticeInFlight = null;
+    }
+  }
+
   function memoryPage(ctx, tab, number, change) {
     const button = keyboard(ctx);
     const view = memory.review(privacy.leaderScope(s.agent), tab, number, change);
@@ -539,6 +659,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (actor !== owner || !isLeader(ctx)) return false;
       return sendMenu(ctx);
     }
+    if (data === 'orch:agents') {
+      if (actor !== owner || !isLeader(ctx) || !connected()) return false;
+      return sendView(ctx, agentsPage(ctx, availableProviders(ctx)));
+    }
     const requests = /^orch:requests:(back|\d{1,2})$/.exec(data);
     const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
     if (requests || vote) {
@@ -572,6 +696,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       }
       return editOrSend(card);
     }
+    if (actor !== undefined && actor !== owner) return false;
     const token = data.split(':')[1];
     const screen = screens.get(token);
     const choice = screen?.actions.get(data);
@@ -710,7 +835,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (cmd === '/o') {
         if (!arg) return send(t('Usage: /o question'));
         const result = await bus.dispatch(bus.leader(), arg);
-        if (result?.queued || !here(ctx)) await send(t('{state} · {location}', { state: result?.queued ? t('Queued') : t('Handed over'), location: location() }));
+        if ((result?.queued && !(result?.limit && here(ctx))) || !here(ctx)) {
+          await send(t('{state} · {location}', { state: result?.queued ? t('Queued') : t('Handed over'), location: location() }));
+        }
         return result;
       }
       if (cmd !== '/orchestrator') return;
@@ -758,5 +885,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator timers | cancel ID | audit | memory list`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, callSession:id => callSessions.get(id) || null };
+  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null };
 }

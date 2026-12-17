@@ -300,4 +300,13 @@ export default {
   "Project {project} is private: its worker cannot notify a cloud orchestrator.": "Проект {project} приватный: его исполнитель не может писать облачному оркестратору.",
   "Voice is off in private orchestrator mode: speech goes through cloud services.": "В режиме приватного оркестратора голос выключен: речь идёт через облачные сервисы.",
   'The task is stored and will start by itself after the window reset ({forecast}). A lighter model may fit now: delegate again with model sonnet or haiku.': 'Задача сохранена и стартует сама после сброса окна ({forecast}). Лёгкая модель может влезть сейчас: делегируй снова с model sonnet или haiku.',
+  '{provider} 5-hour limit': '5-часовой лимит {provider}',
+  '{provider} weekly limit': 'недельный лимит {provider}',
+  '{provider} Opus limit': 'лимит Opus у {provider}',
+  '{provider} limit': 'лимит {provider}',
+  '⏸ Message queued ({reason}; reset: {reset}). It will start automatically after the reset.': '⏸ Сообщение в очереди ({reason}; сброс: {reset}). Запустится само после сброса.',
+  '⏸ Message queued ({reason}; reset time unknown). It will start automatically after the reset.': '⏸ Сообщение в очереди ({reason}; срок сброса неизвестен). Запустится само после сброса.',
+  'The provider is not switched automatically — you can pick another one below.': 'Провайдер сам не меняется — другого можно выбрать кнопкой ниже.',
+  '🤖 Switch leader provider': '🤖 Выбрать другого провайдера',
+  'No other allowed provider is available right now.': 'Другого доступного разрешённого провайдера сейчас нет.',
 };

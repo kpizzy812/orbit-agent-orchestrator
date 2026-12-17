@@ -99,6 +99,16 @@ When a Claude session ends with "You've hit your 5-hour limit · resets 4:20pm (
 
 If the reset time cannot be read (no time zone in the text), the bot assumes 5 hours plus a margin and the probe corrects it. Variables: `LIMIT_AUTORESUME=0` (off), `LIMIT_WAVE_SIZE`, `LIMIT_WAVE_PAUSE_MIN`, `LIMIT_WAVE_MAX_UTIL`. Other agents (Codex, Gemini) use the same queue and the reset time from their text, but have no probe: they resume on the clock. There is no switch to another agent.
 
+### Usage accounting and forecast
+
+Every Claude run appends one line to `<data>/usage/ledger.jsonl` (kept 45 days, mode 600): input, output, cache-read and cache-write tokens and the cost per model family, effort, project, session, task id, task type (from the title and project by simple rules, the title itself is not stored), time, and the 5-hour / weekly window readings the CLI reported. The limit probe is recorded as well (type `probe`).
+
+- **Capacity.** For each window the readings are cut into segments in which utilization grew by at least 2%; the spend of the same time (runs share their cost over their duration) is regressed on it with non-negative least squares. Cache tokens are weighted by the fit (the price ratios are only the prior), a constant draw from outside the bot is a separate term, and the interval comes from a seeded bootstrap. Capacity is shown in API-equivalent dollars with a rough token count at the recent mix. Fewer than 8 segments, fewer than 3 windows seen, little coverage or a wide interval mark it as a draft; a family with too little data of its own uses the pooled value (`*`). Other clients on the same account lower the estimate.
+- **Profiles.** A task is every run with the same task id (resumes after a limit or a restart, helpers inside the run) plus the tasks the orchestrator delegated from it. Median and p80 per type (bug, feature, audit, research, infra, test, docs, other), per type and model, per model, and overall; fewer than 3 tasks is no profile.
+- **Forecast and planner.** `fits` when the p80 of the task is within what is left before the ceiling (90% for 5 hours, 97% for the week), `tight` when only the median is, otherwise `does not fit`. The wave planner runs tasks in priority order against the remainder, offers Sonnet (Haiku for docs, tests and small tasks) when the heavier model does not fit, and otherwise defers to the reset (+90 s); a deferral over a day is flagged. With no profile or capacity the forecast is `unknown` and never blocks.
+- **Where it shows.** `/usage` (windows, capacity, 24 h and week tops by project and task, pace to the reset, heavy tasks that still fit; `/usage chat` is the old token view), one line in the orchestrator context, and a `usage` field in every `delegate` result.
+- **Variables.** `USAGE_PLAN=advise` (default) only reports; `enforce` refuses background delegations that do not fit (a task the owner started himself, or one with an approval, is never held back); `off` hides the forecast. `USAGE_LEDGER=0` stops writing.
+
 ## Telegram Mini App
 
 Set `TMA_URL` (public HTTPS, reverse-proxied to `127.0.0.1:${TMA_PORT:-8787}`) in `.env` and restart the bot.

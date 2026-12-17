@@ -24,18 +24,19 @@ export const CAL_DEFAULTS = Object.freeze({
   minSegments: 8,        // below this the estimate is a draft
   minFamilySegments: 5,  // segments in which a family matters, else it inherits the pooled estimate
   minClassSegments: 14,  // class weights are fitted only from this many segments
+  minWindows: 3,         // distinct windows seen: a few hours of dense data is not a calibration
   minCoverage: 0.3,      // together the segments should span at least 30% of a window
   maxSpread: 3,          // hi/lo of the interval above this -> draft
   minBackground: 12,     // background term only from this many segments
-  boot: 200,
-  seed: 20260101,
+  boot: 100,
+  seed: 0x1d2f,
 });
 
 // ---- tiny numeric helpers -------------------------------------------------------------------------------------
 
 function rng(seed) { // mulberry32
   let a = seed >>> 0;
-  return () => { a += 0x6D2B79F5; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  return () => { a += 0x6D2B79F5; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32; };
 }
 export function quantile(sorted, q) {
   if (!sorted.length) return null;
@@ -241,6 +242,7 @@ export function fitWindow(records, { sub = 'main', key = 'five_hour', opts = {},
   const coverage = L ? segs.reduce((s, x) => s + x.du, 0) : null; // sum of observed utilization growth, in windows
   const reasons = [];
   if (segs.length < o.minSegments) reasons.push('few-segments');
+  if (new Set(segs.map(x => x.reset)).size < o.minWindows) reasons.push('few-windows');
   if (coverage != null && coverage < o.minCoverage) reasons.push('little-coverage');
   const worst = Object.values(capacity).filter(c => c && c.lo && c.hi).reduce((m, c) => Math.max(m, c.hi / c.lo), 1);
   if (worst > o.maxSpread) reasons.push('wide-interval');

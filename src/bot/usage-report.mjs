@@ -56,7 +56,7 @@ export function usageSnapshot(service, { now = Date.now(), workLabel = null } = 
 }
 
 const REASON = {
-  'few-segments': () => t('few observations'), 'little-coverage': () => t('the window has been seen only in part'),
+  'few-segments': () => t('few observations'), 'few-windows': () => t('few windows seen'), 'little-coverage': () => t('the window has been seen only in part'),
   'wide-interval': () => t('wide interval'), 'no-signal': () => t('no signal'),
 };
 

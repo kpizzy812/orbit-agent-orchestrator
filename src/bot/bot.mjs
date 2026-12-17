@@ -38,6 +38,7 @@ import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
 import { createStt } from '../voice/voice-stt.mjs';
 import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
 import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
+import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
@@ -1437,13 +1438,24 @@ const usageHooks = {
   describe: (f) => forecastText(f, { tz: QUOTA_TZ }),
   classify: classifyTask,
 };
+function handoffLeader(opts) {
+  return switchLeaderJob({
+    ...opts, privacy, state, queues, activeJobs, startingJobs, limitHeld, drainingForRestart,
+    save: () => saveStateNow(), releaseLimitHold, scheduleLimitSummary,
+    stopActiveJob: (job) => {
+      try { job.child.kill('SIGTERM'); } catch {}
+      setTimeout(() => { try { job.child.kill('SIGKILL'); } catch {} }, 3000);
+    },
+    startTask: (task) => { runNextTask(task).catch((err) => console.error('Leader switch start failed:', err)); },
+  });
+}
 const orchestra = connectOrchestra({
   usage: usageHooks,
   client: clientMode(),
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
 const privateUi = createPrivateUi({
   privacy, listProjects, isTrusted: TRUSTED_OWNER,
@@ -2926,6 +2938,9 @@ async function runTaskBody(task) {
   if (agent.id === 'vast') {
     const active = TRUSTED_OWNER ? await vastService.activeUnit() : null;
     const snapshot = active ? await vastService.status().catch(() => null) : null;
+    if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
+      return skipUnstartedTask(jobKey);
+    }
     if (state.vastSession?.phase !== 'ready' || state.vastSession.preset !== active ||
         !snapshot?.ready || snapshot.failed || snapshot.exhausted) {
       await tgSend(chatId, threadId, vastDownNotice({ unit: active, session: state.vastSession }), TRUSTED_OWNER && !active ? {
@@ -3008,7 +3023,7 @@ async function runTaskBody(task) {
     if (statusMsgId && task.resumeAfterRestart && task.previousStatusMsgId) {
       await tg('deleteMessage', { chat_id: chatId, message_id: task.previousStatusMsgId }).catch(() => {});
     }
-    if (statusMsgId) {
+    if (statusMsgId && state.jobs[jobKey]?.active?.id === task.id) {
       state.jobs[jobKey].statusMsgId = statusMsgId;
       saveState(state);
     }
@@ -3080,6 +3095,10 @@ async function runTaskBody(task) {
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
+    if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+    return skipUnstartedTask(jobKey);
+  }
+  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
     if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
     return skipUnstartedTask(jobKey);
   }

@@ -65,15 +65,26 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     s.audit = s.audit.slice(-100);
     save();
   }
-  function configure({ chatId, threadId, agent }) {
+  function configure({ chatId, threadId, agent }, opts) {
     requireThat(agents().includes(agent), t('Pick an available agent via /agent.'));
-    if (s.agent !== agent || s.chatId !== chatId || s.threadId !== threadId) s.convId = null;
-    // Leaving the private contour: results produced inside it must not be shown to the cloud leader afterwards.
-    if (s.agent && s.agent !== agent && privacy.leaderPrivate(s.agent) && !privacy.leaderPrivate(agent)) s.events = (s.events || []).filter(e => !e.priv);
-    if (!s.enabled || s.agent !== agent || s.chatId !== chatId || s.threadId !== threadId) s.generation = randomUUID();
-    Object.assign(s, { enabled: true, chatId, threadId, agent });
-    approvals.expire();
-    save();
+    const prev = {
+      enabled: s.enabled, chatId: s.chatId, threadId: s.threadId, agent: s.agent,
+      convId: s.convId, generation: s.generation, events: [...(s.events || [])],
+      approvals: (s.approvals || []).map(a => a.status),
+    };
+    try {
+      if (s.agent !== agent || s.chatId !== chatId || s.threadId !== threadId) s.convId = null;
+      // Leaving the private contour: results produced inside it must not be shown to the cloud leader afterwards.
+      if (s.agent && s.agent !== agent && privacy.leaderPrivate(s.agent) && !privacy.leaderPrivate(agent)) s.events = (s.events || []).filter(e => !e.priv);
+      if (!s.enabled || s.agent !== agent || s.chatId !== chatId || s.threadId !== threadId) s.generation = randomUUID();
+      Object.assign(s, { enabled: true, chatId, threadId, agent });
+      approvals.expire({ deferSave: true });
+      if (!opts?.deferSave) save();
+    } catch (error) {
+      Object.assign(s, { enabled: prev.enabled, chatId: prev.chatId, threadId: prev.threadId, agent: prev.agent, convId: prev.convId, generation: prev.generation, events: prev.events });
+      if (s.approvals) prev.approvals.forEach((status, i) => { if (s.approvals[i]) s.approvals[i].status = status; });
+      throw error;
+    }
   }
   function disable() {
     s.enabled = false;
@@ -473,6 +484,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       await dispatch(dest, location + (ok ? t('Result (CLI finished): {text}', { text }) : outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text }) : t('Result (error): {text}', { text })), {
         automatic:true, continueSession:true, from:target || task.agentId, noForward:dest.id !== LEAD || meta.chain?.includes(LEAD), chain:meta.chain,
         ...(meta.returnProject ? {returnProject:meta.returnProject} : {}),
+        ...(dest.id === LEAD && !meta.leader && task.projectKey ? {sourceProject:task.projectKey} : {}),
       });
     }
   }

@@ -128,7 +128,7 @@ test('agent and peers are validated; on is idempotent and preserves the selected
   await cmd('on'); await cmd('agent b');
   assert.equal(s.generation, next); assert.equal(s.agent, 'b'); assert.equal(s.peers, 'project');
   assert.equal(Object.keys(state.contexts).length, 1);
-  assert.deepEqual(stopped, [[leadKey,true]]);
+  assert.deepEqual(stopped, [[leadKey,false]]);
 });
 
 test('closed, deleted and remotely missing leader topics recover on on, never via getCtx', async t => {

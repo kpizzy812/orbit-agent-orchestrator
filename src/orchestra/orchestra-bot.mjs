@@ -8,10 +8,11 @@ import { createTopicWorktree } from '../agents/git-workspaces.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
+import { migrateLeaderQueue } from './leader-switch.mjs';
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
-  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null, usage = null,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null, usage = null,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const scheduler = createScheduler(dir);
@@ -276,13 +277,63 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
 
   function configure(location) {
     if (!agents().includes(location.agent)) throw Error(t('The orchestrator agent is unavailable.'));
-    const changed = s.enabled && (!here(location) || s.agent !== location.agent);
-    if (changed && !here(location)) s.peers = 'off';
-    const previous = s.generation;
-    bus.configure(location);
-    if (previous !== s.generation) screens.clear();
+    const sameLocation = here(location);
+    const locationChanged = s.enabled && !sameLocation;
+    const agentChanged = s.enabled && sameLocation && s.agent !== location.agent;
+    const changed = locationChanged || agentChanged;
+    const prevGeneration = s.generation;
+    const prevAgent = s.agent;
+    const prev = {
+      enabled: s.enabled, chatId: s.chatId, threadId: s.threadId, agent: s.agent,
+      convId: s.convId, generation: s.generation, peers: s.peers,
+      events: [...(s.events || [])],
+      approvals: (s.approvals || []).map(a => a.status),
+    };
+    const restore = () => {
+      Object.assign(s, {
+        enabled: prev.enabled, chatId: prev.chatId, threadId: prev.threadId, agent: prev.agent,
+        convId: prev.convId, generation: prev.generation, peers: prev.peers, events: prev.events,
+      });
+      if (s.approvals) prev.approvals.forEach((status, i) => { if (s.approvals[i]) s.approvals[i].status = status; });
+    };
+    try {
+      if (locationChanged) s.peers = 'off';
+      bus.configure(location, { deferSave: agentChanged });
+      if (agentChanged) {
+        if (handoffLeader) {
+          handoffLeader({
+            leadKey, fromAgent: prevAgent, toAgent: s.agent,
+            fromGeneration: prevGeneration, toGeneration: s.generation,
+            chatId: s.chatId, threadId: s.threadId,
+          });
+        } else {
+          const prevJob = state.jobs[leadKey];
+          const hadLimit = Boolean(state.limitQueue?.entries && Object.hasOwn(state.limitQueue.entries, leadKey));
+          const prevLimit = hadLimit ? state.limitQueue.entries[leadKey] : undefined;
+          const migrated = migrateLeaderQueue(prevJob?.queued || [], {
+            fromAgent: prevAgent, toAgent: s.agent,
+            fromGeneration: prevGeneration, toGeneration: s.generation,
+            chatId: s.chatId, threadId: s.threadId, privacy,
+          });
+          if (migrated.length) state.jobs[leadKey] = { active: null, queued: migrated };
+          else delete state.jobs[leadKey];
+          if (hadLimit) delete state.limitQueue.entries[leadKey];
+          try { save(); } catch (error) {
+            if (prevJob !== undefined) state.jobs[leadKey] = prevJob;
+            else delete state.jobs[leadKey];
+            if (hadLimit) state.limitQueue.entries[leadKey] = prevLimit;
+            throw error;
+          }
+          stopJob(leadKey, false);
+        }
+      }
+    } catch (error) {
+      restore();
+      throw error;
+    }
+    if (prevGeneration !== s.generation) screens.clear();
+    if (locationChanged) stopJob(leadKey, true);
     if (changed) {
-      stopJob(leadKey, true);
       for (const key of Object.keys(state.jobs)) if (key.startsWith(callPrefix)) stopJob(key, true);
       callSessions.clear();
     }

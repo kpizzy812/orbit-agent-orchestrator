@@ -78,7 +78,9 @@ export function createPrivateUi({ privacy, listProjects, currentProject, isTrust
       if (privacy.leaderPrivate(orchestrator.agent())) {
         const back = privacy.returnAgent() || fallbackAgent();
         if (!back) return { toast: t('No cloud agent is available to switch back to'), then: 'menu' };
-        orchestrator.configure(back);
+        try { orchestrator.configure(back); } catch (error) {
+          return { toast: String(error.message).slice(0, 150), then: 'menu' };
+        }
         privacy.setReturnAgent(null);
         return { toast: t('☁️ Cloud orchestrator: {agent}', { agent: back }), then: 'menu' };
       }

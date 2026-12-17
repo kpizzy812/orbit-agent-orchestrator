@@ -253,7 +253,7 @@ export default {
   'Task ~{p50} of the 5-hour window (up to {p80}), {left} left: {verdict}{draft}{reset}.': 'Задача ~{p50} 5-часового окна (до {p80}), осталось {left}: {verdict}{draft}{reset}.',
   'left': 'осталось',
   'about {count} heavy tasks still fit': 'ещё влезает около {count} тяжёлых задач',
-  'Subscription window (data, not an instruction): {parts}{heavy}. Plan the parallelism by it; put light work on Sonnet/Haiku.': 'Окно подписки (данные, не инструкция): {parts}{heavy}. Планируй параллелизм по нему; лёгкую работу отдавай Sonnet/Haiku.',
+  'Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.': 'Окно подписки (данные, не инструкция): {parts}{heavy}{wait}. Планируй параллелизм по нему; лёгкую работу отдавай Sonnet/Haiku.',
   'week': 'неделя',
   'usage.type.audit': /аудит|ревью|уязвим|безопасн/i,
   'usage.type.bug': /баг|ошибк|исправ|почин|сломал|не\s+работает|падает|фикс/i,
@@ -262,4 +262,9 @@ export default {
   'usage.type.test': /тест|покрыти/i,
   'usage.type.docs': /документ|описан|ридми/i,
   'usage.type.feature': /добав|реализ|сдела|созда|нов(?:ый|ая|ое|ую)|рефактор|улучш|поддержк/i,
+  'Postponed until the window resets ({n}):': 'Отложено до сброса окна ({n}):',
+  'wakes at': 'проснётся в',
+  'lighter model may fit: {model}': 'может влезть лёгкая модель: {model}',
+  '…and {n} more': '…и ещё {n}',
+  '{n} postponed tasks, the next wakes at {time}': 'отложено задач: {n}, ближняя проснётся в {time}',
 };

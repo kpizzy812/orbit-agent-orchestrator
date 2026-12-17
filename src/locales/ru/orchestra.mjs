@@ -214,7 +214,7 @@ export default {
   "The orchestrator and timers are off. Executors that are already running were not stopped.": "Оркестратор и таймеры выключены. Уже запущенные исполнители не остановлены.",
   "Yes, stop": "Да, остановить",
   "Stop the leader, clear its queue and delete all timers? Executors will keep working.": "Остановить лидера, очистить его очередь и удалить все таймеры? Исполнители продолжат работу.",
-  "Pick the leader. Changing the agent resets the leader's current dialog and queue.": "Выбери лидера. При смене агента текущий диалог и очередь лидера будут сброшены.",
+  "Pick the leader. Changing the agent starts a new leader dialog; waiting messages stay in the queue on a compatible switch (within privacy and approval boundaries).": "Выбери лидера. При смене агента начнётся новый диалог лидера; ожидающие сообщения сохраняются в очереди при совместимой смене (с учётом ограничений приватности и согласований).",
   "Link between executors (peers)": "Связь между исполнителями (peers)",
   "Yes, allow": "Да, разрешить",
   "No timers.": "Нет таймеров.",
@@ -309,4 +309,5 @@ export default {
   'The provider is not switched automatically — you can pick another one below.': 'Провайдер сам не меняется — другого можно выбрать кнопкой ниже.',
   '🤖 Switch leader provider': '🤖 Выбрать другого провайдера',
   'No other allowed provider is available right now.': 'Другого доступного разрешённого провайдера сейчас нет.',
+  '⚠️ Could not switch the leader and save state. The previous provider is kept.': '⚠️ Не удалось переключить лидера и сохранить состояние. Оставлен прежний провайдер.',
 };

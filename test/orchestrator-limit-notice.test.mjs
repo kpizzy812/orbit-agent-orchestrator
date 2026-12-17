@@ -26,12 +26,13 @@ function defaultAgents() {
 
 function setup(t, opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orch-limit-'));
-  const state = { onboarding: { step: 'done' }, contexts: {}, jobs: {}, history: {}, ...(opts.state || {}) };
+  const state = opts.state || { onboarding: { step: 'done' }, contexts: {}, jobs: {}, history: {} };
   let clock = opts.nowStart ?? Date.UTC(2026, 11, 17, 12, 0);
   const sent = [];
   const edited = [];
   const tasks = [];
   const stopCalls = [];
+  const logs = [];
   const agentsList = opts.agents || defaultAgents();
   const dm = { chatId: owner, threadId: 0, projectKey: opts.projectKey || 'app', agentId: opts.initialAgent || 'claude', convId: 'main' };
   const getCtx = (chat, thread) => (thread ? { ...state.contexts[`${chat}:${thread}`] } : { ...dm });
@@ -40,13 +41,15 @@ function setup(t, opts = {}) {
     getExact: (id) => agentsList.find((a) => a.id === id) || null,
   };
   const formatCalls = [];
-  const formatReset = opts.formatReset ?? ((epochMs) => {
-    formatCalls.push(epochMs);
-    return `16:20 (owner-tz @${epochMs})`;
-  });
+  const formatReset = opts.formatReset === undefined
+    ? ((epochMs) => {
+        formatCalls.push(epochMs);
+        return `16:20 (owner-tz @${epochMs})`;
+      })
+    : opts.formatReset;
   const api = connectOrchestra({
     state, dir, owner,
-    save() {},
+    save: opts.save || (() => {}),
     getCtx,
     getJobKey: (c) => `t:${c.threadId}`,
     getProjectDir: (p) => `/p/${p}`,
@@ -55,13 +58,14 @@ function setup(t, opts = {}) {
     client: opts.client ?? false,
     privacy: opts.privacy,
     listProjects: () => ['app', 'secret'],
-    activeJobs: new Map(),
+    activeJobs: opts.activeJobs || new Map(),
     enqueueTask: opts.enqueueTask || ((ctx, data) => {
       const task = { ...data, id: tasks.length + 1, chatId: ctx.chatId, threadId: ctx.threadId, agentId: data.agentIdOverride, jobKey: data.jobKeyOverride };
       tasks.push(task);
       return { queued: false, taskId: task.id };
     }),
     stopJob: (key, clear) => { stopCalls.push({ key, clear }); return true; },
+    ...(opts.handoffLeader ? { handoffLeader: opts.handoffLeader } : {}),
     createProjectTopic: async (chatId, k, title, o) => {
       const c = { chatId, threadId: 11, isTopic: true, projectKey: k, agentId: o.agentId, models: {}, efforts: {} };
       state.contexts[`${chatId}:11`] = c;
@@ -78,13 +82,14 @@ function setup(t, opts = {}) {
       return { ok: true };
     },
     now: () => clock,
-    formatReset,
+    ...(formatReset !== null ? { formatReset } : {}),
     providerLimited: opts.providerLimited || (() => false),
     limitCooldownMs: opts.limitCooldownMs ?? 5 * 60_000,
+    log: (entry) => logs.push(entry),
   });
   t.after(() => { api.close(); rmSync(dir, { recursive: true, force: true }); });
   return {
-    api, state, s: state.orchestra, sent, edited, tasks, stopCalls, formatCalls, dm,
+    api, state, s: state.orchestra, sent, edited, tasks, stopCalls, logs, formatCalls, dm,
     leaderCtx: () => state.contexts[`${forum}:11`],
     setNow: (ms) => { clock = ms; },
     advance: (ms) => { clock += ms; },
@@ -225,6 +230,8 @@ test('provider menu button is owner-only, opens standard picker with only availa
   assert.equal(sent.length, before + 2);
   const picker = sent.at(-1);
   assert.match(picker.text, /Pick the leader/);
+  assert.match(picker.text, /waiting messages stay in the queue on a compatible switch/i);
+  assert.match(picker.text, /privacy/i);
   const pickerButtons = buttonsOf(picker);
   assert.deepEqual(pickerButtons.map((b) => b.text), ['codex', '‹ Back']);
   assert.equal(s.agent, 'claude', 'opening picker still does not switch');
@@ -237,9 +244,13 @@ test('provider menu button is owner-only, opens standard picker with only availa
   assert.equal(s.agent, 'claude');
 
   // Owner explicitly picking codex goes through standard action='agent' -> configure().
+  const prevGen = s.generation;
+  s.convId = 'old-lead-conv';
   await api.callback(ctx, codexBtn.callback_data, (p) => { editedMenu = p; }, owner, picker.message_id);
   assert.equal(s.agent, 'codex');
-  assert.ok(stopCalls.some((c) => c.key === 'orchestra:leader' && c.clear === true));
+  assert.notEqual(s.generation, prevGen, 'generation rotated via configure()');
+  assert.equal(s.convId, null, 'new leader dialog starts on provider switch');
+  assert.ok(stopCalls.some((c) => c.key === 'orchestra:leader'), 'leader job stopped/handed off on switch');
   assert.match(editedMenu.text, /Orchestrator on · codex/);
 
   // Once Vast becomes ready, trusted owner sees it as available too.
@@ -403,5 +414,194 @@ test('background-parked leader: silent on background park, owner incoming gets o
   await api.callback(ctx, codexBtn.callback_data, (p) => { menuAfter = p; }, owner, picker.message_id);
   assert.equal(s.agent, 'codex');
   assert.match(menuAfter.text, /Orchestrator on · codex/);
+});
+
+test('save failure on provider button and /orchestrator agent sends explicit safe reply without leaking internals', async (t) => {
+  let failSave = false;
+  const fakeSecret = 'FAKE_' + 'X'.repeat(20);
+  const { api, sent, logs, leaderCtx } = setup(t, {
+    save: () => {
+      if (failSave) throw new Error(`ENOSPC: no space left on device, open /var/private/state.json token=${fakeSecret}`);
+    },
+  });
+  await api.command({ chatId: forum, threadId: 1, projectKey: 'app', agentId: 'claude' }, '/orchestrator', 'on', true);
+  const ctx = leaderCtx();
+
+  await api.notifyLimit(ctx, { agentId: 'claude', limitKind: 'five_hour', until: 5000, episodeAt: 1, actor: owner });
+  const notice = sent.at(-1);
+  await api.callback(ctx, 'orch:agents', () => assert.fail('must not overwrite notice'), owner, notice.message_id);
+  const picker = sent.at(-1);
+  const codexBtn = buttonsOf(picker).find((b) => b.text === 'codex');
+  assert.ok(codexBtn);
+
+  failSave = true;
+  let errorView = null;
+  await api.callback(ctx, codexBtn.callback_data, (p) => { errorView = p; }, owner, picker.message_id);
+  assert.ok(errorView, 'button save failure sends an explicit reply in chat');
+  assert.match(errorView.text, /Could not switch the leader and save state/);
+  assert.doesNotMatch(errorView.text, /ENOSPC|\/var\/private|FAKE_X/);
+  assert.deepEqual(buttonsOf(errorView).map((b) => b.text), ['‹ Back']);
+  assert.equal(logs.at(-1)?.event, 'orchestra.agent.switch');
+  assert.doesNotMatch(logs.at(-1)?.error || '', /FAKE_X/);
+  assert.match(logs.at(-1)?.error || '', /\[hidden\]/);
+
+  // Same explicit safe reply when switching via /orchestrator agent.
+  const beforeCmd = sent.length;
+  await api.command(ctx, '/orchestrator', 'agent agy');
+  assert.equal(sent.length, beforeCmd + 1);
+  assert.match(sent.at(-1).text, /Could not switch the leader and save state/);
+  assert.doesNotMatch(sent.at(-1).text, /ENOSPC|\/var\/private|FAKE_X/);
+});
+
+test('combined behavioral check (with 201035c leader-switch and 50db081 quota-owner-time): queue preservation, privacy and button save-error rollback', async (t) => {
+  let switchLeaderJob = null;
+  let quotaTime = null;
+  try {
+    ({ switchLeaderJob } = await import('../src/orchestra/leader-switch.mjs'));
+    quotaTime = await import('../src/quota-owner-time.mjs');
+  } catch (err) {
+    if (err?.code === 'ERR_MODULE_NOT_FOUND') {
+      t.skip('combined siblings 201035c / 50db081 not present on standalone notification branch');
+      return;
+    }
+    throw err;
+  }
+
+  const limitHeld = new Map();
+  const queues = new Map();
+  const activeJobs = new Map();
+  const startingJobs = new Set();
+  const started = [];
+  const isOwnerLeaderTurn = (task) => Boolean(task?.orchestra?.leader && !task.orchestra.voice && ownerTurn(task));
+  let seq = 1;
+  let failSave = false;
+  let apiRef;
+  let stateRef;
+  const fakeSecret = 'FAKE_' + 'X'.repeat(20);
+  const until = Date.UTC(2026, 11, 17, 13, 20); // 16:20 UTC+3
+
+  const state = {
+    onboarding: { step: 'done' }, contexts: {}, jobs: {}, history: {},
+    privacy: { projects: { secret: { granted: false, at: 1 } } },
+  };
+  const privacy = createPrivacy({ state });
+  const save = () => {
+    if (failSave) throw new Error(`ENOSPC: no space left on device, open /var/private/state.json token=${fakeSecret}`);
+  };
+  const releaseLimitHold = (jobKey) => {
+    const had = limitHeld.delete(jobKey);
+    if (limitStore(state).entries[jobKey]) delete limitStore(state).entries[jobKey];
+    return had;
+  };
+  const handoffLeader = (opts) => switchLeaderJob({
+    ...opts, privacy, state, queues, activeJobs, startingJobs, limitHeld, drainingForRestart: false,
+    save, releaseLimitHold, scheduleLimitSummary() {}, stopActiveJob() {},
+    startTask: (task) => { started.push(task); },
+  });
+
+  const enqueueTask = async (ctx, taskData) => {
+    const prepared = apiRef.prepare(ctx, taskData);
+    const jobKey = prepared.jobKeyOverride || 'orchestra:leader';
+    const task = {
+      id: seq++, jobKey, chatId: ctx.chatId, threadId: ctx.threadId,
+      projectKey: prepared.projectKeyOverride || ctx.projectKey,
+      agentId: prepared.agentIdOverride || ctx.agentId,
+      ...prepared,
+    };
+    if (limitHeld.has(jobKey)) {
+      const q = queues.get(jobKey) || [];
+      queues.set(jobKey, q);
+      placeVoiceTask(q, task);
+      stateRef.jobs[jobKey] = { active: limitHeld.get(jobKey), queued: [...q] };
+      const entry = limitStore(stateRef).entries[jobKey];
+      if (isOwnerLeaderTurn(task)) {
+        await apiRef.notifyLimit(ctx, {
+          agentId: entry?.agentId || task.agentId,
+          limitKind: entry?.limitKind || 'usage',
+          until: entry?.until || null,
+          episodeAt: entry?.at ?? null,
+          replyToMsgId: task.userMsgId || null,
+          actor: owner,
+        });
+      }
+      return { queued: true, taskId: task.id, limit: true };
+    }
+    return { queued: false, taskId: task.id };
+  };
+
+  const ctxObj = setup(t, {
+    state, privacy, save, handoffLeader, activeJobs, enqueueTask,
+    formatReset: null, // exercise default lazy import of src/quota-owner-time.mjs
+  });
+  apiRef = ctxObj.api;
+  stateRef = ctxObj.state;
+  const { api, s, sent, logs, leaderCtx } = ctxObj;
+  await api.command({ chatId: forum, threadId: 1, projectKey: 'app', agentId: 'claude' }, '/orchestrator', 'on', true);
+  const ctx = leaderCtx();
+  const baseSent = sent.length;
+
+  // 1. Background continuation parks leader in limitHeld (silent).
+  const bgCont = {
+    id: seq++, jobKey: 'orchestra:leader', chatId: ctx.chatId, threadId: ctx.threadId,
+    projectKey: '_root', agentId: 'claude', prompt: 'Continue after limit',
+    quotaContinuation: true,
+    orchestra: { generation: s.generation, leader: true, automatic: true, from: 'worker-1' },
+  };
+  limitHeld.set('orchestra:leader', bgCont);
+  state.jobs['orchestra:leader'] = { active: bgCont, queued: [] };
+  holdEntry(state, bgCont, { convId: 'lead-1', until, limitKind: 'five_hour', source: 'event', kind: 'resume', project: '_root', now: Date.UTC(2026, 11, 17, 12, 0) });
+
+  // 2. Owner sends two incoming messages -> queued and folded; ONE notice using real formatOwnerReset (UTC+3 default).
+  await enqueueTask(ctx, { prompt: 'status update?', displayTitle: 'status update?', userMsgId: 601 });
+  await enqueueTask(ctx, { prompt: 'also check deploy', displayTitle: 'also check deploy', userMsgId: 602 });
+  // Also enqueue a waiting task carrying a sealed sourceProject (must NOT cross to cloud codex).
+  queues.get('orchestra:leader').push({
+    id: seq++, jobKey: 'orchestra:leader', chatId: ctx.chatId, threadId: ctx.threadId,
+    projectKey: '_root', agentId: 'claude', prompt: 'sealed note',
+    orchestra: { generation: s.generation, leader: true, automatic: true, from: 'w-secret', sourceProject: 'secret' },
+  });
+  state.jobs['orchestra:leader'].queued = [...queues.get('orchestra:leader')];
+
+  assert.equal(sent.length, baseSent + 1, 'single anti-spam notice for owner burst');
+  const notice = sent.at(-1);
+  const expectedReset = quotaTime.formatOwnerReset(until);
+  assert.ok(expectedReset, 'real formatOwnerReset returned a string');
+  assert.ok(notice.text.includes(expectedReset), `notice should contain "${expectedReset}", got: ${notice.text}`);
+
+  // 3. Owner clicks provider button -> picks codex -> save fails -> safe chat reply & full rollback!
+  const prevGen = s.generation;
+  await api.callback(ctx, 'orch:agents', () => assert.fail('must not overwrite notice'), owner, notice.message_id);
+  const picker1 = sent.at(-1);
+  const codexBtn1 = buttonsOf(picker1).find((b) => b.text === 'codex');
+  failSave = true;
+  let failView = null;
+  await api.callback(ctx, codexBtn1.callback_data, (p) => { failView = p; }, owner, picker1.message_id);
+  assert.match(failView.text, /Could not switch the leader and save state/);
+  assert.doesNotMatch(failView.text, /ENOSPC|\/var\/private|FAKE_X/);
+  assert.equal(logs.at(-1)?.event, 'orchestra.agent.switch');
+  assert.equal(s.agent, 'claude', 'agent rolled back on save error');
+  assert.equal(s.generation, prevGen, 'generation rolled back on save error');
+  assert.equal(limitHeld.has('orchestra:leader'), true, 'limit hold preserved on save error');
+  assert.equal(queues.get('orchestra:leader').length, 2, 'waiting queue preserved on save error');
+  assert.equal(started.length, 0, 'nothing started on save error');
+
+  // 4. Owner retries via button when save succeeds -> waiting owner message preserved and started on codex!
+  failSave = false;
+  await api.callback(ctx, 'orch:agents', () => assert.fail('must not overwrite notice'), owner, notice.message_id);
+  const picker2 = sent.at(-1);
+  const codexBtn2 = buttonsOf(picker2).find((b) => b.text === 'codex');
+  let okView = null;
+  await api.callback(ctx, codexBtn2.callback_data, (p) => { okView = p; }, owner, picker2.message_id);
+  assert.equal(s.agent, 'codex');
+  assert.notEqual(s.generation, prevGen);
+  assert.equal(limitHeld.has('orchestra:leader'), false, 'limit hold released on compatible switch');
+  assert.equal(limitStore(state).entries['orchestra:leader'], undefined);
+  assert.match(okView.text, /Orchestrator on · codex/);
+  assert.equal(started.length, 1, 'preserved waiting owner message starts on new provider without repeating parked continuation');
+  assert.equal(started[0].agentId, 'codex');
+  assert.equal(started[0].explicitConvId, null);
+  assert.equal(started[0].orchestra.generation, s.generation);
+  assert.equal(started[0].prompt, 'status update?\nalso check deploy');
+  assert.equal(queues.get('orchestra:leader')?.length || 0, 0, 'sealed-project waiting message filtered out on cloud switch');
 });
 

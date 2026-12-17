@@ -477,7 +477,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       ? list.map(id => [button(`${id === s.agent ? '✓ ' : ''}${id}`, 'agent', id)])
       : [];
     const text = list.length
-      ? t(`Pick the leader. Changing the agent resets the leader's current dialog and queue.`)
+      ? t('Pick the leader. Changing the agent starts a new leader dialog; waiting messages stay in the queue on a compatible switch (within privacy and approval boundaries).')
       : t('No other allowed provider is available right now.');
     return payload(text, [...rows, [button(t('‹ Back'), 'menu')]]);
   }
@@ -720,11 +720,16 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (action === 'stop') return show(t('Stop the leader, clear its queue and delete all timers? Executors will keep working.'),
       [[button(t('Yes, stop'), 'disable')]]);
     if (!connected()) return stale();
-    if (action === 'agents') return show(t(`Pick the leader. Changing the agent resets the leader's current dialog and queue.`),
-      agents().map(id => [button(`${id === s.agent ? '✓ ' : ''}${id}`, 'agent', id)]));
+    if (action === 'agents') return editOrSend(agentsPage(ctx));
     if (action === 'agent') {
       if (!agents().includes(value)) return stale();
-      configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+      try {
+        configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+      } catch (error) {
+        log({ event:'orchestra.agent.switch', agent:value, error:safeReason(error) });
+        const back = keyboard(ctx);
+        return editOrSend(payload(t('⚠️ Could not switch the leader and save state. The previous provider is kept.'), [[back(t('‹ Back'), 'menu')]]));
+      }
       return home();
     }
     if (action === 'model') return editOrSend(modelPage(ctx));
@@ -865,7 +870,12 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (action === 'agent') {
         if (extra || !agents().includes(value)) return send(t('Leader: {agent}. /orchestrator agent {agents}', { agent: s.agent, agents: agents().join('|') }));
         checkLocation(s.chatId, s.threadId);
-        configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+        try {
+          configure({ chatId:s.chatId, threadId:s.threadId, agent:value });
+        } catch (error) {
+          log({ event:'orchestra.agent.switch', agent:value, error:safeReason(error) });
+          return send(t('⚠️ Could not switch the leader and save state. The previous provider is kept.'));
+        }
         return send(status());
       }
       if (arg === 'timers') return send(scheduler.list().map(r => `${r.id} · ${r.event || new Date(r.nextAt).toISOString()} · ${r.reason}`).join('\n') || t('No timers.'));

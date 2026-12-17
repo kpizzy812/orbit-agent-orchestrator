@@ -6,6 +6,7 @@
 // title at write time and only the type is kept.
 import fs from 'node:fs';
 import path from 'node:path';
+import { data } from '../i18n.mjs';
 
 export const LEDGER_VERSION = 1;
 const DAY = 86_400_000;
@@ -24,19 +25,24 @@ export function modelFamily(name) {
 // ---- task type from title/project: plain rules, first match wins ----------------------------------------------
 
 const TYPE_RULES = [
-  ['audit', /\b(?:audit|review|security|pentest|vulnerab\w*|inspect\w*)\b|аудит|ревью|уязвим|безопасн/i],
-  ['bug', /\b(?:bugs?|fix(?:es|ed|ing)?|hotfix|crash\w*|regress\w*|broken|error|fails?|failing|issue)\b|баг|ошибк|исправ|почин|сломал|не\s+работает|падает|фикс/i],
-  ['infra', /\b(?:deploy\w*|docker\w*|ci|cd|systemd|nginx|infra\w*|server|migrat\w*|ssl|cron|backup|devops|kubernetes|k8s|terraform|restart)\b|деплой|инфра|сервер|миграц|бэкап/i],
-  ['research', /\b(?:research|investigat\w*|compare|analy[sz]e|analysis|explore|study|benchmark|survey)\b|исслед|разбер|анализ|сравн|изуч|ресёрч|ресерч/i],
-  ['test', /\b(?:tests?|testing|coverage|e2e|spec)\b|тест|покрыти/i],
-  ['docs', /\b(?:docs?|documentation|readme|changelog|comment)\b|документ|описан|ридми/i],
-  ['feature', /\b(?:add|implement\w*|feat(?:ure)?|build|create|new|support|introduce|refactor\w*|redesign|improve\w*)\b|добав|реализ|сдела|созда|нов(?:ый|ая|ое|ую)|рефактор|улучш|поддержк/i],
+  ['audit', /\b(?:audit|review|security|pentest|vulnerab\w*|inspect\w*)\b/i],
+  ['bug', /\b(?:bugs?|fix(?:es|ed|ing)?|hotfix|crash\w*|regress\w*|broken|error|fails?|failing|issue)\b/i],
+  ['infra', /\b(?:deploy\w*|docker\w*|ci|cd|systemd|nginx|infra\w*|server|migrat\w*|ssl|cron|backup|devops|kubernetes|k8s|terraform|restart)\b/i],
+  ['research', /\b(?:research|investigat\w*|compare|analy[sz]e|analysis|explore|study|benchmark|survey)\b/i],
+  ['test', /\b(?:tests?|testing|coverage|e2e|spec)\b/i],
+  ['docs', /\b(?:docs?|documentation|readme|changelog|comment)\b/i],
+  ['feature', /\b(?:add|implement\w*|feat(?:ure)?|build|create|new|support|introduce|refactor\w*|redesign|improve\w*)\b/i],
 ];
 export const TASK_TYPES = Object.freeze([...TYPE_RULES.map(([type]) => type), 'other']);
 
+// English rules live here; other languages add words through the locale catalog (key usage.type.<type>), whatever the current language is.
 export function classifyTask(title = '', project = '') {
   const text = `${title} ${project}`.replace(/[_/.-]+/g, ' ').slice(0, 400);
-  for (const [type, re] of TYPE_RULES) if (re.test(text)) return type;
+  for (const [type, re] of TYPE_RULES) {
+    if (re.test(text)) return type;
+    const extra = data(`usage.type.${type}`, null, { ORBIT_LANG: 'ru' });
+    if (extra instanceof RegExp && extra.test(text)) return type;
+  }
   return 'other';
 }
 

@@ -1510,6 +1510,16 @@ async function publishLimitSummary() {
   saveState(state);
 }
 
+// The probe is the bot's own overhead and a fresh reading of the windows: both go to the usage ledger (never throws).
+function recordProbeUsage(agent, out, code, startedAt, sub) {
+  try {
+    if (!USAGE_LEDGER_ON) return;
+    const pacc = { convId: null, streamed: '', finalText: '', usage: null };
+    for (const line of out.split('\n')) { try { agent.parseLine(line, pacc); } catch {} }
+    usageLedger.append(buildRecord({ kind: 'probe', acc: pacc, startedAt, endedAt: Date.now(), sub, model: 'haiku', agent: 'claude', ok: code === 0 }));
+  } catch {}
+}
+
 // A light call (the cheapest model, one turn, nothing saved) that tells whether the limit is over and brings the
 // current usage windows. Only Claude has one; other agents are resumed on the clock alone.
 function probeLimit(entry) {
@@ -1537,13 +1547,7 @@ function probeLimit(entry) {
           else if (evt.type === 'result') result = evt;
         } catch {}
       }
-      if (USAGE_LEDGER_ON) { // the probe is the bot's own overhead, and a fresh reading of the windows: keep both
-        try {
-          const pacc = { convId: null, streamed: '', finalText: '', usage: null };
-          for (const line of out.split('\n')) { try { agent.parseLine(line, pacc); } catch {} }
-          usageLedger.append(buildRecord({ kind: 'probe', acc: pacc, startedAt: probeStart, endedAt: Date.now(), sub: entry.sub, model: 'haiku', agent: 'claude', ok: code === 0 }));
-        } catch {}
-      }
+      recordProbeUsage(agent, out, code, probeStart, entry.sub);
       if (result && !result.is_error && code === 0) return resolve({ ok: true, rateLimit });
       const text = String(result?.result || '');
       const limit = detectLimit({ exitCode: code || 1, status: 'ERROR', stderr: err.slice(-1500), text: text.length < 600 ? text : '', rateLimit });

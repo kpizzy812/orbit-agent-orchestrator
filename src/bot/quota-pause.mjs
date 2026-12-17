@@ -1,7 +1,7 @@
 // Pause on an exhausted CLI quota: stores metadata only (no prompt, stderr or secrets).
 // Continuing is a button press, as a new task in the same conversation; no provider switch.
 import { t, data, locale } from '../i18n.mjs';
-const QUOTA = /\bhit (?:your|the|our)\b[^\n]{0,40}\blimit\b|(usage|rate|quota)[ _-]*(limit|exceeded|exhausted)|quota[^\n]{0,40}(exceeded|exhausted|reached)|(exceeded|exhausted|reached)[^\n]{0,40}quota|out of (credits|usage|quota)|RESOURCE_EXHAUSTED|insufficient[_ ]quota|limit reached|\b429\b[^\n]{0,60}(too many|limit|quota)/i;
+const QUOTA = /\b(?:hit|reached|exceeded) (?:your|the|our)\b[^\n]{0,40}\blimit\b|\b(?:5|five)[- ]hour limit\b|\b(?:weekly|opus|sonnet) limit\b|(usage|rate|quota)[ _-]*(limit|exceeded|exhausted)|quota[^\n]{0,40}(exceeded|exhausted|reached)|(exceeded|exhausted|reached)[^\n]{0,40}quota|out of (credits|usage|quota)|RESOURCE_EXHAUSTED|insufficient[_ ]quota|limit reached|\b429\b[^\n]{0,60}(too many|limit|quota)/i;
 const KEEP_MS = 3 * 24 * 3600 * 1000;
 const MAX_PAUSES = 20;
 export const continuePrompt = () => t('The CLI limit has been reset. Continue the interrupted work in this conversation: first check the current state of the files and do not repeat what is already done. Do not re-run operations that need confirmation and do not treat old approvals as still valid: ask for confirmation again.');
@@ -37,10 +37,12 @@ const unitOf = (u) => (/^(?:s|sec|secs|seconds?)$/i.test(u) ? 's' : /^(?:m|min|m
   : /^(?:h|hr|hrs|hours?)$/i.test(u) ? 'h' : /^(?:d|days?)$/i.test(u) ? 'd' : null);
 
 
-// Human CLI format: "resets 12:30am (Europe/Berlin)", "resets at 3 PM (UTC)", "resets Dec 16, 3am (Europe/Berlin)".
+// Human CLI format: "resets 12:30am (Europe/Berlin)", "resets at 3 PM (UTC)", "resets Dec 16, 3am (Europe/Berlin)",
+// "resets Mon 9am (UTC)" (weekly limit), "resets 16:20 (Europe/Berlin)" (24-hour clock needs minutes).
 // A zone is required (IANA or UTC/GMT/Z); without one the time is not guessed.
 const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const HUMAN_RESET = /\bresets?\b(?:\s+at)?\s+(?:(?:on\s+)?([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+(?:at\s+)?)?(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\.?\s*\(\s*([A-Za-z][A-Za-z0-9_+\-\/]{0,40})\s*\)/i;
+const WEEKDAYS = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
+const HUMAN_RESET = /\bresets?\b(?:\s+at)?\s+(?:(?:on\s+)?(?:(?<mon>[A-Za-z]{3,9})\.?\s+(?<day>\d{1,2})(?:st|nd|rd|th)?|(?<wd>mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?),?\s+(?:at\s+)?)?(?<h>\d{1,2})(?::(?<mi>\d\d))?\s*(?:(?<ap>[ap])\.?m\.?)?\s*\(\s*(?<tz>[A-Za-z][A-Za-z0-9_+\-\/]{0,40})\s*\)/i;
 
 function zoneParts(ms, zone) {
   const parts = {};
@@ -62,16 +64,20 @@ function zonedToUtc(y, mo, d, h, mi, zone) {
 export function parseHumanReset(text, now = Date.now()) {
   const m = String(text).match(HUMAN_RESET);
   if (!m) return null;
-  let hour = Number(m[3]);
-  const minute = Number(m[4] || 0);
-  if (hour < 1 || hour > 12 || minute > 59) return null;
-  hour = hour % 12 + (m[5].toLowerCase() === 'p' ? 12 : 0);
-  const zone = /^(?:z|utc|gmt)$/i.test(m[6]) ? 'UTC' : m[6];
+  const g = m.groups;
+  let hour = Number(g.h);
+  const minute = Number(g.mi || 0);
+  if (minute > 59) return null;
+  if (g.ap) {
+    if (hour < 1 || hour > 12) return null;
+    hour = hour % 12 + (g.ap.toLowerCase() === 'p' ? 12 : 0);
+  } else if (g.mi === undefined || hour > 23) return null; // a bare "5 (UTC)" is not a time
+  const zone = /^(?:z|utc|gmt)$/i.test(g.tz) ? 'UTC' : g.tz;
   try {
     const today = zoneParts(now, zone);
-    if (m[1]) {
-      const mo = MONTHS.indexOf(m[1].slice(0, 3).toLowerCase()) + 1;
-      const day = Number(m[2]);
+    if (g.mon) {
+      const mo = MONTHS.indexOf(g.mon.slice(0, 3).toLowerCase()) + 1;
+      const day = Number(g.day);
       if (!mo || day < 1 || day > 31) return null;
       for (const year of [today.year, today.year + 1]) {
         const at = zonedToUtc(year, mo, day, hour, minute, zone);
@@ -79,8 +85,10 @@ export function parseHumanReset(text, now = Date.now()) {
       }
       return null;
     }
-    for (let add = 0; add < 3; add++) { // today, otherwise the nearest future occurrence
+    const wanted = g.wd ? WEEKDAYS.indexOf(g.wd.toLowerCase()) : -1;
+    for (let add = 0; add < 9; add++) { // today, otherwise the nearest future occurrence (of the weekday, if one is named)
       const d = new Date(Date.UTC(today.year, today.month - 1, today.day + add));
+      if (wanted >= 0 && d.getUTCDay() !== wanted) continue;
       const at = zonedToUtc(d.getUTCFullYear(), d.getUTCMonth() + 1, d.getUTCDate(), hour, minute, zone);
       if (at != null && at > now) return at;
     }

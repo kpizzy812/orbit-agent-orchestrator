@@ -330,6 +330,9 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
               if (block.type === 'tool_result' && !JSON.stringify(block.content).includes('Async agent launched')) acc.subagents?.delete(block.tool_use_id);
             }
           }
+        } else if (evt.type === 'rate_limit_event') {
+          // Subscription windows (5 hours, week): utilization and reset time, reported by the CLI itself.
+          if (!evt.parent_tool_use_id && evt.rate_limit_info && typeof evt.rate_limit_info === 'object') acc.rateLimit = evt.rate_limit_info;
         } else if (evt.type === 'result') {
           if (evt.parent_tool_use_id) { acc.subagents?.delete(evt.parent_tool_use_id); return; }
           if (typeof evt.result === 'string') acc.finalText = evt.result;

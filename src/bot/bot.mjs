@@ -46,6 +46,8 @@ import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEA
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
 import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
+import { createVastKeyStore } from '../private/vast-keys.mjs';
+import { createSecretInput } from '../private/secret-input.mjs';
 import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
@@ -127,7 +129,7 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   delete e.STT_API_KEY;
   delete e.OWNER_ID;
   // The GPU rental key and weights token stay with the gateway service: no agent process ever sees them.
-  for (const key of Object.keys(e)) if (/^VAST_|^HF_TOKEN$/i.test(key)) delete e[key];
+  for (const key of Object.keys(e)) if (/^VAST_|^HF_TOKEN$|^HUGGING_?FACE/i.test(key)) delete e[key];
   e.ORBIT_PRIVATE_DIRS_FILE = PRIVATE_DIRS_FILE;
   const codexProxyUrl = (ENV.CODEX_CLAUDE_PROXY_URL || '').trim();
   if (agentId === 'codex' && codexProxyUrl) {
@@ -279,6 +281,7 @@ function defaultState() {
     loops: {},
     codexBridgeEnabled: TRUSTED_OWNER,
     vastSession: null,
+    secretInput: null,
     privacy: { projects: {} },
     onboarding: WORKER_MODE && !ADMIN_MODE ? { step: 'subscription' } : { step: 'done' },
   };
@@ -405,6 +408,29 @@ const vastIdle = createVastIdle({
   stop: stopVast,
   notify: (chatId, threadId, text) => tgSend(chatId, threadId, text),
   log: entry => console.error(JSON.stringify(entry)),
+});
+const vastKeyStore = createVastKeyStore({ filePath: ENV.VAST_ENV_FILE || undefined });
+const secretTimeoutMs = (() => {
+  const n = Number(ENV.ORBIT_SECRET_TIMEOUT_MS);
+  return Number.isFinite(n) && n >= 100 && n <= 600_000 ? n : undefined;
+})();
+const secretGuardMs = (() => {
+  const n = Number(ENV.ORBIT_SECRET_GUARD_MS);
+  return Number.isFinite(n) && n >= 100 && n <= 3_600_000 ? n : undefined;
+})();
+const secretInput = createSecretInput({
+  state,
+  saveNow: saveStateNow,
+  store: vastKeyStore,
+  ownerId: OWNER_ID,
+  isTrusted: TRUSTED_OWNER,
+  tmaUrl: (!WORKER_MODE || ADMIN_MODE) && /^https:\/\//.test(ENV.TMA_URL || '') ? ENV.TMA_URL : '',
+  deleteMessage: (chatId, messageId) => tg('deleteMessage', { chat_id: chatId, message_id: messageId }),
+  notify: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
+  vastRunning: () => Boolean(state.vastSession && ['starting', 'ready'].includes(state.vastSession.phase)),
+  log: entry => console.error(JSON.stringify(entry)),
+  ...(secretTimeoutMs !== undefined ? { timeoutMs: secretTimeoutMs } : {}),
+  ...(secretGuardMs !== undefined ? { guardMs: secretGuardMs } : {}),
 });
 if (['device', 'agy_launch', 'agy_code', 'agy_wait'].includes(state.onboarding.step)) state.onboarding.step = 'auth';
 saveState(state);
@@ -2346,7 +2372,10 @@ function mainMenuPayload(ctx, isForumChat = false) {
       { text: t('🎛 Model'), callback_data: 'models' },
       { text: t('🌿 Branch / worktree'), callback_data: 'workspace' },
     ],
-    ...(TRUSTED_OWNER ? [[{ text: privacy.isPrivate(ctx.projectKey) ? t('🔒 Private contour · this project is private') : t('🔒 Private contour'), callback_data: 'priv:menu' }]] : []),
+    ...(TRUSTED_OWNER ? [[
+      { text: privacy.isPrivate(ctx.projectKey) ? t('🔒 Private contour · this project is private') : t('🔒 Private contour'), callback_data: 'priv:menu' },
+      { text: t('⚙️ Settings'), callback_data: 'settings:menu' },
+    ]] : []),
     [
       { text: t('📜 Chat list'), callback_data: 'chats' },
       { text: t('📖 Chat history'), callback_data: 'hist:0' },
@@ -3895,6 +3924,18 @@ async function handleCallback(cq) {
     return;
   }
 
+  if (data.startsWith('settings:')) {
+    if (!TRUSTED_OWNER) return answer(t('Settings are available to the administrator only.'));
+    try {
+      const result = await secretInput.act({ chat: cq.message?.chat, from: cq.from, threadId }, data);
+      await answer(result.toast || '');
+      if (result.payload) await editOrSend(result.payload);
+    } catch {
+      await answer(t('Action failed'));
+    }
+    return;
+  }
+
   if (data === 'agents') {
     await answer();
     await editOrSend(agentsMenuPayload(ctx));
@@ -4616,6 +4657,7 @@ async function handleMessage(msg) {
     console.error('Blocked message from unauthorized user');
     return;
   }
+  if (typeof secretInput !== 'undefined' && await secretInput.interceptMessage(msg)) return;
   if (!msg.text && msg.rich_message) msg.text = richBlocksPlain(msg.rich_message.blocks);
   // Ignore Telegram service messages (topic created/closed/reopened etc.)
   if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.document && !telegramVideo(msg)) return;
@@ -4816,6 +4858,16 @@ async function handleMessage(msg) {
     } catch (err) {
       await tgSend(chatId, threadId, `❌ ${escapeHtml(err.message)}`, { parse_mode: 'HTML' });
     }
+    return;
+  }
+
+  if (cmd === '/settings') {
+    if (!TRUSTED_OWNER) {
+      await tgSend(chatId, threadId, t('Settings are available to the administrator only.'));
+      return;
+    }
+    const p = secretInput.settingsMenu({ chat: msg.chat, from: msg.from, threadId });
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
   }
 
@@ -5548,6 +5600,44 @@ const tmaApi = {
     }
     return tmaApi.snapshot();
   },
+  privateKeysStatus() {
+    if (!TRUSTED_OWNER) throw Object.assign(new Error('administrator only'), { status: 403 });
+    return {
+      ...vastKeyStore.status(),
+      vastRunning: Boolean(state.vastSession && ['starting', 'ready'].includes(state.vastSession.phase)),
+    };
+  },
+  updatePrivateKey(body) {
+    if (!TRUSTED_OWNER) throw Object.assign(new Error('administrator only'), { status: 403 });
+    const key = typeof body?.key === 'string' ? body.key : '';
+    const action = body?.action === 'clear' ? 'clear' : body?.action === 'set' ? 'set' : '';
+    if (!action) throw Object.assign(new Error('invalid_action'), { status: 400 });
+    const vastRunning = () => Boolean(state.vastSession && ['starting', 'ready'].includes(state.vastSession.phase));
+    if (action === 'set') {
+      const value = typeof body?.value === 'string' ? body.value.trim() : '';
+      const check = vastKeyStore.validate(key, value);
+      if (!check.ok) throw Object.assign(new Error(check.reason), { status: 400 });
+      try {
+        const next = vastKeyStore.set(check.key, value);
+        secretInput.clearActiveForKey(check.key);
+        console.error(JSON.stringify({ event: 'vast_keys.updated', key: check.key, source: 'tma' }));
+        return { ok: true, status: { ...next, vastRunning: vastRunning() } };
+      } catch (err) {
+        console.error(JSON.stringify({ event: 'vast_keys.save_failed', key: check.key, code: err?.code || 'EIO', source: 'tma' }));
+        throw Object.assign(new Error('storage_error'), { status: 500 });
+      }
+    }
+    if (!['VAST_API_KEY', 'HF_TOKEN'].includes(key)) throw Object.assign(new Error('unknown_key'), { status: 400 });
+    try {
+      const next = vastKeyStore.clear(key);
+      secretInput.clearActiveForKey(key);
+      console.error(JSON.stringify({ event: 'vast_keys.cleared', key, source: 'tma' }));
+      return { ok: true, status: { ...next, vastRunning: vastRunning() } };
+    } catch (err) {
+      console.error(JSON.stringify({ event: 'vast_keys.clear_failed', key, code: err?.code || 'EIO', source: 'tma' }));
+      throw Object.assign(new Error('storage_error'), { status: 500 });
+    }
+  },
   transcribe(req) {
     if (!orchestra.enabled()) throw Object.assign(new Error(t('The orchestrator is disabled')), { status: 403 });
     if (privacy.leaderPrivate(state.orchestra.agent)) throw Object.assign(new Error(t('Voice is off in private orchestrator mode: speech goes through cloud services.')), { status: 403 });
@@ -5759,6 +5849,7 @@ async function setupCommands() {
         { command: 'agent', description: t('Switch the CLI agent') },
         { command: 'vast', description: t('Open model on Vast: /vast coder') },
         { command: 'private', description: t('Private projects and the private orchestrator') },
+        { command: 'settings', description: t('Bot settings and Vast / Hugging Face keys') },
         { command: 'model', description: t('Pick model and effort') },
         { command: 'chats', description: t('Project chats (including tmux/computer)') },
         { command: 'history', description: t('Message history of the current session') },
@@ -5816,6 +5907,7 @@ function maybeFinishDrain() {
   if (!drainingForRestart || runningJobs > 0 || activeJobs.size > 0 || startingJobs.size > 0) return;
   stopOnboardingLogin();
   stopGitLogin();
+  secretInput.close();
   for (const timer of loopTimers.values()) clearTimeout(timer);
   loopTimers.clear();
   if (WORKER_MODE && process.connected) {
@@ -5867,6 +5959,7 @@ function suspendForRestart() {
   warmAgy.shutdown();
   stopOnboardingLogin();
   stopGitLogin();
+  secretInput.close();
   for (const job of activeJobs.values()) job.child.kill('SIGTERM');
   process.exit(0);
 }
@@ -5904,12 +5997,12 @@ if (WORKER_MODE) {
   });
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); secretInput.onBoot(); }
   if (ADMIN_MODE) startTma();
 } else {
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); secretInput.onBoot(); }
   startTma();
   pollLoop();
 }

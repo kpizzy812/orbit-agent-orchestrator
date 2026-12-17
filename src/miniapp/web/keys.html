@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <title>Orbit · Private keys</title>
+  <link rel="stylesheet" href="/setup.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+</head>
+<body class="setup-page">
+  <main>
+    <h1 data-i18n>Vast and Hugging Face keys</h1>
+    <p data-i18n>Keys are sent directly to your server over HTTPS and never enter the Telegram chat, logs, history or agents. Only configured status is shown.</p>
+
+    <form class="keys-card" id="form-vast" autocomplete="off">
+      <div class="keys-head">
+        <strong>VAST_API_KEY</strong>
+        <span class="keys-status" id="status-vast" data-i18n>Checking…</span>
+      </div>
+      <input id="input-vast" type="password" placeholder="Paste Vast API key" data-i18n-attrs="placeholder" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="keys-actions">
+        <button type="submit" id="save-vast" data-i18n>Save Vast key</button>
+        <button type="button" class="secondary" id="clear-vast" data-i18n hidden>Remove Vast key</button>
+      </div>
+    </form>
+
+    <form class="keys-card" id="form-hf" autocomplete="off">
+      <div class="keys-head">
+        <strong>HF_TOKEN</strong>
+        <span class="keys-status" id="status-hf" data-i18n>Checking…</span>
+      </div>
+      <input id="input-hf" type="password" placeholder="Paste Hugging Face token (optional)" data-i18n-attrs="placeholder" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="keys-actions">
+        <button type="submit" id="save-hf" data-i18n>Save HF token</button>
+        <button type="button" class="secondary" id="clear-hf" data-i18n hidden>Remove HF token</button>
+      </div>
+    </form>
+
+    <p role="status" id="notice"></p>
+    <footer>
+      <button type="button" id="refresh" data-i18n>Refresh status</button>
+      <button type="button" id="close" data-i18n hidden>Back to chat</button>
+    </footer>
+  </main>
+  <script type="module" src="/keys.js"></script>
+</body>
+</html>

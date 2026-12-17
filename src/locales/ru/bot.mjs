@@ -570,4 +570,8 @@ export default {
   '📊 Subscription': '📊 Подписка',
   'The usage report is unavailable: {error}': 'Отчёт об usage недоступен: {error}',
   'Subscription usage, forecast and token statistics': 'Расход подписки, прогноз и статистика токенов',
+  '⚙️ Settings': '⚙️ Настройки',
+  'Settings are available to the administrator only.': 'Настройки доступны только администратору.',
+  'Action failed': 'Не удалось выполнить действие',
+  'Bot settings and Vast / Hugging Face keys': 'Настройки бота и ключи Vast / Hugging Face',
 };

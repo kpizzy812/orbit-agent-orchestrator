@@ -31,3 +31,25 @@
 .setup-page footer { display: flex; flex-wrap: wrap; gap: 8px; }
 .setup-page footer button { flex: 1 1 auto; }
 .setup-page button:disabled { opacity: .6; }
+.keys-card {
+  margin: 14px 0;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid #8884;
+}
+.keys-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.keys-status { font-size: 0.9rem; opacity: .85; }
+.keys-card input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 44px;
+  padding: 0 12px;
+  border-radius: 10px;
+  border: 1px solid #8886;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  margin-bottom: 10px;
+}
+.keys-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.keys-actions button.secondary { background: transparent; color: var(--tg-theme-link-color, #00665c); border: 1px solid currentColor; }

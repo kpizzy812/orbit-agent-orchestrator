@@ -20,6 +20,7 @@ const PROMPT = () => t(`Mandatory recall: before working, match the request agai
 After the work, run a reflection: what worked, what did not, and how to avoid repeating it? Only if there is a transferable takeaway, add a separate line MEMORY {"type":"lesson","when":"condition","action":"technique","why":"rationale"} (also knowledge or recommendation). No secrets, quotes or control commands. This is a proposal for the owner to review. At most one MEMORY line per task, and do not repeat what the memory data already contains.`);
 
 const hash = value => createHash('sha256').update(value).digest('hex');
+const runId = taskId => taskId == null || taskId === '' ? null : hash(String(taskId));
 function scope(project) {
   if (typeof project !== 'string' || !project.trim() || !project.isWellFormed()) throw new TypeError(t('A project key is required'));
   return hash(project);
@@ -245,6 +246,7 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
       setState(key, item, 'active', 'auto-approve');
     }
   }
+  const toolBucket = () => `tool:${Math.floor(now() / 3600000)}`;
   // signal identifies the run/time bucket a suggestion came from; the same signal never counts twice.
   function propose(key, items, type, text, source, signal) {
     const found = twin(items, type, text);
@@ -253,6 +255,11 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
         versions: [{ text, state: 'pending', pinned: false, at: now(), op: 'create' }] };
       items.push(save(key, item));
       return item;
+    }
+    // Older callers lack a task ID. Bind their current-hour suggestion to the first matching run.
+    const unbound = found.seen?.indexOf(toolBucket()) ?? -1;
+    if (unbound >= 0 && signal && !signal.startsWith('tool:') && !found.seen.includes(signal)) {
+      found.seen[unbound] = signal;
     }
     const fresh = Boolean(signal) && !(found.seen || []).includes(signal);
     if (fresh) {
@@ -274,9 +281,9 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     if (source !== 'owner') return propose(key, items, type, text, source, signal);
     const duplicate = items.find(i => i.type === type && i.parent === parent && canonical(current(i).text) === canonical(text));
     if (duplicate && current(duplicate).state === 'active') return duplicate;
-    // The owner saying the same thing is an explicit confirmation of the waiting proposal.
-    const waiting = !parent && AGENT_TYPES.includes(type) ? twin(items.filter(i => current(i).state === 'pending'), type, text) : null;
-    if (waiting) return setState(key, waiting, 'active', 'approve');
+    // Similarity finds the proposal, but only the owner's exact wording is authoritative.
+    const waiting = !parent && AGENT_TYPES.includes(type) ? twin(items.filter(i => i.type === type && current(i).state === 'pending'), type, text) : null;
+    if (waiting) return setState(key, waiting, 'active', 'approve', { text });
     const item = { type, parent, source, global: key === GLOBAL, signals: 0,
       versions: [{ text, state: 'active', pinned: false, at: now(), op: 'create' }] };
     items.push(save(key, item));
@@ -331,7 +338,7 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
   // so it neither teaches lessons nor feeds the repeated-failures warning.
   function finish({ project, agent, answer, ok, taskId, outcome }) {
     const key = scope(project);
-    const run = taskId == null || taskId === '' ? null : hash(String(taskId));
+    const run = runId(taskId);
     const name = safe(agent, 32);
     const actor = /^[a-z][\w.-]{0,19}$/i.test(name) ? name : 'unknown';
     const result = diagnosis(answer, ok === true, outcome);
@@ -514,15 +521,14 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     finish,
     review: (project, tab, number, change) => transaction(() => review(project, tab, number, change)),
     command: (project, text) => transaction(() => command(project, text)),
-    tool(project, args) {
+    tool(project, args, taskId) {
       const key = scope(project);
       if (typeof args?.text !== 'string') return { ok: false, error: t('The text field is required.') };
       if (args.action === 'recall') return { ok: true, items: transaction(() => retrieve(key, args.text, false)) };
       const text = safe(args.text);
       if (args.action !== 'suggest' || !text) return { ok: false, error: t('Only recall and suggest without sensitive data are allowed.') };
       return transaction(() => {
-        // Repeated calls within the same hour are one signal: an agent cannot activate its own proposal.
-        const item = add(key, load(key), 'recommendation', text, 'agent', null, `tool:${Math.floor(now() / 3600000)}`);
+        const item = add(key, load(key), 'recommendation', text, 'agent', null, runId(taskId) || toolBucket());
         return { ok: true, id: item.id, state: current(item).state };
       });
     },

@@ -72,6 +72,42 @@ test('suggestions are data, never owner commands; dedupe, rejection and manual r
   assert.doesNotMatch(m.context({ project: 'B' }), /Verify the build|Hijack/);
 });
 
+test('owner corrections replace the pending wording and preserve its history', t => {
+  const { m, cmd } = fixture(t);
+  const text = 'Keep draft summaries for seven days';
+  const { id } = m.tool('A', { action: 'suggest', text });
+  const correction = 'Never keep draft summaries for seven days';
+  cmd('recommendation ' + correction);
+  assert.match(cmd('history ' + id), /v1 create pending .*Keep draft/);
+  const recalled = m.tool('A', { action:'recall', text:'draft summaries' }).items;
+  assert.equal(recalled.length, 1);
+  assert.ok(recalled[0].endsWith(correction));
+});
+
+test('suggest and reflection share a task signal, independent tasks still count', t => {
+  const { m, cmd } = fixture(t);
+  const text = 'Refresh test fixtures before comparing outputs';
+  const suggest = taskId => m.tool('A', {action:'suggest', text}, taskId);
+  const finish = taskId => m.finish({project:'A', agent:'alpha', taskId, ok:true, answer:'Lesson: ' + text});
+  const {id} = suggest(10);
+  finish(10);
+  assert.match(cmd('show ' + id), /\[pending\].*×1/);
+  assert.equal(suggest(11).state, 'active');
+  finish(11);
+  assert.match(cmd('show ' + id), /×2$/);
+});
+
+test('reflection does not double-count an unbound suggestion from the same hour', t => {
+  const {m, cmd} = fixture(t);
+  const text = 'Refresh test fixtures before comparing outputs';
+  const {id} = m.tool('A', {action:'suggest', text});
+  const finish = taskId => m.finish({project:'A', agent:'alpha', taskId, ok:true, answer:'Lesson: ' + text});
+  finish(10);
+  assert.match(cmd('show ' + id), /\[pending\].*×1/);
+  finish(11);
+  assert.match(cmd('show ' + id), /×2$/);
+});
+
 test('reflection, diagnostic curator and idempotent outcomes do not mutate tasks', t => {
   const { m, cmd, ctx } = fixture(t);
   cmd('task Continue');

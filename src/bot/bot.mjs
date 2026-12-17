@@ -2744,7 +2744,7 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, taskId: task.id, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
   if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }

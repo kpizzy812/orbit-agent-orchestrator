@@ -136,7 +136,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     if (Object.hasOwn(args,'approval')) requireThat(route.leader === true && !route.workerNotice && ['send','delegate'].includes(action), t('Only the orchestrator can request approval.'));
     if (route.shortcutId) requireThat(allowed(route) && route.leader && !route.workerNotice && !route.from && !route.meeting && action !== 'suggest',t('The Siri action is unavailable.'));
     const project = route.leader ? '@orchestrator' : route.projectKey;
-    if (action === 'recall' || action === 'suggest') return memory.tool(project, { action, text });
+    if (action === 'recall' || action === 'suggest') return memory.tool(project, { action, text }, route.taskId);
     requireThat(allowed(route), t('Orchestration is off or has changed.'));
     const siri = Boolean(route.shortcutId);
     // Never derive voice provenance from tool arguments, a generic voice flag, or model text.

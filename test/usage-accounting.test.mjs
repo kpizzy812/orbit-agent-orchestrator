@@ -387,8 +387,8 @@ function delegateFixture(mode, verdict) {
   const state = { onboarding: { step: 'done' } };
   const tasks = [];
   const f = { known: true, verdict, binding: 'five_hour', draft: false, windows: { five_hour: { p50: 0.3, p80: 0.4, left: 0.2 } } };
-  const usage = { mode, forecast: () => ({ f }), describe: () => 'Task ~30% of the 5-hour window.', classify: () => 'feature', line: () => 'WINDOW-LINE' };
-  const bus = createOrchestra({ state, owner: 42, save() {}, agents: () => ['claude'], projects: () => ['app'], sessions: () => [], memory: { context: () => '' },
+  const usage = { mode, forecast: () => ({ f }), plan: () => null, describe: () => 'Task ~30% of the 5-hour window.', classify: () => 'feature', line: () => 'WINDOW-LINE' };
+  const bus = createOrchestra({ state, owner: 42, save() {}, agents: () => ['claude'], projects: () => ['app'], sessions: () => [], memory: { context: () => '' }, scheduler: { schedule: (r) => ({ id: 'timer-1', ...r }), list: () => [], cancel() {}, observe() {} },
     notifyApproval: async () => ({ message_id: 1 }), submit: (dest, prompt, meta) => { tasks.push({ prompt, meta }); return { queued: true }; }, usage });
   bus.configure({ chatId: 42, threadId: 0, agent: 'claude' });
   const route = { generation: state.orchestra.generation, leader: true, workId: 'lead-work' };
@@ -406,12 +406,13 @@ test('delegate in advise mode starts the task and reports the forecast; the chil
   assert.equal(res.usage.left, 20);
 });
 
-test('delegate in enforce mode refuses what does not fit, and lets through what fits or is off', async () => {
-  const refused = delegateFixture('enforce', 'no');
-  await assert.rejects(refused.delegate({}, refused.background), /does not fit/);
-  assert.equal(refused.tasks.length, 0);
-  assert.equal((await refused.delegate()).usage.fits, 'no', 'a task the owner asked for himself is never held back');
-  assert.equal(refused.tasks.length, 1);
+test('delegate in enforce mode stores what does not fit instead of starting it, and lets through what fits or is off', async () => {
+  const held = delegateFixture('enforce', 'no');
+  const res = await held.delegate({}, held.background);
+  assert.equal(res.deferred, true);
+  assert.equal(held.tasks.length, 0, 'nothing started now');
+  assert.equal((await held.delegate()).usage.fits, 'no', 'a task the owner asked for himself is never held back');
+  assert.equal(held.tasks.length, 1);
   const fine = delegateFixture('enforce', 'fits');
   assert.equal((await fine.delegate()).usage.fits, 'fits');
   const off = delegateFixture('off', 'no');

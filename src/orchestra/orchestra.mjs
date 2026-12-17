@@ -6,6 +6,7 @@ import { createApprovals } from './orchestra-approvals.mjs';
 import { randomUUID } from 'node:crypto';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
+import { WAKE_SLACK_MS, deferTask, reconcile, wake, wakeIdOf } from './usage-defer.mjs';
 
 const LEAD = 'orchestrator';
 // Depth ceiling for worker-to-worker send chains (leader hops start a fresh chain, see tool()).
@@ -228,7 +229,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         ...(route.leader && route.workId ? { parentWork:route.workId } : {}),
         ...(notice ? { workerNotice:true, noForward:true, sourceProject:route.projectKey } : {}),
       };
-      // Subscription forecast: advice for the leader, and with USAGE_PLAN=enforce a refusal while the window cannot take the task.
+      // Subscription forecast: advice for the leader, and with USAGE_PLAN=enforce a stored task with a timer at the reset while the window cannot take it.
       let usageNote = null;
       if (action === 'delegate' && usage && usage.mode !== 'off' && route.leader) {
         const family = /opus|sonnet|haiku/i.exec(String(args.model || ''))?.[0]?.toLowerCase() || null;
@@ -237,8 +238,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
           const w = fc.windows[fc.binding] || {};
           usageNote = { fits: fc.verdict, window: fc.binding, p50: Math.round(w.p50 * 100), p80: Math.round(w.p80 * 100), left: Math.round((w.left ?? 0) * 100), rough: Boolean(fc.draft), text: usage.describe(fc) };
           if (usage.mode === 'enforce' && fc.verdict === 'no' && !ownerDirected && !Object.hasOwn(args,'approval')) {
+            // Not refused and not forgotten: a stored task and a real timer at the window reset (+ margin); it starts by itself.
+            const resetAt = fc.wins?.[fc.binding]?.resetsAt;
+            const wakeAt = resetAt ? resetAt + WAKE_SLACK_MS : now() + 15 * 60_000;
+            const alt = usage.plan?.([{ id: 'probe', type: fc.type, family: fc.family }])?.decisions?.[0];
+            const entry = deferTask(s, { schedule: r => scheduler.schedule(r), save }, { dest, text, meta, type: fc.type, family: fc.family, priority: 1, wakeAt,
+              ...(alt?.decision === 'downgrade' ? { suggest: alt.model } : {}) }, now());
             log('usage_deferred', targetOf(route), args.project);
-            throw Object.assign(new Error(t('Not started: the subscription forecast says the task does not fit. {forecast} Delegate it to a lighter model (sonnet, haiku) or schedule it after the reset with orchestra_schedule.', { forecast: usageNote.text })), { status: 429 });
+            return { deferred: true, id: entry.id, wakeAt: entry.wakeAt, long: entry.wakeAt - now() > 86_400_000, ...(entry.suggest ? { suggest: entry.suggest } : {}),
+              usage: usageNote, note: t('The task is stored and will start by itself after the window reset ({forecast}). A lighter model may fit now: delegate again with model sonnet or haiku.', { forecast: usageNote.text }) };
           }
         }
       }
@@ -479,8 +487,17 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     await approvals.drain();
     for (const m of s.meetings) if (now()-m.at > 600000) await summarize(m);
     scheduler.resumeDeferred?.(() => quotaHeldUntil(state, leader().agent, now()));
+    if (reconcile(s, scheduler.list(), now())) save();
     await scheduler.tick(running, async ({ deliveryId, reason, trigger }) => {
       if (s.delivered.includes(deliveryId)) return;
+      const deferred = wakeIdOf(reason);
+      if (deferred) { // a task the forecast postponed: re-check the window and start what fits (usage-defer.mjs)
+        await wake(s, deferred, { schedule: r => scheduler.schedule(r), dispatch: (dest, text, meta) => dispatch(dest, text, meta), save,
+          plan: usage?.plan, hold: usage?.hold, cfg: usage?.waveCfg }, now());
+        s.delivered = [...s.delivered.slice(-199), deliveryId];
+        save();
+        return;
+      }
       // Explicit quota with a known reset time: the event is not lost, it is deferred until the reset.
       const heldUntil = quotaHeldUntil(state, leader().agent, now());
       if (heldUntil) throw Object.assign(new Error(t('The agent quota is exhausted')), { deferUntil: heldUntil });

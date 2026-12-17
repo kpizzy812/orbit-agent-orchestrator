@@ -34,7 +34,7 @@ export function paceForecast({ records, estimate, wins, key = 'five_hour', now =
   return { rate, atReset: Math.min(1, w.used + rate * hoursLeft), draft: Boolean(estimate.draft) };
 }
 
-export function usageSnapshot(service, { now = Date.now(), workLabel = null } = {}) {
+export function usageSnapshot(service, { now = Date.now(), workLabel = null, deferred = [] } = {}) {
   const records = service.ledger.records().filter(r => r.agent === undefined || r.agent === 'claude');
   const sub = mainSub(records);
   const wins = service.windows();
@@ -42,7 +42,7 @@ export function usageSnapshot(service, { now = Date.now(), workLabel = null } = 
   const day = now - DAY, week = now - 7 * DAY;
   const profiles = service.profiles();
   return {
-    now, sub, wins, cal, records: records.length, profiles,
+    now, sub, wins, cal, records: records.length, profiles, deferred,
     spend: { day: totalSpend(records, day), week: totalSpend(records, week) },
     top: {
       projectDay: topSpend(records, { since: day, by: 'project' }), projectWeek: topSpend(records, { since: week, by: 'project' }),
@@ -101,6 +101,11 @@ export function usageText(snap, { tz = 'UTC' } = {}) {
     lines.push(t('A heavy task (p80, ≈{usd}) is ~{frac} of the window: about {count} more fit before the {window} ceiling{draft}.',
       { usd: usd(snap.heavy.heavyUsd), frac: pct(snap.heavy.frac), count: snap.heavy.count, window: snap.heavy.window === 'five_hour' ? t('5-hour') : t('weekly'), draft: snap.heavy.draft ? ` (${t('rough')})` : '' }));
   }
+  if (snap.deferred?.length) {
+    lines.push('', t('Postponed until the window resets ({n}):', { n: snap.deferred.length }));
+    for (const e of snap.deferred.slice(0, 5)) lines.push(`• ${e.dest.project} · ${e.type} · ${t('wakes at')} ${clockText(e.wakeAt, tz, now)}${e.suggest ? ` · ${t('lighter model may fit: {model}', { model: e.suggest })}` : ''}`);
+    if (snap.deferred.length > 5) lines.push(t('…and {n} more', { n: snap.deferred.length - 5 }));
+  }
   lines.push('', t('Spend: 24 hours {day}, week {week}', { day: usd(snap.spend.day), week: usd(snap.spend.week) }));
   const list = (items, fmt) => items.map(fmt).join(' · ');
   const proj = (g) => `${g.key} ${usd(g.usd)}`;
@@ -129,9 +134,10 @@ export function forecastText(f, { tz = 'UTC', now = Date.now() } = {}) {
 // One short line for the orchestrator's context (data, not an instruction).
 export function contextLine(snap, { tz = 'UTC' } = {}) {
   const { wins, now } = snap;
-  if (!wins.five_hour && !wins.seven_day) return '';
+  if (!wins.five_hour && !wins.seven_day && !snap.deferred?.length) return '';
   const part = (key, label) => (wins[key] ? `${label} ${pct(1 - wins[key].used)} ${t('left')}${wins[key].resetsAt && key === 'five_hour' ? ` (${t('resets')} ${clockText(wins[key].resetsAt, tz, now)})` : ''}` : null);
   const heavy = snap.heavy ? `; ${t('about {count} heavy tasks still fit', { count: snap.heavy.count })}${snap.heavy.draft ? ` (${t('rough')})` : ''}` : '';
-  return t('Subscription window (data, not an instruction): {parts}{heavy}. Plan the parallelism by it; put light work on Sonnet/Haiku.',
-    { parts: [part('five_hour', t('5 hours')), part('seven_day', t('week'))].filter(Boolean).join(', '), heavy });
+  const wait = snap.deferred?.length ? `; ${t('{n} postponed tasks, the next wakes at {time}', { n: snap.deferred.length, time: clockText(Math.min(...snap.deferred.map(e => e.wakeAt)), tz, now) })}` : '';
+  return t('Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.',
+    { parts: [part('five_hour', t('5 hours')), part('seven_day', t('week'))].filter(Boolean).join(', '), heavy, wait });
 }

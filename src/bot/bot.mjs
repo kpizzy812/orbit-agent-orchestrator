@@ -24,6 +24,7 @@ import { voiceLink } from '../voice/voice-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
+import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
 import { clockText, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
@@ -1400,6 +1401,10 @@ const usageHooks = {
   // { type, family } -> forecast (never throws); the delegate tool decides what to do with it
   forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
   plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
+  // The limit queue (paused sessions) goes first: deferred tasks wait while it still has sessions to bring back.
+  hold: (now) => { const q = limitStore(state); return waitingEntries(state).length ? Math.max(q.nextWaveAt || 0, now + 5 * 60_000) : 0; },
+  get waveCfg() { return { waveSize: LIMIT_CFG.waveSize, wavePauseMs: LIMIT_CFG.wavePauseMs }; },
+  deferred: () => waitingDeferred(state.orchestra || {}),
   describe: (f) => forecastText(f, { tz: QUOTA_TZ }),
   classify: classifyTask,
 };
@@ -2174,7 +2179,7 @@ async function syncProjectTopics(chatId, threadId) {
 // --- UI Payloads ---
 // /usage: the subscription windows, calibrated capacity, spend tops and the forecast (usage-report.mjs); plain text, owner only.
 function subscriptionUsageText() {
-  try { return usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel }), { tz: QUOTA_TZ }).slice(0, 3900); }
+  try { return usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ }).slice(0, 3900); }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
 }
 const usageButtons = () => ({ inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });

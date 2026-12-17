@@ -26,7 +26,7 @@ Any additional local-model agent can be declared private with `ORBIT_PRIVATE_AGE
 
 ## Server variables
 
-In `/etc/agy-bot/vast.env` (read only by the `orbit-vast@.service` gateway; never by the bot, an agent or the chat):
+In `/etc/agy-bot/vast.env` (override path with `VAST_ENV_FILE`; read by the `orbit-vast@.service` gateway; never exposed to agents or chat):
 
 - `VAST_API_KEY` (required) - Vast.ai key.
 - `BUDGET_USD` - spend cap per launch (the bot also passes the limit from `/vast coder 10`).
@@ -36,9 +36,19 @@ In the bot `.env`:
 
 - `VAST_IDLE_MINUTES` - stop the GPU after this many idle minutes (default 30, `0` = off).
 - `VAST_ENDPOINT` - address of the local gateway, loopback only (default `http://127.0.0.1:4000`; must match `PROXY_PORT`).
+- `VAST_ENV_FILE` - optional override for the Vast credentials file (default `/etc/agy-bot/vast.env`).
 - `ORBIT_PRIVATE_AGENTS` - optional extra agent ids treated as private.
 
-The bot removes every `VAST_*` and `HF_TOKEN` variable from the environment of all agent processes.
+The bot removes every `VAST_*`, `HF_TOKEN` and `HUGGING_FACE*` variable from the environment of all agent processes.
+
+## Managing Vast and Hugging Face keys
+
+From `/settings` (or Menu → **Settings → Vast & Hugging Face keys**), the trusted administrator in a **private chat** with the bot can view boolean configuration status (never values, prefixes or lengths) and set, update or remove `VAST_API_KEY` and `HF_TOKEN`:
+
+- **Secure Mini App form (recommended when `TMA_URL` is configured):** opens `/keys.html` over HTTPS authenticated with Telegram Mini App `initData` (`GET`/`POST /api/private/keys`). Password-masked inputs are cleared immediately after submission and on page hide; the secret never enters Telegram chat, Bot API message updates or chat queues.
+- **One-time chat input:** arms a single-use 2-minute window scoped strictly to the owner's private chat (`/cancel` or the Cancel button aborts). Incoming private messages are intercepted before logs, batches, commands, history, queues and agents, and immediately auto-deleted (`deleteMessage`) even on validation error, storage error, timeout or restart. If deletion fails, the bot warns the owner and does not save.
+- **Timeout and restart leak guard:** state metadata only (`key`, `status`, timestamps — never any secret) is flushed synchronously to `state.json`. If the input window expires or the bot restarts while armed, input fails closed into a 10-minute quarantine that deletes and blocks the next private message from reaching agents until the owner taps **Resume normal chat**, sends `/cancel`, or starts a fresh entry.
+- **Protected storage:** written atomically (`0600`, symlink-checked) to `VAST_ENV_FILE` (`/etc/agy-bot/vast.env`), preserving comments and other variables such as `BUDGET_USD`. Changes take effect on the next Vast start.
 
 ## Model and GPU
 
@@ -63,7 +73,11 @@ Sealed means: private and no cloud grant.
 - Granting cloud access also lets cloud agents resume that project's earlier sessions.
 - Existing history of a project you flag stays on disk; cloud sessions made earlier are simply blocked.
 - The name-based export check is heuristic (names under 3 characters are ignored).
+- Chat-based key input briefly transits Telegram's servers (and in gateway mode, Node IPC plus the inbound `textLength` metadata log in `gateway.mjs`) before `deleteMessage` executes, and may appear in device notifications or client cache. Use the HTTPS Mini App form (`TMA_URL`) or edit `/etc/agy-bot/vast.env` directly over SSH to keep secrets out of Telegram completely.
+- `deleteMessage` depends on Telegram Bot API availability; if deletion fails, the message remains in chat until deleted manually (the bot warns and refuses to save).
+- The post-expiry / post-restart leak guard lasts 10 minutes (or one caught message); messages sent after that quarantine window revert to normal chat routing.
+- Writing `/etc/agy-bot/vast.env` requires filesystem write access for the bot process; non-root setups need an explicit `VAST_ENV_FILE` or matching permissions. Updating keys does not restart an active GPU instance and syntax validation does not make a live Vast.ai / Hugging Face API call.
 
 ## Tests
 
-`test/private-*.test.mjs` (policy, orchestrator routing and isolation, UI, idle stop, guard, lint, bot-level refusal), plus the export test in `test/export-public.test.mjs`.
+`test/private-*.test.mjs` (policy, orchestrator routing and isolation, UI, idle stop, guard, lint, bot-level refusal, protected key storage and one-time secret input), plus the export test in `test/export-public.test.mjs`.

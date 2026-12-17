@@ -105,6 +105,19 @@ function isClaudeConfiguredUncached(env = process.env) {
   }
 }
 
+// result.modelUsage: { "<model id>": { inputTokens, outputTokens, cacheReadInputTokens, cacheCreationInputTokens, costUSD } }
+function modelBreakdown(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const n = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : 0);
+  const out = {};
+  for (const [id, m] of Object.entries(raw).slice(0, 12)) {
+    if (!m || typeof m !== 'object') continue;
+    out[String(id).slice(0, 80)] = { input: n(m.inputTokens), output: n(m.outputTokens), cacheRead: n(m.cacheReadInputTokens),
+      cacheCreation: n(m.cacheCreationInputTokens), costUsd: n(m.costUSD) };
+  }
+  return out;
+}
+
 function splitExtraArgs(raw) {
   if (!raw || !raw.trim()) return [];
   return raw.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g)?.map((s) => s.replace(/^["']|["']$/g, '')) || [];
@@ -286,6 +299,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
           acc.convId = evt.session_id;
           if (first) acc.onInit?.(evt.session_id);
         }
+        if (evt.type === 'system' && evt.subtype === 'init' && typeof evt.model === 'string') acc.model = evt.model.slice(0, 80);
         if (evt.type === 'stream_event' && !evt.parent_tool_use_id && evt.event?.type === 'content_block_delta' && evt.event.delta?.type === 'text_delta' && typeof evt.event.delta.text === 'string') {
           acc.onTextDelta?.(evt.event.delta.text, acc.streamed);
         }
@@ -332,7 +346,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
           }
         } else if (evt.type === 'rate_limit_event') {
           // Subscription windows (5 hours, week): utilization and reset time, reported by the CLI itself.
-          if (!evt.parent_tool_use_id && evt.rate_limit_info && typeof evt.rate_limit_info === 'object') acc.rateLimit = evt.rate_limit_info;
+          if (!evt.parent_tool_use_id && evt.rate_limit_info && typeof evt.rate_limit_info === 'object') { acc.rateLimit = evt.rate_limit_info; acc.rateLimitAt = Date.now(); }
         } else if (evt.type === 'result') {
           if (evt.parent_tool_use_id) { acc.subagents?.delete(evt.parent_tool_use_id); return; }
           if (typeof evt.result === 'string') acc.finalText = evt.result;
@@ -347,8 +361,12 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
               output,
               thinking: 0,
               cacheRead,
+              cacheCreation: Number(evt.usage.cache_creation_input_tokens || 0),
               total: input + output,
               costUsd: Number(evt.total_cost_usd || 0),
+              turns: Number(evt.num_turns || 0),
+              // Per model, helpers started by the session included (the CLI sums them into the result).
+              models: modelBreakdown(evt.modelUsage),
             };
           }
           acc.onTurnResult?.(evt);

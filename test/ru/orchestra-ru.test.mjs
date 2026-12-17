@@ -54,3 +54,57 @@ test('Russian catalog drives replies, the soul header, memory and the hosted tex
   assert.equal(out.accepted, 'Принято: 0');
   assert.equal(out.ago, '3 с назад');
 });
+
+test('Russian orchestrator limit notice renders queue confirmation, reason, reset and provider button', { skip }, () => {
+  const out = run(`
+    import { mkdtempSync, rmSync } from 'node:fs';
+    import { tmpdir } from 'node:os';
+    import { join } from 'node:path';
+    import { connectOrchestra } from './src/orchestra/orchestra-bot.mjs';
+    const dir = mkdtempSync(join(tmpdir(), 'orch-ru-'));
+    const state = { onboarding: { step: 'done' }, contexts: {}, jobs: {}, history: {} };
+    const sent = [];
+    const agents = [
+      { id: 'claude', name: 'Claude Code', shortName: 'Claude', resolvedBin: '/bin/claude' },
+      { id: 'codex', name: 'Codex CLI', shortName: 'Codex', resolvedBin: '/bin/codex' },
+    ];
+    let failSave = false;
+    const api = connectOrchestra({
+      state, dir, owner: 42, save() { if (failSave) throw new Error('ENOSPC /secret/path'); },
+      getCtx: (c, t) => state.contexts[c + ':' + t] || { chatId: 42, threadId: 0, projectKey: 'app', agentId: 'claude' },
+      getJobKey: c => 't:' + c.threadId, getProjectDir: p => '/p/' + p,
+      registry: { list: () => agents, getExact: id => agents.find(a => a.id === id) || null },
+      trusted: false, listProjects: () => ['app'], activeJobs: new Map(),
+      enqueueTask: () => ({ queued: false }), stopJob: () => true,
+      createProjectTopic: async (chatId, k, title, o) => (state.contexts[chatId + ':11'] = { chatId, threadId: 11, isTopic: true, projectKey: k, agentId: o.agentId }),
+      topicDeepLink: () => 'link',
+      tgSend: async (chatId, threadId, text, opts) => { sent.push({ text, ...opts }); return { message_id: sent.length }; },
+      formatReset: () => '16:20 (МСК)',
+      log() {},
+    });
+    await api.command({ chatId: -100, threadId: 1, projectKey: 'app', agentId: 'claude' }, '/orchestrator', 'on', true);
+    const ctx = state.contexts['-100:11'];
+    await api.notifyLimit(ctx, { agentId: 'claude', limitKind: 'five_hour', until: 1234567890000, episodeAt: 1, actor: 42 });
+    const notice = sent.at(-1);
+    await api.callback(ctx, 'orch:agents', () => {}, 42, 1);
+    const picker = sent.at(-1);
+    const codexBtn = picker.reply_markup.inline_keyboard.flat().find(b => b.text === 'codex');
+    failSave = true;
+    let errView = null;
+    await api.callback(ctx, codexBtn.callback_data, p => { errView = p; }, 42, 2);
+    api.close();
+    rmSync(dir, { recursive: true, force: true });
+    console.log(JSON.stringify({
+      text: notice.text,
+      button: notice.reply_markup?.inline_keyboard?.[0]?.[0]?.text || null,
+      picker: picker.text,
+      errText: errView?.text || null,
+    }));`);
+  assert.match(out.text, /Сообщение в очереди \(5-часовой лимит Claude; сброс: 16:20 \(МСК\)\)/);
+  assert.match(out.text, /Провайдер сам не меняется/);
+  assert.equal(out.button, '🤖 Выбрать другого провайдера');
+  assert.match(out.picker, /ожидающие сообщения сохраняются в очереди при совместимой смене/);
+  assert.match(out.picker, /ограничений приватности/);
+  assert.match(out.errText, /Не удалось переключить лидера и сохранить состояние/);
+  assert.doesNotMatch(out.errText, /ENOSPC|\/secret/);
+});

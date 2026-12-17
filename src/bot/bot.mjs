@@ -28,7 +28,7 @@ import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
 import { detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
-import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
@@ -1456,7 +1456,10 @@ const orchestra = connectOrchestra({
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
   activeJobs, enqueueTask, stopJob, handoffLeader, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
+  editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+const isOwnerLeaderTurn = (task) => Boolean(task?.orchestra?.leader && !task.orchestra.voice && ownerTurn(task));
 const privateUi = createPrivateUi({
   privacy, listProjects, isTrusted: TRUSTED_OWNER,
   currentProject: (ctx) => ctx.projectKey,
@@ -2792,8 +2795,19 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     if (task.quotaContinuation) return { queued: true, taskId: task.id };
     if (limitHeld.has(jobKey) && !activeJob && !startingJobs.has(jobKey)) {
       // This queue is paused by the subscription limit: the task is kept and starts after the reset.
-      if (!task.quiet && !task.orchestra) {
-        const reset = formatOwnerReset(limitStore(state).entries[jobKey]?.until, QUOTA_TZ);
+      const entry = limitStore(state).entries[jobKey];
+      const until = entry?.until || (task.agentId === 'claude' ? claudePool.limitFor({ convId: task.explicitConvId }).until : 0) || quotaHeldUntil(state, task.agentId) || null;
+      if (isOwnerLeaderTurn(task)) {
+        await orchestra.notifyLimit(ctx, {
+          agentId: entry?.agentId || task.agentId,
+          limitKind: entry?.limitKind || 'usage',
+          until,
+          episodeAt: entry?.at ?? null,
+          replyToMsgId: task.userMsgId || task.replyToMsgId || null,
+          actor: OWNER_ID,
+        });
+      } else if (!task.quiet && !task.orchestra) {
+        const reset = formatOwnerReset(entry?.until, QUOTA_TZ);
         await tgSend(ctx.chatId, ctx.threadId, reset
           ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
           : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
@@ -2989,7 +3003,20 @@ async function runTaskBody(task) {
     const lim = claudePool.limitFor({ convId });
     if (lim.until > Date.now()) {
       holdForLimit(task, { convId, until: lim.until, limitKind: 'usage', source: 'event', sub: lim.subId, kind: task.quotaContinuation ? 'resume' : 'task', label });
-      if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
+      if (task.orchestra?.leader && !task.resumeAfterRestart) {
+        const waitingOwner = isOwnerLeaderTurn(task) ? task : getQueue(jobKey).find(isOwnerLeaderTurn);
+        if (waitingOwner) {
+          const entry = limitStore(state).entries[jobKey];
+          await orchestra.notifyLimit(ctx, {
+            agentId: agent.id,
+            limitKind: entry?.limitKind || 'usage',
+            until: lim.until,
+            episodeAt: entry?.at ?? null,
+            replyToMsgId: waitingOwner.userMsgId || waitingOwner.replyToMsgId || null,
+            actor: OWNER_ID,
+          });
+        }
+      } else if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
         const reset = formatOwnerReset(lim.until, QUOTA_TZ);
         await tgSend(chatId, threadId, reset
           ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
@@ -3531,6 +3558,20 @@ async function runTaskBody(task) {
     holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
       sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
     console.log(JSON.stringify({ event: 'limit.hold', jobKey, until: limitHold.until, source: limitHold.source, kind: limitHold.kind }));
+    if (task.orchestra?.leader && !task.resumeAfterRestart) {
+      const waitingOwner = isOwnerLeaderTurn(task) ? task : getQueue(jobKey).find(isOwnerLeaderTurn);
+      if (waitingOwner) {
+        const entry = limitStore(state).entries[jobKey];
+        await orchestra.notifyLimit(latestCtx, {
+          agentId: agent.id,
+          limitKind: limitHold.kind,
+          until: limitHold.until,
+          episodeAt: entry?.at ?? null,
+          replyToMsgId: waitingOwner.userMsgId || waitingOwner.replyToMsgId || null,
+          actor: OWNER_ID,
+        });
+      }
+    }
     return;
   }
   if (wasStopped) {

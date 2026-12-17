@@ -66,3 +66,93 @@ test('restart: a persisted queue is read back and the waves continue where they 
   await runLimitTick(afterRestart, deps(afterRestart), ready + 15 * MIN);
   assert.equal(resumed.length, 6);
 });
+
+// The glue block of bot.mjs, run with stand-ins for Telegram, the queue and the CLI.
+async function glue(over = {}) {
+  const { t } = await import('../src/i18n.mjs');
+  const lq = await import('../src/bot/limit-queue.mjs');
+  const from = src.indexOf('// ---- Subscription limit: paused sessions');
+  const code = src.slice(from, src.indexOf('if (LIMIT_ON) setInterval(limitTick'));
+  const log = { sent: [], edited: [], started: [], saved: 0, probes: 0 };
+  const deps = {
+    ENV: {}, QUOTA_TZ: 'Europe/Berlin', state: { jobs: {} }, startingJobs: new Set(), activeJobs: new Map(), drainingForRestart: false,
+    persistJob: (key, task) => { if (task) deps.state.jobs[key] = { active: task, queued: [] }; else delete deps.state.jobs[key]; },
+    saveStateNow() { log.saved++; }, saveState() { log.saved++; }, OWNER_ID: 7, DATA_DIR: '/tmp',
+    tg: async (method, body) => { if (method === 'editMessageText') { log.edited.push(body.text); return { ok: true }; } return null; },
+    tgSend: async (chat, thread, text) => { log.sent.push(text); return { message_id: 100 + log.sent.length }; },
+    t, ...lq, registry: { getExact: () => ({ resolvedBin: '/bin/true' }) },
+    claudePool: { get: () => null, clearExhausted() {} }, spawn: () => { throw new Error('no spawn in tests'); }, agentEnv: () => ({}),
+    runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {},
+    ...over,
+  };
+  const names = Object.keys(deps);
+  const api = Function(...names, `${code}\nreturn { holdForLimit, limitHeld, limitParkable, resumeLimited, limitTick, publishLimitSummary, LIMIT_ON, releaseLimitHold };`)(...Object.values(deps));
+  return { api, deps, log };
+}
+const T = (n, extra = {}) => ({ id: n, jobKey: `k${n}`, chatId: 7, threadId: 0, projectKey: 'p', agentId: 'claude', workdir: '/w', prompt: 'x', displayTitle: `job ${n}`, ...extra });
+
+test('glue: simultaneous pauses make ONE summary message, later changes edit it', async () => {
+  const { api, deps, log } = await glue();
+  const until = Date.now() + 60 * MIN;
+  for (let n = 1; n <= 4; n++) api.holdForLimit(T(n), { convId: `c${n}`, until, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
+  await api.publishLimitSummary();
+  assert.equal(log.sent.length, 1);
+  assert.match(log.sent[0], /Claude limit \(5-hour\) until .*\(Europe\/Berlin\): 4 tasks on pause/);
+  assert.equal(api.limitHeld.size, 4);
+  assert.equal(deps.state.jobs.k1.active.id, 1, 'the paused task stays persisted as the head of its queue');
+  api.holdForLimit(T(5), { convId: 'c5', until, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
+  await api.publishLimitSummary();
+  assert.equal(log.sent.length, 1);
+  assert.match(log.edited.at(-1), /5 tasks on pause/);
+});
+
+import { EventEmitter } from 'node:events';
+const fakeCli = (lines, code = 0) => () => {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => {};
+  setImmediate(() => { child.stdout.emit('data', Buffer.from(lines.map(l => JSON.stringify(l)).join('\n') + '\n')); child.emit('close', code); });
+  return child;
+};
+const okLines = [{ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.04, resetsAt: 9e9, status: 'allowed' } } } }, { type: 'result', is_error: false, result: 'ok' }];
+
+test('glue: after the reset the probe passes, a wave of 5 starts the held tasks, the rest wait 15 minutes', async () => {
+  const { api, deps, log } = await glue({ spawn: fakeCli(okLines) });
+  const until = Date.now() - 5 * 60_000;
+  for (let n = 1; n <= 7; n++) api.holdForLimit(T(n, n === 7 ? { orchestra: { leader: true } } : {}), { convId: `c${n}`, until, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
+  await api.limitTick();
+  assert.equal(log.started.length, 5);
+  assert.equal(log.started[0], 7, 'the orchestrator goes first');
+  assert.equal(deps.limitStore(deps.state).usage.fiveHour.used, 0.04, 'usage comes from the probe');
+  assert.match(log.edited.at(-1) || log.sent.at(-1), /2 tasks on pause|Already continued: 5/);
+  await api.limitTick(); // inside the pause between waves
+  assert.equal(log.started.length, 5);
+});
+
+test('glue: the probe still sees the limit: nothing starts, the new reset time is taken from the CLI', async () => {
+  const resetsAt = Math.floor((Date.now() + 3 * 3600_000) / 1000);
+  const limited = [{ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', resetsAt, unifiedWindows: { five_hour: { utilization: 1, resetsAt, status: 'rejected' } } } },
+    { type: 'result', is_error: true, result: "You've hit your 5-hour limit · resets 4:20pm (Europe/Berlin)" }];
+  const { api, deps, log } = await glue({ spawn: fakeCli(limited, 1) });
+  api.holdForLimit(T(1), { convId: 'c1', until: Date.now() - 5 * 60_000, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
+  await api.limitTick();
+  assert.equal(log.started.length, 0);
+  assert.equal(deps.limitStore(deps.state).entries.k1.until, resetsAt * 1000);
+});
+
+test('glue: a held task that no longer exists is dropped from the queue, a stale pointer is not resumed', async () => {
+  const { api, deps, log } = await glue({ spawn: fakeCli(okLines) });
+  api.holdForLimit(T(1), { convId: 'c1', until: Date.now() - 5 * 60_000, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
+  deps.state.jobs.k1 = { active: { id: 999 } };
+  assert.deepEqual(await api.resumeLimited(deps.limitStore(deps.state).entries.k1), { gone: true });
+  assert.equal(log.started.length, 0);
+});
+
+test('glue: only plain work is paused; calls, Siri, timers, approved operations and loops are not', async () => {
+  const { api } = await glue();
+  assert.equal(api.limitParkable(T(1)), true);
+  assert.equal(api.limitParkable(T(1, { orchestra: { leader: true } })), true);
+  for (const m of [{ voice: true }, { shortcutId: 's' }, { callLane: true }, { meeting: 'm' }, { deliveryId: 'd' }, { workerNotice: true }, { ownerApproval: { id: 1 } }]) {
+    assert.equal(api.limitParkable(T(1, { orchestra: m })), false, JSON.stringify(m));
+  }
+  assert.equal(api.limitParkable(T(1, { loopRun: true })), false);
+});

@@ -11,7 +11,7 @@ const MIN = 60_000;
 test('the Claude stream parser keeps the rate_limit_event windows (and ignores subagent ones)', () => {
   const claude = createAgentRegistry().getExact('claude');
   const acc = { subagents: new Map(), streamed: '', finalText: '' };
-  const info = { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.55, resetsAt: 1797543600, status: 'allowed' } } };
+  const info = { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.55, resetsAt: Math.floor(Date.UTC(2026, 11, 17, 17) / 1000), status: 'allowed' } } };
   claude.parseLine(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info, session_id: 's1' }), acc);
   assert.deepEqual(acc.rateLimit, info);
   claude.parseLine(JSON.stringify({ type: 'rate_limit_event', parent_tool_use_id: 'x', rate_limit_info: { status: 'rejected' } }), acc);

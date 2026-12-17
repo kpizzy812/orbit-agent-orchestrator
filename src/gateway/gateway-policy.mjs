@@ -47,5 +47,7 @@ export function recoveryEntries(state, admin) {
     ...Object.values(state.loops || {}).map((loop) => ({ active: { chatId: loop.chatId } })),
     ...(admin && state.vastSession?.phase === 'starting'
       ? [{ active: { chatId: state.vastSession.chatId } }] : []),
+    ...(admin && state.secretInput?.chatId
+      ? [{ active: { chatId: state.secretInput.chatId } }] : []),
   ];
 }

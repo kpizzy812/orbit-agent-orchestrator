@@ -1,0 +1,264 @@
+// Subscription-limit queue: sessions cut off by "You've hit your 5-hour limit · resets 4:20pm (Europe/Berlin)"
+// are remembered on disk and continued by the bot itself after the reset, in waves.
+//
+// This extends quota-pause.mjs (parsing of the CLI text, reset time with a time zone). The old per-session
+// "Continue" button stays for installs that turn the queue off (LIMIT_AUTORESUME=0).
+//
+// What is stored (state.limitQueue.entries, one per queue address / jobKey): ids and routing only, plus a short
+// title of the last task. No prompt, no stderr, no secrets. The paused task itself stays in state.jobs, so a restart
+// of the bot loses nothing: recovery re-parks it while the limit lasts.
+import { t } from '../i18n.mjs';
+import { detectQuota } from './quota-pause.mjs';
+
+const MIN = 60_000;
+export const LIMIT_DEFAULTS = Object.freeze({
+  waveSize: 5,                 // sessions per wave
+  wavePauseMs: 15 * MIN,       // pause between waves, so a fresh limit is not burnt in one hour
+  slackMs: 90_000,             // after the announced reset (1-2 min)
+  fallbackMs: 5 * 60 * MIN + 10 * MIN, // reset time unreadable: 5 hours plus a margin
+  maxUtil: 0.9,                // no new wave while the 5-hour window is this full
+  maxUtilWeek: 0.97,
+  keepResumedMs: 6 * 3600_000,
+  keepFailedMs: 24 * 3600_000,
+  maxEntries: 200,
+  maxTries: 3,                 // refused resumes per entry before it is given up
+});
+const HOLD_MAX_MS = 7 * 24 * 3600_000;
+const PROBE_BACKOFF = [2, 4, 8, 16, 30].map(m => m * MIN);
+export const backoffMs = (tries) => PROBE_BACKOFF[Math.min(Math.max(tries, 1), PROBE_BACKOFF.length) - 1];
+
+export const limitContinuePrompt = () => t('The limit has been reset. Continue from where the work broke off: run git status, commit what is done locally and bring the task to a report. Do not push, merge or deploy, and do not treat old approvals as still valid: ask for confirmation again.');
+
+// ---- recognising the limit -------------------------------------------------------------------------------
+
+export function classifyLimit(text) {
+  const s = String(text);
+  if (/\bopus\b/i.test(s)) return 'opus';
+  if (/\bweek(?:ly)?\b|\b7[- ]?day\b|\bseven[- ]day\b/i.test(s)) return 'weekly';
+  if (/\b(?:5|five)[- ]?hour\b/i.test(s)) return 'five_hour';
+  return 'usage';
+}
+
+// The CLI reports the windows itself (rate_limit_event). A window that is not "allowed" gives an exact reset time.
+export function rejectedReset(rateLimit, now = Date.now()) {
+  if (!rateLimit || typeof rateLimit !== 'object') return null;
+  const blocked = (status) => typeof status === 'string' && status && !/^allowed/i.test(status);
+  const at = [];
+  for (const w of Object.values(rateLimit.unifiedWindows && typeof rateLimit.unifiedWindows === 'object' ? rateLimit.unifiedWindows : {})) {
+    if (w && blocked(w.status) && Number.isFinite(w.resetsAt)) at.push(w.resetsAt * 1000);
+  }
+  if (!at.length && blocked(rateLimit.status) && Number.isFinite(rateLimit.resetsAt)) at.push(rateLimit.resetsAt * 1000);
+  const max = Math.max(...at);
+  return Number.isFinite(max) && max > now && max - now <= HOLD_MAX_MS ? max : null;
+}
+
+// Returns { kind, until, source: 'event'|'text'|'fallback', resetHint } or null when this is not a limit.
+// `text` must be the short final answer only (the caller drops long answers: they merely discuss limits).
+export function detectLimit({ exitCode, status = null, stderr = '', text = '', rateLimit = null, now = Date.now(), opts = LIMIT_DEFAULTS }) {
+  const code = typeof exitCode === 'number' && exitCode !== 0 ? exitCode : status === 'ERROR' ? 1 : exitCode;
+  const quota = detectQuota(code, stderr, text, now);
+  if (!quota) return null;
+  const fromEvent = rejectedReset(rateLimit, now);
+  const until = fromEvent || quota.until || now + opts.fallbackMs;
+  return { kind: classifyLimit(`${stderr}\n${text}`), until, source: fromEvent ? 'event' : quota.until ? 'text' : 'fallback', resetHint: quota.resetHint };
+}
+
+// ---- usage windows ---------------------------------------------------------------------------------------
+
+export function usageOf(rateLimit, now = Date.now()) {
+  if (!rateLimit || typeof rateLimit !== 'object') return null;
+  const w = rateLimit.unifiedWindows && typeof rateLimit.unifiedWindows === 'object' ? rateLimit.unifiedWindows : {};
+  const pick = (x) => (x && Number.isFinite(x.utilization) ? { used: Math.min(1, Math.max(0, x.utilization)), resetsAt: Number.isFinite(x.resetsAt) ? x.resetsAt * 1000 : null } : null);
+  const usage = { fiveHour: pick(w.five_hour), week: pick(w.seven_day), at: now };
+  return usage.fiveHour || usage.week ? usage : null;
+}
+
+export function recordUsage(state, rateLimit, now = Date.now()) {
+  const usage = usageOf(rateLimit, now);
+  if (usage) limitStore(state).usage = usage;
+  return usage;
+}
+
+// A window whose reset time has passed is fresh again, so an old reading never blocks anything.
+export function usageBlocks(usage, now = Date.now(), opts = LIMIT_DEFAULTS) {
+  if (!usage) return null;
+  const hot = (w, max) => w && w.used >= max && (!w.resetsAt || w.resetsAt > now);
+  if (hot(usage.fiveHour, opts.maxUtil)) return { window: 'five_hour', used: usage.fiveHour.used, resetsAt: usage.fiveHour.resetsAt };
+  if (hot(usage.week, opts.maxUtilWeek)) return { window: 'week', used: usage.week.used, resetsAt: usage.week.resetsAt };
+  return null;
+}
+
+// ---- stored queue ----------------------------------------------------------------------------------------
+
+export function limitStore(state) {
+  if (!state.limitQueue || typeof state.limitQueue !== 'object' || Array.isArray(state.limitQueue)) state.limitQueue = {};
+  const q = state.limitQueue;
+  if (!q.entries || typeof q.entries !== 'object' || Array.isArray(q.entries)) q.entries = {};
+  if (!q.probes || typeof q.probes !== 'object' || Array.isArray(q.probes)) q.probes = {};
+  if (!Number.isFinite(q.nextWaveAt)) q.nextWaveAt = 0;
+  if (!Number.isSafeInteger(q.waves) || q.waves < 0) q.waves = 0;
+  return q;
+}
+
+// 0: the orchestrator, 1: what the owner started himself, 2: everything else (workers, timers).
+export function priorityOf(task) {
+  const meta = task?.orchestra;
+  if (meta?.leader) return 0;
+  if (!meta || meta.ownerDirected) return 1;
+  return 2;
+}
+
+const probeKey = (e) => `${e.agentId}:${e.sub || ''}`;
+const readyAtOf = (until, opts = LIMIT_DEFAULTS) => until + opts.slackMs;
+
+export function holdEntry(state, task, { convId = null, until, limitKind = 'usage', source = 'text', sub = null, project = '', kind = 'resume', now = Date.now(), opts = LIMIT_DEFAULTS }) {
+  const q = limitStore(state);
+  if (!waitingEntries(state).length) q.episodeAt = now; // a new pause episode: the summary counts from here
+  const prior = q.entries[task.jobKey];
+  const entry = {
+    id: task.jobKey, jobKey: task.jobKey, taskId: task.id, kind, status: 'waiting', priority: priorityOf(task),
+    at: prior?.status === 'waiting' ? prior.at : now, attempts: (prior?.attempts || 0) + (prior && kind === 'resume' ? 1 : 0), tries: 0,
+    chatId: task.chatId, threadId: task.threadId ?? 0, projectKey: task.projectKey, project, agentId: task.agentId, sub,
+    convId, workdir: task.workdir ?? null,
+    title: String(task.displayTitle || task.prompt || '').replace(/\s+/g, ' ').slice(0, 160),
+    limitKind, source, until, readyAt: readyAtOf(until, opts),
+  };
+  q.entries[task.jobKey] = entry;
+  prune(q, now, opts);
+  return entry;
+}
+
+function prune(q, now, opts = LIMIT_DEFAULTS) {
+  for (const [key, e] of Object.entries(q.entries)) {
+    if (!e || typeof e !== 'object') delete q.entries[key];
+    else if (e.status === 'resumed' && now - (e.resumedAt || e.at) > opts.keepResumedMs) delete q.entries[key];
+    else if ((e.status === 'failed' || e.status === 'gone') && now - (e.failedAt || e.at) > opts.keepFailedMs) delete q.entries[key];
+  }
+  const keys = Object.keys(q.entries);
+  for (const key of keys.slice(0, Math.max(0, keys.length - opts.maxEntries))) delete q.entries[key];
+}
+
+export const waitingEntries = (state) => Object.values(limitStore(state).entries).filter(e => e.status === 'waiting');
+export const sortEntries = (list) => [...list].sort((a, b) => a.priority - b.priority || a.at - b.at);
+
+// ---- the summary the owner sees --------------------------------------------------------------------------
+
+export function limitSummary(state, now = Date.now()) {
+  const q = limitStore(state);
+  const waiting = waitingEntries(state);
+  const all = Object.values(q.entries);
+  const resumed = all.filter(e => e.status === 'resumed' && (e.resumedAt || 0) >= (q.episodeAt || 0)).length;
+  return {
+    waiting: waiting.length, resumed,
+    until: waiting.length ? Math.min(...waiting.map(e => e.until)) : null,
+    kinds: [...new Set(waiting.map(e => e.limitKind))],
+    nextWaveAt: q.nextWaveAt > now ? q.nextWaveAt : null,
+    deferred: q.deferred || null,
+    usage: q.usage || null,
+  };
+}
+
+const fmtClock = (ms, tz, now) => {
+  const f = (opts) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', ...opts });
+  const day = (x) => f({ year: 'numeric', month: '2-digit', day: '2-digit' }).format(x);
+  const clock = f({ hour: '2-digit', minute: '2-digit' }).format(ms);
+  return day(ms) === day(now) ? clock : `${f({ day: '2-digit', month: '2-digit' }).format(ms).replace('/', '.')} ${clock}`;
+};
+const pct = (w) => (w ? `${Math.round(w.used * 100)}%` : '–');
+
+export function usageLine(usage) {
+  return usage ? t('Usage: 5 hours {five}, week {week}.', { five: pct(usage.fiveHour), week: pct(usage.week) }) : '';
+}
+
+export function summaryText(state, tz = 'UTC', now = Date.now()) {
+  const s = limitSummary(state, now);
+  const kind = { weekly: t('weekly'), opus: t('Opus'), five_hour: t('5-hour'), usage: '' };
+  const label = s.kinds.length === 1 && kind[s.kinds[0]] ? ` (${kind[s.kinds[0]]})` : '';
+  if (!s.waiting) {
+    return s.resumed ? t('✅ The limit has reset: {n} paused tasks continued.', { n: s.resumed }) : t('The Claude limit is not active.');
+  }
+  const lines = [t('⏸ Claude limit{label} until {time} ({tz}): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
+    label, time: fmtClock(s.until, tz, now), tz, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
+  if (s.resumed) lines.push(t('Already continued: {n}.', { n: s.resumed }));
+  if (s.deferred) lines.push(t('Waiting: the {window} window is {used} full.', { window: s.deferred.window === 'week' ? t('weekly') : t('5-hour'), used: `${Math.round(s.deferred.used * 100)}%` }));
+  else if (s.nextWaveAt) lines.push(t('Next wave at {time}.', { time: fmtClock(s.nextWaveAt, tz, now) }));
+  const usage = usageLine(s.usage);
+  if (usage) lines.push(usage);
+  return lines.join('\n');
+}
+
+// ---- waves -----------------------------------------------------------------------------------------------
+
+// deps: save(), probe(entry) -> { ok, until?, rateLimit? }, resume(entry) -> { ok?, rejected?, gone? },
+//       probeOk?(entry) (e.g. clear the exhausted mark of the account), cfg? (overrides of LIMIT_DEFAULTS)
+export async function runLimitTick(state, deps, now = Date.now()) {
+  const opts = { ...LIMIT_DEFAULTS, ...(deps.cfg || {}) };
+  const q = limitStore(state);
+  const out = { probed: [], resumed: [], failed: [], deferred: null };
+  prune(q, now, opts);
+  if (now < q.nextWaveAt) return out;
+  const ready = sortEntries(waitingEntries(state).filter(e => e.readyAt <= now));
+  if (!ready.length) return out;
+  const okKeys = new Set();
+  let deferred = null;
+  for (const key of new Set(ready.map(probeKey))) {
+    const sample = ready.find(e => probeKey(e) === key);
+    const hold = q.probes[key];
+    if (hold && hold.nextAt > now) { if (hold.reason === 'usage') deferred = hold; continue; }
+    let res;
+    try { res = await deps.probe(sample); } catch (err) { res = { ok: false, error: String(err?.message || err).slice(0, 80) }; }
+    out.probed.push({ key, ok: Boolean(res?.ok) });
+    if (res?.rateLimit) recordUsage(state, res.rateLimit, now);
+    if (!res?.ok) {
+      const tries = (hold?.tries || 0) + 1;
+      q.probes[key] = { tries, nextAt: now + backoffMs(tries), reason: 'limit' };
+      if (Number.isFinite(res?.until) && res.until > now) { // the limit is still on, with a new reset time
+        for (const e of waitingEntries(state)) if (probeKey(e) === key) { e.until = res.until; e.readyAt = readyAtOf(res.until, opts); }
+        q.probes[key].nextAt = Math.max(q.probes[key].nextAt, readyAtOf(res.until, opts));
+      }
+      continue;
+    }
+    const block = usageBlocks(usageOf(res.rateLimit, now) || q.usage, now, opts);
+    if (block) { // do not open a wave on the last percents of the window
+      q.probes[key] = { tries: 0, nextAt: now + opts.wavePauseMs, reason: 'usage', ...block };
+      deferred = q.probes[key];
+      continue;
+    }
+    delete q.probes[key];
+    deps.probeOk?.(sample);
+    okKeys.add(key);
+  }
+  q.deferred = deferred ? { window: deferred.window, used: deferred.used, resetsAt: deferred.resetsAt } : null;
+  const batch = ready.filter(e => okKeys.has(probeKey(e))).slice(0, opts.waveSize);
+  for (const e of batch) {
+    let r;
+    try { r = await deps.resume(e); } catch (err) { r = { rejected: true, error: String(err?.message || err).slice(0, 80) }; }
+    if (r?.ok) { e.status = 'resumed'; e.resumedAt = now; out.resumed.push(e.id); }
+    else if (r?.gone) { e.status = 'gone'; e.failedAt = now; }
+    else if (r?.rejected && (e.tries = (e.tries || 0) + 1) < opts.maxTries) e.readyAt = now + 10 * MIN;
+    else { e.status = 'failed'; e.failedAt = now; out.failed.push(e.id); }
+  }
+  if (batch.length) { q.nextWaveAt = now + opts.wavePauseMs; q.waves++; }
+  deps.save?.();
+  return out;
+}
+
+// "Continue now" from /limit: skip the clock, keep the probe (a task must not start into a live limit).
+export function forceNow(state, now = Date.now()) {
+  const q = limitStore(state);
+  q.nextWaveAt = 0;
+  q.probes = {};
+  q.deferred = null;
+  let n = 0;
+  for (const e of waitingEntries(state)) { e.readyAt = now; n++; }
+  return n;
+}
+
+export function dropWaiting(state) {
+  const q = limitStore(state);
+  const dropped = waitingEntries(state);
+  for (const e of dropped) delete q.entries[e.id];
+  q.probes = {};
+  q.deferred = null;
+  return dropped;
+}

@@ -22,6 +22,9 @@ import { createReplay } from '../voice/voice-replay.mjs';
 import { createRtc } from '../voice/voice-rtc.mjs';
 import { voiceLink } from '../voice/voice-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
+import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
+import { createUsageService } from './usage-plan.mjs';
+import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
 import { clockText, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -1379,7 +1382,29 @@ const posts = {
     return response.result;
   },
 };
+// ---- Subscription accounting (usage-*.mjs): a ledger line per Claude run, calibrated window capacity, task profiles ----
+// USAGE_LEDGER=0 stops writing; USAGE_PLAN=off|advise|enforce (default advise) decides what a delegate does with the forecast.
+const USAGE_LEDGER_ON = ENV.USAGE_LEDGER !== '0';
+const USAGE_PLAN = ['off', 'enforce'].includes(ENV.USAGE_PLAN) ? ENV.USAGE_PLAN : 'advise';
+const usageLedger = createLedger(ledgerPath(DATA_DIR));
+const usageService = createUsageService({ ledger: usageLedger, getUsage: () => limitStore(state).usage || null });
+try { usageLedger.compact(); } catch {}
+const usageWorkLabel = (g) => {
+  if (!g.session) return null;
+  for (const list of Object.values(state.history || {})) { const hit = list.find((c) => c.id === g.session); if (hit?.title) return `${hit.title} · ${g.project || ''}`.trim(); }
+  return null;
+};
+const usageHooks = {
+  mode: USAGE_PLAN,
+  line: () => { try { return usageContextLine(usageSnapshot(usageService), { tz: QUOTA_TZ }); } catch { return ''; } },
+  // { type, family } -> forecast (never throws); the delegate tool decides what to do with it
+  forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
+  plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
+  describe: (f) => forecastText(f, { tz: QUOTA_TZ }),
+  classify: classifyTask,
+};
 const orchestra = connectOrchestra({
+  usage: usageHooks,
   client: clientMode(),
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
@@ -1494,6 +1519,7 @@ function probeLimit(entry) {
   const sub = entry.sub ? claudePool.get(entry.sub) : null;
   return new Promise((resolve) => {
     let out = '', err = '', done = false;
+    const probeStart = Date.now();
     const child = spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, '-p', 'ok', '--output-format', 'stream-json', '--verbose',
       '--model', 'haiku', '--max-turns', '1', '--no-session-persistence'], {
       cwd: DATA_DIR, env: agentEnv({ AGY_BOT_SILENT: '1' }, 'claude', sub), stdio: ['ignore', 'pipe', 'pipe'],
@@ -1509,6 +1535,13 @@ function probeLimit(entry) {
           const evt = JSON.parse(line);
           if (evt.type === 'rate_limit_event' && evt.rate_limit_info) rateLimit = evt.rate_limit_info;
           else if (evt.type === 'result') result = evt;
+        } catch {}
+      }
+      if (USAGE_LEDGER_ON) { // the probe is the bot's own overhead, and a fresh reading of the windows: keep both
+        try {
+          const pacc = { convId: null, streamed: '', finalText: '', usage: null };
+          for (const line of out.split('\n')) { try { agent.parseLine(line, pacc); } catch {} }
+          usageLedger.append(buildRecord({ kind: 'probe', acc: pacc, startedAt: probeStart, endedAt: Date.now(), sub: entry.sub, model: 'haiku', agent: 'claude', ok: code === 0 }));
         } catch {}
       }
       if (result && !result.is_error && code === 0) return resolve({ ok: true, rateLimit });
@@ -2135,6 +2168,13 @@ async function syncProjectTopics(chatId, threadId) {
 }
 
 // --- UI Payloads ---
+// /usage: the subscription windows, calibrated capacity, spend tops and the forecast (usage-report.mjs); plain text, owner only.
+function subscriptionUsageText() {
+  try { return usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel }), { tz: QUOTA_TZ }).slice(0, 3900); }
+  catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
+}
+const usageButtons = () => ({ inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
+
 function usageText(ctx) {
   const convId = ctx.convId;
   const today = new Date().toISOString().slice(0, 10);
@@ -2804,6 +2844,9 @@ async function runTaskBody(task) {
     return;
   }
   if (task.orchestra?.leader) task.explicitConvId = task.orchestra.callLane ? orchestra.callSession(task.orchestra.callId) : state.orchestra.convId;
+  // One task = one workId for the usage ledger: resumes after a limit or a restart keep it, so the cost adds up.
+  if (!task.workId) task.workId = randomUUID().slice(0, 12);
+  if (!task.workType) task.workType = classifyTask(displayTitle || task.prompt || '', projectKey);
   startingJobs.add(jobKey);
   persistJob(jobKey, task);
   let { prompt } = task;
@@ -3014,7 +3057,7 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
   if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }
@@ -3274,6 +3317,14 @@ async function runTaskBody(task) {
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
   if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit); saveState(state); } // windows reported by the CLI
+  if (agent.id === 'claude' && USAGE_LEDGER_ON) {
+    // One line per run: numbers and ids only, no prompt or answer text.
+    try {
+      usageLedger.append(buildRecord({ acc, startedAt, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
+        title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: 'claude',
+        ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) }));
+    } catch (err) { console.error('Usage ledger:', err.message); }
+  }
   let limitHold = null;
   if (!wasSteered && !wasStopped && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
@@ -3410,6 +3461,7 @@ async function runTaskBody(task) {
     const cont = {
       id: taskSeq++, jobKey, chatId, threadId, projectKey, agentId: agent.id, workdir: cwd,
       prompt: limitContinuePrompt(), displayTitle: t('Continue after the limit reset'),
+      workId: task.workId, workType: task.workType,
       explicitConvId: resumeConv, quotaContinuation: true, quiet: true, preserveMainConv: true, isForumChat: task.isForumChat,
       parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
       ...(task.orchestra ? { orchestra: route } : {}),
@@ -4280,9 +4332,15 @@ async function handleCallback(cq) {
 
   if (data === 'usage') {
     await answer();
+    await editOrSend({ text: subscriptionUsageText(), reply_markup: usageButtons() });
+    return;
+  }
+
+  if (data === 'usage_chat') {
+    await answer();
     await editOrSend({
       text: usageText(ctx),
-      reply_markup: { inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('⬅️ Menu'), callback_data: 'menu' }]] },
+      reply_markup: { inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage_chat' }, { text: t('📊 Subscription'), callback_data: 'usage' }], [{ text: t('⬅️ Menu'), callback_data: 'menu' }]] },
     });
     return;
   }
@@ -4963,10 +5021,11 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/usage') {
-    await tgSend(chatId, threadId, usageText(ctx), {
-      parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: [[{ text: t('📋 Menu'), callback_data: 'menu' }]] },
-    });
+    if (/^(?:chat|tokens)$/i.test(cmdArg || '')) {
+      await tgSend(chatId, threadId, usageText(ctx), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('📋 Menu'), callback_data: 'menu' }]] } });
+      return;
+    }
+    await tgSend(chatId, threadId, subscriptionUsageText(), { reply_markup: usageButtons() });
     return;
   }
 
@@ -5696,7 +5755,7 @@ async function setupCommands() {
         { command: 'history', description: t('Message history of the current session') },
         { command: 'new', description: t('New chat in the current project/topic') },
         { command: 'diff', description: t('Git status and diff of the project') },
-        { command: 'usage', description: t('Token statistics') },
+        { command: 'usage', description: t('Subscription usage, forecast and token statistics') },
         { command: 'steer', description: t('Interrupt the turn and send a new instruction') },
         { command: 'loop', description: t('Keep working toward the goal automatically: /loop <goal>') },
         { command: 'batch', description: t('Collect messages into one batch, then /go') },

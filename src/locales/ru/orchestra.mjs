@@ -299,4 +299,5 @@ export default {
   "Project {project} is private: the cloud orchestrator cannot see or delegate to it. The owner can switch to the private orchestrator in /private.": "Проект {project} приватный: облачный оркестратор его не видит и не может ему делегировать. Владелец может включить приватного оркестратора в /private.",
   "Project {project} is private: its worker cannot notify a cloud orchestrator.": "Проект {project} приватный: его исполнитель не может писать облачному оркестратору.",
   "Voice is off in private orchestrator mode: speech goes through cloud services.": "В режиме приватного оркестратора голос выключен: речь идёт через облачные сервисы.",
+  'Not started: the subscription forecast says the task does not fit. {forecast} Delegate it to a lighter model (sonnet, haiku) or schedule it after the reset with orchestra_schedule.': 'Не запущено: по прогнозу подписки задача не влезает. {forecast} Отдай её более лёгкой модели (sonnet, haiku) или запланируй после сброса через orchestra_schedule.',
 };

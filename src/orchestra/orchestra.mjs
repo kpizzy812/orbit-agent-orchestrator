@@ -38,7 +38,7 @@ const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(me
 const clean = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').slice(0, 3200);
 
 // One instance per owner. Only trusted, in-process code can create a leader route.
-export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, privacy = openPrivacy,
+export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, privacy = openPrivacy, usage = null,
   // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
   explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
@@ -224,14 +224,31 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         // send to a session id always reaches that session (queued if busy); only delegate or an explicit newSession forks.
         ...(action === 'send' && args.newSession !== true ? {continueSession:true} : {}),
         ...(ownerDirected ? { ownerDirected:true } : {}),
+        // the leader's own task: what a delegated task costs is added to it in the usage profiles
+        ...(route.leader && route.workId ? { parentWork:route.workId } : {}),
         ...(notice ? { workerNotice:true, noForward:true, sourceProject:route.projectKey } : {}),
       };
+      // Subscription forecast: advice for the leader, and with USAGE_PLAN=enforce a refusal while the window cannot take the task.
+      let usageNote = null;
+      if (action === 'delegate' && usage && usage.mode !== 'off' && route.leader) {
+        const family = /opus|sonnet|haiku/i.exec(String(args.model || ''))?.[0]?.toLowerCase() || null;
+        const fc = usage.forecast({ type: usage.classify(text, args.project), family })?.f;
+        if (fc?.known) {
+          const w = fc.windows[fc.binding] || {};
+          usageNote = { fits: fc.verdict, window: fc.binding, p50: Math.round(w.p50 * 100), p80: Math.round(w.p80 * 100), left: Math.round((w.left ?? 0) * 100), rough: Boolean(fc.draft), text: usage.describe(fc) };
+          if (usage.mode === 'enforce' && fc.verdict === 'no' && !ownerDirected && !Object.hasOwn(args,'approval')) {
+            log('usage_deferred', targetOf(route), args.project);
+            throw Object.assign(new Error(t('Not started: the subscription forecast says the task does not fit. {forecast} Delegate it to a lighter model (sonnet, haiku) or schedule it after the reset with orchestra_schedule.', { forecast: usageNote.text })), { status: 429 });
+          }
+        }
+      }
       if (Object.hasOwn(args,'approval')) return approvals.request(dest, text, args.approval, meta,origin);
       if (siri && (sensitiveOperation(text) || sensitiveOperation(route.shortcutText))) {
         return approvals.request(dest,text,t('Siri: {project} — the operation needs confirmation', { project: dest.project }),meta); // vague summary: Telegram only
       }
       const result = await dispatch(dest, text, meta);
       log(action, from, target || args.project);
+      if (usageNote && result && typeof result === 'object') return { ...result, usage: usageNote };
       return notice ? { ...result, replyRequested:Boolean(replyTo) } : result;
     }
     requireThat(route.leader, t('Orchestrator only.'));
@@ -262,6 +279,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     if (enabled()) {
       if (meta.leader) {
         parts.push(t(`Posts: orchestra_publish_post sends sendRichMessage, up to 32768 characters including markup and cover. text: Rich HTML by default (<h1>, <h2>, <h3>, <p>, <ul>, <table>, <blockquote>, <details><summary>, <hr/>, <footer>) or format:markdown. photo: an absolute path inside the project, the cover is added on top. mode:preview — a clean post in the orchestrator's current chat. channel and mode:channel — only a request, published after the owner presses the button.`));
+        const usageLine = usage?.line?.();
+        if (usageLine) parts.push(usageLine);
         parts.push(t(`Only the server speaks and verifies the voice code. Never request, repeat or accept a code yourself. voicePrompted — wait for the owner's decision.`));
         parts.push(t(`For a push, merge, deploy or release via send/delegate, pass approval: the exact action, project, branch/version and environment, up to 240 characters. Do not include secrets. pending means waiting for the owner's button, not a launch. Do not duplicate a request without approval.`));
         parts.push(t(`Parallelism: maximize it. Split the work into independent tasks and start them at the same time, each in its own session, so the subscription limits are fully used. A send to a session id always goes to that session: if it is busy, the message waits in its queue or joins it. A new independent task is started with delegate: if the project/agent is busy, it starts in a new parallel session in its own git worktree (the result says newSession). Pass newSession:true in send only in the rare case when you need a new branch forked from that session. Chain only tasks that truly depend on each other. Do not pile independent tasks into one session's queue. Parallel sessions work on separate branches: say in the brief what to deliver and merge only with the owner's approval.`));

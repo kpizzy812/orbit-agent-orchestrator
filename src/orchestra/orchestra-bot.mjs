@@ -11,7 +11,7 @@ import { openPrivacy } from '../private/privacy.mjs';
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
-  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null, usage = null,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const scheduler = createScheduler(dir);
@@ -45,7 +45,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   // the leader's text or background queue and never writes to the leader convId.
   const callPrefix = 'orchestra:call:';
   const callSessions = new Map(), endedCalls = new Set();
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy,
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;

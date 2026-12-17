@@ -566,4 +566,8 @@ export default {
   "Nothing is paused": "Ничего не на паузе",
   "Dropped: {n}": "Сброшено: {n}",
   "▶️ Continue now": "▶️ Продолжить сейчас",
+  '💬 Chat tokens': '💬 Токены чата',
+  '📊 Subscription': '📊 Подписка',
+  'The usage report is unavailable: {error}': 'Отчёт об usage недоступен: {error}',
+  'Subscription usage, forecast and token statistics': 'Расход подписки, прогноз и статистика токенов',
 };

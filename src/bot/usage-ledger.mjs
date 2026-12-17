@@ -64,7 +64,7 @@ export function windowsOf(rateLimit) {
 }
 
 // acc: the parser accumulator (usage, model, rateLimit, rateLimitAt, convId). Returns null when nothing is worth a line.
-export function buildRecord({ kind = 'run', acc, startedAt, endedAt = Date.now(), workId = null, parentWork = null, project = '', title = '',
+export function buildRecord({ kind = 'run', acc, startedAt, endedAt = Date.now(), workId = null, parentWork = null, project = '', title = '', type = null,
   effort = null, model = null, sub = null, ok = true, agent = 'claude', orchestra = false }) {
   const u = acc?.usage;
   const windows = windowsOf(acc?.rateLimit);
@@ -83,7 +83,7 @@ export function buildRecord({ kind = 'run', acc, startedAt, endedAt = Date.now()
     v: LEDGER_VERSION, kind, at: Math.round(endedAt), start: Math.round(startedAt ?? endedAt), agent, ok: Boolean(ok),
     sub: sub || 'main', project: String(project || '').slice(0, 80), session: acc?.convId ? String(acc.convId).slice(0, 64) : null,
     work: workId ? String(workId).slice(0, 40) : null, ...(parentWork ? { parent: String(parentWork).slice(0, 40) } : {}),
-    type: kind === 'probe' ? 'probe' : classifyTask(title, project), ...(orchestra ? { orch: true } : {}),
+    type: kind === 'probe' ? 'probe' : (TASK_TYPES.includes(type) ? type : classifyTask(title, project)), ...(orchestra ? { orch: true } : {}),
     effort: effort ? String(effort).slice(0, 12) : null, model: dominant?.[0] || modelFamily(acc?.model || model), turns: num(u?.turns),
     tok: { input: tok.input, output: tok.output, cacheRead: tok.cacheRead, cacheCreation: tok.cacheCreation }, usd: tok.usd,
     models, ...(windows ? { win: windows, winAt: Math.round(acc?.rateLimitAt || endedAt) } : {}),

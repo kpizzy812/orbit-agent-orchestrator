@@ -48,6 +48,14 @@ test('unreadable reset time falls back to 5 hours plus a margin; ordinary failur
   assert.ok(detectLimit({ exitCode: null, status: 'ERROR', text: "You've hit your 5-hour limit · resets 4:20pm (Europe/Berlin)", now: NOW }));
 });
 
+test('a bare 429 / quota error without a reset time is retried soon, not after 5 hours', () => {
+  const a = detectLimit({ exitCode: 1, stderr: 'API Error: 429 Too Many Requests', now: NOW });
+  assert.equal(a.until, NOW + 10 * MIN);
+  assert.equal(a.source, 'fallback');
+  assert.equal(detectLimit({ exitCode: 1, stderr: 'RESOURCE_EXHAUSTED: quota exceeded', now: NOW }).until, NOW + 10 * MIN);
+  assert.equal(detectLimit({ exitCode: 1, text: "You've reached your weekly limit", now: NOW }).until, NOW + 310 * MIN);
+});
+
 test('the CLI rate_limit_event gives an exact reset time and wins over the text', () => {
   const info = { status: 'rejected', resetsAt: Math.floor(D(2026, 12, 17, 17, 30) / 1000), rateLimitType: 'five_hour',
     unifiedWindows: { five_hour: { utilization: 1, resetsAt: Math.floor(D(2026, 12, 17, 17, 30) / 1000), status: 'rejected' },

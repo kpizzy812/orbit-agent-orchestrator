@@ -3281,7 +3281,8 @@ async function runTaskBody(task) {
     const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
     // Any of the limit wordings ("5-hour", weekly, Opus ...): the exact reset from the CLI event, else the text, else +5 h.
     const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: stderrBuf, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
-    if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task)) limitHold = limit;
+    if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task) &&
+        (limitStore(state).entries[jobKey]?.attempts || 0) < 6) limitHold = limit; // a session that keeps hitting it is an ordinary failure
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
     if (subLease && (quota || limitHold)) {
       claudePool.markExhausted(subLease.sub.id, limitHold?.until ?? quota.until);

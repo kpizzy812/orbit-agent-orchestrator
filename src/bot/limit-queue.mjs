@@ -16,6 +16,8 @@ export const LIMIT_DEFAULTS = Object.freeze({
   wavePauseMs: 15 * MIN,       // pause between waves, so a fresh limit is not burnt in one hour
   slackMs: 90_000,             // after the announced reset (1-2 min)
   fallbackMs: 5 * 60 * MIN + 10 * MIN, // reset time unreadable: 5 hours plus a margin
+  transientMs: 10 * MIN,       // a bare 429 / quota error without a reset time: look again soon
+  maxAttempts: 6,              // pauses of one session in a row; after that it is an ordinary failure
   maxUtil: 0.9,                // no new wave while the 5-hour window is this full
   maxUtilWeek: 0.97,
   keepResumedMs: 6 * 3600_000,
@@ -52,6 +54,9 @@ export function rejectedReset(rateLimit, now = Date.now()) {
   return Number.isFinite(max) && max > now && max - now <= HOLD_MAX_MS ? max : null;
 }
 
+// The subscription's own wording. A bare "429 Too Many Requests" or RESOURCE_EXHAUSTED is more often transient.
+const SUBSCRIPTION = /\b(?:hit|reached|exceeded)\b[^\n]{0,40}\blimit\b|\blimit reached\b|\busage limit\b|\b(?:5|five)[- ]hour limit\b|\b(?:weekly|opus|sonnet) limit\b/i;
+
 // Returns { kind, until, source: 'event'|'text'|'fallback', resetHint } or null when this is not a limit.
 // `text` must be the short final answer only (the caller drops long answers: they merely discuss limits).
 export function detectLimit({ exitCode, status = null, stderr = '', text = '', rateLimit = null, now = Date.now(), opts = LIMIT_DEFAULTS }) {
@@ -59,7 +64,8 @@ export function detectLimit({ exitCode, status = null, stderr = '', text = '', r
   const quota = detectQuota(code, stderr, text, now);
   if (!quota) return null;
   const fromEvent = rejectedReset(rateLimit, now);
-  const until = fromEvent || quota.until || now + opts.fallbackMs;
+  const subscription = SUBSCRIPTION.test(`${stderr}\n${text}`);
+  const until = fromEvent || quota.until || now + (subscription ? opts.fallbackMs : opts.transientMs);
   return { kind: classifyLimit(`${stderr}\n${text}`), until, source: fromEvent ? 'event' : quota.until ? 'text' : 'fallback', resetHint: quota.resetHint };
 }
 

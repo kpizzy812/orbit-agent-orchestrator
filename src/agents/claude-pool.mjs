@@ -143,6 +143,21 @@ export function createClaudePool({ subs, getState, save = () => {}, now = Date.n
       };
     },
 
+    // Read-only twin of acquire(): which account a process for this session would use and until when it is limited
+    // (until is 0 when it is free). For a new session: all accounts limited -> the one that frees up first.
+    limitFor({ convId = null } = {}) {
+      let sub = null;
+      if (convId) {
+        const pinned = store().pins[convId];
+        sub = pinned && byId.has(pinned) ? byId.get(pinned) : byId.get(locate(convId)) || null;
+      }
+      if (!sub) {
+        if (list.some(x => !exhaustedUntil(x.id))) return { subId: null, until: 0 };
+        sub = [...list].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id))[0];
+      }
+      return { subId: sub.id, until: exhaustedUntil(sub.id) };
+    },
+
     markExhausted(id, until = null) {
       if (!byId.has(id)) return null;
       const t0 = now();

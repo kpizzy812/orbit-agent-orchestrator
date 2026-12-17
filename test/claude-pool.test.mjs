@@ -202,8 +202,22 @@ test('the bot wires the pool into spawn, exit handling, status and env', async (
   assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId \}\)/, 'chosen per process, resumed by the session id');
   assert.match(src, /agentEnv\(\{[^\n]*\}, agent\.id, subLease\?\.sub\)/, 'the account environment reaches the spawn');
   assert.match(src, /subLease\.bind\(id\)|subLease\?\.bind\(id\)/, 'a new session id is pinned');
-  assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, quota\.until\)/, 'a limit error marks the account');
+  assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, limitHold\?\.until \?\? quota\.until\)/, 'a limit error marks the account');
   assert.match(src, /subLease\.release/, 'the account is released when the process ends');
   assert.match(src, /claudeSubscriptionLines\(ctx\)/, 'status shows the accounts');
   assert.match(src, /const claudeSubs = CLIENT \?/, 'client workers keep their own single login');
+});
+
+test('limitFor: read-only view of the account a session would use and its limit', () => {
+  const { pool, state } = make(['a', 'b']);
+  assert.deepEqual(pool.limitFor({ convId: null }), { subId: null, until: 0 });
+  pool.acquire({ convId: 'c1' }).release(); // pins c1 to a (round robin)
+  const cursor = state.claudePool.cursor;
+  pool.markExhausted('a', T0 + 2 * H);
+  assert.deepEqual(pool.limitFor({ convId: 'c1' }), { subId: 'a', until: T0 + 2 * H });
+  assert.deepEqual(pool.limitFor({ convId: null }), { subId: null, until: 0 }); // b is open
+  pool.markExhausted('b', T0 + H);
+  assert.deepEqual(pool.limitFor({ convId: null }), { subId: 'b', until: T0 + H }); // frees up first
+  assert.equal(state.claudePool.cursor, cursor, 'a peek does not move the round robin');
+  assert.equal(Object.keys(state.claudePool.pins).length, 1);
 });

@@ -97,7 +97,7 @@ test('glue: simultaneous pauses make ONE summary message, later changes edit it'
   for (let n = 1; n <= 4; n++) api.holdForLimit(T(n), { convId: `c${n}`, until, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });
   await api.publishLimitSummary();
   assert.equal(log.sent.length, 1);
-  assert.match(log.sent[0], /Claude limit \(5-hour\) until .*\(Europe\/Berlin\): 4 tasks on pause/);
+  assert.match(log.sent[0], /Claude limit \(5-hour\) until \d\d\.\d\d \d\d:\d\d UTC\+[12]: 4 tasks on pause/);
   assert.equal(api.limitHeld.size, 4);
   assert.equal(deps.state.jobs.k1.active.id, 1, 'the paused task stays persisted as the head of its queue');
   api.holdForLimit(T(5), { convId: 'c5', until, limitKind: 'five_hour', source: 'text', sub: 'default', kind: 'resume', label: 'p' });

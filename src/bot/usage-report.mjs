@@ -1,5 +1,6 @@
 // What the owner and the orchestrator see: the /usage report and a one-line summary for the orchestrator's context.
 import { t } from '../i18n.mjs';
+import { formatOwnerReset } from '../quota-owner-time.mjs';
 import { capacityFor } from './usage-calibrate.mjs';
 import { clockText } from './limit-queue.mjs';
 import { topSpend, totalSpend } from './usage-profiles.mjs';
@@ -77,13 +78,14 @@ function capacityLine(label, est) {
 
 const workName = (g) => g.label || `${g.type || 'task'} · ${g.project || '–'}`;
 
-export function usageText(snap, { tz = 'UTC' } = {}) {
+export function usageText(snap, { tz } = {}) {
   const { wins, cal, now } = snap;
   const lines = [t('📊 Claude subscription')];
   const win = (key, label) => {
     const w = wins[key];
     if (!w) return t('{label}: no reading yet', { label });
-    const reset = w.resetsAt ? ` · ${t('resets')} ${clockText(w.resetsAt, tz, now)} (${span(w.resetsAt - now)})` : '';
+    const resetAt = formatOwnerReset(w.resetsAt, tz);
+    const reset = resetAt ? ` · ${t('resets')} ${resetAt} (${span(w.resetsAt - now)})` : '';
     return t('{label}: {used} used, {left} left before the ceiling{reset}', { label, used: pct(w.used), left: pct(w.left), reset });
   };
   lines.push(win('five_hour', t('5 hours')), win('seven_day', t('Week')));
@@ -122,20 +124,25 @@ export function usageText(snap, { tz = 'UTC' } = {}) {
 }
 
 // A forecast for a task the owner or the orchestrator is about to start.
-export function forecastText(f, { tz = 'UTC', now = Date.now() } = {}) {
+export function forecastText(f, { tz, now = Date.now() } = {}) {
   if (!f.known) return t('No forecast yet: not enough history for this kind of task.');
   const w = f.windows.five_hour;
   const verdict = { fits: t('fits'), tight: t('fits, but tight'), no: t('does not fit') }[f.verdict] || '';
-  const reset = f.wins?.five_hour?.resetsAt ? `, ${t('resets')} ${clockText(f.wins.five_hour.resetsAt, tz, now)}` : '';
+  const resetAt = formatOwnerReset(f.wins?.five_hour?.resetsAt, tz);
+  const reset = resetAt ? `, ${t('resets')} ${resetAt}` : '';
   return t('Task ~{p50} of the 5-hour window (up to {p80}), {left} left: {verdict}{draft}{reset}.',
     { p50: pct(w?.p50), p80: pct(w?.p80), left: pct(w?.left), verdict, draft: f.draft ? ` (${t('rough')})` : '', reset });
 }
 
 // One short line for the orchestrator's context (data, not an instruction).
-export function contextLine(snap, { tz = 'UTC' } = {}) {
+export function contextLine(snap, { tz } = {}) {
   const { wins, now } = snap;
   if (!wins.five_hour && !wins.seven_day && !snap.deferred?.length) return '';
-  const part = (key, label) => (wins[key] ? `${label} ${pct(1 - wins[key].used)} ${t('left')}${wins[key].resetsAt && key === 'five_hour' ? ` (${t('resets')} ${clockText(wins[key].resetsAt, tz, now)})` : ''}` : null);
+  const part = (key, label) => {
+    if (!wins[key]) return null;
+    const resetAt = key === 'five_hour' ? formatOwnerReset(wins[key].resetsAt, tz) : null;
+    return `${label} ${pct(1 - wins[key].used)} ${t('left')}${resetAt ? ` (${t('resets')} ${resetAt})` : ''}`;
+  };
   const heavy = snap.heavy ? `; ${t('about {count} heavy tasks still fit', { count: snap.heavy.count })}${snap.heavy.draft ? ` (${t('rough')})` : ''}` : '';
   const wait = snap.deferred?.length ? `; ${t('{n} postponed tasks, the next wakes at {time}', { n: snap.deferred.length, time: clockText(Math.min(...snap.deferred.map(e => e.wakeAt)), tz, now) })}` : '';
   return t('Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.',

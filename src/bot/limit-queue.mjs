@@ -8,6 +8,7 @@
 // title of the last task. No prompt, no stderr, no secrets. The paused task itself stays in state.jobs, so a restart
 // of the bot loses nothing: recovery re-parks it while the limit lasts.
 import { t } from '../i18n.mjs';
+import { formatOwnerReset, resolveOwnerTz, toIntlTimeZone } from '../quota-owner-time.mjs';
 import { detectQuota } from './quota-pause.mjs';
 
 const MIN = 60_000;
@@ -154,9 +155,10 @@ export function limitSummary(state, now = Date.now()) {
   const waiting = waitingEntries(state);
   const all = Object.values(q.entries);
   const resumed = all.filter(e => e.status === 'resumed' && (e.resumedAt || 0) >= (q.episodeAt || 0)).length;
+  const untils = waiting.map(e => e.until).filter(u => typeof u === 'number' && Number.isFinite(u) && u > 0);
   return {
     waiting: waiting.length, resumed,
-    until: waiting.length ? Math.min(...waiting.map(e => e.until)) : null,
+    until: untils.length ? Math.min(...untils) : null,
     kinds: [...new Set(waiting.map(e => e.limitKind))],
     nextWaveAt: q.nextWaveAt > now ? q.nextWaveAt : null,
     deferred: q.deferred || null,
@@ -164,9 +166,11 @@ export function limitSummary(state, now = Date.now()) {
   };
 }
 
-export const clockText = (ms, tz = 'UTC', now = Date.now()) => fmtClock(ms, tz, now);
+export const clockText = (ms, tz, now = Date.now()) => fmtClock(ms, tz, now);
 const fmtClock = (ms, tz, now) => {
-  const f = (opts) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hourCycle: 'h23', ...opts });
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms <= 0) return '';
+  const zone = toIntlTimeZone(resolveOwnerTz(tz)) || 'UTC';
+  const f = (opts) => new Intl.DateTimeFormat('en-GB', { timeZone: zone, hourCycle: 'h23', ...opts });
   const day = (x) => f({ year: 'numeric', month: '2-digit', day: '2-digit' }).format(x);
   const clock = f({ hour: '2-digit', minute: '2-digit' }).format(ms);
   return day(ms) === day(now) ? clock : `${f({ day: '2-digit', month: '2-digit' }).format(ms).replace('/', '.')} ${clock}`;
@@ -177,18 +181,25 @@ export function usageLine(usage) {
   return usage ? t('Usage: 5 hours {five}, week {week}.', { five: pct(usage.fiveHour), week: pct(usage.week) }) : '';
 }
 
-export function summaryText(state, tz = 'UTC', now = Date.now()) {
+export function summaryText(state, tz, now = Date.now()) {
   const s = limitSummary(state, now);
   const kind = { weekly: t('weekly'), opus: t('Opus'), five_hour: t('5-hour'), usage: '' };
   const label = s.kinds.length === 1 && kind[s.kinds[0]] ? ` (${kind[s.kinds[0]]})` : '';
   if (!s.waiting) {
     return s.resumed ? t('✅ The limit has reset: {n} paused tasks continued.', { n: s.resumed }) : t('The Claude limit is not active.');
   }
-  const lines = [t('⏸ Claude limit{label} until {time} ({tz}): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
-    label, time: fmtClock(s.until, tz, now), tz, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
+  const reset = formatOwnerReset(s.until, tz);
+  const lines = [reset
+    ? t('⏸ Claude limit{label} until {reset}: {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
+      label, reset, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })
+    : t('⏸ Claude limit{label} (reset time unknown): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
+      label, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
   if (s.resumed) lines.push(t('Already continued: {n}.', { n: s.resumed }));
   if (s.deferred) lines.push(t('Waiting: the {window} window is {used} full.', { window: s.deferred.window === 'week' ? t('weekly') : t('5-hour'), used: `${Math.round(s.deferred.used * 100)}%` }));
-  else if (s.nextWaveAt) lines.push(t('Next wave at {time}.', { time: fmtClock(s.nextWaveAt, tz, now) }));
+  else if (s.nextWaveAt) {
+    const nextWave = formatOwnerReset(s.nextWaveAt, tz);
+    if (nextWave) lines.push(t('Next wave at {time}.', { time: nextWave }));
+  }
   const usage = usageLine(s.usage);
   if (usage) lines.push(usage);
   return lines.join('\n');

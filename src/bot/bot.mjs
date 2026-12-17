@@ -26,7 +26,8 @@ import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-led
 import { createUsageService } from './usage-plan.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
-import { clockText, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
+import { detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
+import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
@@ -89,6 +90,8 @@ const personalEnv = ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
 const ENV = { ...personalEnv, ...process.env };
 // The default SOUL locale is read from process.env when the orchestrator starts.
 if (ENV.ORBIT_LANG) process.env.ORBIT_LANG = ENV.ORBIT_LANG;
+const QUOTA_TZ = resolveOwnerTz({ env: ENV });
+setDefaultOwnerTz(QUOTA_TZ);
 // Do not pass speech credentials to CLI processes or their tools.
 delete process.env.FISH_API_KEY;
 
@@ -1444,7 +1447,6 @@ setInterval(() => {
   orchestra.tick(running).catch(err => console.error('Orchestra tick:', err.message));
 }, 15000).unref();
 
-const QUOTA_TZ = process.env.QUOTA_DISPLAY_TZ || 'Europe/Berlin';
 let quotaResuming = false;
 setInterval(async () => {
   if (drainingForRestart || quotaResuming) return;
@@ -2544,7 +2546,7 @@ function chatsMenuPayload(ctx) {
 function claudeSubscriptionLines(ctx) {
   if (!claudePool.multi) return [];
   const rows = claudePool.snapshot().map((sub) => {
-    const state = sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil) }) : t('available');
+    const state = sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
     return t('  • <code>{id}</code>: {active} running, {sessions} sessions · {state}', { id: escapeHtml(sub.id), active: sub.active, sessions: sub.sessions, state: escapeHtml(state) });
   });
   const current = ctx.convId ? claudePool.pinnedTo(ctx.convId) : null;
@@ -2750,9 +2752,9 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     if (limitHeld.has(jobKey) && !activeJob && !startingJobs.has(jobKey)) {
       // This queue is paused by the subscription limit: the task is kept and starts after the reset.
       if (!task.quiet && !task.orchestra) {
-        const until = limitStore(state).entries[jobKey]?.until;
-        await tgSend(ctx.chatId, ctx.threadId, until
-          ? t('⏸ Claude limit until {time} ({tz}): the task is queued and will start by itself after the reset.', { time: clockText(until, QUOTA_TZ), tz: QUOTA_TZ })
+        const reset = formatOwnerReset(limitStore(state).entries[jobKey]?.until, QUOTA_TZ);
+        await tgSend(ctx.chatId, ctx.threadId, reset
+          ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
           : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
         task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
       }
@@ -2944,7 +2946,10 @@ async function runTaskBody(task) {
     if (lim.until > Date.now()) {
       holdForLimit(task, { convId, until: lim.until, limitKind: 'usage', source: 'event', sub: lim.subId, kind: task.quotaContinuation ? 'resume' : 'task', label });
       if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
-        await tgSend(chatId, threadId, t('⏸ Claude limit until {time} ({tz}): the task is queued and will start by itself after the reset.', { time: clockText(lim.until, QUOTA_TZ), tz: QUOTA_TZ }),
+        const reset = formatOwnerReset(lim.until, QUOTA_TZ);
+        await tgSend(chatId, threadId, reset
+          ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
+          : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
           replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
       }
       return;

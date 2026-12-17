@@ -1,6 +1,7 @@
 // Pause on an exhausted CLI quota: stores metadata only (no prompt, stderr or secrets).
 // Continuing is a button press, as a new task in the same conversation; no provider switch.
-import { t, data, locale } from '../i18n.mjs';
+import { t, data } from '../i18n.mjs';
+import { formatOwnerReset } from '../quota-owner-time.mjs';
 const QUOTA = /\b(?:hit|reached|exceeded) (?:your|the|our)\b[^\n]{0,40}\blimit\b|\b(?:5|five)[- ]hour limit\b|\b(?:weekly|opus|sonnet) limit\b|(usage|rate|quota)[ _-]*(limit|exceeded|exhausted)|quota[^\n]{0,40}(exceeded|exhausted|reached)|(exceeded|exhausted|reached)[^\n]{0,40}quota|out of (credits|usage|quota)|RESOURCE_EXHAUSTED|insufficient[_ ]quota|limit reached|\b429\b[^\n]{0,60}(too many|limit|quota)/i;
 const KEEP_MS = 3 * 24 * 3600 * 1000;
 const MAX_PAUSES = 20;
@@ -21,14 +22,14 @@ export function detectQuota(exitCode, stderr = '', text = '', now = Date.now()) 
 }
 
 // The full duration instead of a truncated "53h": "in 53h 34m 40s (until 15.12 17:34 UTC)".
-export function formatReset(until, now = Date.now()) {
+export function formatReset(until, now = Date.now(), tz = 'UTC') {
+  const reset = formatOwnerReset(until, tz);
+  if (!reset) return t('reset time unknown');
   const total = Math.max(0, Math.round((until - now) / 1000));
   const [uh, um, us] = data('quota.units', ['h', 'm', 's']);
   const parts = [[Math.floor(total / 86400) * 24 + Math.floor(total % 86400 / 3600), uh], [Math.floor(total % 3600 / 60), um], [total % 60, us]];
   const text = parts.filter(([n], i) => n || (i === 2 && total === 0)).map(([n, u]) => `${n}${u}`).join(' ') || `0${us}`;
-  const d = new Date(until);
-  const p2 = (n) => String(n).padStart(2, '0');
-  return t('in {text} (until {date} UTC)', { text, date: `${p2(d.getUTCDate())}.${p2(d.getUTCMonth() + 1)} ${p2(d.getUTCHours())}:${p2(d.getUTCMinutes())}` });
+  return t('in {text} (until {reset})', { text, reset });
 }
 
 const HOLD_MAX_MS = 7 * 24 * 3600 * 1000;
@@ -272,11 +273,10 @@ export async function runQuotaAutoResumes(state, deps, now = Date.now()) {
   return results;
 }
 
-const fmtZone = (ms, tz = 'UTC') => new Date(ms).toLocaleString(locale() === 'ru' ? 'ru-RU' : 'en-GB', { timeZone: tz, hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
-
-export function quotaMessage(p, tz = 'UTC') {
-  const when = p.until ? ` ${t('Reset: {time} ({tz}).', { time: fmtZone(p.until, tz), tz })}` : p.resetHint ? ` ${t('Reset, per the CLI: {hint}.', { hint: p.resetHint })}` : '';
-  const tail = p.until
+export function quotaMessage(p, tz) {
+  const reset = formatOwnerReset(p.until, tz);
+  const when = reset ? ` ${t('Reset: {reset}.', { reset })}` : p.resetHint ? ` ${t('Reset, per the CLI: {hint}.', { hint: p.resetHint })}` : '';
+  const tail = reset
     ? t('There is no auto-retry or provider switch unless you choose one. Press "Continue when the limit resets" and I will resume on my own in the same conversation after the reset (I will ask again for operations that need confirmation), or continue manually.')
     : t('There is no auto-retry or provider switch; the reset time is unknown, so auto-resume is unavailable. After the reset, press the button: I will continue in the same conversation as a new task and ask again for operations that need confirmation.');
   return `${t('⏸ CLI limit exhausted — the task is paused ({project}).', { project: p.project })}${when}\n${tail}`;
@@ -287,6 +287,9 @@ export function quotaButtons(p) {
   return { inline_keyboard: p.until ? [[{ text: t('⏰ Continue when the limit resets'), callback_data: `qa:${p.id}` }], row] : [row] };
 }
 
-export function quotaAutoMessage(p, tz = 'UTC') {
-  return t('⏰ Auto-resume scheduled for {time} ({tz}).', { time: fmtZone(p.autoAt, tz), tz });
+export function quotaAutoMessage(p, tz) {
+  const reset = formatOwnerReset(p.autoAt, tz);
+  return reset
+    ? t('⏰ Auto-resume scheduled for {reset}.', { reset })
+    : t('⏰ Auto-resume scheduled (reset time unknown).');
 }

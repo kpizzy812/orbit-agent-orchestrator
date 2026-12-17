@@ -223,7 +223,7 @@ test('summary: one compact line with time zone, count, and the usage; force and 
   for (let n = 1; n <= 3; n++) hold(state, n, { info: { until: D(2026, 12, 17, 15, 20), limitKind: 'five_hour' } });
   recordUsage(state, { unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1, status: 'rejected' }, seven_day: { utilization: 0.68, resetsAt: 9e9, status: 'allowed' } } }, NOW);
   const text = summaryText(state, 'Europe/Berlin', NOW);
-  assert.match(text, /Claude limit \(5-hour\) until 16:20 \(Europe\/Berlin\): 3 tasks on pause/);
+  assert.match(text, /Claude limit \(5-hour\) until 17\.12 16:20 UTC\+1: 3 tasks on pause/);
   assert.match(text, /Usage: 5 hours 100%, week 68%/);
   assert.equal(text.split('\n')[0].includes('SECRET'), false);
   assert.equal(limitSummary(state, NOW).waiting, 3);

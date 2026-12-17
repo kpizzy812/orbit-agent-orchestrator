@@ -496,3 +496,10 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 
 #update-banner { display: block; margin: 8px 12px 0; padding: 8px 12px; border-radius: 10px; font-size: 13px; text-align: center;
   color: var(--text, inherit); background: color-mix(in srgb, currentColor 8%, transparent); text-decoration: none; opacity: .85; }
+
+/* Private contour: lock badge and the per-project switch in the new-chat sheet */
+.priv-row { display: flex; align-items: center; }
+.priv-row .row { flex: 1; min-width: 0; }
+.priv-toggle { flex: none; width: 44px; min-height: 48px; font-size: 18px; background: none; border: 0; cursor: pointer; opacity: .75; }
+.priv-toggle:active { opacity: 1; background: var(--fill); }
+.lock { font-size: 13px; margin-left: 4px; }

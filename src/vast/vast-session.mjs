@@ -3,13 +3,31 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { t } from '../i18n.mjs';
 
-export function vastAgentEnv(source) {
+export const DEFAULT_ENDPOINT = 'http://127.0.0.1:4000';
+
+// Address of the local gateway in front of the GPU (VAST_ENDPOINT, default 127.0.0.1:4000). It must be a loopback
+// address: the agent's prompts go there in plain HTTP, and the gateway alone talks to the rented machine over TLS.
+export function vastEndpoint(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return DEFAULT_ENDPOINT;
+  let url;
+  try { url = new URL(value); } catch { throw new Error(t('VAST_ENDPOINT is not a valid URL.')); }
+  if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) ||
+      url.username || url.password || url.search || url.hash || !/^\/?$/.test(url.pathname)) {
+    throw new Error(t('VAST_ENDPOINT must be a loopback address like http://127.0.0.1:4000 (the local gateway), never a remote host.'));
+  }
+  return `http://${url.host}`;
+}
+
+export function vastAgentEnv(source, endpoint = DEFAULT_ENDPOINT) {
   const env = { ...source };
+  // The rental key and weights token belong to the gateway service only, never to an agent process.
+  for (const key of Object.keys(env)) if (/^VAST_|^HF_TOKEN$|^HUGGING_?FACE/i.test(key)) delete env[key];
   delete env.ANTHROPIC_API_KEY;
   delete env.CLAUDE_CODE_OAUTH_TOKEN;
   delete env.ANTHROPIC_AUTH_TOKEN;
   delete env.ANTHROPIC_BASE_URL;
-  env.ANTHROPIC_BASE_URL = 'http://127.0.0.1:4000';
+  env.ANTHROPIC_BASE_URL = endpoint;
   env.ANTHROPIC_AUTH_TOKEN = 'local-vast-proxy';
   env.ANTHROPIC_MODEL = 'workbench-model';
   env.ANTHROPIC_DEFAULT_OPUS_MODEL = 'workbench-model';
@@ -26,7 +44,6 @@ export function vastAgentEnv(source) {
 export const VALID_PRESETS = ['coder', 'eco', 'max'];
 const execFileAsync = promisify(execFile);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const endpoint = 'http://127.0.0.1:4000';
 
 async function defaultConfigureBudget(usd) {
   const target = '/run/agy-bot-vast-budget.env';
@@ -35,13 +52,13 @@ async function defaultConfigureBudget(usd) {
   fs.renameSync(tmp, target);
 }
 
-async function defaultStatus() {
+async function defaultStatus(endpoint = DEFAULT_ENDPOINT) {
   const response = await fetch(`${endpoint}/__status`, { signal: AbortSignal.timeout(5000) });
   if (!response.ok) throw new Error(`Vast proxy status: HTTP ${response.status}`);
   return response.json();
 }
 
-async function defaultWarmup() {
+async function defaultWarmup(endpoint = DEFAULT_ENDPOINT) {
   const response = await fetch(`${endpoint}/v1/messages`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'anthropic-version': '2023-06-01' },
@@ -67,9 +84,10 @@ async function defaultActiveUnit() {
 }
 
 export function createVastSession({
+  endpoint = DEFAULT_ENDPOINT,
   exec = execFileAsync,
-  status = defaultStatus,
-  warmup = defaultWarmup,
+  status = () => defaultStatus(endpoint),
+  warmup = () => defaultWarmup(endpoint),
   configureBudget = defaultConfigureBudget,
   activeUnit = defaultActiveUnit,
   sleep = delay,

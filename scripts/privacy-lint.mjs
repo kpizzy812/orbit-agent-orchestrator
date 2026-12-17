@@ -27,9 +27,21 @@ const fakeHandles = /^(?:(?:demo|one|another|other)_channel|another|elsewhere|te
 const publicHost = /(?:^|\.)(?:example\.(?:com|org|net)|example|invalid|test|localhost|telegram\.org|t\.me|github\.com|githubusercontent\.com|npmjs\.(?:org|com)|nodejs\.org|python\.org|openai\.com|anthropic\.com|google\.com|googleapis\.com|groq\.com|fish\.audio|vast\.ai|docker\.com|docker\.internal|mozilla\.org|w3\.org|shields\.io|keepachangelog\.com|semver\.org|contributor-covenant\.org|jsdelivr\.net|cloudflare\.com|youtube\.com|youtube-nocookie\.com|youtu\.be)$/i;
 const fake = /^(?:fake|test|example|dummy|fixture|placeholder|your)[_-]|^(.)\1+$/i;
 
+// Private contour: names of the owner's private projects (from the bot state) must never appear in a distributable
+// file. Read from ORBIT_STATE_FILE, else <repo>/data/state.json; a missing or unreadable state yields no needles.
+export function privateProjectNeedles(file = process.env.ORBIT_STATE_FILE || join(root, 'data', 'state.json')) {
+  try {
+    const projects = JSON.parse(readFileSync(file, 'utf8'))?.privacy?.projects;
+    return Object.keys(projects && typeof projects === 'object' && !Array.isArray(projects) ? projects : {}).filter(name => name.length >= 3);
+  } catch { return []; }
+}
+const escapeRe = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const mentionsPrivateProject = (line, names) => names.some(name => new RegExp(`(?<![\\w-])${escapeRe(name)}(?![\\w-])`, 'i').test(line));
+
 // Keep only rule names, never the matched text or surrounding source.
-export function rulesFor(line, path = '') {
+export function rulesFor(line, path = '', privateNames = []) {
   const rules = new Set();
+  if (privateNames.length && mentionsPrivateProject(line, privateNames)) rules.add('private project');
   // Code and docs are English. Russian lives only in locale catalogs, their tests and the translated docs.
   if (hasNonEnglish(line) && !localeFile.test(path) && path !== 'README.md') rules.add('non-English text');
   const test = /^(?:tests?\/)|(?:\.test\.|\/test_)/.test(path);
@@ -59,7 +71,7 @@ export function rulesFor(line, path = '') {
   return [...rules];
 }
 
-export function scan() {
+export function scan(privateNames = privateProjectNeedles()) {
   const findings = [];
   function walk(dir) {
     for (const entry of readdirSync(join(root, dir), { withFileTypes: true })) {
@@ -70,7 +82,7 @@ export function scan() {
       } else if (entry.isFile() && inScope(path)) {
         const lines = readFileSync(join(root, path), 'utf8').split('\n');
         lines.forEach((line, i) => {
-          for (const rule of rulesFor(line, path)) findings.push(`${path}:${i + 1}: ${rule}`);
+          for (const rule of rulesFor(line, path, privateNames)) findings.push(`${path}:${i + 1}: ${rule}`);
         });
       }
     }

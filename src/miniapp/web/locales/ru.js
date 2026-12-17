@@ -247,4 +247,8 @@ export default {
   'The file is empty': 'Файл пустой',
   'The file is too large (limit {mb} MB)': 'Файл слишком большой (лимит {mb} МБ)',
   'Too many attachments (up to {count})': 'Слишком много вложений (не больше {count})',
+  'Private project, cloud agents allowed': 'Приватный проект, облачные агенты разрешены',
+  'Private project: only the Vast agent': 'Приватный проект: только агент Vast',
+  'Make public': 'Сделать обычным',
+  'Make private': 'Сделать приватным',
 };

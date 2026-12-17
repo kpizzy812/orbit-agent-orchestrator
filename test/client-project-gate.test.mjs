@@ -20,7 +20,7 @@ function make({ worker = true, admin = false, projects = [], state = {} } = {}) 
   const sent = [];
   const api = runInNewContext(code, {
     t: translate, langData, WORKER_MODE: worker, ADMIN_MODE: admin, PROJECTS_DIR: '/p', state,
-    listProjects: () => projects,
+    listProjects: () => projects, privacy: { isPrivate: () => false },
     tgSend: async (chatId, threadId, text, opts) => { sent.push({ chatId, text, ...opts }); },
     escapeHtml: x => x, getProjectLabel: k => (k === '_root' ? 'General' : k),
   });

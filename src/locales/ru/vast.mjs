@@ -13,4 +13,6 @@ export default {
   '❌ Vast failed to start: {error}': '❌ Vast не поднялся: {error}',
   'Vast {active} is already running. Stop it first with /vast stop.': 'Уже запущен Vast {active}. Сначала /vast stop.',
   'Stop failed: {error}': 'Остановка не удалась: {error}',
+  'VAST_ENDPOINT is not a valid URL.': 'VAST_ENDPOINT — некорректный URL.',
+  'VAST_ENDPOINT must be a loopback address like http://127.0.0.1:4000 (the local gateway), never a remote host.': 'VAST_ENDPOINT должен быть локальным адресом вида http://127.0.0.1:4000 (локальный шлюз), но не удалённым хостом.',
 };

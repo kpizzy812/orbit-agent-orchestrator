@@ -7,11 +7,12 @@ import { safeReason } from './orchestra-approvals.mjs';
 import { createTopicWorktree } from '../agents/git-workspaces.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
+import { openPrivacy } from '../private/privacy.mjs';
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, editApproval, now, voiceButton = () => null,
-  isolate = (base, project) => createTopicWorktree(base, null, project), log = entry => console.error(JSON.stringify(entry)) }) {
+  isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const scheduler = createScheduler(dir);
   const agents = () => registry.list().filter(a => a.resolvedBin && (trusted || a.id !== 'vast')).map(a => a.id);
@@ -44,7 +45,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   // the leader's text or background queue and never writes to the leader convId.
   const callPrefix = 'orchestra:call:';
   const callSessions = new Map(), endedCalls = new Set();
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit,
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy,
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
@@ -440,7 +441,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
 
   function memoryPage(ctx, tab, number, change) {
     const button = keyboard(ctx);
-    const view = memory.review('@orchestrator', tab, number, change);
+    const view = memory.review(privacy.leaderScope(s.agent), tab, number, change);
     const {page, pages, pending, revision} = view;
     const reviewing = tab === 'curate';
     const rows = [[button(t('Active'), 'memory', 1), button(t('To review ({count})', { count: pending }), 'curate', 1)]];
@@ -685,7 +686,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
     try {
       if (cmd === '/memory') {
         if (!privateChat && (!bus.enabled() || chatId !== s.chatId)) return send(t('Memory is available in a private chat or the connected forum.'));
-        const project = bus.enabled() && here(ctx) && ctx.isTopic ? '@orchestrator' : ctx.projectKey;
+        const project = bus.enabled() && here(ctx) && ctx.isTopic ? privacy.leaderScope(s.agent) : ctx.projectKey;
         return send(memory.command(project, arg));
       }
       if (cmd === '/orchestrator' && arg === 'on') {
@@ -748,7 +749,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         const view = memoryPage(ctx, 'curate', review[1]);
         return tgSend(chatId, threadId, view.text, {parse_mode:'HTML', reply_markup:view.reply_markup});
       }
-      if (arg.startsWith('memory ')) return send(memory.command('@orchestrator', arg.slice(7)));
+      if (arg.startsWith('memory ')) return send(memory.command(privacy.leaderScope(s.agent), arg.slice(7)));
       return send(t(`{status}
 /o question
 /orchestrator status | topics | on | off

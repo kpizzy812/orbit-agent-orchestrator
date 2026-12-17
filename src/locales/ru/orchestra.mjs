@@ -296,4 +296,7 @@ export default {
   'Agent "{id}" is unavailable. {list}': 'Агент «{id}» недоступен. {list}',
   'Agent "{id}" is unavailable. Available: {list}.': 'Агент «{id}» недоступен. Доступны: {list}.',
   'Confirmed, queued - it will start by itself when the folder is free': 'Подтверждено, в очереди — запустится само, когда папка освободится',
+  "Project {project} is private: the cloud orchestrator cannot see or delegate to it. The owner can switch to the private orchestrator in /private.": "Проект {project} приватный: облачный оркестратор его не видит и не может ему делегировать. Владелец может включить приватного оркестратора в /private.",
+  "Project {project} is private: its worker cannot notify a cloud orchestrator.": "Проект {project} приватный: его исполнитель не может писать облачному оркестратору.",
+  "Voice is off in private orchestrator mode: speech goes through cloud services.": "В режиме приватного оркестратора голос выключен: речь идёт через облачные сервисы.",
 };

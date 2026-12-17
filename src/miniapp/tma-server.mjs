@@ -266,6 +266,12 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
           return json(res, 200, await api.select(await readBody(req)));
         case 'POST /api/private':
           return json(res, 200, await api.setPrivate(await readBody(req)));
+        case 'GET /api/private/keys':
+          if (!api.privateKeysStatus) return json(res, 404, { error: 'not found' });
+          return json(res, 200, await api.privateKeysStatus());
+        case 'POST /api/private/keys':
+          if (!api.updatePrivateKey) return json(res, 404, { error: 'not found' });
+          return json(res, 200, await api.updatePrivateKey(await readBody(req)));
         default:
           return json(res, 404, { error: 'not found' });
       }

@@ -1,3 +1,4 @@
+import { openPrivacy } from '../src/private/privacy.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { continueQuota, recordQuotaPause, CONTINUE_PROMPT } from '../src/bot/quota-pause.mjs';
@@ -585,7 +586,7 @@ function quotaHarness(t) {
     getProjectDir: key => `/projects/${key}`, registeredWorktree: (_, dir) => dir,
     getQueue: () => queued, persistJob: () => env.persist?.(), drainingForRestart: false,
     runNextTask: async task => { started.push(task); }, clientProjectGate: async () => false,
-    placeVoiceTask, ownerTurn, voiceTarget, voiceStream: { publish() {} },
+    placeVoiceTask, ownerTurn, voiceTarget, voiceStream: { publish() {} }, privacy: openPrivacy,
   };
   const queue = source.slice(source.indexOf('function quotaRouteAvailable('), source.indexOf('async function runNextTask('));
   const enqueue = Function(...Object.keys(deps), `let taskSeq = 1; ${queue}; return enqueueTask`)(...Object.values(deps));

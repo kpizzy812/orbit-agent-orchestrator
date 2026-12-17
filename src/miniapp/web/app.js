@@ -686,9 +686,21 @@ async function openNewChatSheet() {
     const g = h('<div class="group"></div>');
     const live = new Set(S.sessions.filter((s) => s.running).map((s) => s.project));
     snap.projects.forEach((p) => {
-      const r = h(`<button class="row"><div class="pavatar" style="--h:${hue(p.key)};width:32px;height:32px;border-radius:10px;font-size:14px">${escapeHtml(p.label.replace(/[^\p{L}\p{N}]/gu, '')[0] || '•')}</div><div class="grow"><div class="t">${escapeHtml(p.label)}</div></div>${live.has(p.key) ? '<span class="live-dot"></span>' : ''}</button>`);
-      r.onclick = () => { haptic('medium'); closeSheet(); newChat(p.key, agent, { projectLabel: p.label, agentShort: snap.agents.find((a) => a.id === agent)?.shortName }); };
-      g.append(r);
+      const lock = p.private ? `<span class="lock" title="${escapeHtml(p.granted ? t('Private project, cloud agents allowed') : t('Private project: only the Vast agent'))}">${p.granted ? '☁️🔒' : '🔒'}</span>` : '';
+      const r = h(`<button class="row"><div class="pavatar" style="--h:${hue(p.key)};width:32px;height:32px;border-radius:10px;font-size:14px">${escapeHtml(p.label.replace(/[^\p{L}\p{N}]/gu, '')[0] || '•')}</div><div class="grow"><div class="t">${escapeHtml(p.label)} ${lock}</div></div>${live.has(p.key) ? '<span class="live-dot"></span>' : ''}</button>`);
+      // A private project is opened with the private agent: a cloud agent would be refused by the server anyway.
+      const chosen = () => (p.private && !p.granted ? (snap.agents.find((a) => a.id === 'vast' && a.available)?.id || agent) : agent);
+      r.onclick = () => { haptic('medium'); closeSheet(); const id = chosen(); newChat(p.key, id, { projectLabel: p.private ? `🔒 ${p.label}` : p.label, agentShort: snap.agents.find((a) => a.id === id)?.shortName }); };
+      if (p.key === '_root') { g.append(r); return; }
+      const toggle = h(`<button class="priv-toggle" aria-label="${escapeHtml(p.private ? t('Make public') : t('Make private'))}" title="${escapeHtml(p.private ? t('Make public') : t('Make private'))}">${p.private ? '🔓' : '🔒'}</button>`);
+      toggle.onclick = async () => {
+        haptic();
+        try { S.snap = await api('/api/private', { project: p.key, private: !p.private }); closeSheet(); openNewChatSheet(); }
+        catch (e) { toast(e.message); }
+      };
+      const line = h('<div class="priv-row"></div>');
+      line.append(r, toggle);
+      g.append(line);
     });
     body.append(g);
   });

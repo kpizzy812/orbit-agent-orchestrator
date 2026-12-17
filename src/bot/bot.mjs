@@ -38,7 +38,10 @@ import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
-import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../vast/vast-session.mjs';
+import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
+import { createPrivacy } from '../private/privacy.mjs';
+import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
+import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -118,6 +121,9 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   delete e.BOT_TOKEN;
   delete e.STT_API_KEY;
   delete e.OWNER_ID;
+  // The GPU rental key and weights token stay with the gateway service: no agent process ever sees them.
+  for (const key of Object.keys(e)) if (/^VAST_|^HF_TOKEN$/i.test(key)) delete e[key];
+  e.ORBIT_PRIVATE_DIRS_FILE = PRIVATE_DIRS_FILE;
   const codexProxyUrl = (ENV.CODEX_CLAUDE_PROXY_URL || '').trim();
   if (agentId === 'codex' && codexProxyUrl) {
     delete e.CLAUDE_CODE_OAUTH_TOKEN;
@@ -148,7 +154,7 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   }
   e.AGY_CODEX_BRIDGE_ENABLED = state.codexBridgeEnabled ? '1' : '0';
   if (agentId === 'claude' && claudeSub && !ccSwitchRoute) return applySubscription(e, claudeSub);
-  return agentId === 'vast' ? vastAgentEnv(e) : e;
+  return agentId === 'vast' ? vastAgentEnv(e, VAST_ENDPOINT) : e;
 }
 const BOT_TOKEN = ENV.BOT_TOKEN;
 const OWNER_ID = Number(ENV.OWNER_ID);
@@ -268,6 +274,7 @@ function defaultState() {
     loops: {},
     codexBridgeEnabled: TRUSTED_OWNER,
     vastSession: null,
+    privacy: { projects: {} },
     onboarding: WORKER_MODE && !ADMIN_MODE ? { step: 'subscription' } : { step: 'done' },
   };
 }
@@ -301,6 +308,10 @@ function migrateState(parsed) {
   if (!next.jobs) next.jobs = {};
   if (!next.deploymentWatches) next.deploymentWatches = {};
   if (!next.loops) next.loops = {};
+  // Fail closed: a damaged private-project list must stop the bot, never silently turn the privacy off.
+  if (!isRecord(next.privacy)) next.privacy = { projects: {} };
+  if (next.privacy.projects === undefined) next.privacy.projects = {};
+  else if (!isRecord(next.privacy.projects)) throw new Error('Invalid state field');
   next.codexBridgeEnabled = next.codexBridgeEnabled === true;
   if (!next.usage) next.usage = { byConv: {}, byDay: {} };
   if (!next.usage.byConv) next.usage.byConv = {};
@@ -331,6 +342,16 @@ const stateStore = createStateStore(STATE_PATH, () => state);
 function saveState() { stateStore.save(); }
 // Cross-process consumers (gateway approval checks) must see these writes immediately: write through.
 function saveStateNow() { stateStore.save(); stateStore.flushSync(); }
+// Private contour: the policy decides routing, the sealed-folder list is mirrored to a file the guard hook reads.
+const PRIVATE_DIRS_FILE = path.join(DATA_DIR, 'private-dirs.json');
+function syncPrivateDirs() {
+  try {
+    const tmp = `${PRIVATE_DIRS_FILE}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ dirs: privacy.sealedDirs(PROJECTS_DIR) }), { mode: 0o600 });
+    fs.renameSync(tmp, PRIVATE_DIRS_FILE);
+  } catch (error) { console.error('private dirs sync failed:', error.message); }
+}
+const privacy = createPrivacy({ state, env: ENV, save: () => { saveStateNow(); syncPrivateDirs(); } });
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 
 // Several Claude subscriptions: sessions are balanced by load and pinned to the account they started on.
@@ -342,7 +363,10 @@ const claudePool = createClaudePool({
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
 startAgentFileSocket();
-const vastService = createVastSession();
+let VAST_ENDPOINT;
+try { VAST_ENDPOINT = vastEndpoint(ENV.VAST_ENDPOINT); }
+catch (error) { console.error(`Vast: ${error.message} Using the default.`); VAST_ENDPOINT = vastEndpoint(''); }
+const vastService = createVastSession({ endpoint: VAST_ENDPOINT });
 const vastCoordinator = createVastCoordinator({
   read: () => state.vastSession,
   write: (next) => { state.vastSession = next; saveState(state); },
@@ -352,6 +376,30 @@ const vastCoordinator = createVastCoordinator({
     const ctx = getCtx(chatId, threadId);
     if (!ctx.isTopic || !ctx.raw.closed) setCtxAgent(ctx, 'vast');
   },
+});
+// Stop the GPU after VAST_IDLE_MINUTES without work (default 30, 0 = never) so an idle model does not keep billing.
+function touchVast() { state.vastActivityAt = Date.now(); saveState(state); }
+async function stopVast() {
+  for (const [key, job] of activeJobs) if (job.agentId === 'vast') stopJob(key, true);
+  let stopped = await vastCoordinator.stop();
+  if (!stopped) {
+    const active = await vastService.activeUnit();
+    if (active) {
+      await vastService.stop(active);
+      stopped = true;
+    }
+  }
+  return stopped;
+}
+const vastIdle = createVastIdle({
+  minutes: idleMinutes(ENV.VAST_IDLE_MINUTES),
+  read: () => state.vastSession,
+  activityAt: () => state.vastActivityAt || 0,
+  busy: () => [...activeJobs.values()].some(job => job.agentId === 'vast') ||
+    Object.values(state.jobs).some(job => [job?.active, ...(job?.queued || [])].some(task => task?.agentId === 'vast')),
+  stop: stopVast,
+  notify: (chatId, threadId, text) => tgSend(chatId, threadId, text),
+  log: entry => console.error(JSON.stringify(entry)),
 });
 if (['device', 'agy_launch', 'agy_code', 'agy_wait'].includes(state.onboarding.step)) state.onboarding.step = 'auth';
 saveState(state);
@@ -539,7 +587,7 @@ function getProjectDir(projectKey) {
 }
 
 function getProjectLabel(projectKey) {
-  return !projectKey || projectKey === '_root' ? t('General (projects)') : projectKey;
+  return !projectKey || projectKey === '_root' ? t('General (projects)') : privacy.label(projectKey);
 }
 
 function fmtTokens(n) {
@@ -1209,7 +1257,8 @@ function recordConversation(ctx, convId, titlePreview, updateActive = true, proj
     .sort((a, b) => b.updatedAt - a.updatedAt)
     .slice(0, 20);
   saveState(state);
-  if (message?.text) autoTitler?.note(convId, message.text, message.id, !existing);
+  // Titles are written by a cloud model: private conversations are never sent to it.
+  if (message?.text && !privacy.isPrivate(pKey) && !privacy.isPrivateAgent(aId)) autoTitler?.note(convId, message.text, message.id, !existing);
 }
 
 function recordMsgRoutes(chatId, msgIds, convId, projectKey, agentId, workdir = null, jobKey = null) {
@@ -1334,8 +1383,29 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, voiceButton,
+  activeJobs, enqueueTask, stopJob, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+const privateUi = createPrivateUi({
+  privacy, listProjects, isTrusted: TRUSTED_OWNER,
+  currentProject: (ctx) => ctx.projectKey,
+  vast: {
+    async snapshot() {
+      const unit = TRUSTED_OWNER ? await vastService.activeUnit().catch(() => null) : null;
+      const snap = unit ? await vastService.status().catch(() => null) : null;
+      const session = state.vastSession;
+      return { unit, phase: session?.phase || null, error: session?.error || null, spent: snap?.spent_usd ?? null, budget: snap?.budget_usd ?? null };
+    },
+    start: (ctx, preset) => vastCoordinator.start({ chatId: ctx.chatId, threadId: ctx.threadId }, preset, 10),
+    stop: () => stopVast(),
+  },
+  orchestrator: {
+    enabled: () => orchestra.enabled(),
+    agent: () => state.orchestra.agent,
+    configure: (agent) => orchestra.configure({ chatId: state.orchestra.chatId, threadId: state.orchestra.threadId, agent }),
+  },
+  fallbackAgent: () => [DEFAULT_AGENT, ...registry.list().map(a => a.id)].find(id => !privacy.isPrivateAgent(id) && registry.getExact(id)?.resolvedBin) || null,
+  idle: { remaining: () => vastIdle.remaining() },
+});
 setInterval(() => {
   if (drainingForRestart || !orchestra.enabled()) return;
   const running = [...activeJobs.values()].filter(j => !j.task.orchestra?.leader)
@@ -2094,6 +2164,7 @@ function mainMenuPayload(ctx, isForumChat = false) {
       { text: t('🎛 Model'), callback_data: 'models' },
       { text: t('🌿 Branch / worktree'), callback_data: 'workspace' },
     ],
+    ...(TRUSTED_OWNER ? [[{ text: privacy.isPrivate(ctx.projectKey) ? t('🔒 Private contour · this project is private') : t('🔒 Private contour'), callback_data: 'priv:menu' }]] : []),
     [
       { text: t('📜 Chat list'), callback_data: 'chats' },
       { text: t('📖 Chat history'), callback_data: 'hist:0' },
@@ -2224,7 +2295,7 @@ function projectsMenuPayload(ctx) {
   ];
   for (let i = 0; i < dirs.length; i += 2) {
     rows.push(dirs.slice(i, i + 2).map((name) => ({
-      text: `${cur === name ? '✅ ' : '📂 '}${name}`,
+      text: `${cur === name ? '✅ ' : (privacy.isPrivate(name) ? '🔒 ' : '📂 ')}${name}`,
       callback_data: `select:${name}`,
     })));
   }
@@ -2443,6 +2514,24 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     await tgSend(ctx.chatId, ctx.threadId, `⚠️ ${err.message}`);
     return;
   }
+  // A private project is worked on only by the private backend. An owner message with a cloud agent selected is
+  // routed to Vast; an explicit route to a cloud session (reply to an old message, restored job) is refused.
+  if (!taskData.orchestra) {
+    const wanted = taskData.agentIdOverride || ctx.agentId;
+    const place = taskData.projectKeyOverride || ctx.projectKey;
+    if (!privacy.check({ project: place, agent: wanted }).ok) {
+      const vastAgent = TRUSTED_OWNER && registry.getExact('vast')?.resolvedBin ? 'vast' : null;
+      if (taskData.agentIdOverride || !vastAgent) {
+        const notice = sealedNotice(place);
+        await tgSend(ctx.chatId, ctx.threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
+        return { rejected: true, sealed: true };
+      }
+      setCtxAgent(ctx, vastAgent);
+      ctx = getCtx(ctx.chatId, ctx.threadId);
+      if (taskData.explicitConvId !== undefined) taskData = { ...taskData, explicitConvId: ctx.convId || null };
+      await tgSend(ctx.chatId, ctx.threadId, t('🔒 {project} is a private project: this chat now uses Vast, nothing goes to cloud agents.', { project: place })).catch(() => {});
+    }
+  }
   const jobKey = taskData.jobKeyOverride || getJobKey(ctx);
   const task = {
     id: taskSeq++,
@@ -2577,6 +2666,21 @@ async function runTaskBody(task) {
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return skipUnstartedTask(jobKey);
   const ctx = getCtx(chatId, threadId);
   const agent = registry.get(agentId);
+  // Last line of defence for every path (chat, Mini App, orchestrator, timers, restored jobs): a cloud agent never
+  // starts in a sealed private project, and a private run never goes through cloud speech services.
+  const sealedVerdict = privacy.check({ project: projectKey, agent: agent.id });
+  if (!sealedVerdict.ok) {
+    skipUnstartedTask(jobKey);
+    const notice = sealedNotice(projectKey);
+    await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
+    return;
+  }
+  const privateRun = privacy.isPrivateAgent(agent.id) || privacy.sealed(projectKey);
+  if (privateRun && (audioPath || task.orchestra?.voice)) {
+    skipUnstartedTask(jobKey);
+    await tgSend(chatId, threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
+    return;
+  }
   if (task.orchestra?.voiceWorker && (agent.id==='claude' || agent.claudeFramework ||
       /claude|sonnet|haiku|opus|fable/i.test(task.orchestra.model || ctx.models[agent.id] || ''))) {
     skipUnstartedTask(jobKey);
@@ -2597,10 +2701,13 @@ async function runTaskBody(task) {
     const snapshot = active ? await vastService.status().catch(() => null) : null;
     if (state.vastSession?.phase !== 'ready' || state.vastSession.preset !== active ||
         !snapshot?.ready || snapshot.failed || snapshot.exhausted) {
-      await tgSend(chatId, threadId, t('Vast is not ready right now. Run /vast coder, /vast eco or /vast max.'));
+      await tgSend(chatId, threadId, vastDownNotice({ unit: active, session: state.vastSession }), TRUSTED_OWNER && !active ? {
+        reply_markup: { inline_keyboard: [VALID_PRESETS.map(preset => ({ text: t('▶️ Start {preset}', { preset }), callback_data: `priv:vs:${preset}` }))] },
+      } : {});
       skipUnstartedTask(jobKey);
       return;
     }
+    touchVast();
   }
 
   if (!agent.resolvedBin) {
@@ -2707,10 +2814,17 @@ async function runTaskBody(task) {
   // Agents must not spawn their own worktrees: Claude's native EnterWorktree is disabled and `git worktree add`
   // outside the managed directory is rejected by a PreToolUse hook (see scripts/worktree-guard.mjs).
   const disallowedTools = [...(noWebSearch ? ['WebSearch'] : []), ...(usesClaudeFramework ? ['EnterWorktree'] : [])];
-  const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command',
-    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'worktree-guard.mjs'))}` }] }] } } : null;
+  const guardHooks = [{ matcher: 'Bash', hooks: [{ type: 'command',
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'worktree-guard.mjs'))}` }] }];
+  // Cloud agents also pass every tool call through the private-folder guard (the folder list is read at call time).
+  if (!privacy.isPrivateAgent(agent.id)) guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'private-guard.mjs'))}` }] });
+  const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks } } : null;
   const workspaceRules = worktreeRules();
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
+  if (!privateRun && privacy.sealedDirs(PROJECTS_DIR).length) {
+    prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
+  }
   const useLiveStdin = Boolean(agent.supportsLiveStdin);
   const timing = meta?.voice && !meta.shortcutId ? voiceTiming(task, entry => console.log(JSON.stringify(entry))) : null;
   const spoken = meta?.shortcutId ? null : voiceTurn(task, event => {
@@ -3034,6 +3148,7 @@ async function runTaskBody(task) {
   }
   activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
+  if (agent.id === 'vast') touchVast();
   const topicKey = makeCtxKey(chatId, threadId);
   const topic = state.contexts[topicKey];
   if (topic?.closed || state.pendingWorktreeCleanup?.[topicKey]?.length) {
@@ -3496,6 +3611,30 @@ async function handleCallback(cq) {
     setCtxEffort(ctx, ctx.agentId, level);
     await answer(level ? `Effort: ${level}` : t('Default effort'));
     await editOrSend(modelsMenuPayload(getCtx(chatId, threadId)));
+    return;
+  }
+
+  if (data.startsWith('priv:')) {
+    if (!TRUSTED_OWNER) return answer(t('The private contour is available to the administrator only.'));
+    if (data === 'priv:menu') {
+      await answer();
+      await editOrSend(await privateUi.menu(ctx));
+      return;
+    }
+    if (data === 'priv:use') {
+      if (!registry.getExact('vast')?.resolvedBin) return answer(t('Vast is not set up on this server'));
+      setCtxAgent(ctx, 'vast');
+      await answer(t('Agent: {name}', { name: 'Vast' }));
+      await editOrSend(mainMenuPayload(getCtx(chatId, threadId), isForumChat));
+      return;
+    }
+    try {
+      const result = await privateUi.act(ctx, data);
+      await answer(result.toast);
+      if (result.then === 'menu') await editOrSend(await privateUi.menu(getCtx(chatId, threadId)));
+    } catch (error) {
+      await answer(String(error.message).slice(0, 150));
+    }
     return;
   }
 
@@ -4417,6 +4556,21 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (cmd === '/private') {
+    if (!TRUSTED_OWNER) {
+      await tgSend(chatId, threadId, t('The private contour is available to the administrator only.'));
+      return;
+    }
+    try {
+      const result = await privateUi.command(ctx, cmdArg);
+      if (result.text) await tgSend(chatId, threadId, result.text);
+      if (result.payload) await tgSend(chatId, threadId, result.payload.text, { parse_mode: 'HTML', reply_markup: result.payload.reply_markup });
+    } catch (error) {
+      await tgSend(chatId, threadId, `❌ ${error.message}`);
+    }
+    return;
+  }
+
   if (cmd === '/vast') {
     if (!TRUSTED_OWNER) {
       await tgSend(chatId, threadId, t('Vast is currently available to the administrator only.'));
@@ -4425,15 +4579,7 @@ async function handleMessage(msg) {
     const action = cmdArg.trim().toLowerCase();
     if (action === 'stop') {
       try {
-        for (const [key, job] of activeJobs) if (job.agentId === 'vast') stopJob(key, true);
-        let stopped = await vastCoordinator.stop();
-        if (!stopped) {
-          const active = await vastService.activeUnit();
-          if (active) {
-            await vastService.stop(active);
-            stopped = true;
-          }
-        }
+        const stopped = await stopVast();
         await tgSend(chatId, threadId, stopped ? t('⏹ Vast stopped. The GPU rental has ended.') : t('Vast is already stopped.'));
       } catch (error) {
         await tgSend(chatId, threadId, t('❌ Could not stop Vast: {message}', { message: error.message }));
@@ -4444,7 +4590,9 @@ async function handleMessage(msg) {
       const active = await vastService.activeUnit();
       const snapshot = active ? await vastService.status().catch(() => null) : null;
       const phase = state.vastSession?.phase || t('turned off');
-      const cost = snapshot ? ` · $${snapshot.spent_usd || 0} / $${snapshot.budget_usd || 0}` : '';
+      const left = vastIdle.remaining();
+      const cost = (snapshot ? ` · $${snapshot.spent_usd || 0} / $${snapshot.budget_usd || 0}` : '') +
+        (left != null ? ` · ${t('auto-stop in {minutes} min', { minutes: left })}` : '');
       await tgSend(chatId, threadId,
         t('Vast: {state} · {phase}{cost}\nStart: /vast coder 10, /vast eco 5 or /vast max 20 (the amount is the limit in USD). Stop: /vast stop.', { state: active || t('turned off'), phase, cost }));
       return;
@@ -5022,7 +5170,7 @@ function tmaSessions() {
     if (!c?.id || out.has(c.id) || !visible.has(project) || c.id === state.orchestra.convId || state.orchestra.leaderIds?.includes(c.id)) return;
     out.set(c.id, {
       id: c.id, project, projectLabel: getProjectLabel(project), agent, agentShort: registry.get(agent)?.shortName || agent,
-      title: c.title || t('Chat'), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external,
+      title: c.title || t('Chat'), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external, private: privacy.isPrivate(project),
     });
   };
   for (const [sk, list] of Object.entries(state.history || {})) {
@@ -5094,6 +5242,7 @@ const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID
   onExchange:voiceDialog.record,
   brain:fastEnabled && (async ({text,shortcutId,scope,callId}) => {
     if (!voiceBrain) return {text:t('The voice agent is not configured. Check the model selection in Telegram.')};
+    if (privacy.leaderPrivate(state.orchestra.agent)) return {text:t('Voice is off in private orchestrator mode: speech goes through cloud services.')};
     const s = state.orchestra;
     const workers = ENV.CODEX_CLAUDE_PROXY_URL ? ['agy'] : ['agy','codex'];
     return voiceBrain.ask({ prompt:t('{context}\nAvailable executors: {workers}.\n\n{text}', { context: orchestra.voiceContext(text, null, voiceDialog.recent()), workers: workers.join(', '), text }), route:{
@@ -5118,8 +5267,19 @@ const tmaApi = {
   voiceGeneration: () => orchestra.enabled() && state.orchestra.generation,
   voiceStream,
   orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), serverSpeech: Boolean(ENV.STT_API_KEY) }),
+  setPrivate({ project, private: on, cloud }) {
+    if (!TRUSTED_OWNER) throw Object.assign(new Error('administrator only'), { status: 403 });
+    if (typeof project !== 'string' || !listProjects().includes(project)) throw Object.assign(new Error('unknown project'), { status: 400 });
+    if (on !== undefined) privacy.setPrivate(project, Boolean(on));
+    if (cloud !== undefined) {
+      if (!privacy.isPrivate(project)) throw Object.assign(new Error('project is not private'), { status: 400 });
+      privacy.setCloudAccess(project, Boolean(cloud));
+    }
+    return tmaApi.snapshot();
+  },
   transcribe(req) {
     if (!orchestra.enabled()) throw Object.assign(new Error(t('The orchestrator is disabled')), { status: 403 });
+    if (privacy.leaderPrivate(state.orchestra.agent)) throw Object.assign(new Error(t('Voice is off in private orchestrator mode: speech goes through cloud services.')), { status: 403 });
     return transcribeVoice(req);
   },
   setSoulMode: orchestra.setSoulMode,
@@ -5132,7 +5292,7 @@ const tmaApi = {
       readiness: setupStatus(),
       project: ctx.projectKey,
       projectLabel: getProjectLabel(ctx.projectKey),
-      projects: [{ key: '_root', label: getProjectLabel('_root') }, ...listProjects().map((key) => ({ key, label: key }))],
+      projects: [{ key: '_root', label: getProjectLabel('_root') }, ...listProjects().map((key) => ({ key, label: key, private: privacy.isPrivate(key), granted: privacy.cloudAllowed(key) && privacy.isPrivate(key) }))],
       agent: { id: agent.id, name: agent.name, shortName: agent.shortName },
       agents: registry.list().map((a) => ({ id: a.id, name: a.name, shortName: a.shortName, available: Boolean(a.resolvedBin) })),
       convId: ctx.convId,
@@ -5327,6 +5487,7 @@ async function setupCommands() {
         { command: 'worktree', description: t('New worktree: /worktree branch-name') },
         { command: 'agent', description: t('Switch the CLI agent') },
         { command: 'vast', description: t('Open model on Vast: /vast coder') },
+        { command: 'private', description: t('Private projects and the private orchestrator') },
         { command: 'model', description: t('Pick model and effort') },
         { command: 'chats', description: t('Project chats (including tmux/computer)') },
         { command: 'history', description: t('Message history of the current session') },
@@ -5472,12 +5633,12 @@ if (WORKER_MODE) {
   });
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) vastCoordinator.resume();
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
   if (ADMIN_MODE) startTma();
 } else {
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) vastCoordinator.resume();
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
   startTma();
   pollLoop();
 }

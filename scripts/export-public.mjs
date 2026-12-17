@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { applyPublicName, publicRepo } from './public-repo.mjs';
 import { fileURLToPath } from 'node:url';
-import { rulesFor, localeFile } from './privacy-lint.mjs';
+import { rulesFor, localeFile, privateProjectNeedles, mentionsPrivateProject } from './privacy-lint.mjs';
 
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const args = process.argv.slice(2);
@@ -63,6 +63,7 @@ for (const f of [...files, ...Object.keys(OVERLAY)]) {
 
 // Verify the exported tree. Report file:line and kind only, never values.
 const needles = process.env.PRIVATE_NEEDLES_FILE ? readFileSync(process.env.PRIVATE_NEEDLES_FILE, 'utf8').split('\n').filter((n) => n.length >= 5) : [];
+const privateNames = privateProjectNeedles();   // private-contour project names, from the bot state when present
 const problems = [];
 for (const f of [...files, ...Object.keys(OVERLAY)]) {
   if (BINARY.test(f)) continue;
@@ -72,6 +73,7 @@ for (const f of [...files, ...Object.keys(OVERLAY)]) {
     if (SECRETS.some((re) => { const m = line.match(re); return m && !/^(?:sk-)?Private\w{6,}/.test(m[0]) && !/test\//.test(f) || (m && !/sk-Private/.test(m[0])); })) problems.push(`${f}:${i + 1}: secret pattern`);
     if (/[\u0400-\u04FF]/.test(line) && !localeFile.test(f) && !/^scripts\/(privacy-lint|export-public)\.mjs$|^test\/(privacy-lint|export-public)\.test\.mjs$/.test(f)) problems.push(`${f}:${i + 1}: non-English text (Cyrillic)`);
     if (needles.some((n) => line.includes(n))) problems.push(`${f}:${i + 1}: private value`);
+    if (privateNames.length && mentionsPrivateProject(line, privateNames)) problems.push(`${f}:${i + 1}: private project name`);
   });
 }
 if (problems.length) { rmSync(out, { recursive: true, force: true }); console.error(problems.join('\n')); process.exit(1); }

@@ -129,3 +129,17 @@ test('README media (PNG, GIF) is exported byte for byte and never scanned as tex
   assert.deepEqual(readFileSync(join(x.pub, 'docs/assets/demo.gif')), gif);
   assert.deepEqual(readFileSync(join(x.pub, 'docs/assets/shot.png')), png);
 });
+
+test('export refuses a tree that names one of the owner private projects (from the bot state)', { skip }, (t) => {
+  const base = mkdtempSync(join(tmpdir(), 'orbit-export-')); t.after(() => rmSync(base, { recursive: true, force: true }));
+  const state = join(base, 'state.json');
+  // "orchestrator" is a word that certainly appears in the committed sources: it stands in for a private project name.
+  writeFileSync(state, JSON.stringify({ privacy: { projects: { orchestrator: { granted: false } } } }));
+  let failure;
+  try { run(join(base, 'o'), { ORBIT_STATE_FILE: state }); } catch (error) { failure = error; }
+  assert.ok(failure, 'the export must fail');
+  const report = String(failure.stderr);
+  assert.match(report, /private project name/);
+  assert.ok(!report.includes('orchestrator:'), 'findings carry file:line and a rule, never the name itself');
+  assert.ok(!existsSync(join(base, 'o')), 'a failed export leaves no tree behind');
+});

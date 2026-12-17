@@ -264,6 +264,8 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
           return json(res, 200, await api.stop((await readBody(req)).target));
         case 'POST /api/select':
           return json(res, 200, await api.select(await readBody(req)));
+        case 'POST /api/private':
+          return json(res, 200, await api.setPrivate(await readBody(req)));
         default:
           return json(res, 404, { error: 'not found' });
       }

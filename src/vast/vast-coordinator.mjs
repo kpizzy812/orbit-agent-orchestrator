@@ -12,7 +12,7 @@ export function createVastCoordinator({ read, write, service, notify, select }) 
       const snapshot = await service.start(record.preset, { signal: ownController.signal, budgetUsd: record.budgetUsd });
       if (read()?.id !== record.id || read()?.phase !== 'starting') return;
       write({ ...record, phase: 'ready', gpu: snapshot.gpu || null,
-        dph: snapshot.dph_now || null, error: null });
+        dph: snapshot.dph_now || null, error: null, readyAt: Date.now() });
       select(record.chatId, record.threadId);
       await notify(record.chatId, record.threadId,
         t('✅ Vast is ready: {preset}{gpu}. You can now write a prompt in this chat.', { preset: record.preset, gpu: snapshot.gpu ? ` · ${snapshot.gpu}` : '' }));

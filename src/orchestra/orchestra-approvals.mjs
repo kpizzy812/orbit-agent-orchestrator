@@ -18,7 +18,7 @@ const validSummary = value => typeof value === 'string' && value.trim() && value
 export function createApprovals({ s, owner, posts, enabled, save, now, notify, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents, log = entry => console.error(JSON.stringify(entry)) }) {
   const records = s.approvals ||= [];
   const codes = voiceApprovals({now,decide,enabled:()=>enabled() && s.voiceCodes === true,update:updateCard});
-  function expire() {
+  function expire(opts) {
     codes.prune();
     let changed = false;
     for (const a of records) {
@@ -32,7 +32,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       // Confirmed-and-queued grants outlive expiresAt, but not a reconfigured orchestrator.
       if (a.status === 'queued' && (!enabled() || a.generation !== s.generation || a.owner !== owner)) { a.status = 'cancelled'; changed = true; }
     }
-    if (changed) save();
+    if (changed && !opts?.deferSave) save();
   }
   function pending() {
     expire();

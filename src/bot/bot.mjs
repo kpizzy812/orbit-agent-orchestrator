@@ -43,7 +43,7 @@ import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
-import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
+import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint, vastSettingsEnv } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
 import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
 import { createVastKeyStore } from '../private/vast-keys.mjs';
@@ -2930,6 +2930,11 @@ async function runTaskBody(task) {
         reply_markup: { inline_keyboard: [VALID_PRESETS.map(preset => ({ text: t('▶️ Start {preset}', { preset }), callback_data: `priv:vs:${preset}` }))] },
       } : {});
       skipUnstartedTask(jobKey);
+      // The orchestrator must get a result, not silence: report the failure as the task outcome.
+      if (task.orchestra && !task.orchestra.superseded) {
+        await orchestra.finish(task, task.explicitConvId || null, t('Vast is not running: the task was not started. Start a Vast session and delegate again.'), false)
+          .catch(error => console.error('Orchestra completion:', error.message));
+      }
       return;
     }
     touchVast();
@@ -3057,6 +3062,7 @@ async function runTaskBody(task) {
   if (!privacy.isPrivateAgent(agent.id)) guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
     command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'private-guard.mjs'))}` }] });
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks } } : null;
+  if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
   const workspaceRules = worktreeRules();
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR).length) {

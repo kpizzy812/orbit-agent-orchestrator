@@ -86,6 +86,18 @@ a 10-call budget, and short examples of correct calls. In code:
 - Name collisions: toolkit file tools are `task_file_save/read/list` (were `workspace_*`); Claude's own `WebFetch` is off for Vast (use `web_fetch`);
   another copy of the bridge in the host's user config (for example `legacy-bridge`) is switched off, `agy-bot` stays.
 
+### Live comparison (same 8 scenarios, harness `scripts/vast-live-harness.mjs`, host MCP servers connected)
+
+| | coder (80B FP8, 1×RTX PRO 6000, $1.26/h) | max (180B MoE FP8, 2×H200 NVL, $7.54/h, effort medium) |
+|---|---|---|
+| Argument errors | 0 | 1 (fixed itself from the hint) |
+| Browser calls on the example.com task | 2 (was 49 before the guard) | 2 |
+| Used cloud_contract, tests green | yes | yes |
+| Scenarios passed | 8/8 | 8/8 |
+| Start to ready (weights + vLLM) | 8.2 min | 11.8 min |
+| Scenarios | 133 s | 229 s |
+| Spend by the gateway meter | $0.22 | $1.93 |
+
 ## Workspace, budget, timeout
 
 Each task folder: `$TOOLKIT_WORKDIR/<task>` (default `~/.local/share/agy/toolkit/tasks/<AGY_TASK_ID or hash of cwd>`), mode 0700, no path escapes.

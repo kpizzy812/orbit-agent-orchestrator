@@ -389,6 +389,7 @@ const cloudContract = createCloudContract({
   privacy, env: ENV, projectsDir: PROJECTS_DIR, tmpRoot: os.tmpdir(),
   resolveBin: id => registry.getExact(id)?.resolvedBin || id,
   envFor: id => agentEnv({}, id),
+  codexModels: () => registry.getExact('codex')?.listModels?.(registry.getExact('codex').resolvedBin) || [],
   guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'contract-guard.mjs'))}`,
   audit: entry => { console.log(`Vast called ${entry.agent} as a cloud contractor (${entry.ok ? 'ok' : entry.error})`); try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
 });

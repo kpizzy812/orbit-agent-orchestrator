@@ -22,15 +22,23 @@ const MAX_REPORT_CHARS = 20_000;
 const MAX_RESULT_FILES = 2000;
 const MAX_RESULT_FILE_BYTES = 1_000_000;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.claude', '.gemini', '.agy', '.antigravity', '.codex', '.config', '.cache']);
-// Server rule: Codex never runs on the Astra server. It is also off everywhere unless the operator opts in.
-const NO_CODEX_HOST = /astra/i;
+// Owner rule: Codex never runs on an Astra model (it burns the usage limit). The model is always passed explicitly.
+const ASTRA = /astra/i;
 
 const fail = (code, text) => Object.assign(new Error(text), { code });
 const inside = (target, dir) => target === dir || target.startsWith(dir + path.sep);
 
-export function contractAgents({ env = {}, hostname = os.hostname() } = {}) {
-  const codex = env.CLOUD_CONTRACT_CODEX === '1' && !NO_CODEX_HOST.test(String(hostname));
-  return CONTRACT_AGENTS.filter(id => id !== 'codex' || codex);
+export const contractAgents = () => [...CONTRACT_AGENTS];
+
+// The model for a Codex contract: the caller's choice, else CLOUD_CONTRACT_CODEX_MODEL, else the first listed non-Astra model.
+export function codexModel(requested, { env = {}, models = [] } = {}) {
+  if (requested) {
+    if (ASTRA.test(requested)) throw fail('astra-model', t('Codex may not run on an Astra model as a contractor. Pass another model.'));
+    return requested;
+  }
+  const pick = [env.CLOUD_CONTRACT_CODEX_MODEL, ...models.map(m => m?.id)].find(id => typeof id === 'string' && id && !ASTRA.test(id));
+  if (!pick) throw fail('astra-model', t('No non-Astra Codex model is known. Pass a model for the Codex contractor.'));
+  return pick;
 }
 
 function timeoutMs(env = {}) {
@@ -184,7 +192,7 @@ function patchFor(change, scratch) {
 }
 
 export function createCloudContract({
-  privacy, env = {}, hostname = os.hostname(), projectsDir, tmpRoot = os.tmpdir(), resolveBin = id => id, envFor = () => ({}),
+  privacy, env = {}, codexModels = () => [], projectsDir, tmpRoot = os.tmpdir(), resolveBin = id => id, envFor = () => ({}),
   guardCommand = null, run = spawnContractor, audit = () => {}, now = Date.now, maxParallel = 2,
 }) {
   let active = 0;
@@ -194,13 +202,14 @@ export function createCloudContract({
     const caller = String(route?.agentId || '');
     if (!privacy.isPrivateAgent(caller)) throw fail('not-private', t('Only the private agent may call a cloud contractor.'));
     if (!privacy.cloudWorkers()) throw fail('cloud-off', t('Cloud contractors are off. The owner can allow cloud agents for the private orchestrator in /private.'));
-    const allowed = contractAgents({ env, hostname });
+    const allowed = contractAgents();
     const agent = String(args.agent || '');
     if (!allowed.includes(agent)) {
-      throw fail('bad-agent', agent === 'codex' ? t('Codex is not available as a contractor on this server. Use one of: {list}.', { list: allowed.join(', ') }) : t('Unknown contractor agent. Use one of: {list}.', { list: allowed.join(', ') }));
+      throw fail('bad-agent', t('Unknown contractor agent. Use one of: {list}.', { list: allowed.join(', ') }));
     }
-    const model = args.model == null || args.model === '' ? '' : String(args.model);
+    let model = args.model == null || args.model === '' ? '' : String(args.model);
     if (model && !/^[a-zA-Z0-9._:-]{1,100}$/.test(model)) throw fail('bad-input', t('Invalid model ID.'));
+    if (agent === 'codex') model = codexModel(model, { env, models: codexModels() });
     const { entries } = collectInputs({ task: args.task, files: args.files || [], snippets: args.snippets || [], workdir: route.workdir });
     if (active >= maxParallel) throw fail('busy', t('Too many cloud contracts are running. Try again later.'));
 
@@ -257,5 +266,5 @@ export function createCloudContract({
       if (dir) fs.rmSync(dir, { recursive: true, force: true });
     }
   }
-  return { call, agents: () => contractAgents({ env, hostname }), active: () => active };
+  return { call, agents: () => contractAgents(), active: () => active };
 }

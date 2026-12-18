@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Telegram analytics MCP server (Telethon). Read-only unless TG_ALLOW_WRITE=1. JSON-RPC over stdio."""
+"""Telegram analytics MCP server (Telethon). Read-only unless TG_ALLOW_WRITE=1.
+
+Transports: stdio (default) or `--http` (token-protected, for running on a separate host).
+Several accounts: see tg_core.load_accounts. Each account has its own pinned proxy, its own rate limiter,
+and is rotated out for the FloodWait duration.
+"""
 import asyncio
+import hmac
 import json
 import os
+import ssl
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -13,8 +21,25 @@ READ_CAP = int(os.environ.get("TG_MAX_MESSAGES", "200"))        # per read/searc
 STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/export call
 MAX_OUT = 12000
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
-limiter = tg_core.RateLimiter(float(os.environ.get("TG_MIN_INTERVAL", "1.5")), int(os.environ.get("TG_MAX_PER_MIN", "20")))
-_client = None
+_pool = None
+_clients: dict = {}
+
+
+class Flood(RuntimeError):
+    def __init__(self, seconds):
+        super().__init__(f"Telegram FloodWait {seconds}s")
+        self.seconds = seconds
+
+
+def pool():
+    global _pool
+    if _pool is None:
+        accounts = tg_core.load_accounts()
+        if not accounts:
+            raise RuntimeError("No Telegram account configured (TG_ACCOUNTS_FILE or TG_API_ID/TG_API_HASH). See docs/vast-toolkit.md.")
+        interval, per_min = float(os.environ.get("TG_MIN_INTERVAL", "1.5")), int(os.environ.get("TG_MAX_PER_MIN", "20"))
+        _pool = tg_core.AccountPool(accounts, lambda: tg_core.RateLimiter(interval, per_min), rotate=os.environ.get("TG_ROTATE", "1") != "0")
+    return _pool
 
 
 def S(desc, **kw):
@@ -25,8 +50,10 @@ def I(desc, **kw):
     return {"type": "integer", "description": desc, **kw}
 
 
+ACCT = S("Account name (optional; default is chosen per task and rotated on FloodWait). See tg_accounts.")
 CHAT = S("Chat: @username, t.me link, numeric id, or exact title")
 TOOLS = [
+    ("tg_accounts", "List configured accounts with cooldown state (no secrets).", {}, []),
     ("tg_dialogs", "List the account's chats/channels (id, title, unread). Read-only.", {"limit": I("max 100, default 30")}, []),
     ("tg_read", "Read recent messages of a chat/channel (newest first), up to 200. Use offset_id from the previous page's last id to continue.",
      {"chat": CHAT, "limit": I("default 30"), "offset_id": I("read messages older than this id")}, ["chat"]),
@@ -44,40 +71,41 @@ if ALLOW_WRITE:
     ]
 
 
-async def client():
-    global _client
-    if _client is None:
+TOOLS = [(n, d, p if n == "tg_accounts" else {**p, "account": ACCT}, r) for n, d, p, r in TOOLS]
+
+
+async def client(name):
+    if name not in _clients:
         from telethon import TelegramClient
         from telethon.sessions import StringSession
-        path = os.environ.get("TG_SESSION_FILE", tg_core.DEFAULT_SESSION)
-        if not os.environ.get("TG_SESSION_KEY") or not os.path.exists(path):
-            raise RuntimeError("Telegram session is not set up: owner must run tg_login.py (see docs/vast-toolkit.md).")
-        c = TelegramClient(StringSession(tg_core.load_session(path, os.environ["TG_SESSION_KEY"])),
-                           int(os.environ["TG_API_ID"]), os.environ["TG_API_HASH"], proxy=tg_core.pick_proxy(),
+        acc = pool().accounts[name]
+        key = os.environ.get("TG_SESSION_KEY")
+        if not key or not os.path.exists(acc["session_file"]):
+            raise RuntimeError(f"Session for account {name} is not set up: run tg_login.py --account {name} (see docs/vast-toolkit.md).")
+        c = TelegramClient(StringSession(tg_core.load_session(acc["session_file"], key)), acc["api_id"], acc["api_hash"],
+                           proxy=acc["proxy"],  # pinned per account; None only when TG_REQUIRE_PROXY=0
                            flood_sleep_threshold=0)  # never sleep silently inside Telethon: surface FloodWait
         await c.connect()
         if not await c.is_user_authorized():
-            raise RuntimeError("Telegram session expired: re-run tg_login.py.")
-        _client = c
-    return _client
+            raise RuntimeError(f"Session of account {name} expired: re-run tg_login.py --account {name}.")
+        _clients[name] = c
+    return _clients[name]
 
 
-async def call(coro_factory):
-    """Every Telegram API round trip goes through here: rate limit + FloodWait handling."""
+async def call(name, coro_factory):
+    """Every Telegram API round trip goes through here: per-account rate limit + FloodWait handling."""
     from telethon.errors import FloodWaitError
-    limiter.acquire()  # blocking sleep is fine: this server handles one request at a time
+    pool().limiters[name].acquire()  # blocking sleep is fine: requests are handled one at a time
     try:
         return await coro_factory()
     except FloodWaitError as e:
-        limiter.flood_wait(e.seconds)
-        raise RuntimeError(f"Telegram FloodWait {e.seconds}s. Stop requests; try later.")
+        raise Flood(e.seconds) from None
 
 
-async def collect(chat, limit, days=None, search=None, offset_id=0):
-    c = await client()
+async def collect(c, chat, limit, days=None, search=None, offset_id=0):
     since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
     out = []
-    # iter_messages fetches in batches of 100; each batch is one API call, so pace by batch.
+    # iter_messages fetches in batches of 100; wait_time paces the batches.
     async for m in c.iter_messages(chat if chat else None, limit=limit, search=search, offset_id=offset_id, wait_time=float(os.environ.get("TG_MIN_INTERVAL", "1.5"))):
         if since and m.date < since:
             break
@@ -85,26 +113,27 @@ async def collect(chat, limit, days=None, search=None, offset_id=0):
     return out
 
 
-async def run_tool(name, a):
+async def run_tool(name, a, acct):
     cap = lambda v, d, m: max(1, min(int(v or d), m))  # noqa: E731
-    c = await client()
-    if name == "tg_dialogs":
-        ds = await call(lambda: c.get_dialogs(limit=cap(a.get("limit"), 30, 100)))
-        return "\n".join(f"{d.id}\t{d.name}\tunread={d.unread_count}" for d in ds)
+    c = await client(acct)
     chat = a.get("chat")
+    if name == "tg_dialogs":
+        ds = await call(acct, lambda: c.get_dialogs(limit=cap(a.get("limit"), 30, 100)))
+        return "\n".join(f"{d.id}\t{d.name}\tunread={d.unread_count}" for d in ds)
     if name == "tg_read":
-        ms = await call(lambda: collect(chat, cap(a.get("limit"), 30, READ_CAP), offset_id=int(a.get("offset_id") or 0)))
+        n = cap(a.get("limit"), 30, READ_CAP)
+        ms = await call(acct, lambda: collect(c, chat, n, offset_id=int(a.get("offset_id") or 0)))
         rows = [tg_core.short(tg_core.row(m)) for m in ms]
-        more = f"\n[older: call tg_read again with offset_id={ms[-1].id}]" if len(ms) == cap(a.get("limit"), 30, READ_CAP) else ""
+        more = f"\n[older: call tg_read again with offset_id={ms[-1].id}]" if len(ms) == n else ""
         return "\n".join(rows) + more if rows else "No messages."
     if name == "tg_search":
-        ms = await call(lambda: collect(chat, cap(a.get("limit"), 30, READ_CAP), search=a["query"]))
+        ms = await call(acct, lambda: collect(c, chat, cap(a.get("limit"), 30, READ_CAP), search=a["query"]))
         return "\n".join(tg_core.short(tg_core.row(m)) for m in ms) or "Nothing found."
     if name == "tg_stats":
-        ms = await call(lambda: collect(chat, cap(a.get("max_messages"), 1000, STATS_CAP), days=int(a.get("days") or 30)))
+        ms = await call(acct, lambda: collect(c, chat, cap(a.get("max_messages"), 1000, STATS_CAP), days=int(a.get("days") or 30)))
         return json.dumps(tg_core.stats(ms), ensure_ascii=False, indent=1)
     if name == "tg_export_csv":
-        ms = await call(lambda: collect(chat, cap(a.get("max_messages"), 2000, STATS_CAP), days=int(a.get("days") or 30)))
+        ms = await call(acct, lambda: collect(c, chat, cap(a.get("max_messages"), 2000, STATS_CAP), days=int(a.get("days") or 30)))
         base = tg_core.task_dir()
         os.makedirs(base, exist_ok=True)
         rel = a.get("path") or (str(chat).strip("@/").replace("/", "_")[:60] + ".csv")
@@ -116,56 +145,140 @@ async def run_tool(name, a):
             f.write(tg_core.to_csv(ms))
         return f"Exported {len(ms)} messages to {dest}"
     if ALLOW_WRITE and name == "tg_send":
-        m = await call(lambda: c.send_message(chat, a["text"]))
+        m = await call(acct, lambda: c.send_message(chat, a["text"]))
         return f"Sent message #{m.id}"
     if ALLOW_WRITE and name == "tg_join":
         from telethon.tl.functions.channels import JoinChannelRequest
-        await call(lambda: c(JoinChannelRequest(chat)))
+        await call(acct, lambda: c(JoinChannelRequest(chat)))
         return "Joined."
     raise RuntimeError(f"Unknown tool: {name}")
 
 
-def reply(i, **kw):
-    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": i, **kw}) + "\n")
-    sys.stdout.flush()
+async def dispatch(name, a):
+    """Pick the account (explicit > per task), run the tool, rotate to another account on FloodWait."""
+    if name == "tg_accounts":
+        return json.dumps(pool().status())
+    a = dict(a)
+    requested = a.pop("account", None)
+    tried = []
+    for acct in pool().candidates(requested, os.environ.get("AGY_TASK_ID") or os.getcwd()):
+        try:
+            text = await run_tool(name, a, acct)
+            return (f"[account: {acct}]\n" if len(pool().order) > 1 else "") + text
+        except Flood as e:
+            pool().flood(acct, e.seconds)
+            tried.append(f"{acct} ({e.seconds}s)")
+    where = ("FloodWait on: " + ", ".join(tried)) if tried else "all accounts are cooling down"
+    raise RuntimeError(f"{where}. Stop requests and try later; see tg_accounts.")
 
 
 async def handle(m):
+    """One JSON-RPC message -> response dict (or None for notifications)."""
     i, method = m.get("id"), m.get("method")
     if i is None:
-        return
+        return None
+    ok = lambda r: {"jsonrpc": "2.0", "id": i, "result": r}  # noqa: E731
     if method == "initialize":
-        return reply(i, result={"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
-                                "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "agy-telegram-userbot", "version": "1.0.0"}})
+        return ok({"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
+                   "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "agy-telegram-userbot", "version": "1.1.0"}})
     if method == "ping":
-        return reply(i, result={})
+        return ok({})
     if method == "tools/list":
-        return reply(i, result={"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False}} for n, d, p, r in TOOLS]})
+        return ok({"tools": [{"name": n, "description": d, "inputSchema": {"type": "object", "properties": p, "required": r, "additionalProperties": False}} for n, d, p, r in TOOLS]})
     if method == "tools/call":
         p = m.get("params") or {}
         try:
             if p.get("name") not in {t[0] for t in TOOLS}:
                 raise RuntimeError(f"Unknown tool: {p.get('name')}")
-            text = await run_tool(p["name"], p.get("arguments") or {})
+            text = await dispatch(p["name"], p.get("arguments") or {})
             if len(text) > MAX_OUT:
                 text = text[:MAX_OUT] + f"\n…[truncated {len(text) - MAX_OUT} chars; narrow the request or use tg_export_csv]"
-            return reply(i, result={"content": [{"type": "text", "text": text}], "isError": False})
+            return ok({"content": [{"type": "text", "text": text}], "isError": False})
         except Exception as e:  # noqa: BLE001  (message only: never echo env/secrets)
-            return reply(i, result={"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True})
-    reply(i, error={"code": -32601, "message": "Method not found."})
+            return ok({"content": [{"type": "text", "text": f"Error: {e}"}], "isError": True})
+    return {"jsonrpc": "2.0", "id": i, "error": {"code": -32601, "message": "Method not found."}}
 
 
-async def main():
+async def main_stdio():
     loop = asyncio.get_running_loop()
     while True:
         line = await loop.run_in_executor(None, sys.stdin.readline)
         if not line:
             break
         try:
-            await handle(json.loads(line))
+            r = await handle(json.loads(line))
         except json.JSONDecodeError:
+            continue
+        if r:
+            sys.stdout.write(json.dumps(r) + "\n")
+            sys.stdout.flush()
+
+
+# ---- remote mode: MCP over HTTP (POST /mcp, JSON responses), bearer token, optional TLS ---------
+def token_ok(header, token) -> bool:
+    return bool(token) and hmac.compare_digest((header or "").encode(), f"Bearer {token}".encode())
+
+
+def serve_http(env=os.environ):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    token = env.get("TG_MCP_TOKEN", "")
+    if len(token) < 24:
+        sys.exit("TG_MCP_TOKEN (>= 24 chars) is required for --http")
+    host, port = env.get("TG_MCP_HOST", "127.0.0.1"), int(env.get("TG_MCP_PORT", "8765"))
+    cert, key = env.get("TG_MCP_CERT"), env.get("TG_MCP_KEY")
+    if host not in ("127.0.0.1", "::1", "localhost") and not cert and env.get("TG_MCP_INSECURE") != "1":
+        sys.exit("Refusing to listen on a non-loopback address without TLS (set TG_MCP_CERT/TG_MCP_KEY, or terminate TLS in front and set TG_MCP_INSECURE=1).")
+    loop = asyncio.new_event_loop()
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+    gate = threading.Lock()  # one Telegram request at a time: keeps per-account pacing honest
+
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):  # no access log: nothing sensitive on disk
             pass
+
+        def _send(self, status, body=b"", ctype="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(min(n, 1 << 20))
+            if not token_ok(self.headers.get("Authorization"), token):
+                return self._send(401, b'{"error":"unauthorized"}')
+            if self.path.split("?")[0] != "/mcp":
+                return self._send(404, b'{"error":"not found"}')
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                return self._send(400, b'{"error":"bad json"}')
+            with gate:
+                resp = asyncio.run_coroutine_threadsafe(handle(msg), loop).result(timeout=900)
+            if resp is None:
+                return self._send(202)
+            self._send(200, json.dumps(resp).encode())
+
+        def do_GET(self):  # no server-initiated stream
+            self._send(405 if token_ok(self.headers.get("Authorization"), token) else 401)
+
+        def do_DELETE(self):
+            self._send(200 if token_ok(self.headers.get("Authorization"), token) else 401)
+
+    srv = ThreadingHTTPServer((host, port), H)
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    print(f"userbot MCP listening on {host}:{port} ({'TLS' if cert else 'plain'})", file=sys.stderr)
+    srv.serve_forever()
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    if "--http" in sys.argv:
+        serve_http()
+    else:
+        asyncio.run(main_stdio())

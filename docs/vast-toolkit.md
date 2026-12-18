@@ -37,18 +37,35 @@ Round-robin rotation; a failing proxy is skipped for 2 minutes and the request i
 masked in errors and passed to curl through stdin, not argv. Playwright on Vast has its own egress: set `--proxy-server`
 in `serve.sh` if you need a proxy there.
 
-## Telegram userbot (read-only)
+## Telegram userbot (read-only, several accounts)
 
-1. Get `api_id` / `api_hash` at my.telegram.org (owner account).
+Accounts are not the owner's main one and run on a separate VM. Setup on that VM:
+
+1. Per account: `api_id` / `api_hash` from my.telegram.org (the account's own phone) and its own proxy.
 2. `pip install -r src/toolkit/userbot/requirements.txt`
-3. `python3 src/toolkit/userbot/tg_login.py --gen-key` → put the key into env as `TG_SESSION_KEY`.
-4. `TG_API_ID=… TG_API_HASH=… TG_SESSION_KEY=… python3 src/toolkit/userbot/tg_login.py` (phone, code, 2FA in the terminal).
-   The session is stored Fernet-encrypted, mode 0600, at `~/.config/agy-toolkit/tg.session.enc` (`TG_SESSION_FILE`).
-5. Put `TG_API_ID`, `TG_API_HASH`, `TG_SESSION_KEY` in the bot env. The server appears only when the session file exists.
+3. Accounts file outside the repo, mode 0600 (`TG_ACCOUNTS_FILE`, e.g. `~/.config/agy-toolkit/accounts.json`):
+   `{"accounts":[{"name":"a1","api_id":123,"api_hash_env":"TG_HASH_A1","proxy":"socks5://user:pass@host:1080"}, ...]}`
+   (`api_hash` may be inline instead of `api_hash_env`; `session_file` is optional, default `~/.config/agy-toolkit/tg-<name>.session.enc`).
+4. `python3 src/toolkit/userbot/tg_login.py --gen-key` → keep as `TG_SESSION_KEY` in the secret store/env. Then per account:
+   `TG_SESSION_KEY=… TG_ACCOUNTS_FILE=… python3 src/toolkit/userbot/tg_login.py --account a1` (phone, code, 2FA in the terminal;
+   the login goes through that account's proxy). Sessions are Fernet-encrypted, mode 0600.
+   A single account without a file still works via `TG_API_ID`/`TG_API_HASH` (+ shared `TOOLKIT_PROXIES`).
 
-Safety: no sending or joining unless `TG_ALLOW_WRITE=1`. Limits: `TG_MIN_INTERVAL` (1.5 s between calls), `TG_MAX_PER_MIN` (20),
-`TG_MAX_MESSAGES` (200 per read), `TG_MAX_STATS_MESSAGES` (2000 per stats/export). FloodWait is never slept through: the
-account cools down and the agent gets the wait time. CSV cells starting with `= + - @` are neutralised. CSV goes to the task folder.
+**Accounts and proxies.** Every account has its own pinned proxy and its own rate limiter. An account without a proxy is refused
+(no silent direct connection; `TG_REQUIRE_PROXY=0` relaxes this). Tools take an optional `account`; otherwise the account is chosen per
+task (stable hash of `AGY_TASK_ID`/cwd, so tasks spread across accounts). On FloodWait the account is cooled down for the
+requested time and the request moves to the next healthy account (`TG_ROTATE=0` to disable). `tg_accounts` shows cooldowns.
+Rotation only helps for chats every account can read; others return a normal error.
+
+**Remote host.** Run on the userbot VM: `TG_MCP_TOKEN=<32+ chars> TG_MCP_HOST=0.0.0.0 TG_MCP_CERT=… TG_MCP_KEY=… python3 src/toolkit/userbot/tg_mcp.py --http`
+(port `TG_MCP_PORT`, default 8765; endpoint `/mcp`). Non-loopback without TLS is refused (`TG_MCP_INSECURE=1` only if TLS is
+terminated in front). Bearer token is compared in constant time; no access log. On the bot side set `TG_MCP_URL=https://<vm>:8765/mcp`
+and `TG_MCP_TOKEN`; then no Telegram secrets live on the bot host or on Vast. Restrict the port to the bot's IP in the firewall.
+CSV exports are written on the VM (task folder there), not on the bot host.
+
+Safety: no sending or joining unless `TG_ALLOW_WRITE=1` (set on the VM). Limits per account: `TG_MIN_INTERVAL` (1.5 s),
+`TG_MAX_PER_MIN` (20), `TG_MAX_MESSAGES` (200 per read), `TG_MAX_STATS_MESSAGES` (2000). FloodWait is never slept through.
+CSV cells starting with `= + - @` are neutralised.
 
 ## Reliability for open models
 
@@ -65,7 +82,7 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
 ## What the owner must provide
 
 - Search: a Brave or Tavily key, or run SearXNG (needs docker and `SEARXNG_SECRET`).
-- Telegram: api_id/api_hash, a one-time interactive login, `TG_SESSION_KEY` stored in the secret store, Telethon installed.
+- Telegram: a VM, per account api_id/api_hash + phone login + a dedicated proxy, `TG_SESSION_KEY`, `TG_MCP_TOKEN`, a TLS cert for the VM, Telethon installed.
 - Browser: `BROWSER_MCP=1` for vastproxy and a first real-instance check.
 - Proxies (optional): list or file.
 

@@ -89,3 +89,15 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
 ## Tests
 
 `node --test test/toolkit.test.mjs` and `python3 -I test/test_toolkit_userbot.py` (mocks; no network, no Telethon needed).
+
+## Vast as the orchestrator leader (from the code; live run still pending)
+
+- Same rights as the Claude orchestrator: no jail, no env scrub; the `agy-bot` MCP bridge (`orchestra_*`, `ask_agent`, `generate_image`,
+  `send_files`, `youtube_*`, `watch_deployment`) is now given to `vast` too (`VAST_BRIDGE=0` restores the old CLI-only `orchestra-call.mjs` mode).
+  `generate_image` and `youtube_analyze` still need Codex logged in (`codexEnabled`); `ask_agent` works for agy/claude/codex.
+- `vast` is a *private* agent (`PRIVATE_AGENT_IDS`), so a vast leader is a "private orchestrator": `privacy.checkDispatch` refuses
+  delegate/send to cloud agents (claude, codex, agy) until `/private → "Let it call cloud agents"` (`state.privacy.cloudWorkers`) is on.
+  With the switch on, delegation to cloud agents works; the project itself must not be sealed for a cloud worker (`privacy.check`).
+  Also: voice is off in private orchestrator mode, and the leader keeps its own memory scope.
+- Timer wake-ups run a new task on the leader agent; that task is skipped with a notice if the Vast session is not `ready`
+  (instance stopped by `VAST_IDLE_MINUTES`, or never started). Keep the instance warm (`KEEP_WARM=1`, `VAST_IDLE_MINUTES=0`) for long pipelines.

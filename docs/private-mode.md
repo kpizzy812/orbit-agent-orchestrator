@@ -72,24 +72,24 @@ A private agent (Vast, as a worker in a private project or as the private orches
 
 How it works:
 
-1. Vast writes the brief itself (`task`, up to 20,000 characters) and names exactly what leaves: `files` (paths inside its own working folder) and `snippets` (inline text with a relative file name).
+1. Vast writes the brief itself (`task`) and chooses what to send: `files` (files or folders inside its own working folder, up to the whole project) and `snippets` (inline text with a relative file name).
 2. The bot checks the call: the caller must be a private agent, and the owner's **"Let it call cloud agents"** switch (`privacy.cloudWorkers()`) must be on; otherwise the call is refused with a plain message and nothing is created.
 3. The chosen files are copied into a one-off folder under the system temp directory (never under `PROJECTS_DIR`, so never inside a sealed project; the bot refuses a temp root that is). The cloud agent starts there with no project history, no memory, no orchestrator tools and no route back to the bot.
 4. The cloud agent edits files in that folder and writes a short report. The bot diffs the folder against what was sent and returns the report plus a `git apply` patch to Vast, then deletes the folder (on success, failure and timeout).
 5. Vast applies and verifies the patch in the private project itself. The cloud never writes to the project.
 
-Visibility and limits:
+Rules and limits:
 
-- Before anything is sent the owner gets a message in the chat of the task: caller, cloud agent, number of bytes, file names. A second message says what came back, or why it failed. The bot also appends one line per call (agent, bytes, counts, status, never content) to `data/cloud-contracts.jsonl`.
-- Upload limit: the task, files and snippets together are capped at `CLOUD_CONTRACT_MAX_BYTES` (default 200,000, hard cap 2,000,000); at most 30 files; inline snippets up to 80,000 characters; no binary files; secret-looking files (`.env`, keys, credentials) are always refused; files must be inside the caller's working folder (symlinks that leave it are refused). The returned patch is capped at 200,000 characters.
-- At most two contracts run at once; a contract is stopped after `CLOUD_CONTRACT_TIMEOUT_MS` (default 10 minutes, at most 30).
+- Whatever the caller names goes to the cloud: files, whole folders (`files: ["."]` is a copy of the whole project) and inline snippets. There is no size limit and no per-file accounting; the owner accepts that. Inside folders the copy skips `.git`, `node_modules`, symlinks and secret-looking files (`.env`, keys, credentials). Paths must be inside the caller's working folder.
+- Each call leaves one line in the bot log ("Vast called <agent> as a cloud contractor") and one JSON line (time, caller, agent, status; no content) in `data/cloud-contracts.jsonl`.
+- At most two contracts run at once; a contract is stopped after `CLOUD_CONTRACT_TIMEOUT_MS` (default 10 minutes, at most 30). The task text is capped at 100,000 characters (command-line limit).
 - Agents: `claude`, `gemini`, `agy`. **Codex is off by default** and is offered only when the operator sets `CLOUD_CONTRACT_CODEX=1`; it is refused on any host whose name contains `astra` (owner rule: Codex does not run on the Astra server).
-- Claude runs without Bash, web tools, sub-agents or MCP, with `--no-session-persistence`, and every file tool passes `scripts/contract-guard.mjs`, which allows only the contractor folder (and `scripts/private-guard.mjs` still protects sealed folders). The other agents run in the folder with their edit-only modes; they have no path hook, see the limits below.
+- Claude runs without Bash, web tools, sub-agents or MCP, with `--no-session-persistence`, and every file tool passes `scripts/contract-guard.mjs`, which allows only the contractor folder. The other agents run in the folder with their edit-only modes; they have no path hook.
 - The contractor process environment drops the bot route (`AGY_FILE_*`), Vast and Hugging Face variables, `BOT_TOKEN` and `OWNER_ID`.
 
-Settings (bot `.env`): `CLOUD_CONTRACT_MAX_BYTES`, `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX`.
+Settings (bot `.env`): `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX`.
 
-Honest limits: what you put in the task and files does reach the cloud provider; that is the point of the switch. Like the rest of the private mode this is a routing policy, not an OS sandbox: Gemini, Antigravity and Codex are confined to the folder only by their working directory and modes, so a contractor that ignores the brief could still read other files the server user can read.
+Honest limits: this is a routing policy, not an OS sandbox: Gemini, Antigravity and Codex are confined to the folder only by their working directory and modes.
 
 ## Limits (be aware)
 

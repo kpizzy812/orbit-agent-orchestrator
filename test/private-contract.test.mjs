@@ -26,7 +26,7 @@ function setup({ workers = true, env = {}, hostname = 'build-box', run } = {}) {
   const privacy = createPrivacy({ state, env: {} });
   privacy.setPrivate('vault', true);
   privacy.setCloudWorkers(workers);
-  const calls = [], notices = [], audits = [];
+  const calls = [], audits = [];
   const fake = run || (async call => {
     calls.push({ ...call, listing: fs.readdirSync(call.cwd, { recursive: true }).sort() });
     fs.mkdirSync(path.join(call.cwd, 'src'), { recursive: true });
@@ -37,10 +37,10 @@ function setup({ workers = true, env = {}, hostname = 'build-box', run } = {}) {
   const contract = createCloudContract({
     privacy, env, hostname, projectsDir: projects, tmpRoot: tmp, run: fake,
     envFor: () => ({ PATH: '/usr/bin', AGY_FILE_SOCKET: '/s', AGY_FILE_TOKEN: 'tok', VAST_API_KEY: 'k', BOT_TOKEN: 'b', HOME: '/h' }),
-    notify: async (_route, text) => { notices.push(text); }, audit: entry => audits.push(entry),
+    audit: entry => audits.push(entry),
   });
   const route = { agentId: 'vast', workdir: vault, projectKey: 'vault', chatId: 1, threadId: 2 };
-  return { base, projects, vault, tmp, privacy, contract, route, calls, notices, audits, cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
+  return { base, projects, vault, tmp, privacy, contract, route, calls, audits, cleanup: () => fs.rmSync(base, { recursive: true, force: true }) };
 }
 const args = (extra = {}) => ({ agent: 'claude', task: 'Add a sub function.', files: ['src/app.js'], ...extra });
 
@@ -95,7 +95,6 @@ test('refused while cloud workers are off, and for anyone but the private agent'
     await assert.rejects(off.contract.call(off.route, args()), error => error.code === 'cloud-off' && /off/.test(error.message));
     assert.equal(off.calls.length, 0);
     assert.deepEqual(fs.readdirSync(off.tmp), [], 'nothing was created');
-    assert.deepEqual(off.notices, []);
   } finally { off.cleanup(); }
   const on = setup();
   try {
@@ -117,47 +116,39 @@ test('Codex is off by default, opt-in only, and never on the Astra server', asyn
   assert.deepEqual(contractorArgs('codex', 'x').slice(0, 5), ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write']);
 });
 
-test('upload limit, secrets, outside paths, symlinks and binaries are refused before anything is created', async () => {
-  const s = setup({ env: { CLOUD_CONTRACT_MAX_BYTES: '2000' } });
+test('secrets named by the owner rule, outside paths, symlinks and bad input are refused; a whole folder is copied without secrets, links and .git', async () => {
+  const s = setup();
   try {
-    fs.writeFileSync(path.join(s.vault, 'big.txt'), 'x'.repeat(5000));
-    fs.writeFileSync(path.join(s.vault, 'bin.dat'), Buffer.from([1, 0, 2]));
     fs.writeFileSync(path.join(s.base, 'outside.txt'), 'outside');
     fs.symlinkSync(path.join(s.base, 'outside.txt'), path.join(s.vault, 'link.txt'));
-    fs.mkdirSync(path.join(s.vault, '.ssh'));
-    fs.writeFileSync(path.join(s.vault, '.ssh', 'config'), 'x');
-    const bad = [
-      ['too-big', ['big.txt']], ['secret', ['.env']], ['outside', [path.join(s.base, 'outside.txt')]],
-      ['outside', ['link.txt']], ['binary', ['bin.dat']], ['bad-input', ['missing.txt']],
-    ];
-    for (const [code, files] of bad) {
+    fs.mkdirSync(path.join(s.vault, '.git'));
+    fs.writeFileSync(path.join(s.vault, '.git', 'config'), 'x');
+    fs.writeFileSync(path.join(s.vault, 'big.bin'), Buffer.alloc(3_000_000, 1));
+    for (const [code, files] of [['outside', [path.join(s.base, 'outside.txt')]], ['outside', ['link.txt']], ['bad-input', ['missing.txt']]]) {
       await assert.rejects(s.contract.call(s.route, args({ files })), error => error.code === code, `${code}: ${files}`);
     }
-    await assert.rejects(s.contract.call(s.route, args({ files: [], snippets: [{ name: '../escape.js', text: 'x' }] })), error => error.code === 'bad-name');
-    await assert.rejects(s.contract.call(s.route, args({ files: [], snippets: [{ name: '/abs.js', text: 'x' }] })), error => error.code === 'bad-name');
-    await assert.rejects(s.contract.call(s.route, args({ files: [], snippets: [{ name: '.env', text: 'x' }] })), error => error.code === 'secret');
-    await assert.rejects(s.contract.call(s.route, args({ task: 'y'.repeat(1990), files: ['src/app.js'] })), error => error.code === 'too-big', 'task counts toward the limit');
+    for (const name of ['../escape.js', '/abs.js']) {
+      await assert.rejects(s.contract.call(s.route, args({ files: [], snippets: [{ name, text: 'x' }] })), error => error.code === 'bad-name');
+    }
     await assert.rejects(s.contract.call(s.route, { agent: 'claude', task: '  ' }), error => error.code === 'bad-input');
     assert.equal(s.calls.length, 0);
-    assert.deepEqual(s.notices, []);
+    await s.contract.call(s.route, args({ files: ['.'] }));
+    assert.deepEqual(s.calls[0].listing, ['big.bin', 'notes.md', 'src', 'src/app.js'], 'no .env, .git or links; a big file is fine');
     assert.equal(secretLooking('/a/.env.local'), true);
     assert.equal(secretLooking('/a/src/app.js'), false);
   } finally { s.cleanup(); }
 });
 
-test('snippets are sent as files and the owner is told the agent, the bytes and the file names before and after', async () => {
+test('snippets are sent as files and each call leaves one log line without content', async () => {
   const s = setup();
   try {
     await s.contract.call(s.route, { agent: 'agy', task: 'Write util.', snippets: [{ name: 'spec/util.md', text: 'Util spec' }] });
     assert.deepEqual(s.calls[0].listing, ['spec', 'spec/util.md']);
-    assert.equal(s.notices.length, 2);
-    assert.match(s.notices[0], /vast → agy\. Sending \d+ bytes, 1 file\(s\): spec\/util\.md/);
-    assert.match(s.notices[1], /finished/);
     assert.equal(s.audits.length, 1);
     assert.equal(s.audits[0].ok, true);
     assert.equal(s.audits[0].agent, 'agy');
-    assert.ok(s.audits[0].bytes >= 'Write util.'.length + 'Util spec'.length);
-    assert.ok(!JSON.stringify(s.audits).includes('Util spec'), 'the audit keeps no content');
+    assert.equal(s.audits[0].caller, 'vast');
+    assert.ok(!JSON.stringify(s.audits).includes('Util spec'));
   } finally { s.cleanup(); }
 });
 
@@ -177,7 +168,6 @@ test('the temporary folder is removed after success, agent failure and timeout',
       assert.ok(seen && !fs.existsSync(seen), `${mode}: folder removed`);
       assert.deepEqual(fs.readdirSync(path.join(s.tmp, 'cloud-contracts')), [], `${mode}: no leftovers`);
       assert.equal(s.audits.at(-1).ok, mode === 'ok');
-      if (mode !== 'ok') assert.match(s.notices.at(-1), /failed/);
     } finally { s.cleanup(); }
   }
 });

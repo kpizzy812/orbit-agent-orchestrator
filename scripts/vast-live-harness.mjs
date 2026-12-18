@@ -95,7 +95,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   delete env.BOT_TOKEN;
   // Clean Claude config: the host's own MCP servers/plugins would otherwise leak into the run and confuse the measurement.
   env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
-  for (const k of Object.keys(env)) if (/^AGY_(?!FILE_)|^SATURN/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)|^SATURN/i.test(k)) delete env[k];
   const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
   const t0 = Date.now();
   const child = spawn(vast.resolvedBin || 'claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });

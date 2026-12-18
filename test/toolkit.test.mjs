@@ -96,10 +96,10 @@ test('toolkit config: secrets only as references; userbot and browser appear onl
 });
 
 test('userbot on a separate host: remote config carries only a token reference; accounts file enables local mode', () => {
-  const remote = toolkitMcpServers({ HOME: tmp(), TG_MCP_URL: 'https://tg.internal:8765/mcp', TG_MCP_TOKEN: 'tok-secret-value' });
+  const remote = toolkitMcpServers({ HOME: tmp(), TG_MCP_URL: 'https://tg.example.com:8765/mcp', TG_MCP_TOKEN: 'fake-remote-token-value' });
   assert.equal(remote['agy-telegram'].type, 'http');
   assert.equal(remote['agy-telegram'].headers.Authorization, 'Bearer ${TG_MCP_TOKEN}');
-  assert.ok(!JSON.stringify(remote).includes('tok-secret-value'));
+  assert.ok(!JSON.stringify(remote).includes('fake-remote-token-value'));
   const accounts = path.join(tmp(), 'accounts.json'); fs.writeFileSync(accounts, '{}');
   const local = toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: accounts, TG_SESSION_KEY: 'k' });
   assert.equal(local['agy-telegram'].command, 'python3');

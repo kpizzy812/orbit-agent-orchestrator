@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execFile } from 'node:child_process';
 import { t } from '../i18n.mjs';
+import { toolkitMcpServers } from '../toolkit/config.mjs';
 
 const commonEfforts = ['low', 'medium', 'high', 'xhigh'];
 const delegateLevels = {
@@ -275,11 +276,12 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
           { id: 'haiku', label: 'Claude Haiku' },
         ];
       },
-      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt }) {
+      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, extraMcpServers }) {
         const args = liveStdin
           ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages', '--verbose', '--forward-subagent-text']
           : ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--forward-subagent-text'];
-        if (bridgePath) args.push('--mcp-config', JSON.stringify({ mcpServers: { 'agy-bot': { command: process.execPath, args: [bridgePath] } } }));
+        const mcpServers = { ...(bridgePath ? { 'agy-bot': { command: process.execPath, args: [bridgePath] } } : {}), ...(extraMcpServers || {}) };
+        if (Object.keys(mcpServers).length) args.push('--mcp-config', JSON.stringify({ mcpServers }));
         if (convId) args.push('--resume', convId);
         if (model) args.push('--model', model);
         if (effort) args.push('--effort', effort);
@@ -552,6 +554,8 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     supportsImage: false,
     installHint: t('Set up orbit-vast@.service and Claude Code on the server'),
     supportsEffort: false,
+    // Open models get the ready toolkit (search, fetch, workspace, optional browser/userbot) without extra setup.
+    buildArgs(opts) { return claudeAgent.buildArgs({ ...opts, extraMcpServers: toolkitMcpServers(env) }); },
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });
   // Optional custom agents from agents.custom.json

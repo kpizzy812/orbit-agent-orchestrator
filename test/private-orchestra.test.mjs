@@ -51,7 +51,9 @@ test('a cloud orchestrator cannot delegate or send into a private project, even 
   await fails(call({ action: 'send', target: 'sec-1', text: 'hello' }), /unavailable/);
   await fails(call({ action: 'send', target: 'sec-2', text: 'hello' }), /unavailable/);
   assert.equal(submitted.length, 0);
-  assert.deepEqual(await call({ action: 'delegate', project: 'pub', agent: 'agy', text: 'work' }), { queued: true });
+  const ok = await call({ action: 'delegate', project: 'pub', agent: 'agy', text: 'work' });
+  assert.equal(ok.queued, true);
+  assert.match(ok.watch.id, /^[0-9a-f]{8}$/);
   assert.equal(submitted.length, 1);
 });
 

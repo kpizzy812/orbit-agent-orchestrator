@@ -270,4 +270,9 @@ export default {
   'lighter model may fit: {model}': 'может влезть лёгкая модель: {model}',
   '…and {n} more': '…и ещё {n}',
   '{n} postponed tasks, the next wakes at {time}': 'отложено задач: {n}, ближняя проснётся в {time}',
+  '{n} sec': '{n} сек',
+  '{n} min': '{n} мин',
+  '{h} h {m} min': '{h} ч {m} мин',
+  'default model': 'модель по умолчанию',
+  'Task': 'Задача',
 };

@@ -101,3 +101,10 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
   Also: voice is off in private orchestrator mode, and the leader keeps its own memory scope.
 - Timer wake-ups run a new task on the leader agent; that task is skipped with a notice if the Vast session is not `ready`
   (instance stopped by `VAST_IDLE_MINUTES`, or never started). Keep the instance warm (`KEEP_WARM=1`, `VAST_IDLE_MINUTES=0`) for long pipelines.
+
+## Optional isolation (OFF by default)
+
+`VAST_JAIL=1` in the bot `.env` turns on, for the `vast` agent only: environment scrub of secret-looking variables, a fail-closed PreToolUse
+hook (`scripts/vast-jail.mjs`, policy in `src/toolkit/jail.mjs`) and a mount sandbox (`scripts/vast-sandbox.sh`: unshare + setpriv, hides `/opt`,
+`~/.ssh`, `~/.config`, other projects, the bot's data and `.env`, drops CAP_SYS_ADMIN). Default: none of it, vast has the orchestrator's rights.
+Also fixed regardless: `sealedDirs` covers `<worktrees>/<project>` for private projects.

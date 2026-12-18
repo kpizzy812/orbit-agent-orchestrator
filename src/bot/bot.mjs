@@ -3084,14 +3084,15 @@ async function runTaskBody(task) {
     !drainingForRestart && ENV.AGY_WARM_VOICE !== '0' ? meta.callId : null;
   const turnNonce = warmCall ? randomBytes(16).toString('hex') : '';
   try {
-    const fallback = usesClaudeFramework && agent.id !== 'vast' ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
+    const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
   } catch (error) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));
     return;
   }
-  const usesClaudeBridge = usesClaudeFramework && agent.id !== 'vast';
+  // The Vast agent gets the same bridge (orchestra_*, ask_agent, generate_image, send_files, youtube_*) as the Claude orchestrator; VAST_BRIDGE=0 returns the old CLI-only mode.
+  const usesClaudeBridge = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0');
   if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
   const { model, effort } = orchestra.launch(task, agent, ctx);
   const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());

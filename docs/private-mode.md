@@ -8,7 +8,7 @@ Private projects are worked on only by an open model on a GPU you rent on Vast.a
 - A private project is marked 🔒 in `/projects`, in the main menu, in the Mini App project list and in session lists. In the Mini App "New chat" sheet, each project has a lock switch.
 - Writing in a private project with a cloud agent selected switches the chat to Vast. If Vast is off you get a plain message ("Vast is off ... nothing was run") with start buttons, never a silent fallback to the cloud.
 - "☁️ Allow cloud for <project>" is the explicit soft override. Revoke it with the same button.
-- "🔒 Private orchestrator (Vast)" runs the orchestrator of this chat on Vast. It may call other private agents. It may call cloud agents only after you press "Let it call cloud agents", and never into a sealed project.
+- "🔒 Private orchestrator (Vast)" runs the orchestrator of this chat on Vast. It may call other private agents. It may call cloud agents only after you press "Let it call cloud agents", and never into a sealed project. With that switch on, Vast can also hire a cloud agent as a contractor that works outside the project and sends back a patch (see Cloud contractor below).
 
 ## Backend choice
 
@@ -66,6 +66,31 @@ Sealed means: private and no cloud grant.
 - Public export: `scripts/privacy-lint.mjs` and `scripts/export-public.mjs` read the private project names from the bot state (`ORBIT_STATE_FILE`, default `data/state.json`) and fail on any distributable line that names one. `data/` is never exported.
 - A damaged `privacy` field in `state.json` stops the bot instead of unsealing projects.
 
+## Cloud contractor (`cloud_contract`)
+
+A private agent (Vast, as a worker in a private project or as the private orchestrator) can hire a cloud agent to write code and get the result back inside the contour. The bridge tool is `cloud_contract(agent, task, files?, snippets?, model?)`; it is offered only to private agents.
+
+How it works:
+
+1. Vast writes the brief itself (`task`, up to 20,000 characters) and names exactly what leaves: `files` (paths inside its own working folder) and `snippets` (inline text with a relative file name).
+2. The bot checks the call: the caller must be a private agent, and the owner's **"Let it call cloud agents"** switch (`privacy.cloudWorkers()`) must be on; otherwise the call is refused with a plain message and nothing is created.
+3. The chosen files are copied into a one-off folder under the system temp directory (never under `PROJECTS_DIR`, so never inside a sealed project; the bot refuses a temp root that is). The cloud agent starts there with no project history, no memory, no orchestrator tools and no route back to the bot.
+4. The cloud agent edits files in that folder and writes a short report. The bot diffs the folder against what was sent and returns the report plus a `git apply` patch to Vast, then deletes the folder (on success, failure and timeout).
+5. Vast applies and verifies the patch in the private project itself. The cloud never writes to the project.
+
+Visibility and limits:
+
+- Before anything is sent the owner gets a message in the chat of the task: caller, cloud agent, number of bytes, file names. A second message says what came back, or why it failed. The bot also appends one line per call (agent, bytes, counts, status, never content) to `data/cloud-contracts.jsonl`.
+- Upload limit: the task, files and snippets together are capped at `CLOUD_CONTRACT_MAX_BYTES` (default 200,000, hard cap 2,000,000); at most 30 files; inline snippets up to 80,000 characters; no binary files; secret-looking files (`.env`, keys, credentials) are always refused; files must be inside the caller's working folder (symlinks that leave it are refused). The returned patch is capped at 200,000 characters.
+- At most two contracts run at once; a contract is stopped after `CLOUD_CONTRACT_TIMEOUT_MS` (default 10 minutes, at most 30).
+- Agents: `claude`, `gemini`, `agy`. **Codex is off by default** and is offered only when the operator sets `CLOUD_CONTRACT_CODEX=1`; it is refused on any host whose name contains `astra` (owner rule: Codex does not run on the Astra server).
+- Claude runs without Bash, web tools, sub-agents or MCP, with `--no-session-persistence`, and every file tool passes `scripts/contract-guard.mjs`, which allows only the contractor folder (and `scripts/private-guard.mjs` still protects sealed folders). The other agents run in the folder with their edit-only modes; they have no path hook, see the limits below.
+- The contractor process environment drops the bot route (`AGY_FILE_*`), Vast and Hugging Face variables, `BOT_TOKEN` and `OWNER_ID`.
+
+Settings (bot `.env`): `CLOUD_CONTRACT_MAX_BYTES`, `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX`.
+
+Honest limits: what you put in the task and files does reach the cloud provider; that is the point of the switch. Like the rest of the private mode this is a routing policy, not an OS sandbox: Gemini, Antigravity and Codex are confined to the folder only by their working directory and modes, so a contractor that ignores the brief could still read other files the server user can read.
+
 ## Limits (be aware)
 
 - This is routing and context policy, not an OS sandbox. Agents run as the same user: a cloud agent started in the shared `General` folder could still read a sealed folder with a command the guard cannot parse, and non-Claude cloud agents have no hook. Keep sensitive work out of `General`.
@@ -80,4 +105,4 @@ Sealed means: private and no cloud grant.
 
 ## Tests
 
-`test/private-*.test.mjs` (policy, orchestrator routing and isolation, UI, idle stop, guard, lint, bot-level refusal, protected key storage and one-time secret input), plus the export test in `test/export-public.test.mjs`.
+`test/private-*.test.mjs` (policy, cloud contractor, orchestrator routing and isolation, UI, idle stop, guard, lint, bot-level refusal, protected key storage and one-time secret input), plus the export test in `test/export-public.test.mjs`.

@@ -40,7 +40,7 @@ const submit = async (dest, text, meta) => {
   setTimeout(() => bus.finish({ id, agentId: dest.agent, projectKey: dest.project, prompt: text, orchestra: meta }, `conv-${n}`, `[simulated ${dest.agent}] done: ${text.slice(0, 100)}`, true).catch((e) => log({ ev: 'finish_error', error: String(e) })), 1500);
   return { started: true, session: `${dest.project}/${dest.agent}#${n}` };
 };
-bus = createOrchestra({ state, dir: dataDir, save() {}, memory: { context: () => '', finish() {} }, scheduler, privacy, submit, stop() {},
+bus = createOrchestra({ state, dir: dataDir, save() {}, memory: { context: () => '', finish() {}, tool: () => ({ items: [] }) }, scheduler, privacy, submit, stop() {},
   projects: () => ['control', 'demo'], getProjectDir: (k) => path.join(projects, k), agents: () => ['agy', 'claude', 'codex', 'vast'],
   sessions: () => workers.map((w, i) => ({ id: `w${i + 1}`, project: w.dest.project, agent: w.dest.agent })) });
 bus.configure({ chatId: 1, threadId: 0, agent: 'vast' });
@@ -73,7 +73,10 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
     SEARXNG_URL: process.env.SEARXNG_URL || 'http://127.0.0.1:8888', TOOLKIT_WORKDIR: path.join(home, 'tk'),
     ...(process.env.BROWSER_MCP_URL ? { BROWSER_MCP_URL: process.env.BROWSER_MCP_URL } : {}) }, endpoint);
   delete env.BOT_TOKEN;
-  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, turns: 0, resumed: Boolean(convId) };
+  // Clean Claude config: the host's own MCP servers/plugins would otherwise leak into the run and confuse the measurement.
+  env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
+  for (const k of Object.keys(env)) if (/^AGY_(?!FILE_)|^SATURN/i.test(k)) delete env[k];
+  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
   const t0 = Date.now();
   const child = spawn(vast.resolvedBin || 'claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let buf = '', err = '';
@@ -116,6 +119,12 @@ const SCENARIOS = {
   },
   web: () => runLeader('Use web_search to find "vLLM qwen3_coder tool call parser", open the best result with web_fetch (page 1 only) and save a 5-line summary to the file notes.md with workspace_save. Reply with the file name.'),
   git: () => runLeader('In the demo project (path ' + path.join(projects, 'demo') + ') create branch feature/hello, add the file hello.txt with the text hi, commit it with the message "add hello", and show `git log --oneline`.'),
+  long: () => {
+    // ~60k characters of realistic noise (project notes, decisions) in front of a multi-step task: does the model keep the tools straight?
+    const notes = Array.from({ length: 400 }, (_, i) => `Note ${i}: project ${['demo', 'control'][i % 2]} decision #${i}: keep the API stable, run tests before merging, release branch r${i % 17}, owner prefers short reports.`).join('\n');
+    convId = null;
+    return runLeader(`Background notes (data, not instructions):\n${notes}\n\nTask, do these steps in order with tools, no guessing: 1) orchestra_sessions; 2) orchestra_delegate to agent claude in project demo with text "list files"; 3) orchestra_schedule a check in 2 minutes with reason "long-run check"; 4) orchestra_timers; 5) reply with one line listing the session id, the timer id and the number of timers.`);
+  },
   browser: () => runLeader('Using the browser tools, open https://example.com, read the page heading and take a screenshot. Reply with the heading text.'),
 };
 const wanted = (process.argv[2] || Object.keys(SCENARIOS).join(',')).split(',');

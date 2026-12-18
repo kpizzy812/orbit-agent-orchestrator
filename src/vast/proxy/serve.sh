@@ -76,7 +76,9 @@ if [ "${BROWSER_MCP:-0}" = "1" ]; then
       apt-get update -qq && apt-get install -y -qq curl ca-certificates >/dev/null && \
         curl -fsSL https://deb.nodesource.com/setup_22.x | bash - >/dev/null && apt-get install -y -qq nodejs >/dev/null
     fi
-    npm install -g @playwright/mcp >/dev/null 2>&1 && npx -y playwright install --with-deps chromium >/dev/null 2>&1
+    # The MCP server looks for its own bundled browser build (chrome-for-testing), which plain `playwright install chromium` does not fetch.
+    npm install -g @playwright/mcp >/dev/null 2>&1 && npx -y @playwright/mcp install-browser chrome-for-testing >/var/log/playwright-install.log 2>&1
+    npx -y playwright install-deps chromium >>/var/log/playwright-install.log 2>&1
     nohup npx -y @playwright/mcp --headless --browser chromium --no-sandbox --isolated \
       --host 127.0.0.1 --port 8931 --allowed-hosts '*' >/var/log/playwright-mcp.log 2>&1 &
     python3 - <<'PY' >/var/log/browser-front.log 2>&1 &

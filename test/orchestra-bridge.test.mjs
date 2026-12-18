@@ -117,8 +117,8 @@ test('invalid arguments and unknown actions never reach the socket', async t => 
     call('delegate', {agent:'codex',project:'demo',text:'review',effort:'max'}),
     call('sessions', {action:'stop'}), call('timers', {token:'other'}), call('unknown'),
     call('send', {target:'s1', text:'hi', reply:1}), call('delegate', {agent:'agy', text:'hi'}),
-    call('schedule', {reason:'check', event:'done'}), call('schedule', {reason:'check', minutes:'1'}),
-    call('stop', {target:' '}), call('status', []), call('cancel_timer', {id:42}),
+    call('schedule', {reason:'check', event:'done'}), call('schedule', {reason:'check', minutes:'soon'}),
+    call('stop', {target:' '}), call('status', []), call('cancel_timer', {}),
   ]);
   assert.equal(replies.length, 11);
   for (const reply of replies) assert.equal(reply.result.isError, true);
@@ -136,4 +136,21 @@ test('propagates expired task errors and blocks nested agents', async t => {
   const nested = await run({...env, AGY_AGENT_BRIDGE_DEPTH:'1'}, [list, call('sessions')]);
   for (const response of nested) assert.match(response.error.message, /Nested/);
   assert.equal(requests, 1);
+});
+
+test('open-model slips are coerced and every refusal names a correct example call', async t => {
+  const requests = [];
+  const env = await route(t, request => { requests.push(request.orchestra); return {ok:true, result:'ok'}; });
+  const replies = await run(env, [
+    call('schedule', {reason:'check', minutes:'2'}), call('cancel_timer', {id:42}),
+    call('delegate', {agent:'claude', text:'hi'}), call('send', {target:'s1'}), call('schedule', {minutes:1, reasn:'x'}),
+  ]);
+  assert.equal(replies[0].result.isError, false);
+  assert.equal(replies[1].result.isError, false);
+  assert.deepEqual(requests, [{action:'schedule', reason:'check', minutes:2}, {action:'cancel_timer', id:'42'}]);
+  const text = replies.slice(2).map(r => r.result.content[0].text);
+  assert.match(text[0], /Missing required argument: project\..*Correct call: orchestra_delegate \{"project":"<text>","agent":"<text>","text":"<text>"\}/);
+  assert.match(text[1], /Missing required argument: text\..*Correct call: orchestra_send/);
+  assert.match(text[2], /Unknown argument: reasn\. Allowed: minutes, reason, repeatMinutes, event, target\..*Correct call: orchestra_schedule/);
+  assert.equal(requests.length, 2);
 });

@@ -555,7 +555,13 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     installHint: t('Set up orbit-vast@.service and Claude Code on the server'),
     supportsEffort: false,
     // Open models get the ready toolkit (search, fetch, workspace, optional browser/userbot) without extra setup.
-    buildArgs(opts) { return claudeAgent.buildArgs({ ...opts, extraMcpServers: toolkitMcpServers(env) }); },
+    buildArgs(opts) {
+      const extraMcpServers = toolkitMcpServers(env);
+      // The served models are text-only: an image tool result makes vLLM answer 400 and kills the turn. Page text comes from browser_snapshot.
+      const blind = extraMcpServers['agy-browser'] ? ['mcp__agy-browser__browser_take_screenshot'] : [];
+      const disallowedTools = [...new Set([...(Array.isArray(opts.disallowedTools) ? opts.disallowedTools : []), ...blind])];
+      return claudeAgent.buildArgs({ ...opts, extraMcpServers, disallowedTools: disallowedTools.length ? disallowedTools : opts.disallowedTools });
+    },
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });
   // Optional custom agents from agents.custom.json

@@ -125,7 +125,7 @@ const SCENARIOS = {
     convId = null;
     return runLeader(`Background notes (data, not instructions):\n${notes}\n\nTask, do these steps in order with tools, no guessing: 1) orchestra_sessions; 2) orchestra_delegate to agent claude in project demo with text "list files"; 3) orchestra_schedule a check in 2 minutes with reason "long-run check"; 4) orchestra_timers; 5) reply with one line listing the session id, the timer id and the number of timers.`);
   },
-  browser: () => runLeader('Using the browser tools, open https://example.com, read the page heading and take a screenshot. Reply with the heading text.'),
+  browser: () => runLeader('Using the browser tools, open https://example.com and read the page heading from the page snapshot. Reply with the heading text.'),
 };
 const wanted = (process.argv[2] || Object.keys(SCENARIOS).join(',')).split(',');
 for (const name of wanted) { log({ ev: 'scenario', name }); console.log('== ' + name); await SCENARIOS[name](); }

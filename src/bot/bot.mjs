@@ -48,6 +48,7 @@ import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEA
 import { sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
+import { createCloudContract } from '../private/cloud-contract.mjs';
 import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
 import { createVastKeyStore } from '../private/vast-keys.mjs';
 import { createSecretInput } from '../private/secret-input.mjs';
@@ -240,13 +241,18 @@ function startAgentFileSocket() {
       try {
         if (overflow) return;
         const req = JSON.parse(raw);
-        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post') throw Error('Request too large.');
+        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post' && !req.cloudContract) throw Error('Request too large.');
         const supplied = Buffer.from(String(req.token || ''));
         const route = agentFileRoutes.get(String(req.token || ''));
         if (!route || supplied.length !== route.token.length || !timingSafeEqual(supplied, Buffer.from(route.token))) throw new Error('No active Telegram route for this agent task.');
         if (route.shortcutId && (!req.orchestra || !jarvis.waiting(route.shortcutId))) throw Error('Siri session unavailable');
         if (req.orchestra) {
           const result = await orchestra.tool(route, req.orchestra);
+          conn.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
+        if (req.cloudContract) {
+          const result = await cloudContract.call(route, req.cloudContract);
           conn.end(JSON.stringify({ ok: true, result }));
           return;
         }
@@ -378,6 +384,15 @@ function syncPrivateDirs() {
   } catch (error) { console.error('private dirs sync failed:', error.message); }
 }
 const privacy = createPrivacy({ state, env: ENV, save: () => { saveStateNow(); syncPrivateDirs(); } });
+// Cloud contractor for the private agent (docs/private-mode.md): the cloud works in a throwaway folder outside the projects directory.
+const cloudContract = createCloudContract({
+  privacy, env: ENV, projectsDir: PROJECTS_DIR, tmpRoot: os.tmpdir(),
+  resolveBin: id => registry.getExact(id)?.resolvedBin || id,
+  envFor: id => agentEnv({}, id),
+  guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'contract-guard.mjs'))}`,
+  notify: (route, text) => tgSend(route.chatId, route.threadId, text),
+  audit: entry => { try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
+});
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 
 // Several Claude subscriptions: sessions are balanced by load and pinned to the account they started on.
@@ -3154,7 +3169,7 @@ async function runTaskBody(task) {
   const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
   const launchOptions = token => ({
     cwd,
-    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(agent.env || {}) }, agent.id, subLease?.sub),
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   const warm = warmAgy.run({call:warmCall,conv:convId,prompt,

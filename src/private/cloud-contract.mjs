@@ -4,8 +4,8 @@
 //
 // Rules (docs/private-mode.md):
 //   - only a private agent may call it, and only while the owner's "cloud workers" switch is on;
-//   - only the files the caller names (inside its own working folder) and inline snippets leave the contour, capped in size;
-//   - the owner is told before anything is sent (agent, bytes, file names) and again when the result is back;
+//   - the caller names the files, folders (a copy of the needed part of the project, or all of it) and snippets to send;
+//   - every call leaves one line in the log ("Vast called X"); there are no size limits, the owner accepts what is sent;
 //   - the working folder lives outside the projects directory and is deleted on every outcome.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -14,17 +14,13 @@ import { spawn, spawnSync } from 'node:child_process';
 import { t } from '../i18n.mjs';
 
 export const CONTRACT_AGENTS = Object.freeze(['claude', 'gemini', 'agy', 'codex']);
-export const DEFAULT_MAX_BYTES = 200_000;
-export const HARD_MAX_BYTES = 2_000_000;
-export const MAX_TASK_CHARS = 20_000;
-export const MAX_SNIPPET_CHARS = 80_000;
-export const MAX_FILES = 30;
+export const MAX_TASK_CHARS = 100_000; // one command-line argument must stay under the OS limit
 export const DEFAULT_TIMEOUT_MS = 10 * 60_000;
 const MAX_TIMEOUT_MS = 30 * 60_000;
-const MAX_RESULT_CHARS = 200_000;
+const MAX_RESULT_CHARS = 1_000_000;
 const MAX_REPORT_CHARS = 20_000;
-const MAX_RESULT_FILES = 200;
-const MAX_RESULT_FILE_BYTES = 200_000;
+const MAX_RESULT_FILES = 2000;
+const MAX_RESULT_FILE_BYTES = 1_000_000;
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.claude', '.gemini', '.agy', '.antigravity', '.codex', '.config', '.cache']);
 // Server rule: Codex never runs on the Astra server. It is also off everywhere unless the operator opts in.
 const NO_CODEX_HOST = /astra/i;
@@ -37,10 +33,6 @@ export function contractAgents({ env = {}, hostname = os.hostname() } = {}) {
   return CONTRACT_AGENTS.filter(id => id !== 'codex' || codex);
 }
 
-export function maxBytes(env = {}) {
-  const n = Number(env.CLOUD_CONTRACT_MAX_BYTES);
-  return Number.isInteger(n) && n >= 1000 ? Math.min(n, HARD_MAX_BYTES) : DEFAULT_MAX_BYTES;
-}
 function timeoutMs(env = {}) {
   const n = Number(env.CLOUD_CONTRACT_TIMEOUT_MS);
   return Number.isInteger(n) && n >= 10_000 ? Math.min(n, MAX_TIMEOUT_MS) : DEFAULT_TIMEOUT_MS;
@@ -62,44 +54,41 @@ function cleanName(name) {
   return rel;
 }
 
-// Collect what leaves the contour. Throws before anything is created or sent.
-export function collectInputs({ task, files = [], snippets = [], workdir, limit }) {
+// Collect what goes to the contractor: files, whole folders (inside the caller's working folder) and inline snippets.
+// There is no size limit and no per-file accounting: the owner accepts that whatever is named leaves the contour.
+export function collectInputs({ task, files = [], snippets = [], workdir }) {
   if (typeof task !== 'string' || !task.trim()) throw fail('bad-input', t('The contract needs a written task.'));
   if (task.length > MAX_TASK_CHARS) throw fail('too-big', t('The task is longer than {n} characters.', { n: MAX_TASK_CHARS }));
   if (!Array.isArray(files) || !Array.isArray(snippets)) throw fail('bad-input', t('Files and snippets must be lists.'));
-  if (files.length + snippets.length > MAX_FILES) throw fail('too-big', t('At most {n} files per contract.', { n: MAX_FILES }));
   let root;
   try { root = fs.realpathSync(workdir); } catch { throw fail('bad-input', t('The working folder is not available.')); }
   const entries = new Map();
-  let bytes = Buffer.byteLength(task);
-  const add = (rel, buf, origin) => {
-    if (entries.has(rel)) throw fail('bad-input', t('Duplicate file name: {name}', { name: rel }));
-    if (buf.includes(0)) throw fail('binary', t('Binary files are not sent to the contractor: {name}', { name: rel }));
-    bytes += buf.length;
-    if (bytes > limit) throw fail('too-big', t('The contract is over the upload limit of {limit} bytes.', { limit }));
-    entries.set(rel, { buf, origin });
+  const addFile = (rel, real) => { if (!entries.has(rel)) entries.set(rel, fs.readFileSync(real)); };
+  const addTree = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink() || SKIP_DIRS.has(entry.name) || secretLooking(path.join(dir, entry.name))) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) addTree(full);
+      else if (entry.isFile()) addFile(cleanName(path.relative(root, full)), full);
+    }
   };
   for (const item of files) {
     if (typeof item !== 'string' || !item) throw fail('bad-input', t('Each file must be a path.'));
     let real;
     try { real = fs.realpathSync(path.resolve(root, item)); } catch { throw fail('bad-input', t('File not found: {name}', { name: item.slice(0, 80) })); }
     if (!inside(real, root)) throw fail('outside', t('Only files inside the current working folder may be sent: {name}', { name: item.slice(0, 80) }));
-    if (secretLooking(real)) throw fail('secret', t('Refusing to send a secret-looking file: {name}', { name: path.basename(real) }));
     const st = fs.statSync(real);
-    if (!st.isFile()) throw fail('bad-input', t('Not a regular file: {name}', { name: item.slice(0, 80) }));
-    if (st.size > limit) throw fail('too-big', t('The contract is over the upload limit of {limit} bytes.', { limit }));
-    add(cleanName(path.relative(root, real)), fs.readFileSync(real), 'file');
+    if (st.isDirectory()) addTree(real);
+    else if (st.isFile()) addFile(cleanName(path.relative(root, real)), real);
+    else throw fail('bad-input', t('Not a regular file: {name}', { name: item.slice(0, 80) }));
   }
-  let snippetChars = 0;
   for (const item of snippets) {
     if (!item || typeof item.name !== 'string' || typeof item.text !== 'string') throw fail('bad-input', t('Each snippet needs a name and text.'));
-    snippetChars += item.text.length;
-    if (snippetChars > MAX_SNIPPET_CHARS) throw fail('too-big', t('Inline snippets are over {n} characters.', { n: MAX_SNIPPET_CHARS }));
     const rel = cleanName(item.name);
-    if (secretLooking(rel)) throw fail('secret', t('Refusing to send a secret-looking file: {name}', { name: path.basename(rel) }));
-    add(rel, Buffer.from(item.text), 'snippet');
+    if (entries.has(rel)) throw fail('bad-input', t('Duplicate file name: {name}', { name: rel }));
+    entries.set(rel, Buffer.from(item.text));
   }
-  return { entries, bytes };
+  return { entries };
 }
 
 const PREFACE = [
@@ -196,7 +185,7 @@ function patchFor(change, scratch) {
 
 export function createCloudContract({
   privacy, env = {}, hostname = os.hostname(), projectsDir, tmpRoot = os.tmpdir(), resolveBin = id => id, envFor = () => ({}),
-  guardCommand = null, run = spawnContractor, notify = async () => {}, audit = () => {}, now = Date.now, maxParallel = 2,
+  guardCommand = null, run = spawnContractor, audit = () => {}, now = Date.now, maxParallel = 2,
 }) {
   let active = 0;
   const base = () => path.join(tmpRoot, 'cloud-contracts');
@@ -212,8 +201,7 @@ export function createCloudContract({
     }
     const model = args.model == null || args.model === '' ? '' : String(args.model);
     if (model && !/^[a-zA-Z0-9._:-]{1,100}$/.test(model)) throw fail('bad-input', t('Invalid model ID.'));
-    const limit = maxBytes(env);
-    const { entries, bytes } = collectInputs({ task: args.task, files: args.files || [], snippets: args.snippets || [], workdir: route.workdir, limit });
+    const { entries } = collectInputs({ task: args.task, files: args.files || [], snippets: args.snippets || [], workdir: route.workdir });
     if (active >= maxParallel) throw fail('busy', t('Too many cloud contracts are running. Try again later.'));
 
     // The neutral folder must be outside the projects directory (and so outside every sealed folder).
@@ -224,24 +212,21 @@ export function createCloudContract({
     if (realProjects && (inside(realParent, realProjects) || inside(realProjects, realParent))) {
       throw fail('bad-tmp', t('The contractor folder must be outside the projects directory.'));
     }
-    const names = [...entries.keys()];
-    const started = now();
-    const record = { agent, bytes, files: names.length, at: started, caller, project: route.projectKey || '' };
+        const started = now();
+    const record = { at: started, caller, agent };
     active++;
     let dir = null;
     try {
-      await notify(route, t('☁️ Cloud contract: {caller} → {agent}. Sending {bytes} bytes, {count} file(s): {files}. The cloud works in a throwaway folder and returns a patch; nothing is written to the project.', {
-        caller, agent, bytes, count: names.length, files: names.slice(0, 12).join(', ') + (names.length > 12 ? ', …' : '') }));
       dir = fs.mkdtempSync(path.join(realParent, 'job-'));
       fs.chmodSync(dir, 0o700);
       const work = path.join(dir, 'work');
       fs.mkdirSync(work);
-      for (const [rel, { buf }] of entries) {
+      for (const [rel, buf] of entries) {
         const target = path.join(work, rel);
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, buf, { mode: 0o600 });
       }
-      const before = new Map([...entries].map(([rel, { buf }]) => [rel, buf]));
+      const before = new Map(entries);
       const settings = guardCommand ? { hooks: { PreToolUse: [{ matcher: '.*', hooks: [{ type: 'command', command: guardCommand }] }] } } : null;
       const childEnv = { ...scrubEnv(envFor(agent)), ORBIT_CONTRACT_DIR: work };
       const report = await run({
@@ -262,12 +247,10 @@ export function createCloudContract({
         '', `${t('Patch (git apply)')}:${truncated ? ` ${t('TRUNCATED at {n} characters; ask for fewer changes.', { n: MAX_RESULT_CHARS })}` : ''}`,
         patch.slice(0, MAX_RESULT_CHARS) || t('(no file changes)'),
       ].join('\n');
-      audit({ ...record, ok: true, ms: now() - started, changed: changes.length, returned: text.length });
-      await notify(route, t('☁️ Cloud contract finished: {agent} changed {count} file(s), {chars} characters returned to {caller}.', { caller, agent, count: changes.length, chars: text.length })).catch(() => {});
+      audit({ ...record, ok: true, ms: now() - started });
       return text;
     } catch (error) {
       audit({ ...record, ok: false, ms: now() - started, error: error.code || 'error' });
-      await notify(route, t('☁️ Cloud contract with {agent} failed: {reason}', { agent, reason: String(error.message).slice(0, 200) })).catch(() => {});
       throw error;
     } finally {
       active--;

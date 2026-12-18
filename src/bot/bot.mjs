@@ -390,8 +390,7 @@ const cloudContract = createCloudContract({
   resolveBin: id => registry.getExact(id)?.resolvedBin || id,
   envFor: id => agentEnv({}, id),
   guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'contract-guard.mjs'))}`,
-  notify: (route, text) => tgSend(route.chatId, route.threadId, text),
-  audit: entry => { try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
+  audit: entry => { console.log(`Vast called ${entry.agent} as a cloud contractor (${entry.ok ? 'ok' : entry.error})`); try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
 });
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 

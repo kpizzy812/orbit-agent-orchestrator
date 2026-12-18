@@ -136,8 +136,4 @@ export default {
   "{label} removed": "Удалён {label}",
   "Could not remove key ({code})": "Не удалось удалить ключ ({code})",
   "Unknown action": "Неизвестное действие",
-  // Cloud contractor: only the owner-facing notices are translated; the tool replies for the agent stay English.
-  "☁️ Cloud contract: {caller} → {agent}. Sending {bytes} bytes, {count} file(s): {files}. The cloud works in a throwaway folder and returns a patch; nothing is written to the project.": "☁️ Облачный подряд: {caller} → {agent}. Уходит {bytes} байт, файлов: {count} ({files}). Облако работает во временной папке и возвращает патч; в проект ничего не пишется.",
-  "☁️ Cloud contract finished: {agent} changed {count} file(s), {chars} characters returned to {caller}.": "☁️ Облачный подряд завершён: {agent} изменил файлов: {count}, {caller} возвращено символов: {chars}.",
-  "☁️ Cloud contract with {agent} failed: {reason}": "☁️ Облачный подряд с {agent} не удался: {reason}",
 };

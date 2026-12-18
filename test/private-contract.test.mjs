@@ -7,14 +7,14 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createPrivacy } from '../src/private/privacy.mjs';
-import { createCloudContract, contractAgents, contractorArgs, scrubEnv, secretLooking } from '../src/private/cloud-contract.mjs';
+import { createCloudContract, contractAgents, codexModel, contractorArgs, scrubEnv, secretLooking } from '../src/private/cloud-contract.mjs';
 import { evaluate as jail } from '../scripts/contract-guard.mjs';
 
 const bridge = fileURLToPath(new URL('../scripts/agent-bridge.mjs', import.meta.url));
 const guard = fileURLToPath(new URL('../scripts/contract-guard.mjs', import.meta.url));
 
 // A sandbox with a projects folder, a sealed project and a temp root outside it.
-function setup({ workers = true, env = {}, hostname = 'build-box', run } = {}) {
+function setup({ workers = true, env = {}, codexModels = [], run } = {}) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'contract-')));
   const projects = path.join(base, 'projects'), vault = path.join(projects, 'vault'), tmp = path.join(base, 'tmp');
   fs.mkdirSync(path.join(vault, 'src'), { recursive: true });
@@ -35,7 +35,7 @@ function setup({ workers = true, env = {}, hostname = 'build-box', run } = {}) {
     return 'Added sub() and one.';
   });
   const contract = createCloudContract({
-    privacy, env, hostname, projectsDir: projects, tmpRoot: tmp, run: fake,
+    privacy, env, codexModels: () => codexModels, projectsDir: projects, tmpRoot: tmp, run: fake,
     envFor: () => ({ PATH: '/usr/bin', AGY_FILE_SOCKET: '/s', AGY_FILE_TOKEN: 'tok', VAST_API_KEY: 'k', BOT_TOKEN: 'b', HOME: '/h' }),
     audit: entry => audits.push(entry),
   });
@@ -103,17 +103,27 @@ test('refused while cloud workers are off, and for anyone but the private agent'
   } finally { on.cleanup(); }
 });
 
-test('Codex is off by default, opt-in only, and never on the Astra server', async () => {
-  assert.deepEqual(contractAgents({ env: {}, hostname: 'box' }), ['claude', 'gemini', 'agy']);
-  assert.ok(contractAgents({ env: { CLOUD_CONTRACT_CODEX: '1' }, hostname: 'box' }).includes('codex'));
-  assert.ok(!contractAgents({ env: { CLOUD_CONTRACT_CODEX: '1' }, hostname: 'Astra-01' }).includes('codex'));
-  const s = setup({ env: { CLOUD_CONTRACT_CODEX: '1' }, hostname: 'astra' });
+test('Codex is a contractor by default but never on an Astra model; a non-Astra model is always passed', async () => {
+  assert.deepEqual(contractAgents(), ['claude', 'gemini', 'agy', 'codex']);
+  assert.equal(codexModel('gpt-5-codex'), 'gpt-5-codex');
+  assert.throws(() => codexModel('gpt-6.3-Astra'), error => error.code === 'astra-model');
+  assert.equal(codexModel('', { models: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-5-codex' }] }), 'gpt-5-codex', 'default Astra is replaced');
+  assert.equal(codexModel('', { env: { CLOUD_CONTRACT_CODEX_MODEL: 'o-mini' }, models: [{ id: 'x' }] }), 'o-mini');
+  assert.equal(codexModel('', { env: { CLOUD_CONTRACT_CODEX_MODEL: 'astra-x' }, models: [{ id: 'x' }] }), 'x');
+  assert.throws(() => codexModel('', { models: [{ id: 'astra-1' }] }), error => error.code === 'astra-model');
+  const s = setup({ codexModels: [{ id: 'gpt-6.3-astra' }, { id: 'gpt-5-codex' }] });
   try {
-    await assert.rejects(s.contract.call(s.route, args({ agent: 'codex' })), error => error.code === 'bad-agent' && /Codex is not available/.test(error.message));
+    await s.contract.call(s.route, args({ agent: 'codex' }));
+    const run = s.calls.at(-1).args;
+    assert.equal(run[run.indexOf('-m') + 1], 'gpt-5-codex', 'never the Codex default');
+    await s.contract.call(s.route, args({ agent: 'codex', model: 'gpt-4.1' }));
+    assert.equal(s.calls.at(-1).args[s.calls.at(-1).args.indexOf('-m') + 1], 'gpt-4.1');
+    const before = s.calls.length;
+    await assert.rejects(s.contract.call(s.route, args({ agent: 'codex', model: 'gpt-6.3-astra' })), error => error.code === 'astra-model');
+    assert.equal(s.calls.length, before, 'nothing ran');
     await assert.rejects(s.contract.call(s.route, args({ agent: 'nope' })), error => error.code === 'bad-agent');
-    assert.equal(s.calls.length, 0);
   } finally { s.cleanup(); }
-  assert.deepEqual(contractorArgs('codex', 'x').slice(0, 5), ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write']);
+  assert.deepEqual(contractorArgs('codex', 'x', { model: 'm' }).slice(0, 7), ['exec', '--ephemeral', '--skip-git-repo-check', '--sandbox', 'workspace-write', '-m', 'm']);
 });
 
 test('secrets named by the owner rule, outside paths, symlinks and bad input are refused; a whole folder is copied without secrets, links and .git', async () => {
@@ -235,12 +245,12 @@ function tools(env) {
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 }
 
-test('the bridge offers cloud_contract only to a private agent with a bot route, and never lists Codex by default', () => {
+test('the bridge offers cloud_contract only to a private agent with a bot route, and lists the contractor agents', () => {
   const route = { AGY_FILE_SOCKET: '/unused.sock', AGY_FILE_TOKEN: 'task-token' };
   assert.equal(tools({}).some(tool => tool.name === 'cloud_contract'), false);
   assert.equal(tools(route).some(tool => tool.name === 'cloud_contract'), false, 'a cloud agent does not get it');
   const tool = tools({ ...route, AGY_CLOUD_CONTRACT: '1' }).find(item => item.name === 'cloud_contract');
   assert.ok(tool);
-  assert.deepEqual(tool.inputSchema.properties.agent.enum, ['claude', 'gemini', 'agy']);
+  assert.deepEqual(tool.inputSchema.properties.agent.enum, ['claude', 'gemini', 'agy', 'codex']);
   assert.deepEqual(tool.inputSchema.required, ['agent', 'task']);
 });

@@ -83,11 +83,11 @@ Rules and limits:
 - Whatever the caller names goes to the cloud: files, whole folders (`files: ["."]` is a copy of the whole project) and inline snippets. There is no size limit and no per-file accounting; the owner accepts that. Inside folders the copy skips `.git`, `node_modules`, symlinks and secret-looking files (`.env`, keys, credentials). Paths must be inside the caller's working folder.
 - Each call leaves one line in the bot log ("Vast called <agent> as a cloud contractor") and one JSON line (time, caller, agent, status; no content) in `data/cloud-contracts.jsonl`.
 - At most two contracts run at once; a contract is stopped after `CLOUD_CONTRACT_TIMEOUT_MS` (default 10 minutes, at most 30). The task text is capped at 100,000 characters (command-line limit).
-- Agents: `claude`, `gemini`, `agy`. **Codex is off by default** and is offered only when the operator sets `CLOUD_CONTRACT_CODEX=1`; it is refused on any host whose name contains `astra` (owner rule: Codex does not run on the Astra server).
+- Agents: `claude`, `gemini`, `agy`, `codex`. Codex never runs on an Astra model (it burns the usage limit): the model is always passed explicitly. If Vast names a model with `astra` in it, the call is refused with a clear error; if it names none, the bot uses `CLOUD_CONTRACT_CODEX_MODEL`, else the first non-Astra model from the Codex model list, else it refuses and asks for a model.
 - Claude runs without Bash, web tools, sub-agents or MCP, with `--no-session-persistence`, and every file tool passes `scripts/contract-guard.mjs`, which allows only the contractor folder. The other agents run in the folder with their edit-only modes; they have no path hook.
 - The contractor process environment drops the bot route (`AGY_FILE_*`), Vast and Hugging Face variables, `BOT_TOKEN` and `OWNER_ID`.
 
-Settings (bot `.env`): `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX`.
+Settings (bot `.env`): `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX_MODEL` (optional default Codex model, never an Astra one).
 
 Honest limits: this is a routing policy, not an OS sandbox: Gemini, Antigravity and Codex are confined to the folder only by their working directory and modes.
 

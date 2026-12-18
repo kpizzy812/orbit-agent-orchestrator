@@ -54,7 +54,7 @@ test('lists all actions and sends exactly the task token and orchestra payload',
     publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, approval:{}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
     delegate:{project:'repo', agent:'agy', text:'Review', effort:'high', approval:'Push branch'}, recall:{text:'Goals'}, suggest:{text:'Lesson'},
     schedule:{reason:'Check', minutes:1.5, repeatMinutes:10, event:'stalled', target:'s1'},
-    timers:{}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},
+    timers:{}, report:{id:'r-1', page:2}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},
   };
   const requests = [];
   const env = await route(t, request => {

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { headTail } from './reports.mjs';
 
 const MINUTE = 60_000;
 const MAX_RECORDS = 100;
@@ -113,7 +114,7 @@ export function createScheduler(dir) {
     let count = 0;
     for (const rule of state.records) {
       if (rule.event !== event || !matches(rule, target) || rule.pending || rule.nextAt > now) continue;
-      enqueue(rule, [event, target, text.slice(0, 500)].filter(Boolean).join(': '), target, now);
+      enqueue(rule, [event, target, headTail(text, 500)].filter(Boolean).join(': '), target, now);
       count++;
     }
     if (count) save(state);

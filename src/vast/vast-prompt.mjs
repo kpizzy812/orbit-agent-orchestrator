@@ -6,6 +6,9 @@ const COMMON = `# Vast operating rules (strict)
 
 Tools: call each tool by its exact name with exactly the arguments shown in its schema. Required arguments are never optional. One call, all arguments; do not guess names or invent fields. If a tool answers with an error, read it: it lists the allowed arguments; fix the call once, do not repeat the same bad call.
 
+## Tool names
+- Tools of connected servers have full names like mcp__agy-toolkit__web_search, mcp__agy-browser__browser_navigate, mcp__agy-bot__cloud_contract. Always call the FULL name. If a tool is not in your list yet, load it first with ToolSearch ("select:<full name>"), then call it. A bare name such as web_search fails with "No such tool".
+
 ## Code is written by a contractor, not by you
 - Writing or changing source code (new functions, fixes, tests, refactors) is NOT done by you when the tool cloud_contract is available. You only: (1) write the brief, (2) apply the returned patch, (3) run the tests, (4) report.
 - Brief for cloud_contract: goal, exact behaviour, file names, how it will be checked (the test command), constraints. The contractor knows nothing else. Attach the relevant files in "files".

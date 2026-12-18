@@ -97,7 +97,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   // HOST_MCP=0 gives a clean config dir for A/B comparison with the earlier clean runs.
   if (process.env.HOST_MCP === '0') { env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true }); }
   for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM/i.test(k)) delete env[k];
-  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, argErrors: 0, guardBlocks: 0, browserCalls: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
+  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, argErrors: 0, nameErrors: 0, guardBlocks: 0, browserCalls: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
   const t0 = Date.now();
   const child = spawn(vast.resolvedBin || 'claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let buf = '', err = '';
@@ -116,6 +116,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
         if (e.type === 'user') for (const b of e.message?.content || []) if (b.type === 'tool_result' && b.is_error) {
           const text = String(JSON.stringify(b.content));
           if (/already on https?:|not changed since your last full browser_snapshot|Browser call limit reached/.test(text)) rec.guardBlocks++;
+          else if (/No such tool available/.test(text)) rec.nameErrors++;
           else if (/Missing required|Unknown argument|must be (a number|true or false|a list|an object|one of)|Correct call:|Invalid arguments for tool|Provide either|InputValidationError|is not a valid target/i.test(text)) rec.argErrors++;
           rec.errors++; (rec.errorSamples ||= []).push(text.slice(0, 200));
         }
@@ -127,7 +128,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   clearTimeout(timeout);
   rec.seconds = Math.round((Date.now() - t0) / 1000);
   if (err && rec.exit) rec.stderr = err;
-  log(rec); console.log(JSON.stringify({ seconds: rec.seconds, tools: rec.tools, errors: rec.errors, argErrors: rec.argErrors, guardBlocks: rec.guardBlocks, browserCalls: rec.browserCalls, exit: rec.exit, result: rec.result?.slice(0, 200) }));
+  log(rec); console.log(JSON.stringify({ seconds: rec.seconds, tools: rec.tools, errors: rec.errors, argErrors: rec.argErrors, nameErrors: rec.nameErrors, guardBlocks: rec.guardBlocks, browserCalls: rec.browserCalls, exit: rec.exit, result: rec.result?.slice(0, 200) }));
   return rec;
 }
 const drain = async (ms) => { const end = Date.now() + ms; while (Date.now() < end) { await bus.tick([]).catch(() => {}); if (leaderQueue.length) { const q = leaderQueue.shift(); await runLeader(q.text, { automatic: true, ...q.meta, leader: true }); } else await new Promise((r) => setTimeout(r, 4000)); } };

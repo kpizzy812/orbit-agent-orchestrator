@@ -3151,7 +3151,7 @@ async function runTaskBody(task) {
   const args = agent.buildArgs({ prompt, convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
     model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
     disallowedTools: disallowedTools.length ? disallowedTools : null, settings: guardSettings,
-    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, liveStdin: useLiveStdin });
+    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin });
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {

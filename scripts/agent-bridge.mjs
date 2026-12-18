@@ -10,6 +10,7 @@ import { youtubeSearch, youtubeFetch, youtubeAnalyze } from '../src/agents/youtu
 import { SEARCH_PATH, isClaudeConfigured, delegateEfforts, validateDelegateEffort, validateDelegateModel } from '../src/agents/agents.mjs';
 import { readDirs as sealedDirs, evaluate as sealedCheck } from './private-guard.mjs';
 import { contractAgents, MAX_TASK_CHARS } from '../src/private/cloud-contract.mjs';
+import { validateArgs } from '../src/toolkit/mcp-lite.mjs';
 const home=process.env.HOME||os.homedir(), root=fs.realpathSync(process.env.PROJECTS_DIR||path.join(home,'projects')), nested=Number(process.env.AGY_AGENT_BRIDGE_DEPTH||0)>0;
 const codexEnabled=(process.env.AGY_CODEX_BRIDGE_ENABLED==='1'||(process.env.AGY_CODEX_BRIDGE_ENABLED==null&&process.getuid?.()===0&&home===os.userInfo().homedir))&&isClaudeConfigured(process.env);
 const bins={agy:process.env.AGY_BIN||'agy',claude:process.env.CLAUDE_BIN||'claude',codex:process.env.CODEX_BIN||'codex'}, max=50000;
@@ -59,19 +60,7 @@ async function orchestra(name, args = {}) {
   const tool = orchestraTools.find(t => t.name === name);
   if (!tool) throw Error('Unknown tool.');
   if (!socket || !token) throw Error('No active agent task route.');
-  if (!args || typeof args !== 'object' || Array.isArray(args)) throw Error('Expected an argument object.');
-  const {properties, required} = tool.inputSchema;
-  for (const key of required) {
-    if (!Object.hasOwn(args, key)) throw Error(`Missing argument: ${key}`);
-  }
-  for (const [key, value] of Object.entries(args)) {
-    if (!Object.hasOwn(properties, key)) throw Error(`Unknown argument: ${key}`);
-    const field = properties[key];
-    if (typeof value !== field.type || (field.type === 'string' && (!value.trim() || (field.maxLength && Array.from(value).length > field.maxLength))) ||
-        (field.type === 'number' && !Number.isFinite(value)) || (field.enum && !field.enum.includes(value))) {
-      throw Error(`Invalid argument: ${key}`);
-    }
-  }
+  args = validateArgs(tool.inputSchema, args ?? {}, {tool:name});
   if (name === 'orchestra_publish_post' && !postChannel && (args.mode === 'channel' || (!args.mode && args.channel))) {
     throw Error('Channel publication is disabled. Configure TELEGRAM_POST_CHANNEL or use mode:preview.');
   }
@@ -139,5 +128,5 @@ async function ask(a){if(a.agent==='codex'&&!codexEnabled)throw Error('Codex bri
 async function image(a){if(!codexEnabled)throw Error('Codex bridge is disabled or Claude Code is not configured.');if(typeof a.prompt!=='string'||!a.prompt.trim()||a.prompt.length>max)throw Error('Prompt is empty or too long.');const cwd=inside(a.workdir),out=inside(a.output,false);{const v=sealedCheck({cwd,tool_input:{workdir:cwd,output:out,references:a.references}},sealedDirs(process.env.ORBIT_PRIVATE_DIRS_FILE||''));if(!v.allow)throw Error(v.message);}if(!out.toLowerCase().endsWith('.png'))throw Error('Output must end in .png.');const refs=a.references||[];if(!Array.isArray(refs)||refs.length>8)throw Error('At most 8 references are allowed.');const safe=refs.map(p=>inside(p));fs.mkdirSync(path.dirname(out),{recursive:true});const parent=fs.realpathSync(path.dirname(out));if(parent!==root&&!parent.startsWith(root+path.sep))throw Error('Output must stay under the configured project directory.');const target=path.join(parent,path.basename(out));const prompt='Use your built-in image generation tool (image_gen). '+a.prompt+' Save the final PNG to '+target+'. Reply with the saved path only.';const args=['exec','--ephemeral','--skip-git-repo-check','--sandbox','workspace-write','-C',cwd,prompt];for(const p of safe)args.push('--image',p);const result=await run(bins.codex,args,cwd,900000);const st=fs.statSync(target);if(!st.isFile()||st.size<100)throw Error('Codex finished but no PNG exists at '+target+'\n'+result);return 'Saved PNG: '+target+' ('+st.size+' bytes)\n'+result;}
 function send(id,result){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,result})+'\n');}
 function err(id,code,message){process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,error:{code,message}})+'\n');}
-async function handle(m){if(!m||m.jsonrpc!=='2.0'||!('id'in m))return;if(m.method==='initialize')return send(m.id,{protocolVersion:m.params?.protocolVersion||'2024-11-05',capabilities:{tools:{listChanged:false}},serverInfo:{name:'coding-agent-bridge',version:'1.0.0'}});if(m.method==='ping')return send(m.id,{});if(nested)return err(m.id,-32000,'Nested peer calls are disabled.');if(m.method==='tools/list')return send(m.id,{tools:availableSpecs});if(m.method==='tools/call'){try{const p=m.params||{},r=p.name==='ask_agent'?await ask(p.arguments||{}):p.name==='generate_image'?await image(p.arguments||{}):p.name==='send_files'?await sendFiles(p.arguments||{}):p.name==='youtube_search'?JSON.stringify(await youtubeSearch(p.arguments||{}),null,1):p.name==='youtube_fetch'?JSON.stringify(await youtubeFetch(p.arguments||{}),null,1):p.name==='youtube_analyze'?(codexEnabled?JSON.stringify(await youtubeAnalyze(p.arguments||{}),null,1):(()=>{throw Error('Codex bridge is disabled or Claude Code is not configured.')})()):p.name==='watch_deployment'?await watchDeployment(p.arguments||{}):p.name==='cloud_contract'?await cloudContract(p.arguments||{}):await orchestra(p.name,p.arguments);return send(m.id,{content:[{type:'text',text:r}],isError:false});}catch(e){return send(m.id,{content:[{type:'text',text:String(e?.message||e)}],isError:true});}}err(m.id,-32601,'Method not found.');}
+async function handle(m){if(!m||m.jsonrpc!=='2.0'||!('id'in m))return;if(m.method==='initialize')return send(m.id,{protocolVersion:m.params?.protocolVersion||'2024-11-05',capabilities:{tools:{listChanged:false}},serverInfo:{name:'coding-agent-bridge',version:'1.0.0'}});if(m.method==='ping')return send(m.id,{});if(nested)return err(m.id,-32000,'Nested peer calls are disabled.');if(m.method==='tools/list')return send(m.id,{tools:availableSpecs});if(m.method==='tools/call'){try{const p=m.params||{},spec=availableSpecs.find(x=>x.name===p.name);if(spec)p.arguments=validateArgs(spec.inputSchema,p.arguments??{},{tool:p.name});const r=p.name==='ask_agent'?await ask(p.arguments||{}):p.name==='generate_image'?await image(p.arguments||{}):p.name==='send_files'?await sendFiles(p.arguments||{}):p.name==='youtube_search'?JSON.stringify(await youtubeSearch(p.arguments||{}),null,1):p.name==='youtube_fetch'?JSON.stringify(await youtubeFetch(p.arguments||{}),null,1):p.name==='youtube_analyze'?(codexEnabled?JSON.stringify(await youtubeAnalyze(p.arguments||{}),null,1):(()=>{throw Error('Codex bridge is disabled or Claude Code is not configured.')})()):p.name==='watch_deployment'?await watchDeployment(p.arguments||{}):p.name==='cloud_contract'?await cloudContract(p.arguments||{}):await orchestra(p.name,p.arguments);return send(m.id,{content:[{type:'text',text:r}],isError:false});}catch(e){return send(m.id,{content:[{type:'text',text:String(e?.message||e)}],isError:true});}}err(m.id,-32601,'Method not found.');}
 readline.createInterface({input:process.stdin,crlfDelay:Infinity}).on('line',s=>{try{void handle(JSON.parse(s));}catch(e){process.stderr.write(String(e?.message||e)+'\n');}});

@@ -88,15 +88,16 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   routes.set(token, { generation: state.orchestra.generation, ...task.orchestra, agentId: 'vast', projectKey: '_root', convId, token, workdir: cwd });
   const context = bus.context(task, text, null);
   const prompt = `${context}\n\n${text}`;
-  const args = vast.buildArgs({ prompt, convId, bridgePath: path.join(root, 'scripts', 'agent-bridge.mjs'), disallowedTools: ['WebSearch', 'EnterWorktree'], appendSystemPrompt: null });
+  const args = vast.buildArgs({ prompt, convId, bridgePath: path.join(root, 'scripts', 'agent-bridge.mjs'), disallowedTools: ['WebSearch', 'EnterWorktree'], appendSystemPrompt: null, role: meta.leader === false ? 'worker' : 'leader' });
   const env = vastAgentEnv({ ...process.env, HOME: process.env.HOME, AGY_FILE_SOCKET: sock, AGY_FILE_TOKEN: token, PROJECTS_DIR: projects,
     AGY_CLOUD_CONTRACT: '1', SEARXNG_URL: process.env.SEARXNG_URL || 'http://127.0.0.1:8888', TOOLKIT_WORKDIR: path.join(home, 'tk'),
     ...(process.env.BROWSER_MCP_URL ? { BROWSER_MCP_URL: process.env.BROWSER_MCP_URL } : {}) }, endpoint);
   delete env.BOT_TOKEN;
-  // Clean Claude config: the host's own MCP servers/plugins would otherwise leak into the run and confuse the measurement.
-  env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true });
+  // By default the run uses the host's own Claude config (its user-level MCP servers, e.g. the bot's second bridge copy), exactly as the bot does.
+  // HOST_MCP=0 gives a clean config dir for A/B comparison with the earlier clean runs.
+  if (process.env.HOST_MCP === '0') { env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true }); }
   for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM/i.test(k)) delete env[k];
-  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
+  const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, argErrors: 0, guardBlocks: 0, browserCalls: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
   const t0 = Date.now();
   const child = spawn(vast.resolvedBin || 'claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let buf = '', err = '';
@@ -110,8 +111,14 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
       try {
         const e = JSON.parse(line);
         if (e.session_id) convId = e.session_id;
-        if (e.type === 'assistant') for (const b of e.message?.content || []) if (b.type === 'tool_use') { rec.tools[b.name] = (rec.tools[b.name] || 0) + 1; rec.turns++; }
-        if (e.type === 'user') for (const b of e.message?.content || []) if (b.type === 'tool_result' && b.is_error) { rec.errors++; (rec.errorSamples ||= []).push(String(JSON.stringify(b.content)).slice(0, 200)); }
+        if (e.type === 'assistant') for (const b of e.message?.content || []) if (b.type === 'tool_use') { rec.tools[b.name] = (rec.tools[b.name] || 0) + 1; rec.turns++; if (/browser_/.test(b.name)) rec.browserCalls++; }
+        if (e.type === 'system' && e.subtype === 'init') log({ ev: 'init_tools', count: (e.tools || []).length, mcp: (e.mcp_servers || []).map((m) => `${m.name}:${m.status}`), duplicateBridge: (e.tools || []).filter((n) => /^mcp__legacy-bridge__/.test(n)).length, names: (e.tools || []).filter((n) => /^mcp__/.test(n)).map((n) => n.replace(/^mcp__/, '')).slice(0, 80) });
+        if (e.type === 'user') for (const b of e.message?.content || []) if (b.type === 'tool_result' && b.is_error) {
+          const text = String(JSON.stringify(b.content));
+          if (/already on https?:|not changed since your last full browser_snapshot|Browser call limit reached/.test(text)) rec.guardBlocks++;
+          else if (/Missing required|Unknown argument|must be (a number|true or false|a list|an object|one of)|Correct call:|Invalid arguments for tool|Provide either|InputValidationError|is not a valid target/i.test(text)) rec.argErrors++;
+          rec.errors++; (rec.errorSamples ||= []).push(text.slice(0, 200));
+        }
         if (e.type === 'result') { rec.result = String(e.result || '').slice(0, 700); rec.is_error = e.is_error; rec.usage = e.usage; rec.cost_note = e.total_cost_usd; }
       } catch { /* partial line */ }
     }
@@ -120,7 +127,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   clearTimeout(timeout);
   rec.seconds = Math.round((Date.now() - t0) / 1000);
   if (err && rec.exit) rec.stderr = err;
-  log(rec); console.log(JSON.stringify({ seconds: rec.seconds, tools: rec.tools, errors: rec.errors, exit: rec.exit, result: rec.result?.slice(0, 200) }));
+  log(rec); console.log(JSON.stringify({ seconds: rec.seconds, tools: rec.tools, errors: rec.errors, argErrors: rec.argErrors, guardBlocks: rec.guardBlocks, browserCalls: rec.browserCalls, exit: rec.exit, result: rec.result?.slice(0, 200) }));
   return rec;
 }
 const drain = async (ms) => { const end = Date.now() + ms; while (Date.now() < end) { await bus.tick([]).catch(() => {}); if (leaderQueue.length) { const q = leaderQueue.shift(); await runLeader(q.text, { automatic: true, ...q.meta, leader: true }); } else await new Promise((r) => setTimeout(r, 4000)); } };
@@ -137,7 +144,7 @@ const SCENARIOS = {
     await runLeader('Schedule a wake-up for yourself in 1 minute with orchestra_schedule (reason: "check the demo results"), then list timers with orchestra_timers and finish with one sentence. When the timer fires you will be woken.');
     await drain(150000);
   },
-  web: () => runLeader('Use web_search to find "vLLM qwen3_coder tool call parser", open the best result with web_fetch (page 1 only) and save a 5-line summary to the file notes.md with workspace_save. Reply with the file name.'),
+  web: () => runLeader('Use web_search to find "vLLM qwen3_coder tool call parser", open the best result with web_fetch (page 1 only) and save a 5-line summary to the file notes.md with task_file_save. Reply with the file name.'),
   git: () => runLeader('In the demo project (path ' + path.join(projects, 'demo') + ') create branch feature/hello, add the file hello.txt with the text hi, commit it with the message "add hello", and show `git log --oneline`.'),
   long: () => {
     // ~60k characters of realistic noise (project notes, decisions) in front of a multi-step task: does the model keep the tools straight?

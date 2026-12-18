@@ -115,12 +115,12 @@ test('MCP server end to end: lists tools, bad args give a readable error, big fi
   const rpc = async (id, method, params) => { child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'); while (!lines.some((l) => l.id === id)) await new Promise((r) => waiters.push(r)); return lines.find((l) => l.id === id).result; };
   try {
     const names = (await rpc(1, 'tools/list')).tools.map((t) => t.name);
-    assert.deepEqual(names, ['web_search', 'web_fetch', 'workspace_save', 'workspace_read', 'workspace_list']);
+    assert.deepEqual(names, ['web_search', 'web_fetch', 'task_file_save', 'task_file_read', 'task_file_list']);
     const bad = await rpc(2, 'tools/call', { name: 'web_fetch', arguments: { link: 'x' } });
     assert.equal(bad.isError, true);
     assert.match(bad.content[0].text, /Unknown argument: link/);
-    await rpc(3, 'tools/call', { name: 'workspace_save', arguments: { path: 'big.txt', content: 'x'.repeat(20000) } });
-    const page = await rpc(4, 'tools/call', { name: 'workspace_read', arguments: { path: 'big.txt', offset: '0' } });
+    await rpc(3, 'tools/call', { name: 'task_file_save', arguments: { path: 'big.txt', content: 'x'.repeat(20000) } });
+    const page = await rpc(4, 'tools/call', { name: 'task_file_read', arguments: { path: 'big.txt', offset: '0' } });
     assert.ok(page.content[0].text.length < 6200);
     assert.match(page.content[0].text, /more: offset=6000 of 20000/);
     assert.ok(fs.existsSync(path.join(dir, 'e2e', 'big.txt')));

@@ -8,7 +8,7 @@ No npm dependencies. Secrets only via env or an encrypted file outside the repos
 
 | Server | Tools | Needs |
 |---|---|---|
-| `agy-toolkit` (always) | `web_search`, `web_fetch` (markdown, paged), `workspace_save/read/list` | `curl`; a search backend (below) |
+| `agy-toolkit` (always) | `web_search`, `web_fetch` (markdown, paged), `task_file_save/read/list` | `curl`; a search backend (below) |
 | `agy-browser` (optional) | Playwright MCP: navigate, click, type, screenshot, page text | `BROWSER_MCP_URL` |
 | `agy-telegram` (optional) | `tg_dialogs`, `tg_read`, `tg_search`, `tg_stats`, `tg_export_csv` (+ `tg_send`, `tg_join` only with `TG_ALLOW_WRITE=1`) | Telethon session |
 
@@ -72,6 +72,19 @@ CSV cells starting with `= + - @` are neutralised.
 Arguments are coerced (`"5"` → 5, `"true"` → true, clamped to min/max); unknown or missing arguments return a message listing
 the allowed names. Every result is capped (`TOOLKIT_MAX_TOOL_CHARS`, 12000); pages are `TOOLKIT_PAGE_CHARS` (6000) with an explicit
 "call again with page=N / offset=N" hint.
+
+## Vast system prompt and guards
+
+`src/vast/vast-prompt.mjs` is appended to Claude Code's system prompt for every Vast run (`role: leader` for the orchestrator, `worker` otherwise):
+code is written by a contractor via `cloud_contract` (Vast writes the brief, applies the patch with `git apply`, runs the tests), browser repeat rules and
+a 10-call budget, and short examples of correct calls. In code:
+
+- `scripts/vast-browser-guard.mjs` (PreToolUse hook on `mcp__agy-browser__*`, added by the Vast agent itself, so bot and harness are identical) refuses
+  navigating to the URL you are already on and repeating a full `browser_snapshot` with nothing changed in between, and caps browser calls
+  (`VAST_BROWSER_MAX_CALLS`, default 30 per 10 minutes). The refusal text tells the model to answer from what it has.
+- Validation errors of the bridge and toolkit tools coerce harmless slips (`"2"` → 2, a single path → list) and end with `Correct call: tool {...}` built from the schema.
+- Name collisions: toolkit file tools are `task_file_save/read/list` (were `workspace_*`); Claude's own `WebFetch` is off for Vast (use `web_fetch`);
+  another copy of the bridge in the host's user config (for example `legacy-bridge`) is switched off, `agy-bot` stays.
 
 ## Workspace, budget, timeout
 

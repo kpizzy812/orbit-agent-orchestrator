@@ -38,14 +38,14 @@ const tools = [
   { name: 'web_fetch', description: `Download a web page and return it as markdown, ${PAGE_CHARS} characters per page. Long pages: request page=2, 3, ... Plain-text/JSON URLs work too.`,
     inputSchema: { type: 'object', properties: { url: str('http(s) URL'), page: { type: 'integer', minimum: 1, description: 'Page number, default 1' } }, required: ['url'], additionalProperties: false },
     async run({ url, page = 1 }) { ws.charge(); return hardCap(await fetchPage(url, page)); } },
-  { name: 'workspace_save', description: 'Save a file (notes, data, report) in this task\'s own folder. Use for results that should survive the chat. Relative path only.',
+  { name: 'task_file_save', description: 'Save a file (notes, data, report) in this task\'s own folder. Use for results that should survive the chat. Relative path only.',
     inputSchema: { type: 'object', properties: { path: str('Relative path, e.g. report.md'), content: str('File content') }, required: ['path', 'content'], additionalProperties: false },
     async run({ path: p, content }) { ws.charge(Buffer.byteLength(content)); return `Saved ${ws.save(p, content)}`; } },
-  { name: 'workspace_read', description: 'Read a file from the task folder in pages of 6000 characters.',
+  { name: 'task_file_read', description: 'Read a file from the task folder in pages of 6000 characters.',
     inputSchema: { type: 'object', properties: { path: str('Relative path'), offset: { type: 'integer', minimum: 0, description: 'Character offset, default 0' } }, required: ['path'], additionalProperties: false },
     async run({ path: p, offset = 0 }) { ws.charge(); const r = ws.read(p, offset, 6000); const end = offset + r.text.length;
       return r.text + (end < r.total ? `\n\n[more: offset=${end} of ${r.total}]` : '\n\n[end of file]'); } },
-  { name: 'workspace_list', description: 'List files in the task folder and show the remaining budget (tool calls, minutes).',
+  { name: 'task_file_list', description: 'List files in the task folder and show the remaining budget (tool calls, minutes).',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     async run() { ws.charge(); return JSON.stringify({ ...ws.status(), files: ws.list() }, null, 1); } },
 ];

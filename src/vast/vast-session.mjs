@@ -1,3 +1,4 @@
+import { scrubEnv } from '../toolkit/jail.mjs';
 import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -20,7 +21,8 @@ export function vastEndpoint(raw) {
 }
 
 export function vastAgentEnv(source, endpoint = DEFAULT_ENDPOINT) {
-  const env = { ...source };
+  // Anything that looks like a secret is dropped (the bot's own tokens, cloud keys, ...); only the toolkit allow-list stays.
+  const env = scrubEnv(source);
   // The rental key and weights token belong to the gateway service only, never to an agent process.
   for (const key of Object.keys(env)) if (/^VAST_|^HF_TOKEN$|^HUGGING_?FACE/i.test(key)) delete env[key];
   delete env.ANTHROPIC_API_KEY;

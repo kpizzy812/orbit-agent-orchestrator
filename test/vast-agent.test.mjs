@@ -35,6 +35,7 @@ test('Vast prompt: code goes to the contractor, browser repeats are forbidden, e
   const leader = vastSystemPrompt({ role: 'leader' }), worker = vastSystemPrompt({ role: 'worker' });
   for (const text of [leader, worker]) {
     assert.match(text, /cloud_contract/);
+    assert.match(text, /Always call the FULL name/);
     assert.match(text, /git apply/);
     assert.match(text, /NEVER navigate to the URL you are already on/);
     assert.match(text, /at most 10 browser calls/);

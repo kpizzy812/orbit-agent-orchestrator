@@ -7,21 +7,34 @@ import { randomUUID } from 'node:crypto';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { needsApproval, sensitiveOperation } from './approval-filter.mjs';
+import { createReports, headTail, pickAnswer } from './reports.mjs';
+import { defaultMaxHeavy, heavyInUse, looksHeavy } from './heavy.mjs';
 import { WAKE_SLACK_MS, deferTask, reconcile, wake, wakeIdOf } from './usage-defer.mjs';
 
 const LEAD = 'orchestrator';
 // Depth ceiling for worker-to-worker send chains (leader hops start a fresh chain, see tool()).
 const MAX_WORKER_CHAIN = 16;
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
-const clean = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').slice(0, 3200);
+const redact = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]');
+const clean = text => redact(text).slice(0, 3200);
+// Results to the leader are retried this long / this often before the owner is told they were lost.
+const OUTBOX_MAX_ATTEMPTS = 12;
+const WATCH_LOST_MS = 3 * 3_600_000;
+const WATCH_KEEP_MS = 24 * 3_600_000;
+const REPORT_LIMIT = 3200;
 
 // One instance per owner. Only trusted, in-process code can create a leader route.
-export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, privacy = openPrivacy, usage = null,
+export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, maxHeavy = defaultMaxHeavy, privacy = openPrivacy, usage = null,
   // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
   explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
+  const reports = createReports(dir, { now });
+  // Persistent registries (older saved states do not have them): delegated tasks awaiting a result, undelivered results, queued heavy tasks.
+  const watch = () => s.watch ||= {};
+  const outbox = () => s.outbox ||= [];
+  const heavyQueue = () => s.heavyQueue ||= [];
   const style = compact => soul.context({mode:s.soulMode, compact});
   function setSoulMode(mode) {
     requireThat(enabled() && isSoulMode(mode), t('The communication mode is unavailable.'));
@@ -69,6 +82,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     approvals.expire();
     s.peers = 'off';
     s.meetings = [];
+    s.watch = {};
+    s.outbox = [];
+    s.heavyQueue = [];
     for (const record of scheduler.list()) scheduler.cancel(record.id);
     save();
   }
@@ -115,6 +131,93 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   function describe(route) {
     return visible(route).map(({ id, title, agent, project, running, queued, action, model, effort }) => ({ id, title, agent, project, running, queued, action, model: model || 'default', effort: effort || 'default' }));
   }
+  // Every delegated task is registered (s.watch) until its result is back; a heavy one also takes a slot of the
+  // semaphore, and while all MAX_HEAVY slots are busy it waits in a persistent queue and starts by itself.
+  async function launch(dest, text, meta, heavy) {
+    const id = randomUUID().slice(0, 8);
+    meta.watchId = id;
+    const entry = { at: now(), project: dest.project, agent: dest.agent, heavy };
+    if (heavy && heavyInUse(watch(), now()) >= maxHeavy()) {
+      watch()[id] = { ...entry, queued: true };
+      heavyQueue().push({ id, dest: { project: dest.project, agent: dest.agent, id: dest.id ?? null }, text, meta });
+      save();
+      return { queued: true, reason: 'host_load', heavy: true, position: heavyQueue().length, max: maxHeavy(), watch: { id } };
+    }
+    watch()[id] = entry;
+    save();
+    try {
+      const result = await dispatch(dest, text, meta);
+      return { ...(result && typeof result === 'object' ? result : {}), watch: { id }, ...(heavy ? { heavy: true } : {}) };
+    } catch (error) {
+      delete watch()[id];
+      save();
+      throw error;
+    }
+  }
+  let draining = false;
+  async function drainHeavy() {
+    if (draining || !enabled()) return;
+    draining = true;
+    try {
+      const q = heavyQueue();
+      while (q.length && heavyInUse(watch(), now()) < maxHeavy()) {
+        const item = q[0], w = watch()[item.id];
+        if (!w) { q.shift(); continue; }
+        w.queued = false;
+        w.at = now();
+        save();
+        try {
+          await dispatch(item.dest, item.text, item.meta);
+          q.shift();
+          save();
+        } catch (error) {
+          w.queued = true;
+          item.tries = (item.tries || 0) + 1;
+          if (item.tries < 5) { save(); break; }
+          q.shift();
+          delete watch()[item.id];
+          await queueResult({ ok: false, text: t('The queued heavy task for {project} could not start: {reason}', { project: item.dest.project, reason: clean(error?.message || 'error') }), from: `watch:${item.id}` });
+        }
+      }
+    } finally { draining = false; }
+  }
+  // Results for the leader go through a persistent outbox: the entry is stored first and removed only after dispatch succeeded.
+  const resultText = e => (e.delivery ? `delivery: ${e.delivery}\n` : '') +
+    (e.ok ? t('Result (CLI finished): {text}', { text: e.text }) : e.outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text: e.text }) : t('Result (error): {text}', { text: e.text })) +
+    (e.reportId ? t('\n[full report: {id}; read it with orchestra_report]', { id: e.reportId }) : '');
+  async function attempt(e) {
+    const held = quotaHeldUntil(state, leader().agent, now());
+    if (held) { e.nextAt = held; save(); return false; }
+    try {
+      await dispatch(leader(), resultText(e), { automatic: true, continueSession: true, from: e.from, noForward: Boolean(e.noForward), chain: e.chain, deliveryId: e.id,
+        ...(e.returnProject ? { returnProject: e.returnProject } : {}), ...(e.sourceProject ? { sourceProject: e.sourceProject } : {}) });
+      s.outbox = outbox().filter(x => x.id !== e.id);
+      s.delivered = [...(s.delivered || []).slice(-199), e.id];
+      save();
+      return true;
+    } catch {
+      e.attempts = (e.attempts || 0) + 1;
+      if (e.attempts >= OUTBOX_MAX_ATTEMPTS) {
+        s.outbox = outbox().filter(x => x.id !== e.id);
+        log('result_lost', e.from, LEAD);
+      } else {
+        e.nextAt = now() + Math.min(60, 2 ** e.attempts) * 60_000;
+        save();
+      }
+      return false;
+    }
+  }
+  async function queueResult(fields) {
+    const e = { id: randomUUID(), createdAt: now(), nextAt: 0, attempts: 0, ...fields };
+    outbox().push(e);
+    s.outbox = outbox().slice(-50);
+    save();
+    await attempt(e);
+  }
+  async function flushOutbox() {
+    for (const e of [...outbox()]) if ((e.nextAt || 0) <= now() && !s.delivered?.includes(e.id)) await attempt(e);
+    s.outbox = outbox().filter(e => !s.delivered?.includes(e.id));
+  }
   async function tool(route, args) {
     const { action, target, text } = args;
     // Check the agent before effort/model: an unknown id must not surface as an effort error.
@@ -131,6 +234,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       requireThat(action === 'delegate', t('model is only available in delegate.'));
       validateDelegateModel(args.model);
     }
+    if (Object.hasOwn(args,'heavy')) requireThat(action === 'delegate' && typeof args.heavy === 'boolean', t('heavy is only available in delegate.'));
     if (Object.hasOwn(args,'newSession')) requireThat(action === 'send' && typeof args.newSession === 'boolean', t('newSession is only available in send.'));
     requireThat(!Object.hasOwn(args,'ownerApproval'), t('Approval metadata is set by the bot only.'));
     if (Object.hasOwn(args,'approval')) requireThat(route.leader === true && !route.workerNotice && ['send','delegate'].includes(action), t('Only the orchestrator can request approval.'));
@@ -154,6 +258,10 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       requireThat(target !== LEAD || route.leader, t('Personal orchestrator replies are unavailable.'));
       const dest = resolve(route, target);
       return { session: describe(route).find(x => x.id === dest.id), last: s.events.findLast(e => e.target === dest.id) };
+    }
+    if (action === 'report') {
+      requireThat(route.leader === true, t('Orchestrator only.'));
+      return reports.read(args.id, args.page);
     }
     // Notifications are data, not a way to invoke privileged leader actions.
     requireThat(!route.workerNotice, t('A worker notification does not grant control rights.'));
@@ -242,7 +350,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (siri && (sensitiveOperation(text) || sensitiveOperation(route.shortcutText))) {
         return approvals.request(dest,text,t('Siri: {project} — the operation needs confirmation', { project: dest.project }),meta); // vague summary: Telegram only
       }
-      const result = await dispatch(dest, text, meta);
+      const result = action === 'delegate' && route.leader
+        ? await launch(dest, text, meta, typeof args.heavy === 'boolean' ? args.heavy : looksHeavy(text))
+        : await dispatch(dest, text, meta);
       log(action, from, target || args.project);
       if (usageNote && result && typeof result === 'object') return { ...result, usage: usageNote };
       return notice ? { ...result, replyRequested:Boolean(replyTo) } : result;
@@ -280,6 +390,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         parts.push(t(`Only the server speaks and verifies the voice code. Never request, repeat or accept a code yourself. voicePrompted — wait for the owner's decision.`));
         parts.push(t(`For a push, merge, deploy or release via send/delegate, pass approval: the exact action, project, branch/version and environment, up to 240 characters. Do not include secrets. pending means waiting for the owner's button, not a launch. Do not duplicate a request without approval.`));
         parts.push(t(`Parallelism: maximize it. Split the work into independent tasks and start them at the same time, each in its own session, so the subscription limits are fully used. A send to a session id always goes to that session: if it is busy, the message waits in its queue or joins it. A new independent task is started with delegate: if the project/agent is busy, it starts in a new parallel session in its own git worktree (the result says newSession). Pass newSession:true in send only in the rare case when you need a new branch forked from that session. Chain only tasks that truly depend on each other. Do not pile independent tasks into one session's queue. Parallel sessions work on separate branches: say in the brief what to deliver and merge only with the owner's approval.`));
+        parts.push(t('Heavy tasks (headless browser, render, Blender, long tests) run at most MAX_HEAVY at a time: delegate detects them or takes heavy:true/false; a queued one starts by itself and its result still returns to you. Every delegated result is delivered to you with retries even if the task ends quickly; a long report comes as its beginning and end plus a report id: read the rest with orchestra_report.'));
         parts.push(t('Give the result right here. For details, cite only the address from delivery; do not guess a topic from the project or agent. A route does not confirm delivery.'));
         const available = visible({leader:true});
         if (meta.callLane) {
@@ -418,8 +529,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     return enabled() ? { enabled:true, soulMode:normalizeSoulMode(s.soulMode), sessions:describe({leader:true}), events:s.events } : { enabled:false, sessions:[], events:[] };
   }
   // outcome 'stopped' marks an owner stop: its own result, not a failure (memory, notices).
-  async function finish(task, convId, answer, ok, outcome) {
+  async function finish(task, convId, answer, ok, outcome, extra = {}) {
     const meta = task.orchestra || {};
+    if (meta.watchId && watch()[meta.watchId]) { delete watch()[meta.watchId]; save(); drainHeavy().catch(() => {}); }
     const project = meta.leader ? privacy.leaderScope(task.agentId) : task.projectKey;
     if (meta.superseded) return;
     memory.finish({ project, agent:task.agentId, query:task.displayTitle || task.prompt, answer, ok, taskId:task.id, outcome });
@@ -427,13 +539,18 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     // A sealed project's result stays with the owner: it is not queued as an event or returned to a cloud leader.
     if (!meta.leader && !privacy.mayNotify({ leaderAgent: s.agent, project: task.projectKey })) return;
     const target = meta.leader ? LEAD : (meta.target || convId);
-    const text = clean(answer?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    // The agent's last message may be a service line ("commit done"): then the earlier substantive text is the report.
+    const picked = ok ? pickAnswer(answer, extra.streamed) : answer;
+    const full = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const reportId = full.length > 1000 ? reports.save(task.id, full) : null;
+    const text = headTail(full, REPORT_LIMIT, omitted => reportId ? t('\n…[{omitted} characters omitted; full report {id}]…\n', { omitted, id: reportId }) : t('\n…[{omitted} characters omitted]…\n', { omitted }));
+    const reference = reportId && (full.length > REPORT_LIMIT || picked !== answer) ? reportId : null;
     if (meta.leader && convId) s.convId = convId;
     if (target && !meta.shortcutId && text !== '[QUIET]') {
       const proactive = meta.leader && meta.automatic && !meta.voice && (meta.workerNotice || meta.from || meta.deliveryId);
       // A polling final can beat SSE. Use the same cleaned, bounded snapshot
       // for voice, without altering the source used by memory and deliveries.
-      const eventText = meta.voice || proactive ? speechText(answer, {limit:3200}) : text;
+      const eventText = meta.voice || proactive ? speechText(picked, {limit:3200}) : text;
       if (proactive && eventText) {
         const end = sentenceEnd(eventText, true) || eventText.length;
         notifyVoice?.(eventText.slice(0, Math.min(end, 200)).replace(/[\uD800-\uDBFF]$/, '').trim());
@@ -455,13 +572,17 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (room.answers.length === room.targets.length) await summarize(room);
     }
     if (text !== '[QUIET]' && meta.replyTo && (meta.replyTo === LEAD || s.peers !== 'off')) {
-      // A one-shot return route is valid even when general peer messaging is off.
-      const dest = resolve({leader:meta.leader || meta.replyTo === LEAD,projectKey:task.projectKey}, meta.replyTo);
-      const location = dest.id === LEAD && meta.delivery ? `delivery: ${meta.delivery}\n` : '';
-      await dispatch(dest, location + (ok ? t('Result (CLI finished): {text}', { text }) : outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text }) : t('Result (error): {text}', { text })), {
-        automatic:true, continueSession:true, from:target || task.agentId, noForward:dest.id !== LEAD || meta.chain?.includes(LEAD), chain:meta.chain,
+      if (meta.replyTo === LEAD) {
+        // A one-shot return route is valid even when general peer messaging is off.
+        await queueResult({ ok, outcome, text, reportId: reference, from: target || task.agentId, delivery: meta.delivery, chain: meta.chain,
+          noForward: Boolean(meta.chain?.includes(LEAD)), returnProject: meta.returnProject,
+          ...(!meta.leader && task.projectKey ? { sourceProject: task.projectKey } : {}) });
+        return;
+      }
+      const dest = resolve({leader:meta.leader,projectKey:task.projectKey}, meta.replyTo);
+      await dispatch(dest, ok ? t('Result (CLI finished): {text}', { text }) : outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text }) : t('Result (error): {text}', { text }), {
+        automatic:true, continueSession:true, from:target || task.agentId, noForward:true, chain:meta.chain,
         ...(meta.returnProject ? {returnProject:meta.returnProject} : {}),
-        ...(dest.id === LEAD && !meta.leader && task.projectKey ? {sourceProject:task.projectKey} : {}),
       });
     }
   }
@@ -477,6 +598,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     for (const m of s.meetings) if (now()-m.at > 600000) await summarize(m);
     scheduler.resumeDeferred?.(() => quotaHeldUntil(state, leader().agent, now()));
     if (reconcile(s, scheduler.list(), now())) save();
+    await flushOutbox();
+    for (const [id, w] of Object.entries(watch())) {
+      if (now() - w.at > WATCH_KEEP_MS) delete watch()[id];
+      else if (!w.queued && !w.lost && now() - w.at > WATCH_LOST_MS) {
+        w.lost = true;
+        await queueResult({ ok: false, text: t('The task delegated to {project}/{agent} has not reported back for {hours} h. It may be lost: check it with orchestra_status, stop or re-delegate it.', { project: w.project, agent: w.agent, hours: Math.floor((now() - w.at) / 3_600_000) }), from: `watch:${id}` });
+      }
+    }
+    await drainHeavy();
     await scheduler.tick(running, async ({ deliveryId, reason, trigger }) => {
       if (s.delivered.includes(deliveryId)) return;
       const deferred = wakeIdOf(reason);

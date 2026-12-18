@@ -315,4 +315,12 @@ export default {
   '🤖 Switch leader provider': '🤖 Выбрать другого провайдера',
   'No other allowed provider is available right now.': 'Другого доступного разрешённого провайдера сейчас нет.',
   '⚠️ Could not switch the leader and save state. The previous provider is kept.': '⚠️ Не удалось переключить лидера и сохранить состояние. Оставлен прежний провайдер.',
+  'heavy is only available in delegate.': 'heavy доступен только в delegate.',
+  '\n…[{omitted} characters omitted; full report {id}]…\n': '\n…[пропущено {omitted} симв.; полный отчёт {id}]…\n',
+  '\n…[{omitted} characters omitted]…\n': '\n…[пропущено {omitted} симв.]…\n',
+  '\n[full report: {id}; read it with orchestra_report]': '\n[полный отчёт: {id}; прочитать через orchestra_report]',
+  'The queued heavy task for {project} could not start: {reason}': 'Тяжёлая задача из очереди для {project} не смогла запуститься: {reason}',
+  'The task delegated to {project}/{agent} has not reported back for {hours} h. It may be lost: check it with orchestra_status, stop or re-delegate it.': 'Задача, делегированная в {project}/{agent}, не отчиталась {hours} ч. Возможно, она потеряна: проверь через orchestra_status, останови или делегируй заново.',
+  'Heavy tasks (headless browser, render, Blender, long tests) run at most MAX_HEAVY at a time: delegate detects them or takes heavy:true/false; a queued one starts by itself and its result still returns to you. Every delegated result is delivered to you with retries even if the task ends quickly; a long report comes as its beginning and end plus a report id: read the rest with orchestra_report.': 'Тяжёлые задачи (headless-браузер, рендер, Blender, долгие тесты) идут не более MAX_HEAVY одновременно: delegate определяет их сам или принимает heavy:true/false; задача из очереди стартует сама, результат всё равно вернётся тебе. Результат каждой делегированной задачи доставляется тебе с повторами, даже если она закончилась быстро; длинный отчёт приходит началом и концом с reportId: остальное читай через orchestra_report.',
+  'orchestra.heavy': /(?<![\p{L}\p{N}])(?:playwright|puppeteer|chromium|headless|e2e|end-to-end|lighthouse|selenium|cypress|blender|renders?|rendering|docker build|browser tests?|full test suite|long[- ]running tests?|рендер\p{L}*|блендер\p{L}*|браузерн\p{L}* тест\p{L}*|тест\p{L}* в браузере|долг\p{L}* тест\p{L}*|полн\p{L}* прогон\p{L}*)(?![\p{L}\p{N}])/iu,
 };

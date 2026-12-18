@@ -95,6 +95,18 @@ test('toolkit config: secrets only as references; userbot and browser appear onl
   assert.deepEqual(toolkitMcpServers({ VAST_TOOLKIT: '0' }), {});
 });
 
+test('userbot on a separate host: remote config carries only a token reference; accounts file enables local mode', () => {
+  const remote = toolkitMcpServers({ HOME: tmp(), TG_MCP_URL: 'https://tg.internal:8765/mcp', TG_MCP_TOKEN: 'tok-secret-value' });
+  assert.equal(remote['agy-telegram'].type, 'http');
+  assert.equal(remote['agy-telegram'].headers.Authorization, 'Bearer ${TG_MCP_TOKEN}');
+  assert.ok(!JSON.stringify(remote).includes('tok-secret-value'));
+  const accounts = path.join(tmp(), 'accounts.json'); fs.writeFileSync(accounts, '{}');
+  const local = toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: accounts, TG_SESSION_KEY: 'k' });
+  assert.equal(local['agy-telegram'].command, 'python3');
+  assert.equal(local['agy-telegram'].env.TG_ACCOUNTS_FILE, '${TG_ACCOUNTS_FILE}');
+  assert.equal(toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: '/nope', TG_SESSION_KEY: 'k' })['agy-telegram'], undefined);
+});
+
 test('MCP server end to end: lists tools, bad args give a readable error, big file comes back in capped pages', async () => {
   const dir = tmp();
   const child = spawn(process.execPath, ['src/toolkit/toolkit-mcp.mjs'], { env: { ...process.env, TOOLKIT_WORKDIR: dir, AGY_TASK_ID: 'e2e' }, stdio: ['pipe', 'pipe', 'inherit'] });

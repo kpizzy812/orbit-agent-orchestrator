@@ -67,5 +67,60 @@ class UserbotCoreTests(unittest.TestCase):
         self.assertNotIn('tg_join', names)
 
 
+class MultiAccountTests(unittest.TestCase):
+    def cfg(self, accounts, env_extra=None, mode=0o600):
+        d = tempfile.mkdtemp()
+        p = os.path.join(d, 'accounts.json')
+        Path(p).write_text(__import__('json').dumps({'accounts': accounts}))
+        os.chmod(p, mode)
+        return {'TG_ACCOUNTS_FILE': p, 'HOME': d, 'HASH_VAR': 'h3', **(env_extra or {})}
+
+    def test_load_accounts_pins_proxy_and_fails_closed(self):
+        env = self.cfg([{'name': 'a1', 'api_id': 1, 'api_hash': 'h', 'proxy': 'socks5://u:p@h1:1080'},
+                        {'name': 'a2', 'api_id': 2, 'api_hash_env': 'HASH_VAR', 'proxy': 'http://h2:3128'}])
+        acc = tg_core.load_accounts(env)
+        self.assertEqual([a['name'] for a in acc], ['a1', 'a2'])
+        self.assertEqual(acc[0]['proxy'][:3], ('socks5', 'h1', 1080))
+        self.assertEqual(acc[1]['api_hash'], 'h3')
+        self.assertNotEqual(acc[0]['session_file'], acc[1]['session_file'])
+        with self.assertRaisesRegex(RuntimeError, 'no proxy'):
+            tg_core.load_accounts(self.cfg([{'name': 'x', 'api_id': 1, 'api_hash': 'h'}]))
+        self.assertIsNone(tg_core.load_accounts(self.cfg([{'name': 'x', 'api_id': 1, 'api_hash': 'h'}], {'TG_REQUIRE_PROXY': '0'}))[0]['proxy'])
+        with self.assertRaisesRegex(RuntimeError, 'owner only'):
+            tg_core.load_accounts(self.cfg([{'name': 'x', 'api_id': 1, 'api_hash': 'h', 'proxy': 'http://a:1'}], mode=0o644))
+        with self.assertRaisesRegex(RuntimeError, 'invalid or duplicated'):
+            tg_core.load_accounts(self.cfg([{'name': 'x', 'api_id': 1, 'api_hash': 'h', 'proxy': 'http://a:1'}] * 2))
+        with self.assertRaisesRegex(RuntimeError, 'bad proxy'):
+            tg_core.load_accounts(self.cfg([{'name': 'x', 'api_id': 1, 'api_hash': 'h', 'proxy': 'ftp://a:1'}]))
+
+    def test_pool_selection_and_flood_rotation(self):
+        t = [0.0]
+        accs = [{'name': n, 'proxy': ('http', n, 1, True, None, None)} for n in ('a1', 'a2', 'a3')]
+        pool = tg_core.AccountPool(accs, lambda: tg_core.RateLimiter(0, 5, clock=lambda: t[0], sleep=lambda s: None), clock=lambda: t[0])
+        self.assertEqual(pool.preferred('a2'), 'a2')
+        self.assertEqual(pool.preferred(None, 'task-1'), pool.preferred(None, 'task-1'))  # sticky per task
+        with self.assertRaisesRegex(RuntimeError, 'unknown account'):
+            pool.preferred('nope')
+        self.assertEqual(pool.candidates('a2'), ['a2', 'a1', 'a3'])
+        pool.flood('a2', 300)
+        self.assertEqual(pool.candidates('a2'), ['a1', 'a3'])
+        with self.assertRaisesRegex(RuntimeError, 'cooling down'):
+            pool.limiters['a2'].acquire()  # its own limiter is blocked too
+        pool.limiters['a1'].acquire()  # others are not
+        t[0] = 301
+        self.assertEqual(pool.candidates('a2')[0], 'a2')
+        norot = tg_core.AccountPool(accs, lambda: tg_core.RateLimiter(), rotate=False)
+        self.assertEqual(norot.candidates('a1'), ['a1'])
+        self.assertTrue(all(s['proxy_pinned'] for s in pool.status()))
+
+    def test_http_token(self):
+        sys.modules.pop('tg_mcp', None)
+        mod = __import__('tg_mcp')
+        self.assertTrue(mod.token_ok('Bearer ' + 'x' * 30, 'x' * 30))
+        self.assertFalse(mod.token_ok('Bearer wrong', 'x' * 30))
+        self.assertFalse(mod.token_ok(None, 'x' * 30))
+        self.assertFalse(mod.token_ok('Bearer ', ''))
+
+
 if __name__ == '__main__':
     unittest.main()

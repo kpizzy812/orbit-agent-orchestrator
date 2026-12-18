@@ -157,3 +157,98 @@ def task_dir(env=os.environ, cwd=None) -> str:
     raw = env.get("AGY_TASK_ID") or env.get("TOOLKIT_TASK_ID")
     tid = re.sub(r"[^\w.-]", "_", raw)[:64] if raw else "cwd-" + hashlib.sha1((cwd or os.getcwd()).encode()).hexdigest()[:12]
     return os.path.join(base, tid)
+
+
+# ---- multi-account pool -------------------------------------------------------------------------
+import json  # noqa: E402
+import re  # noqa: E402
+import stat  # noqa: E402
+from urllib.parse import urlparse  # noqa: E402
+
+CONFIG_DIR = os.path.join(os.path.expanduser("~"), ".config", "agy-toolkit")
+NAME_RE = re.compile(r"^[\w-]{1,32}$")
+
+
+def parse_proxy(url: str):
+    u = urlparse(url)
+    if not u.hostname or u.scheme not in ("http", "https", "socks4", "socks4a", "socks5", "socks5h"):
+        raise ValueError("bad proxy URL (expected http/https/socks4/socks5)")
+    scheme = "socks5" if u.scheme.startswith("socks5") else "socks4" if u.scheme.startswith("socks4") else "http"
+    return (scheme, u.hostname, u.port or (1080 if scheme.startswith("socks") else 8080), True, u.username, u.password)
+
+
+def load_accounts(env=os.environ) -> list[dict]:
+    """Accounts from TG_ACCOUNTS_FILE (JSON, outside the repo, mode 0600) or the single-account env variables.
+
+    File format: {"accounts": [{"name": "a1", "api_id": 1, "api_hash": "..." | "api_hash_env": "VAR",
+                                "session_file": "optional", "proxy": "socks5://user:pass@host:port"}]}
+    A file account must have its own proxy: there is no silent fallback to a direct connection
+    (TG_REQUIRE_PROXY=0 relaxes this for a trusted VM)."""
+    path = env.get("TG_ACCOUNTS_FILE")
+    if not path:
+        if not (env.get("TG_API_ID") and env.get("TG_API_HASH")):
+            return []
+        return [{"name": "default", "api_id": int(env["TG_API_ID"]), "api_hash": env["TG_API_HASH"],
+                 "session_file": env.get("TG_SESSION_FILE", DEFAULT_SESSION), "proxy": pick_proxy(env)}]
+    if os.stat(path).st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise RuntimeError("TG_ACCOUNTS_FILE must be readable by its owner only (chmod 600).")
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f).get("accounts") or []
+    require = env.get("TG_REQUIRE_PROXY", "1") != "0"
+    out, seen = [], set()
+    for a in raw:
+        name = str(a.get("name", ""))
+        if not NAME_RE.match(name) or name in seen:
+            raise RuntimeError(f"account name is invalid or duplicated: {name!r}")
+        seen.add(name)
+        api_hash = a.get("api_hash") or env.get(a.get("api_hash_env", ""), "")
+        if not a.get("api_id") or not api_hash:
+            raise RuntimeError(f"account {name}: api_id/api_hash missing")
+        proxy = None
+        if a.get("proxy"):
+            try:
+                proxy = parse_proxy(a["proxy"])
+            except ValueError as e:
+                raise RuntimeError(f"account {name}: {e}") from None
+        elif require:
+            raise RuntimeError(f"account {name}: no proxy set (each account needs its own; TG_REQUIRE_PROXY=0 to allow direct)")
+        out.append({"name": name, "api_id": int(a["api_id"]), "api_hash": api_hash, "proxy": proxy,
+                    "session_file": a.get("session_file") or os.path.join(CONFIG_DIR, f"tg-{name}.session.enc")})
+    return out
+
+
+class AccountPool:
+    """Chooses an account per task and rotates to the next one when Telegram answers FloodWait.
+
+    Each account has its own rate limiter, so limits are per account, and its own pinned proxy."""
+
+    def __init__(self, accounts, limiter_factory, clock=time.monotonic, rotate=True):
+        self.accounts = {a["name"]: a for a in accounts}
+        self.order = [a["name"] for a in accounts]
+        self.limiters = {n: limiter_factory() for n in self.order}
+        self.cool = {n: 0.0 for n in self.order}
+        self.clock, self.rotate = clock, rotate
+
+    def preferred(self, requested=None, task_key="") -> str:
+        if requested:
+            if requested not in self.accounts:
+                raise RuntimeError(f"unknown account {requested!r}; available: {', '.join(self.order)}")
+            return requested
+        if not self.order:
+            raise RuntimeError("no Telegram accounts configured")
+        import hashlib
+        return self.order[int(hashlib.sha1(task_key.encode()).hexdigest(), 16) % len(self.order)]  # spreads tasks over accounts
+
+    def candidates(self, requested=None, task_key="") -> list[str]:
+        first = self.preferred(requested, task_key)
+        names = [first] + ([n for n in self.order if n != first] if self.rotate else [])
+        now = self.clock()
+        return [n for n in names if self.cool[n] <= now]
+
+    def flood(self, name: str, seconds: float) -> None:
+        self.cool[name] = max(self.cool[name], self.clock() + seconds)
+        self.limiters[name].flood_wait(seconds)
+
+    def status(self) -> list[dict]:
+        now = self.clock()
+        return [{"account": n, "proxy_pinned": bool(self.accounts[n]["proxy"]), "cooling_s": max(0, int(self.cool[n] - now))} for n in self.order]

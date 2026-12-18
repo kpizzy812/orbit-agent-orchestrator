@@ -89,28 +89,3 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
 ## Tests
 
 `node --test test/toolkit.test.mjs` and `python3 -I test/test_toolkit_userbot.py` (mocks; no network, no Telethon needed).
-
-## Isolation of the Vast agent
-
-Three layers (all on by default for `vast`; `VAST_JAIL=0` turns off the mount sandbox only):
-
-1. **Environment**: `vastAgentEnv` drops everything that looks like a secret (`*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASSWORD*`, `*HASH*`, cloud/SSH
-   variables, bot and Vast/HF keys). Only the toolkit allow-list stays (search keys, `TOOLKIT_*`, proxy routing).
-2. **PreToolUse hook** `scripts/vast-jail.mjs` (policy in `src/toolkit/jail.mjs`, fails closed): paths must lie in the project/worktree folder,
-   its main repository's `.git`, the task folder, `/tmp` or read-only system dirs. Secret names (`.env*` except `*.example`, keys, `credentials*`,
-   `.ssh`, `.aws`, …), `/opt`, `/proc`, `~/.config`, `~/.claude`, the bot's `data` are refused everywhere, even inside the project.
-   Symlinks are resolved. `env`/`printenv`, `$HOME`-style paths, `eval`/`| sh`/`base64 -d` are refused. It is a guard rail: a shell can still build
-   a path the checker does not see — which is why layer 3 exists.
-3. **Mount sandbox** `scripts/vast-sandbox.sh` (unshare + setpriv, needs root): the agent process and everything it starts see empty tmpfs instead of
-   `/opt`, `~/.ssh`, `~/.aws`, `~/.config`, the projects folder, the worktrees folder (only the current worktree and its repository's `.git` are
-   put back), the bot's data/`.env`, and secret-named files inside the project (`.env` → empty). `CAP_SYS_ADMIN` is dropped, so `umount` fails.
-   Not hidden: other system paths, the network, `~/.claude` session files (only `.credentials.json` is masked).
-
-Private projects: `sealedDirs` now also lists `<worktrees>/<project>` (before, a worktree of a sealed project was not guarded).
-Still open: the `private-guard` hook and the jail exist only for Claude-framework agents; Codex, Gemini and agy have no equivalent
-hook; the `ask_agent`/`send_files` bridge accepts paths under the projects folder only and does not know about worktrees.
-
-## Vast agent and the orchestrator bridge
-
-In code, `vast` runs without the `agy-bot` bridge (`usesClaudeBridge = usesClaudeFramework && agent.id !== 'vast'`): `orchestra_*`, `generate_image`,
-`send_files` are NOT available to it; the prompt falls back to the `scripts/orchestra-call.mjs` CLI. `generate_image` additionally needs Codex.

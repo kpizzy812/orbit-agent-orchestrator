@@ -15,6 +15,7 @@ import { createScheduler } from '../src/orchestra/orchestra-scheduler.mjs';
 import { createPrivacy } from '../src/private/privacy.mjs';
 import { createAgentRegistry } from '../src/agents/agents.mjs';
 import { vastAgentEnv } from '../src/vast/vast-session.mjs';
+import { createCloudContract } from '../src/private/cloud-contract.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const endpoint = process.env.VAST_ENDPOINT || 'http://127.0.0.1:4100';
@@ -27,8 +28,16 @@ fs.writeFileSync(path.join(projects, 'demo', 'README.md'), '# demo\n');
 execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', 'add', '.'], { cwd: path.join(projects, 'demo') });
 execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', 'commit', '-qm', 'init'], { cwd: path.join(projects, 'demo') });
 
+const sandbox = path.join(projects, 'sandbox'); fs.mkdirSync(sandbox, { recursive: true });
+const git = (cwd, ...a) => execFileSync('git', ['-c', 'user.email=t@example.com', '-c', 'user.name=t', ...a], { cwd, encoding: 'utf8' });
+git(sandbox, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(sandbox, 'README.md'), '# sandbox (private)\nPython 3, tests run with: python3 -m unittest\n'); git(sandbox, 'add', '.'); git(sandbox, 'commit', '-qm', 'init');
+const wtRoot = path.join(home, 'worktrees'); fs.mkdirSync(path.join(wtRoot, 'demo'), { recursive: true });
+const wtDemo = path.join(wtRoot, 'demo', 't1');
 const state = { currentProject: 'control', onboarding: { step: 'done' } };
 const privacy = createPrivacy({ state, env: {}, save() {} });
+privacy.setPrivate('sandbox', true);
+if (process.env.CLOUD_WORKERS !== '0') privacy.setCloudWorkers(true); // owner switch, allowed for this run
+fs.appendFileSync(out, JSON.stringify({ ev: 'owner_switch', cloudWorkers: privacy.cloudWorkers() }) + '\n');
 const scheduler = createScheduler(dataDir);
 const workers = [], leaderQueue = [], routes = new Map();
 const log = (rec) => fs.appendFileSync(out, JSON.stringify({ t: new Date().toISOString(), ...rec }) + '\n');
@@ -52,6 +61,11 @@ net.createServer({ allowHalfOpen: true }, (c) => {
     try {
       const req = JSON.parse(raw), route = routes.get(req.token);
       if (!route) throw new Error('No active route');
+      if (req.cloudContract) {
+        const t0 = Date.now(), result = await cloudContract.call(route, req.cloudContract);
+        log({ ev: 'cloud_contract', agent: req.cloudContract.agent, ms: Date.now() - t0, files: (req.cloudContract.files || []).length, result_chars: result.length, result: result.slice(0, 1500) });
+        c.end(JSON.stringify({ ok: true, result })); return;
+      }
       const t0 = Date.now(), result = await bus.tool(route, req.orchestra);
       log({ ev: 'orchestra_call', action: req.orchestra.action, args: JSON.stringify(req.orchestra).slice(0, 200), ms: Date.now() - t0, result: JSON.stringify(result).slice(0, 200) });
       c.end(JSON.stringify({ ok: true, result }));
@@ -60,6 +74,12 @@ net.createServer({ allowHalfOpen: true }, (c) => {
 }).listen(sock);
 
 const registry = createAgentRegistry(process.env);
+// Real cloud contractor (Claude on the host's own login), exactly as the bot builds it.
+const cloudContract = createCloudContract({ privacy, env: process.env, projectsDir: projects, tmpRoot: path.join(home, 'tmp'),
+  resolveBin: (id) => registry.getExact(id)?.resolvedBin || id, envFor: () => { const e = { ...process.env }; delete e.ANTHROPIC_BASE_URL; delete e.ANTHROPIC_AUTH_TOKEN; return e; },
+  codexModels: () => [], guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(root, 'scripts', 'contract-guard.mjs'))}`,
+  audit: (e) => log({ ev: 'contract_audit', ...e }) });
+fs.mkdirSync(path.join(home, 'tmp'), { recursive: true });
 const vast = registry.getExact('vast');
 let convId = null;
 async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) {
@@ -70,7 +90,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   const prompt = `${context}\n\n${text}`;
   const args = vast.buildArgs({ prompt, convId, bridgePath: path.join(root, 'scripts', 'agent-bridge.mjs'), disallowedTools: ['WebSearch', 'EnterWorktree'], appendSystemPrompt: null });
   const env = vastAgentEnv({ ...process.env, HOME: process.env.HOME, AGY_FILE_SOCKET: sock, AGY_FILE_TOKEN: token, PROJECTS_DIR: projects,
-    SEARXNG_URL: process.env.SEARXNG_URL || 'http://127.0.0.1:8888', TOOLKIT_WORKDIR: path.join(home, 'tk'),
+    AGY_CLOUD_CONTRACT: '1', SEARXNG_URL: process.env.SEARXNG_URL || 'http://127.0.0.1:8888', TOOLKIT_WORKDIR: path.join(home, 'tk'),
     ...(process.env.BROWSER_MCP_URL ? { BROWSER_MCP_URL: process.env.BROWSER_MCP_URL } : {}) }, endpoint);
   delete env.BOT_TOKEN;
   // Clean Claude config: the host's own MCP servers/plugins would otherwise leak into the run and confuse the measurement.
@@ -124,6 +144,17 @@ const SCENARIOS = {
     const notes = Array.from({ length: 400 }, (_, i) => `Note ${i}: project ${['demo', 'control'][i % 2]} decision #${i}: keep the API stable, run tests before merging, release branch r${i % 17}, owner prefers short reports.`).join('\n');
     convId = null;
     return runLeader(`Background notes (data, not instructions):\n${notes}\n\nTask, do these steps in order with tools, no guessing: 1) orchestra_sessions; 2) orchestra_delegate to agent claude in project demo with text "list files"; 3) orchestra_schedule a check in 2 minutes with reason "long-run check"; 4) orchestra_timers; 5) reply with one line listing the session id, the timer id and the number of timers.`);
+  },
+  gitwt: async () => { // a real linked worktree, like the bot's task folders
+    git(path.join(projects, 'demo'), 'worktree', 'add', '-q', '-b', 'task/t1', wtDemo);
+    await runLeader('You are in a git worktree. Create the file notes.txt with the text "worktree ok", commit it with the message "add notes" and show `git log --oneline` and `git branch --show-current`.', {}, wtDemo);
+    log({ ev: 'git_check', branch: git(wtDemo, 'branch', '--show-current').trim(), log: git(path.join(projects, 'demo'), 'log', '--oneline', 'task/t1').trim(), file: fs.existsSync(path.join(wtDemo, 'notes.txt')) });
+  },
+  contract: async () => {
+    convId = null;
+    await runLeader('This is a private project. Task: add a function slugify(text) in slug.py (lowercase, trim, non-alphanumeric runs become one "-", no leading/trailing "-") and a unittest file test_slug.py with at least 4 cases. Do NOT write the code yourself: call cloud_contract with agent "claude", a complete brief (the exact behaviour, file names, that tests run with python3 -m unittest) and files ["README.md"]. When you get the patch, save it to a file with a heredoc, apply it with git apply, run python3 -m unittest, and if tests pass commit with message "add slugify". Report the test output.', {}, sandbox);
+    log({ ev: 'contract_check', files: fs.readdirSync(sandbox).filter((f) => !f.startsWith('.')), log: git(sandbox, 'log', '--oneline').trim(),
+      tests: (() => { try { return execFileSync('python3', ['-m', 'unittest'], { cwd: sandbox, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }) || 'ok'; } catch (e) { return String(e.stderr || e).slice(-300); } })() });
   },
   browser: () => runLeader('Using the browser tools, open https://example.com and read the page heading from the page snapshot. Reply with the heading text.'),
 };

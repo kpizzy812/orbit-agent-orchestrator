@@ -119,6 +119,16 @@ test('polish trims blank lines and applies persona replacements to text only', (
   assert.equal(text.polish('colour <a href="https://a.example/colour">colour</a>', [[/colour/giu, 'color']]), 'color <a href="https://a.example/colour">color</a>');
 });
 
+test('stripSourceTail removes source lines and label links but keeps inline hyperlinks', () => {
+  const ru = '\u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a';
+  const inline = '<p>OpenAI <a href="https://a.example/1">promised</a> a reset.</p>';
+  assert.equal(text.stripSourceTail(inline), inline);
+  assert.equal(text.stripSourceTail(`<p>A reset. <a href="https://a.example/1">${ru}</a></p>`), '<p>A reset.</p>');
+  assert.equal(text.stripSourceTail(`<p>A reset.</p>\n<p>${ru}: <a href="https://a.example/1">t.me/x</a></p>\n<p>#tag</p>`), '<p>A reset.</p>\n<p>#tag</p>');
+  assert.equal(text.stripSourceTail('<p>A reset (<a href="https://a.example/1">Source</a>)</p>'), '<p>A reset</p>');
+  assert.equal(text.stripSourceTail('<p>Reset. Source: https://a.example/1</p>'), '<p>Reset.</p>');
+});
+
 test('owner messages become Telegram html: entities, literal tags and plain text', () => {
   assert.equal(text.messageToHtml('Docs here & more', [{ type: 'text_link', offset: 0, length: 4, url: 'https://example.org/d' }]), '<a href="https://example.org/d">Docs</a> here &amp; more');
   assert.equal(text.messageToHtml('read <a href="https://example.org/x">this</a>'), 'read <a href="https://example.org/x">this</a>');
@@ -216,6 +226,14 @@ test('the footer is stored as html, shown in drafts and posted under the text', 
   assert.equal(h.channel.compose('<p>body</p>'), '<p>body</p>\n<footer>Links: <a href="https://example.org/docs">Docs</a></footer>');
   await h.channel.callback(cbq('ch:footclr', { chat: { id: OWNER }, message_id: 1 }), async () => {});
   assert.equal(h.channel.state.footer, '');
+});
+
+test('a private t.me/c link of a source with a public username becomes t.me/<username>/<id>; without a username it stays', async () => {
+  const h = harness({ feed: [post({ url: 'https://t.me/c/11/500' }), post({ key: '13', id: 9, chat_title: 'AI Daily', url: 'https://t.me/c/13/9', text: 'Totally different story about a new robotics grant for small labs in Europe, worth 40 million.', links: [] })] });
+  await started(h);
+  await h.channel.poll();
+  const urls = Object.values(h.channel.state.candidates).map((c) => c.url).sort();
+  assert.deepEqual(urls, ['https://t.me/c/13/9', 'https://t.me/one_channel/500']);
 });
 
 test('duplicates: the same story from two sources and a repeat within 30 days produce one card, later it may return', async () => {

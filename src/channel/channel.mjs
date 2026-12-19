@@ -7,7 +7,7 @@ import { findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
+  canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -78,8 +78,15 @@ export function createChannel({
   };
   const targetLabel = () => (S.target ? (S.target.username ? `${S.target.title} (@${S.target.username})` : S.target.title) : t('not chosen'));
 
+  // A t.me/c/<id>/<msg> link opens only for members. A source with a public username always gets t.me/<username>/<msg>.
+  function publicUrl(c) {
+    const name = String(S.sources[c.key]?.username || '').replace(/^@/, '');
+    const m = /^https?:\/\/t\.me\/c\/\d+\/(\d+)/i.exec(String(c.url || ''));
+    return name && m ? `https://t.me/${name}/${m[1]}` : c.url;
+  }
+
   function allowedLinks(c, extra = []) {
-    return new Set([c.url, ...(c.links || []), ...extra].map(canonicalUrl).filter(Boolean));
+    return new Set([publicUrl(c), ...(c.links || []), ...extra].map(canonicalUrl).filter(Boolean));
   }
 
   // ---- delivery place ------------------------------------------------------------------------------------------
@@ -216,6 +223,7 @@ export function createChannel({
       id, key: item.key, srcTitle: item.chat_title || S.sources[item.key]?.title || '', url: item.url, msgId: item.id, text, links: item.links || [],
       date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), hasPhoto: Boolean(item.photo), status: 'queued', at: now(), updatedAt: now(),
     };
+    S.candidates[id].url = publicUrl(S.candidates[id]);
     S.candidates[id].score = score(S.candidates[id], baseline);
     stats.queued++;
   }
@@ -395,7 +403,7 @@ export function createChannel({
     const p = persona();
     const facts = loadFacts(dir);
     const recent = S.published.slice(-3).map((x) => x.preview);
-    const source = { title: c.srcTitle, url: c.url, date: c.date, text: c.text.slice(0, 3500) };
+    const source = { title: c.srcTitle, url: publicUrl(c), date: c.date, text: c.text.slice(0, 3500) };
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
     const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
@@ -405,7 +413,7 @@ export function createChannel({
     const prompt = instruction
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
       : rewritePrompt({ persona: p.text, source, links, recent, facts, required, sourcePage, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
-    const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true }), p.replacements);
+    const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
     // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
     const sourced = (b) => hasLink(b, instruction ? allowed : new Set([canonicalUrl(required)]));
     let body = clean(await run(prompt));

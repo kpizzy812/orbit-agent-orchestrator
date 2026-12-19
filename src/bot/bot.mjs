@@ -38,6 +38,9 @@ import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
 import { createStt } from '../voice/voice-stt.mjs';
 import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
 import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
+import { createChannel } from '../channel/channel.mjs';
+import { createUserbot } from '../channel/userbot.mjs';
+import { claudeTextRunner, CHANNEL_MODEL } from '../channel/rewriter.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -1489,6 +1492,20 @@ const orchestra = connectOrchestra({
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+// Channel assistant (/channel): candidate news from chosen source channels -> card -> rewrite in the author's voice -> publish on a button.
+// Owner-only and never automatic. Off until /channel on; CHANNEL_ASSISTANT=0 removes it entirely.
+const channelBin = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? findBinary(ENV.CLAUDE_BIN || 'claude') : null;
+const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
+  dir: path.join(DATA_DIR, 'channel'), owner: OWNER_ID, userbot: createUserbot({ env: ENV }),
+  tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
+  run: (prompt) => {
+    if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
+    return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
+  },
+  createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
+  orchestraChat: () => state.orchestra?.chatId || null,
+  log: (entry) => console.error(JSON.stringify(entry)),
+}) : null;
 const isOwnerLeaderTurn = (task) => Boolean(task?.orchestra?.leader && !task.orchestra.voice && ownerTurn(task));
 const privateUi = createPrivateUi({
   privacy, listProjects, isTrusted: TRUSTED_OWNER,
@@ -1517,6 +1534,8 @@ setInterval(() => {
     .map(j => ({ target: j.convId || `new:${j.task.id}`, startedAt: j.startedAt }));
   orchestra.tick(running).catch(err => console.error('Orchestra tick:', err.message));
 }, 15000).unref();
+
+if (channel) setInterval(() => { if (!drainingForRestart) channel.tick().catch((err) => console.error('Channel tick:', err.message)); }, 60000).unref();
 
 let quotaResuming = false;
 setInterval(async () => {
@@ -3711,6 +3730,8 @@ async function handleCallback(cq) {
   const answer = (text = '') => { clearTimeout(ackTimer); return ack(text); };
   const ctx = getCtx(chatId, threadId);
 
+  if (data.startsWith('ch:') && channel) return channel.callback(cq, answer, threadId);
+
   if (data.startsWith('cp:')) {
     const full = copyStore.get(data) || (cq.message?.text || cq.message?.caption || '').trim();
     if (!full) return answer(t('The text is outdated — copy it from the message itself'));
@@ -4921,6 +4942,8 @@ async function handleMessage(msg) {
 
   if (cmd === '/jarvis') return jarvis.command(msg,cmdArg);
   if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
+  if (channel && cmd === '/channel') return channel.command({ chatId, threadId, isForum: isForumChat }, cmdArg);
+  if (channel && await channel.onMessage(msg, threadId)) return;
   if (['/orchestrator', '/o', '/memory'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
 
   if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
@@ -5981,6 +6004,7 @@ async function setupCommands() {
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },
         { command: 'memory', description: t('Goals, tasks and experience') },
+        ...(channel ? [{ command: 'channel', description: t('Channel assistant: news cards, rewrite, publish') }] : []),
         { command: 'bg', description: t('Start a parallel chat right in this topic') },
         { command: 'parallel', description: t('Create a temporary topic for a separate branch') },
         { command: 'deltopic', description: t('Delete the current topic (history stays in /chats)') },

@@ -31,7 +31,7 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, folders } = {}) {
+function harness({ feed = [], draft, folders, postChannel = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
   const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
@@ -65,7 +65,7 @@ function harness({ feed = [], draft, folders } = {}) {
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
     run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
-    createTopic: async () => 555, orchestraChat: () => -100,
+    createTopic: async () => 555, orchestraChat: () => -100, postChannel,
   });
   return { channel, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
@@ -532,4 +532,40 @@ test('the owner collects example posts by forwarding them; they feed the persona
   assert.equal(loadPersona(h.dir).examples, 2);
   await h.channel.callback(cq('ch:exclr'), async () => {});
   assert.equal(loadPersona(h.dir).examples, 0);
+});
+
+test('the channel admin bot posts the Rich Message itself; scheduling and unconfigured channels use the userbot', async () => {
+  const h = harness({ feed: [post({ has_media: true, photo: true })], postChannel: '@demo_channel' });
+  await started(h);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  await h.channel.poll();
+  const card = lastCard(h); const cid = cidOf(card);
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  const before = h.rich.length;
+  await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  assert.equal(h.calls.some((c) => c.tool === 'tg_publish'), false, 'no userbot publishing when the bot may post');
+  const sent = h.rich[before];
+  assert.equal(sent.chat_id, '-10099');
+  assert.match(sent.rich_message.html, /<\/h1>\n<img src="tg:\/\/photo\?id=cover"\/>/);
+  assert.ok(sent.cover && !sent.reply_markup);
+  assert.equal(h.channel.state.candidates[cid].status, 'published');
+  assert.match(h.channel.state.candidates[cid].publishedUrl, /t\.me\/demo_channel\/\d+/);
+
+  const h2 = harness({ feed: [post()], postChannel: '@demo_channel' });
+  await started(h2);
+  await h2.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  await h2.channel.poll();
+  const cid2 = cidOf(lastCard(h2));
+  await h2.channel.callback(cbq(`ch:tr:${cid2}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  await h2.channel.callback(cbq(`ch:sch:${cid2}:2`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  assert.equal(h2.calls.filter((c) => c.tool === 'tg_publish').length, 1, 'a scheduled post goes through the userbot');
+
+  const h3 = harness({ feed: [post()], postChannel: '@other_channel' });
+  await started(h3);
+  await h3.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  await h3.channel.poll();
+  const cid3 = cidOf(lastCard(h3));
+  await h3.channel.callback(cbq(`ch:tr:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  await h3.channel.callback(cbq(`ch:pub:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  assert.equal(h3.calls.filter((c) => c.tool === 'tg_publish').length, 1, 'the bot never posts to a channel it is not configured for');
 });

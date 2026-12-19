@@ -41,7 +41,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 
 export function createChannel({
   dir, owner, tg, send, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
-  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null,
+  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null, postChannel = '',
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -436,6 +436,12 @@ export function createChannel({
   }
 
   // ---- publishing ---------------------------------------------------------------------------------------------
+  // The bot posts only to the channel configured for bot posts (TELEGRAM_POST_CHANNEL), never to an arbitrary target.
+  const botMayPost = (target) => {
+    const want = String(postChannel || '').trim().toLowerCase().replace(/^@/, '');
+    if (!want || !target) return false;
+    return want === String(target.username || '').toLowerCase() || want === `-100${target.id}` || want === String(target.id);
+  };
   async function publish(c, hours, ack) {
     if (!S.target) return ack(t('First choose the channel: /channel target'));
     if (c.status !== 'draft' || !c.draft) return ack(t('This draft is no longer active'));
@@ -449,12 +455,27 @@ export function createChannel({
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
     try {
       const target = S.target;
-      const media = mediaFrom(c);
-      const res = await userbot.call('tg_publish', {
-        ...(media ? { media_from: media } : {}),
-        chat: target.username || String(target.id), hash: target.hash || undefined, html: withCover(compose(c.draft.body)),
-        ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
-      }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
+      const html = compose(c.draft.body);
+      // The bot is the channel admin: it posts immediately (same Rich Message path as the preview). Telegram scheduled
+      // posts need the userbot, which is also the fallback when the bot is not configured for this channel.
+      const viaBot = !hours && sendRich && botMayPost(target);
+      let res;
+      if (viaBot) {
+        const cover = await coverOf(c);
+        const sent = await sendRich({
+          chat_id: target.id ? `-100${target.id}` : `@${target.username}`,
+          rich_message: { html: cover ? withCover(html) : html, ...(cover ? { media: [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }] } : {}) },
+          ...(cover ? { cover } : {}),
+        });
+        res = { id: sent.message_id, url: target.username ? `https://t.me/${target.username}/${sent.message_id}` : `https://t.me/c/${target.id}/${sent.message_id}` };
+      } else {
+        const media = mediaFrom(c);
+        res = await userbot.call('tg_publish', {
+          ...(media ? { media_from: media } : {}),
+          chat: target.username || String(target.id), hash: target.hash || undefined, html: withCover(html),
+          ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
+        }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
+      }
       c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
       const fp = fingerprint(plainText(c.draft.body), []);
       S.published.push({ at: now(), fp, url: res.url, preview: c.draft.body.slice(0, 700) });

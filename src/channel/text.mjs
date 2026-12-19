@@ -86,12 +86,38 @@ export function plainText(html) {
 // Telegram limits a message by its visible characters, not by markup.
 export const visibleLength = (html) => plainText(html).length;
 
-// No wall of blank lines; the persona's `replace` rules. Applied to text only, never inside a tag.
+// Long dash (U+2014) and en dash (U+2013) are banned in channel posts. In text only (never code, pre or a tag):
+// between digits an en dash is a range hyphen; at the start of a line or block it is dropped (list marker);
+// elsewhere " - " becomes a comma, or just a space after punctuation.
+const DASH = '[\\u2014\\u2013]';
+const BLOCK_OPEN = /^<(?:p|li|h[1-6]|td|th|summary|blockquote|br|hr|ul|ol|tr|table|details)\b[^>]*>$/i;
+export function stripDashes(s, atStart = false) {
+  let out = String(s ?? '')
+    .replace(new RegExp(`(\\d)\\s*${DASH}\\s*(?=\\d)`, 'g'), '$1-')
+    .replace(new RegExp(`(\\n)[ \\t]*${DASH}+[ \\t]*`, 'g'), '$1');
+  if (atStart) out = out.replace(new RegExp(`^\\s*${DASH}+\\s*`), '');
+  return out
+    .replace(new RegExp(`\\s*${DASH}+\\s*(?=[.,;:!?)\\]]|$)`, 'g'), '')
+    .replace(new RegExp(`([,;:.!?(])\\s*${DASH}+\\s*`, 'g'), '$1 ')
+    .replace(new RegExp(`\\s*${DASH}+\\s*`, 'g'), ', ');
+}
+
+// No wall of blank lines; the persona's `replace` rules; no long dashes. Applied to text only, never inside a tag.
 export function polish(html, replacements = []) {
+  let raw = 0;      // depth inside <code>/<pre>: left untouched
+  let prev = '';
   return String(html ?? '').split(/(<[^>]*>)/).map((part) => {
-    if (part.startsWith('<')) return part;
+    if (part.startsWith('<')) {
+      const m = /^<(\/?)(code|pre)\b/i.exec(part);
+      if (m) raw = Math.max(0, raw + (m[1] ? -1 : 1));
+      prev = part;
+      return part;
+    }
+    if (raw) return part;
     let s = part;
     for (const [re, to] of replacements) s = s.replace(re, to);
+    s = stripDashes(s, !prev || BLOCK_OPEN.test(prev));
+    if (part) prev = '';
     return s;
   }).join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }

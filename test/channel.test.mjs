@@ -102,8 +102,19 @@ test('rich html: blocks stay, unknown tags and attributes go, void tags close, t
   assert.equal(text.plainText('<p>a</p><p>b</p>'), 'a\nb');
 });
 
+test('polish removes long dashes from text, not from code or urls', () => {
+  assert.equal(text.polish('<p>It is out \u2014 and free</p>'), '<p>It is out, and free</p>');
+  assert.equal(text.polish('<p><b>Claude</b> \u2013 new model</p>'), '<p><b>Claude</b>, new model</p>');
+  assert.equal(text.polish('<p>Price: \u2014 free</p>'), '<p>Price: free</p>');
+  assert.equal(text.polish('<ul><li>\u2014 first</li><li>\u2013 second</li></ul>'), '<ul><li>first</li><li>second</li></ul>');
+  assert.equal(text.polish('<p>10\u201320 users, 5 \u2014 7 days</p>'), '<p>10-20 users, 5-7 days</p>');
+  assert.equal(text.polish('<p>wait \u2014</p>'), '<p>wait</p>');
+  assert.equal(text.polish('<p>use <code>a \u2014 b</code> \u2014 ok</p>'), '<p>use <code>a \u2014 b</code>, ok</p>');
+  assert.equal(text.polish('<p><a href="https://a.example/x\u2014y">link</a> \u2014 here</p>'), '<p><a href="https://a.example/x\u2014y">link</a>, here</p>');
+});
+
 test('polish trims blank lines and applies persona replacements to text only', () => {
-  assert.equal(text.polish('one \u2014 two\n\n\n\nfour'), 'one \u2014 two\n\nfour');
+  assert.equal(text.polish('one, two\n\n\n\nfour'), 'one, two\n\nfour');
   assert.equal(text.polish('colour <a href="https://a.example/colour">colour</a>', [[/colour/giu, 'color']]), 'color <a href="https://a.example/colour">color</a>');
 });
 

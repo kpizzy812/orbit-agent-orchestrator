@@ -94,6 +94,16 @@ export function richForm({chat_id,message_thread_id,rich_message,cover,reply_mar
   return form;
 }
 
+// The channel assistant's post after the owner pressed "Publish": the destination is the configured channel only, the
+// vote is the timestamp of that button press (fresh for one minute) and the Rich HTML comes from the worker.
+export function channelAssistantPost(payload, voteAt, channel, now=Date.now()) {
+  assert(voteAt && now-voteAt <= 60000, t('No owner confirmation.'));
+  const rich=payload?.rich_message;
+  assert(rich && typeof rich.html === 'string' && rich.html && rich.html.length <= 32768, 'Invalid post');
+  const chat_id=publicationChannel(channel);
+  return {method:'sendRichMessage',body:{chat_id,rich_message:rich,...(payload.cover ? {cover:payload.cover} : {})}};
+}
+
 export function approvedPost(a, owner, generation, dir, channel, now=Date.now()) {
   const destination = publicationChannel(channel);
   assert(a?.kind === 'post' && a.status === 'publishing' && a.owner === owner && generation && a.generation === generation &&

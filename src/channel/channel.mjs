@@ -6,7 +6,7 @@ import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
 import { addExample, clearExamples, editPrompt, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
+  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -71,7 +71,10 @@ export function createChannel({
   const persona = () => loadPersona(dir);
   const footerLimit = () => RICH_MAX - visibleLength(S.footer || '') - (S.footer ? 2 : 0);
   // Posts are Rich Messages only: the owner's footer closes the post as a <footer> block.
-  const compose = (body) => (S.footer ? `${body}\n<footer>${S.footer}</footer>` : body);
+  const compose = (raw) => {
+    const body = spaceParagraphs(raw);                   // one place for preview, bot and userbot delivery
+    return S.footer ? `${body}\n<footer>${S.footer}</footer>` : body;
+  };
   const targetLabel = () => (S.target ? (S.target.username ? `${S.target.title} (@${S.target.username})` : S.target.title) : t('not chosen'));
 
   function allowedLinks(c, extra = []) {
@@ -391,7 +394,7 @@ export function createChannel({
     const p = persona();
     const facts = loadFacts(dir);
     const recent = S.published.slice(-3).map((x) => x.preview);
-    const source = { title: c.srcTitle, url: c.url, text: c.text.slice(0, 3500) };
+    const source = { title: c.srcTitle, url: c.url, date: c.date, text: c.text.slice(0, 3500) };
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
     const allowed = allowedLinks(c, [...urlsInNote, ...keep]);

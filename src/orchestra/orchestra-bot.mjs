@@ -161,7 +161,34 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     const matches = topics.filter(c => c.agentId === dest.agent);
     if (matches.length === 1) return matches[0];
     if (topics.length === 1) return topics[0];
-    return { chatId: owner, threadId: 0 };
+    if (topics.length) return matches[0] || topics[0];
+    return null;
+  }
+
+  // A project without a topic gets one in the orchestrator forum, so replies never silently land in the private chat.
+  // The private chat is used only when the orchestrator itself lives there.
+  const creating = new Map();
+  async function workerTopicOrCreate(dest) {
+    const found = workerTopic(dest);
+    if (found) return found;
+    if (!(s.chatId < 0)) return { chatId: owner, threadId: 0 };
+    const project = dest.project;
+    let pending = creating.get(project);
+    if (!pending) {
+      pending = (async () => {
+        try {
+          const made = await createProjectTopic(s.chatId, project, '', { agentId: dest.agent, silent: true });
+          if (!(made?.threadId > 1)) throw Error(t('Telegram returned no topic id'));
+          return made;
+        } catch (error) {
+          log({ event: 'orchestra.topic.error', project, error: safeReason(error) });
+          throw Error(t('Could not create a topic for project {project} in the orchestrator forum: {reason}. Fix the bot rights (manage topics) or create the topic by hand.', { project, reason: safeReason(error) }));
+        }
+      })().finally(() => creating.delete(project));
+      creating.set(project, pending);
+    }
+    const made = await pending;
+    return topicAt(s.chatId, made.threadId) || made;
   }
 
   async function submit(dest, text, meta) {
@@ -177,7 +204,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
           [j.active,...(j.queued || [])].some(t => t?.orchestra?.requestId === meta.requestId))) return { queued:true, duplicate:true };
     }
     let conv = lane ? null : meta.leader ? s.convId : dest.id?.startsWith('new:') ? null : dest.id;
-    const topic = meta.leader ? s : workerTopic(dest);
+    const topic = meta.leader ? s : await workerTopicOrCreate(dest);
     const delivery = topic.threadId ? topicDeepLink(topic.chatId, topic.threadId) || t('Topic #{id}', { id: topic.threadId })
       : topic.chatId === owner ? t('Private chat with the bot') : t('General topic');
     if (topic !== s) checkLocation(topic.chatId, topic.threadId);

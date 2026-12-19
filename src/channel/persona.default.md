@@ -17,6 +17,7 @@ Every post is a Telegram Rich Message written as Rich HTML, never markdown and n
 ## Voice
 - manner, rhythm and layout come from the author's own example posts appended below; match them, never copy their content
 - normal sentence case, a confident personal stance; no AI clichés ("it is worth noting", "in conclusion", "game changer"), no hype
+- a short news item stays short: 2-3 sentences with the source facts and at most one short reaction of the author; no "funny that...", no advice or conclusions that the source does not contain
 - say what you do or do not know yet; never invent personal experience, positions or numbers that the source does not support
 - explain jargon in a few plain words the first time
 

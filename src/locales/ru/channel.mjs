@@ -12,6 +12,7 @@ export default {
   "Skip": "Пропустить",
   "📄 Full text": "📄 Полный текст",
   "The model returned an empty post.": "Модель вернула пустой пост.",
+  "Rich messages are not available here.": "Здесь недоступны богатые сообщения (Rich Messages).",
   "The draft is too long even after shortening. Try again or ask for a shorter one.": "Черновик слишком длинный даже после сокращения. Попробуйте ещё раз или попросите короче.",
   "📝 Draft {n} · {len} characters": "📝 Черновик {n} · {len} симв.",
   "⚠️ Publish anyway": "⚠️ Всё равно опубликовать",

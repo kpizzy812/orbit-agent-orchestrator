@@ -3,6 +3,9 @@
 
 export const POST_LIMIT = 4096;
 const TAGS = new Set(['a', 'b', 'strong', 'i', 'em', 'u', 's', 'code', 'pre', 'blockquote']);
+// Rich Messages: blocks as well. `footer` is never taken from a model, the footer setting adds it; `img` is added for the cover only.
+const RICH_TAGS = new Set([...TAGS, 'h1', 'h2', 'h3', 'p', 'ul', 'ol', 'li', 'table', 'tr', 'th', 'td', 'details', 'summary', 'hr', 'br']);
+const VOID = new Set(['hr', 'br']);
 
 export const escapeHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const escapeAttr = (s) => escapeHtml(s).replace(/"/g, '&quot;');
@@ -30,11 +33,12 @@ const decodeAttr = (v) => unescapeHtml(v.replace(/^["']|["']$/g, ''));
 // Keep only <a href>, <b>, <i>, <u>, <s>, <code>, <pre>, <blockquote>. Links must be http(s) and, when `allowedHrefs`
 // is given (a Set of canonical urls), must point at one of them: an invented link is unwrapped to its plain text.
 // Stray "<" and "&" are escaped, unclosed tags are closed, empty pairs are dropped.
-export function sanitizeHtml(html, { allowedHrefs = null } = {}) {
+export function sanitizeHtml(html, { allowedHrefs = null, rich = false } = {}) {
+  const allowed = rich ? RICH_TAGS : TAGS;
   const out = [];
   const stack = [];
-  let rest = String(html ?? '').replace(/\r/g, '');
-  const re = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[^<>]*?)?)\s*>/g;
+  let rest = String(html ?? '').replace(/\r/g, '').replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '');
+  const re = /<(\/?)([a-zA-Z][\w-]*)((?:\s+[^<>]*?)?)\s*\/?>/g;
   let last = 0;
   const text = (chunk) => out.push(chunk.replace(/&(?!(?:amp|lt|gt|quot|#\d{1,6}|#x[0-9a-f]{1,6});)/gi, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
   for (let m; (m = re.exec(rest));) {
@@ -43,7 +47,8 @@ export function sanitizeHtml(html, { allowedHrefs = null } = {}) {
     const [, closing, rawName, attrs] = m;
     const name = rawName.toLowerCase();
     const tag = { strong: 'b', em: 'i' }[name] || name;
-    if (!TAGS.has(name)) continue;                       // unknown tag: drop the tag, keep the text
+    if (!allowed.has(name)) continue;                    // unknown tag: drop the tag, keep the text
+    if (VOID.has(name)) { if (!closing) out.push(`<${name}/>`); continue; }
     if (closing) {
       const at = stack.map((s) => s.tag).lastIndexOf(tag);
       if (at < 0) continue;
@@ -66,11 +71,16 @@ export function sanitizeHtml(html, { allowedHrefs = null } = {}) {
   }
   text(rest.slice(last));
   while (stack.length) { const open = stack.pop(); if (open.keep) out.push(`</${open.tag}>`); }
-  return out.join('').replace(/<(a[^>]*|b|i|u|s|code|pre|blockquote)>(\s*)<\/\1\b[^>]*>/g, '$2').trim();
+  const joined = out.join('');
+  if (!rich) return joined.replace(/<(a[^>]*|b|i|u|s|code|pre|blockquote)>(\s*)<\/\1\b[^>]*>/g, '$2').trim();
+  let prev;
+  let res = joined;
+  do { prev = res; res = res.replace(/<(a[^>]*|b|i|u|s|code|pre|blockquote|h[123]|p|li|summary|td|th)>(\s*)<\/\1\b[^>]*>/g, '$2'); } while (res !== prev);
+  return res.replace(/<(ul|ol|tr|table|details)>\s*<\/\1>/g, '').trim();
 }
 
 export function plainText(html) {
-  return unescapeHtml(String(html ?? '').replace(/<[^>]*>/g, ''));
+  return unescapeHtml(String(html ?? '').replace(/<\/(?:p|h[123]|li|tr|summary|footer|details|blockquote)>|<(?:br|hr)\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''));
 }
 
 // Telegram limits a message by its visible characters, not by markup.
@@ -130,4 +140,11 @@ export function messageToHtml(text, entities = []) {
     if (i < cuts.length - 1) out += escapeHtml(src.slice(pos, cuts[i + 1]));
   }
   return sanitizeHtml(out);
+}
+
+// A cover goes under the first heading when the post opens with one, otherwise on top.
+export const COVER_TAG = '<img src="tg://photo?id=cover"/>';
+export function withCover(html) {
+  const m = /^\s*<h1>[\s\S]*?<\/h1>/.exec(html);
+  return m ? `${m[0]}\n${COVER_TAG}${html.slice(m[0].length)}` : `${COVER_TAG}\n${html}`;
 }

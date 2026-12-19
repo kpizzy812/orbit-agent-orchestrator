@@ -22,7 +22,7 @@ STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/ex
 MAX_OUT = 12000
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
 PUBLISH_ALLOW = tg_core.publish_allow()   # channels the account may post to (TG_PUBLISH_CHATS); independent of TG_ALLOW_WRITE
-JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish"}  # machine-readable replies: never truncated (they cap themselves)
+JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish", "tg_photo"}  # machine-readable replies: never truncated (they cap themselves)
 _pool = None
 _clients: dict = {}
 
@@ -82,11 +82,13 @@ TOOLS += [
      {"chats": CHAT_LIST, "min_ids": {"type": "object", "description": "chat key -> last seen post id"},
       "per_chat": I("max posts per channel, default 15"), "since_hours": I("ignore posts older than this, default 24")}, ["chats"]),
 ]
+MEDIA_FROM = {"type": "object", "description": "a source post whose photo is used: {id, hash, username, msg}"}
+TOOLS.append(("tg_photo", "JSON: the photo of one post as base64 (jpeg, up to 10 MB), or none. Read-only.", {"media_from": MEDIA_FROM}, ["media_from"]))
 if PUBLISH_ALLOW:
-    TOOLS.append(("tg_publish", "WRITE: post HTML text to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
-                  {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("post text, Telegram HTML"),
+    TOOLS.append(("tg_publish", "WRITE: post a Rich Message (Rich HTML: h1-h3, p, ul/ol, table, blockquote, details, hr, footer) to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
+                  {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("Rich HTML of the post"),
                    "schedule_ts": I("unix seconds, optional"),
-                   "media_from": {"type": "object", "description": "optional: attach the photo of this post {id, hash, username, msg}"}}, ["chat", "html"]))
+                   "media_from": MEDIA_FROM}, ["chat", "html"]))
 
 
 TOOLS = [(n, d, p if n == "tg_accounts" else {**p, "account": ACCT}, r) for n, d, p, r in TOOLS]
@@ -184,30 +186,51 @@ async def feed(c, acct, a):
         if ms:
             heads[key] = max(m.id for m in ms)  # the cursor moves past posts that were filtered out too
         for m in ms:
-            if (getattr(m, "message", None) or "").strip() and (floor or m.date >= since):
-                items.append({**tg_core.feed_item(m, chat), "key": key})
+            item = tg_core.feed_item(m, chat)
+            if item["text"].strip() and (floor or m.date >= since):
+                items.append({**item, "key": key})
     return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
 
 
 async def _source_photo(c, acct, src):
-    """The photo of a source post as an in-memory file, or None (no source, no photo, or the post is gone)."""
+    """Bytes of the photo of a source post (an ordinary photo or the first photo of a rich message), or None."""
     if not src:
         return None
-    import io
     from telethon.tl.types import InputPeerChannel
-    peer = InputPeerChannel(int(src["id"]), int(src["hash"])) if src.get("hash") and src.get("id") else src.get("username")
+    peer = InputPeerChannel(int(src["id"]), int(src["hash"])) if src.get("hash") and src.get("id") and int(src["id"]) else src.get("username")
     if not peer:
         return None
     msg = await call(acct, lambda: c.get_messages(peer, ids=int(src["msg"])))
-    if not msg or not getattr(msg, "photo", None):
+    if not msg:
         return None
-    data = await call(acct, lambda: c.download_media(msg, bytes))
-    buf = io.BytesIO(data)
-    buf.name = "photo.jpg"
-    return buf
+    target = msg
+    if not getattr(msg, "photo", None):
+        photos = getattr(getattr(msg, "rich_message", None), "photos", None) or []
+        if not photos:
+            return None
+        target = photos[0]
+    data = await call(acct, lambda: c.download_media(target, bytes))
+    return data if data and len(data) <= 10 * 1024 * 1024 else None
+
+
+async def photo_tool(c, acct, a):
+    import base64
+    data = await _source_photo(c, acct, a.get("media_from"))
+    return json.dumps({"data": base64.b64encode(data).decode() if data else "", "bytes": len(data or b"")})
+
+
+def _message_id(result):
+    for u in getattr(result, "updates", None) or []:
+        msg = getattr(u, "message", None)
+        if msg is not None and hasattr(msg, "id") and type(u).__name__.startswith("UpdateNew"):
+            return msg.id
+    raise RuntimeError("Telegram accepted the post but returned no message id.")
 
 
 async def publish(c, acct, a):
+    import io
+    import os as _os
+    from telethon import functions, types
     from telethon.tl.types import InputPeerChannel
     ref = a["chat"]
     if isinstance(ref, str) and ref.lstrip("-").isdigit():
@@ -218,15 +241,24 @@ async def publish(c, acct, a):
     if not tg_core.publish_permitted(PUBLISH_ALLOW, entity.id, getattr(entity, "username", None)):
         raise RuntimeError("This channel is not in TG_PUBLISH_CHATS; publishing refused.")
     html = (a.get("html") or "").strip()
-    if not html or len(html) > 16000:
-        raise RuntimeError("Post text is empty or far too long.")  # Telegram itself enforces the 4096 visible characters
+    if not html or len(html) > 30000:
+        raise RuntimeError("Post text is empty or far too long.")
     when = datetime.fromtimestamp(int(a["schedule_ts"]), timezone.utc) if a.get("schedule_ts") else None
-    photo = await _source_photo(c, acct, a.get("media_from"))
-    if photo:
-        m = await call(acct, lambda: c.send_file(entity, photo, caption=html, parse_mode="html", schedule=when))
-    else:
-        m = await call(acct, lambda: c.send_message(entity, html, parse_mode="html", link_preview=False, schedule=when))
-    return json.dumps({"id": m.id, "scheduled": bool(when), "url": tg_core.post_url(getattr(entity, "username", None), entity.id, m.id)})
+    files = []
+    data = await _source_photo(c, acct, a.get("media_from"))
+    if data:
+        up = await call(acct, lambda: c.upload_file(io.BytesIO(data), file_name="cover.jpg"))
+        media = await call(acct, lambda: c(functions.messages.UploadMediaRequest(peer=entity, media=types.InputMediaUploadedPhoto(file=up))))
+        ph = media.photo
+        files = [types.InputRichFilePhoto(id="cover", photo=types.InputPhoto(id=ph.id, access_hash=ph.access_hash, file_reference=ph.file_reference))]
+    elif "tg://photo?id=cover" in html:
+        html = html.replace('<img src="tg://photo?id=cover"/>', "")  # a cover that cannot be fetched: the post goes without it
+    req = functions.messages.SendMessageRequest(
+        peer=entity, message="", random_id=int.from_bytes(_os.urandom(7), "big"), schedule_date=when,
+        rich_message=types.InputRichMessageHTML(html=html, files=files))
+    result = await call(acct, lambda: c(req))
+    mid = _message_id(result)
+    return json.dumps({"id": mid, "scheduled": bool(when), "cover": bool(files), "url": tg_core.post_url(getattr(entity, "username", None), entity.id, mid)})
 
 
 async def run_tool(name, a, acct):
@@ -237,6 +269,8 @@ async def run_tool(name, a, acct):
         return await folders(c, acct)
     if name == "tg_feed":
         return await feed(c, acct, a)
+    if name == "tg_photo":
+        return await photo_tool(c, acct, a)
     if name == "tg_publish" and PUBLISH_ALLOW:
         return await publish(c, acct, a)
     if name == "tg_dialogs":

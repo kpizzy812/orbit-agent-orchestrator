@@ -157,16 +157,61 @@ def message_links(msg) -> list[str]:
     return out[:12]
 
 
+def rich_parts(msg) -> tuple[str, list[str], bool]:
+    """Plain text, links and "has a photo" of a rich message (headings, lists, tables...); empty for an ordinary one."""
+    rich = getattr(msg, "rich_message", None)
+    if rich is None or not hasattr(rich, "to_dict"):
+        return "", [], False
+    lines: list[str] = []
+    links: list[str] = []
+    photo = False
+
+    def text_of(o) -> str:
+        if isinstance(o, dict):
+            if o.get("url") and str(o["url"]).startswith(("http://", "https://")) and o["url"] not in links:
+                links.append(o["url"])
+            if isinstance(o.get("text"), str):
+                return o["text"]
+            return "".join(text_of(x) for x in (o["texts"] if "texts" in o else [o.get("text")]) if x)
+        return ""
+
+    def walk(b):
+        nonlocal photo
+        if isinstance(b, dict):
+            kind = b.get("_", "")
+            if kind == "PageBlockPhoto":
+                photo = True
+            if "items" in b or "blocks" in b or "rows" in b:
+                for key in ("items", "blocks"):
+                    for x in b.get(key, []) or []:
+                        walk(x)
+                for row in b.get("rows", []) or []:
+                    lines.append(" | ".join(text_of(cell) for cell in row.get("cells", [])))
+            if kind in ("PageListItemText", "PageListOrderedItemText") or ("text" in b and kind.startswith("PageBlock")):
+                t = text_of(b.get("text")).strip()
+                if t:
+                    lines.append(t)
+        elif isinstance(b, list):
+            for x in b:
+                walk(x)
+
+    walk(rich.to_dict().get("blocks", []))
+    return "\n".join(lines), links[:12], photo
+
+
 def feed_item(msg, chat: dict) -> dict:
     date = getattr(msg, "date", None)
     text = (getattr(msg, "message", None) or "").replace("\r", "")
+    rtext, rlinks, rphoto = rich_parts(msg)
+    if not text.strip() and rtext:
+        text = rtext
     return {
         "chat_id": chat.get("id"), "chat_username": chat.get("username") or "", "chat_title": chat.get("title") or "",
         "id": msg.id, "date": date.astimezone(timezone.utc).isoformat() if date else "",
-        "text": text[:FEED_TEXT_CAP], "links": message_links(msg),
+        "text": text[:FEED_TEXT_CAP], "links": (message_links(msg) + [u for u in rlinks if u not in message_links(msg)])[:12],
         "url": post_url(chat.get("username"), chat.get("id"), msg.id),
         "views": getattr(msg, "views", None) or 0, "forwards": getattr(msg, "forwards", None) or 0,
-        "has_media": bool(getattr(msg, "media", None)), "photo": bool(getattr(msg, "photo", None)), "grouped_id": getattr(msg, "grouped_id", None) or 0,
+        "has_media": bool(getattr(msg, "media", None)) or rphoto, "photo": bool(getattr(msg, "photo", None)) or rphoto, "grouped_id": getattr(msg, "grouped_id", None) or 0,
         "forwarded": bool(getattr(msg, "fwd_from", None)),
     }
 

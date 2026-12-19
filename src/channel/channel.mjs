@@ -6,13 +6,13 @@ import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
 import { addExample, clearExamples, editPrompt, loadExamples, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength,
+  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const MIN_TEXT = 60;               // shorter posts are reactions, not news
-const PREVIEW_MAX = 3900;          // draft preview = header + post, one Telegram message
+const RICH_MAX = 12000;           // visible characters of a rich post, footer included (Telegram allows far more)
 const FOOTER_MAX = 900;
 const PENDING_MS = 30 * 60_000;
 const CHUNK = 8;                   // channels per userbot call (its own limiter allows 20 calls a minute)
@@ -41,7 +41,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 
 export function createChannel({
   dir, owner, tg, send, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
-  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800,
+  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -67,8 +67,9 @@ export function createChannel({
   const sources = () => Object.values(S.sources);
   const enabledSources = () => sources().filter((s) => s.enabled);
   const persona = () => loadPersona(dir);
-  const footerLimit = () => PREVIEW_MAX - 100 - visibleLength(S.footer || '') - (S.footer ? 2 : 0);
-  const compose = (body) => (S.footer ? `${body}\n\n${S.footer}` : body);
+  const footerLimit = () => RICH_MAX - visibleLength(S.footer || '') - (S.footer ? 2 : 0);
+  // Posts are Rich Messages only: the owner's footer closes the post as a <footer> block.
+  const compose = (body) => (S.footer ? `${body}\n<footer>${S.footer}</footer>` : body);
   const targetLabel = () => (S.target ? (S.target.username ? `${S.target.title} (@${S.target.username})` : S.target.title) : t('not chosen'));
 
   function allowedLinks(c, extra = []) {
@@ -344,7 +345,7 @@ export function createChannel({
     const prompt = instruction
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links })
       : rewritePrompt({ persona: p.text, source, links, recent, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
-    const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed }), p.replacements);
+    const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true }), p.replacements);
     let body = clean(await run(prompt));
     if (!body) throw new Error(t('The model returned an empty post.'));
     if (visibleLength(body) > footerLimit()) {
@@ -354,31 +355,61 @@ export function createChannel({
     return body;
   }
 
-  function renderDraft(c) {
-    const d = c.draft;
-    const full = compose(d.body);
-    const head = t('📝 Draft {n} · {len} characters', { n: d.n, len: visibleLength(full) });
-    return `${escapeHtml(head)}\n──────────\n${full}`;
-  }
+  // The preview is the post itself, sent as a Rich Message exactly like the channel will get it (cover included);
+  // the counter lives on the first button so the message stays clean.
+  function renderDraft(c) { return compose(c.draft.body); }
   function draftKeyboard(c) {
+    const len = visibleLength(compose(c.draft.body));
     return { inline_keyboard: [
+      [btn(t('📝 Draft {n} · {len} characters', { n: c.draft.n, len }), `ch:nop:${c.id}`)],
       [btn(c.publishUncertain ? t('⚠️ Publish anyway') : t('✅ Publish'), `ch:pub:${c.id}`)],
       [btn(t('🔁 Another variant'), `ch:alt:${c.id}`), btn(t('✏️ Edit (text)'), `ch:ed:${c.id}`)],
       [btn(t('🕒 In 2 h'), `ch:sch:${c.id}:2`), btn(t('🕒 In 6 h'), `ch:sch:${c.id}:6`), btn(t('Cancel'), `ch:cx:${c.id}`)],
     ] };
   }
 
+  const coverFile = (c) => join(dir, 'covers', `${c.id}.jpg`);
+  const mediaFrom = (c) => {
+    const src = S.sources[c.key];
+    return c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
+  };
+  async function coverOf(c) {                    // base64 of the source photo, fetched once per candidate
+    const media = mediaFrom(c);
+    if (!media) return '';
+    try { if (existsSync(coverFile(c))) return readFileSync(coverFile(c)).toString('base64'); } catch { /* fetch again */ }
+    try {
+      const res = await userbot.call('tg_photo', { media_from: media });
+      if (!res?.data) return '';
+      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
+      writeFileSync(coverFile(c), Buffer.from(res.data, 'base64'), { mode: 0o600 });
+      return res.data;
+    } catch (error) { log({ event: 'channel_cover_failed', error: String(error.message).slice(0, 160) }); return ''; }
+  }
+  const dropCover = (c) => { try { unlinkSync(coverFile(c)); } catch { /* none */ } };
+  try {                                           // covers of old candidates are not kept
+    for (const f of readdirSync(join(dir, 'covers'))) if (now() - statSync(join(dir, 'covers', f)).mtimeMs > 3 * DAY) unlinkSync(join(dir, 'covers', f));
+  } catch { /* no covers yet */ }
+
+  async function sendPreview(c, to, markup) {
+    if (!sendRich) throw new Error(t('Rich messages are not available here.'));
+    const cover = await coverOf(c);
+    const html = cover ? withCover(renderDraft(c)) : renderDraft(c);
+    return sendRich({
+      chat_id: to.chatId, ...(to.threadId > 1 ? { message_thread_id: to.threadId } : {}),
+      rich_message: { html, ...(cover ? { media: [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }] } : {}) },
+      reply_markup: markup, ...(cover ? { cover } : {}),
+    });
+  }
+  const clearButtons = (m) => m && tg('editMessageReplyMarkup', { chat_id: m.chatId, message_id: m.messageId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+  const removeMessage = (m) => m && tg('deleteMessage', { chat_id: m.chatId, message_id: m.messageId }).catch(() => {});
+
   async function showDraft(c, where_) {
-    const text = renderDraft(c);
-    if (c.draftMsg) {
-      try { await edit(c.draftMsg.chatId, c.draftMsg.messageId, text, draftKeyboard(c)); return; } catch (error) {
-        if (/not modified/i.test(String(error.message))) return;
-      }
-    }
-    const to = where_ || where();
-    const msg = await post(text, draftKeyboard(c), to);
+    const to = c.draftMsg ? { chatId: c.draftMsg.chatId, threadId: c.draftMsg.threadId } : (where_ || where());
+    const old = c.draftMsg;
+    const msg = await sendPreview(c, to, draftKeyboard(c));
     c.draftMsg = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id };
     store.save();
+    await removeMessage(old);                     // the new variant replaces the previous preview
   }
 
   async function runDraft(c, { instruction, note } = {}, ack = async () => {}, here) {
@@ -389,7 +420,7 @@ export function createChannel({
     await ack(t('✍️ Writing…'));
     try {
       if (c.card && !c.draft) await edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('✍️ Writing the draft…')))).catch(() => {});
-      else if (c.draftMsg) await edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(note || t('✍️ Writing…'))}\n──────────\n${c.draft ? compose(c.draft.body) : ''}`).catch(() => {});
+      else if (c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: { inline_keyboard: [[btn(note || t('✍️ Writing…'), `ch:nop:${c.id}`)]] } }).catch(() => {});
       const body = await generate(c, { instruction });
       const history = [...(c.draft?.history || []), ...(c.draft ? [c.draft.body] : [])].slice(-6);
       c.draft = { body, n: (c.draft?.n || 0) + 1, history };
@@ -399,7 +430,8 @@ export function createChannel({
     } catch (error) {
       c.status = previous === 'drafting' ? 'carded' : previous;
       const reason = String(error.message || error).slice(0, 300);
-      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft ? draftKeyboard(c) : cardKeyboard(c), here || where()).catch(() => {});
+      if (c.draft && c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: draftKeyboard(c) }).catch(() => {});
+      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft ? null : cardKeyboard(c), here || where()).catch(() => {});
     } finally { busy.delete(c.id); store.save(); }
   }
 
@@ -417,11 +449,10 @@ export function createChannel({
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
     try {
       const target = S.target;
-      const src = S.sources[c.key];
-      const media = c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
+      const media = mediaFrom(c);
       const res = await userbot.call('tg_publish', {
         ...(media ? { media_from: media } : {}),
-        chat: target.username || String(target.id), hash: target.hash || undefined, html: compose(c.draft.body),
+        chat: target.username || String(target.id), hash: target.hash || undefined, html: withCover(compose(c.draft.body)),
         ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
       }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
       c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
@@ -431,14 +462,17 @@ export function createChannel({
       const done = hours
         ? t('🕒 Scheduled for {when}: it will appear in the channel automatically.', { when: new Date(now() + hours * 3_600_000).toISOString().slice(11, 16) + ' UTC' })
         : t('✅ Published');
-      if (c.draftMsg) await edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(done)}${hours ? '' : `\n<a href="${escapeHtml(res.url)}">${escapeHtml(urlText(res.url))}</a>`}\n──────────\n${compose(c.draft.body)}`).catch(() => {});
+      dropCover(c);
+      await clearButtons(c.draftMsg);
+      await post(`${escapeHtml(done)}${hours ? '' : `\n<a href="${escapeHtml(res.url)}">${escapeHtml(urlText(res.url))}</a>`}`, null, c.draftMsg || where()).catch(() => {});
     } catch (error) {
       const msg = String(error.message || error).slice(0, 300);
       // A timeout can hide a post that did go through; anything the server refused clearly did not.
       c.status = 'draft';
       if (/timeout|exited|unreadable|HTTP 5/i.test(msg)) c.publishUncertain = true;
       c.updatedAt = now();
-      await post(`⚠️ ${escapeHtml(t('Publishing failed: {reason}', { reason: msg }))}`, draftKeyboard(c), c.draftMsg || where()).catch(() => {});
+      if (c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: draftKeyboard(c) }).catch(() => {});
+      await post(`⚠️ ${escapeHtml(t('Publishing failed: {reason}', { reason: msg }))}`, null, c.draftMsg || where()).catch(() => {});
     } finally { busy.delete(c.id); store.save(); }
   }
 
@@ -600,6 +634,7 @@ export function createChannel({
         case 'tr':
           if (!['carded', 'queued'].includes(c.status)) return ack(t('Already handled'));
           return runDraft(c, {}, ack, c.card || here);
+        case 'nop': return ack();
         case 'sk':
           if (['published', 'scheduled', 'publishing'].includes(c.status)) return ack(t('Already handled'));
           c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Skipped'));
@@ -617,7 +652,8 @@ export function createChannel({
         case 'cx':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Cancelled'));
-          return c.draftMsg && edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(t('✖️ Cancelled'))}\n──────────\n${compose(c.draft.body)}`).catch(() => {});
+          dropCover(c);
+          return c.draftMsg && post(escapeHtml(t('✖️ Cancelled')), null, c.draftMsg).then(() => clearButtons(c.draftMsg)).catch(() => {});
         case 'pub': return publish(c, 0, ack);
         case 'sch': return publish(c, Math.min(48, Math.max(1, Number(parts[3]) || 2)), ack);
         default: return ack();

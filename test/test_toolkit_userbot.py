@@ -77,6 +77,14 @@ class ChannelFeedTests(unittest.TestCase):
         self.assertEqual(tg_core.message_links(m), ['https://example.org/a', 'https://example.org/b'])
         self.assertEqual(tg_core.message_links(NS()), [])
 
+    def test_links_from_webpage_preview(self):
+        page = NS(url='https://x.com/someone/status/2134162240869916889')
+        m = NS(get_entities_text=lambda: [], media=NS(webpage=page))
+        self.assertEqual(tg_core.message_links(m), ['https://x.com/someone/status/2134162240869916889'])
+        dup = NS(get_entities_text=lambda: [(NS(url=page.url), 'x')], media=NS(webpage=page))
+        self.assertEqual(tg_core.message_links(dup), [page.url])
+        self.assertEqual(tg_core.message_links(NS(get_entities_text=lambda: [], media=NS(webpage=NS(url=None)))), [])
+
     def test_feed_item_shape(self):
         m = msg(42, 10, 900, text='x' * 5000)
         m.media, m.grouped_id, m.fwd_from = object(), None, None

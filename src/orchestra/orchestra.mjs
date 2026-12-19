@@ -561,7 +561,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     }
     save();
     // Ordinary results are recorded above, but only explicit subscriptions wake the leader.
-    if (!meta.leader && (target || convId || task.id != null)) {
+    if (!meta.leader && outcome !== 'stopped' && (target || convId || task.id != null)) {
       scheduler.observe({ event:ok?'completed':'failed', target:convId || target || `new:${task.id}`, text });
     }
     if (meta.meeting) {

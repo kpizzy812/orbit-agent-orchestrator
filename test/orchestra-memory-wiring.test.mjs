@@ -8,7 +8,7 @@ import { createOrchestra } from '../src/orchestra/orchestra.mjs';
 function fixture(t) {
   const dir = mkdtempSync(join(tmpdir(), 'orch-mem-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const calls = { finish: [], recall: [] };
+  const calls = { finish: [], recall: [], observed: [] };
   const memory = {
     context: () => '',
     finish: event => calls.finish.push(event),
@@ -16,7 +16,7 @@ function fixture(t) {
   };
   const state = { onboarding: { step: 'done' } };
   const bus = createOrchestra({ dir, state, memory, sessions: () => [], agents: () => ['agy'], projects: () => ['demo', 'other'], save: () => {},
-    scheduler: { observe() {}, list: () => [], cancel() {} }, submit: async () => ({}), notifyApproval: async () => ({}), owner: 1 });
+    scheduler: { observe: e => calls.observed.push(e.event), list: () => [], cancel() {} }, submit: async () => ({}), notifyApproval: async () => ({}), owner: 1 });
   bus.configure({ chatId: 1, threadId: 1, agent: 'agy' });
   return { bus, calls, generation: state.orchestra.generation };
 }
@@ -29,6 +29,7 @@ test('an owner stop reaches memory as its own outcome', async t => {
   assert.equal(calls.finish[0].outcome, 'stopped');
   assert.equal(calls.finish[0].ok, false);
   assert.equal(calls.finish[1].outcome, undefined);
+  assert.deepEqual(calls.observed, ['failed']);
 });
 
 test('the leader also recalls the cards of the current project, not only its own', t => {

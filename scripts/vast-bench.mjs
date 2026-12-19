@@ -100,14 +100,15 @@ async function runModel(task, repo, dir) {
     args = vast.buildArgs({ prompt: task.text, role: 'worker', codeMode: mode === 'self' ? 'self' : 'contractor', disallowedTools: ['WebSearch', 'EnterWorktree'], appendSystemPrompt: null,
       bridgePath: mode === 'contract' ? path.join(root, 'scripts', 'agent-bridge.mjs') : null });
     env = vastAgentEnv({ ...process.env, ...(mode === 'contract' ? { AGY_FILE_SOCKET: sock, AGY_FILE_TOKEN: token, AGY_CLOUD_CONTRACT: '1', PROJECTS_DIR: dir } : {}) }, process.env.VAST_ENDPOINT || 'http://127.0.0.1:4100');
-    delete env.BOT_TOKEN;
-    for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM/i.test(k)) delete env[k];
+    // No production secrets reach the task: drop everything that looks like a credential or bot setting.
+    for (const k of Object.keys(env)) if (k !== 'ANTHROPIC_AUTH_TOKEN' && /^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM|TOKEN|SECRET|PASSWORD|API_KEY|_KEY$|^BOT_|^OWNER_ID|^TG_|^TELEGRAM|^ORBIT_/i.test(k)) delete env[k];
   }
   const t0 = Date.now();
-  const child = spawn(bin, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(bin, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  const killGroup = (sig) => { try { process.kill(-child.pid, sig); } catch { /* gone */ } };
   let buf = '', err = '';
   child.stderr.on('data', (d) => { err = (err + d).slice(-500); });
-  const timeout = setTimeout(() => child.kill('SIGTERM'), Number(process.env.RUN_TIMEOUT_MS) || 20 * 60_000);
+  const timeout = setTimeout(() => killGroup('SIGTERM'), Number(process.env.RUN_TIMEOUT_MS) || 20 * 60_000);
   child.stdout.on('data', (d) => {
     buf += d; let i;
     while ((i = buf.indexOf('\n')) >= 0) {
@@ -127,7 +128,7 @@ async function runModel(task, repo, dir) {
     }
   });
   await new Promise((r) => child.on('close', (code) => { rec.exit = code; r(); }));
-  clearTimeout(timeout);
+  clearTimeout(timeout); killGroup('SIGKILL'); // nothing the model started may outlive the task
   rec.seconds = Math.round((Date.now() - t0) / 1000);
   if (err && rec.exit) rec.stderr = err;
   return rec;

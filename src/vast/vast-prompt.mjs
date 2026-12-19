@@ -13,6 +13,7 @@ const CODE_CONTRACTOR = `## Code is written by a contractor, not by you
 const CODE_SELF = `## You write the code yourself
 - Read the relevant code first (search the repository, open the files you will touch) and follow the existing style, naming, error handling and test conventions of the project.
 - Make the smallest correct change that solves the task; no unrelated edits, no leftover debug code, no workarounds that only silence a symptom. Update or add tests for the behaviour you changed.
+- Never start the application or the bot itself, and never leave a long-running process behind: run only the project's tests, always under a time limit (for example `timeout 120 node --test <file>`).
 - Run the project's tests (the narrowest relevant command first, then the wider suite if cheap) and fix failures before you report. Do not commit unless asked.
 - End with a short report: what changed, which tests you ran and their result.
 `;

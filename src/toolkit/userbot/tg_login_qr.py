@@ -61,8 +61,9 @@ async def main() -> None:
                 await qr.recreate()
             except errors.SessionPasswordNeededError:
                 st("PASSWORD")
+                pw_deadline = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=float(arg("--pw-minutes", 10)))
                 while not os.path.exists(pwfile):
-                    if dt.datetime.now(dt.timezone.utc) > deadline:
+                    if dt.datetime.now(dt.timezone.utc) > pw_deadline:
                         st("EXPIRED")
                         return
                     await asyncio.sleep(2)

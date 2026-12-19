@@ -107,7 +107,7 @@ async function runModel(task, repo, dir) {
   const child = spawn(bin, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let buf = '', err = '';
   child.stderr.on('data', (d) => { err = (err + d).slice(-500); });
-  const timeout = setTimeout(() => child.kill('SIGTERM'), Number(process.env.RUN_TIMEOUT_MS) || 1200000);
+  const timeout = setTimeout(() => child.kill('SIGTERM'), Number(process.env.RUN_TIMEOUT_MS) || 20 * 60_000);
   child.stdout.on('data', (d) => {
     buf += d; let i;
     while ((i = buf.indexOf('\n')) >= 0) {

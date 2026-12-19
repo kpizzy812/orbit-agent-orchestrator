@@ -142,6 +142,11 @@ export function messageToHtml(text, entities = []) {
   return sanitizeHtml(out);
 }
 
+// Telegram renders consecutive <p> blocks without a gap, so a post gets an explicit blank line between paragraphs, like the
+// owner's own posts. Applied once, when the post is composed, so the preview, the bot and the userbot send the same HTML.
+export const PARAGRAPH_GAP = '<p><br/></p>';
+export const spaceParagraphs = (html) => String(html ?? '').replace(/<\/p>\s*(?=<p>)/g, `</p>${PARAGRAPH_GAP}`);
+
 // A cover goes under the first heading when the post opens with one, otherwise on top.
 export const COVER_TAG = '<img src="tg://photo?id=cover"/>';
 export function withCover(html) {

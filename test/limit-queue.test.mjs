@@ -240,3 +240,13 @@ test('after the wave the summary reports what was continued', async () => {
   await runLimitTick(state, mkDeps(), NOW + 61 * MIN + LIMIT_DEFAULTS.slackMs);
   assert.equal(summaryText(state, 'UTC', NOW + 62 * MIN), '✅ The limit has reset: 2 paused tasks continued.');
 });
+
+test('summary names the agent that is actually limited', () => {
+  const state = {};
+  hold(state, 1, { task: { agentId: 'codex' } });
+  const text = summaryText(state, 'UTC', NOW);
+  assert.match(text, /Codex limit/);
+  assert.doesNotMatch(text, /Claude/);
+  hold(state, 2);
+  assert.match(summaryText(state, 'UTC', NOW), /Codex\/Claude limit|Claude\/Codex limit/);
+});

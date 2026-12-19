@@ -46,6 +46,7 @@ export default {
   "🕒 Scheduled for {when}: it will appear in the channel automatically.": "🕒 Отложено на {when}: пост выйдет в канале сам.",
   "✅ Published": "✅ Опубликовано",
   "Publishing failed: {reason}": "Не удалось опубликовать: {reason}",
+  "{reason}. Check that the bot is an admin of the channel with the right to post, and that TELEGRAM_POST_CHANNEL points to it.": "{reason}. Проверьте, что бот админ канала с правом публикации, а TELEGRAM_POST_CHANNEL указывает на него.",
   "Channel assistant": "Помощник канала",
   "Status: on. I look for news and ask before every post.": "Статус: включён. Ищу новости и спрашиваю перед каждым постом.",
   "Status: off.": "Статус: выключен.",

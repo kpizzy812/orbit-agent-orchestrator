@@ -43,7 +43,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 
 export function createChannel({
   dir, owner, tg, send, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
-  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null, postChannel = '',
+  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -509,6 +509,9 @@ export function createChannel({
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
     try {
       const target = S.target;
+      // A target typed by hand has no access hash: take it from the channels this account administers (the userbot needs it).
+      const own = (S.ownChannels || []).find((o) => (target.id && o.id === target.id) || (target.username && o.username?.toLowerCase() === target.username.toLowerCase()));
+      if (own && (!target.hash || !target.id)) { target.id = target.id || own.id; target.hash = target.hash || own.hash; store.save(); }
       const html = compose(c.draft.body);
       // The bot is the channel admin: it posts immediately (same Rich Message path as the preview). Telegram scheduled
       // posts need the userbot, which is also the fallback when the bot is not configured for this channel.
@@ -516,7 +519,7 @@ export function createChannel({
       let res;
       if (viaBot) {
         const cover = await coverOf(c);
-        const sent = await sendRich({
+        const sent = await (publishRich ? (body) => publishRich(c.id, body) : sendRich)({
           chat_id: target.id ? `-100${target.id}` : `@${target.username}`,
           rich_message: { html: cover ? withCover(html) : html, ...(cover ? { media: [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }] } : {}) },
           ...(cover ? { cover } : {}),
@@ -541,7 +544,10 @@ export function createChannel({
       await clearButtons(c.draftMsg);
       await post(`${escapeHtml(done)}${hours ? '' : `\n<a href="${escapeHtml(res.url)}">${escapeHtml(urlText(res.url))}</a>`}`, null, c.draftMsg || where()).catch(() => {});
     } catch (error) {
-      const msg = String(error.message || error).slice(0, 300);
+      let msg = String(error.message || error).slice(0, 300);
+      if (/not authorized|forbidden|not enough rights|chat not found|administrator|rights to/i.test(msg)) {
+        msg = t('{reason}. Check that the bot is an admin of the channel with the right to post, and that TELEGRAM_POST_CHANNEL points to it.', { reason: msg.replace(/\.$/, '') }).slice(0, 400);
+      }
       // A timeout can hide a post that did go through; anything the server refused clearly did not.
       c.status = 'draft';
       if (/timeout|exited|unreadable|HTTP 5/i.test(msg)) c.publishUncertain = true;

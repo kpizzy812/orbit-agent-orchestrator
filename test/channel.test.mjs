@@ -31,9 +31,9 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, folders, postChannel = '', failTopic = false } = {}) {
+function harness({ feed = [], draft, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [];
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
   let topicFails = failTopic;
@@ -66,9 +66,11 @@ function harness({ feed = [], draft, folders, postChannel = '', failTopic = fals
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
     run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
+    ...(viaGateway ? { publishRich: async (id, body) => { gw.push({ id, body }); if (gatewayError) throw new Error(gatewayError); return { message_id: 321 }; },
+      sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
 const fresh = (h) => new Date(h.clock - 3_600_000).toISOString();
@@ -571,6 +573,59 @@ test('the channel admin bot posts the Rich Message itself; scheduling and unconf
   await h3.channel.callback(cbq(`ch:tr:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
   await h3.channel.callback(cbq(`ch:pub:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
   assert.equal(h3.calls.filter((c) => c.tool === 'tg_publish').length, 1, 'the bot never posts to a channel it is not configured for');
+});
+
+test('under the gateway the channel post goes through the gateway publish call with the card id, not a direct chat request', async () => {
+  const h = harness({ feed: [post()], postChannel: '@demo_channel', viaGateway: true });
+  await started(h);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  await h.channel.poll();
+  const cid = cidOf(lastCard(h));
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  assert.equal(h.gw.length, 1);
+  assert.equal(h.gw[0].id, cid);
+  assert.match(h.gw[0].body.rich_message.html, /<h1>/);
+  assert.equal(h.channel.state.candidates[cid].status, 'published');
+  assert.match(h.channel.state.candidates[cid].publishedUrl, /t\.me\/demo_channel\/321/);
+});
+
+test('a refused channel post explains what to check and keeps the draft', async () => {
+  const h = harness({ feed: [post()], postChannel: '@demo_channel', viaGateway: true, gatewayError: 'Forbidden: not enough rights to send messages' });
+  await started(h);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  await h.channel.poll();
+  const cid = cidOf(lastCard(h));
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  assert.equal(h.channel.state.candidates[cid].status, 'draft');
+  assert.ok(h.sent.some((m) => /Publishing failed: .*not enough rights.*admin of the channel/.test(m.body)));
+});
+
+test('a hand-typed target gets its access hash from the administered channels', async () => {
+  const h = harness({ feed: [post()] });
+  await started(h);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'target @demo_channel');
+  h.channel.state.target = { id: 0, hash: '', username: 'demo_channel', title: 'demo_channel' };
+  await h.channel.poll();
+  const cid = cidOf(lastCard(h));
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  const pub = h.calls.find((c) => c.tool === 'tg_publish');
+  assert.equal(pub.args.hash, '999');
+});
+
+test('the writing prompt makes the author tell the news and forbids reviewing the source', async () => {
+  const h = harness({ feed: [post()] });
+  await started(h);
+  await h.channel.poll();
+  const cid = cidOf(lastCard(h));
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
+  const prompt = h.prompts.at(-1);
+  assert.match(prompt, /not a reviewer of the source post/);
+  assert.match(prompt, /Forbidden: remarks like "the source has no details/);
+  assert.match(prompt, /ONLY from the author's own example posts/);
+  assert.ok(prompt.indexOf('Voice rules') < prompt.indexOf('<source_post>'));
 });
 
 test('freshness: an old source post never becomes a card, even for a source that already has a cursor', async () => {

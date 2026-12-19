@@ -12,7 +12,7 @@ import { createSetupServer, setupEndpoints } from './tenant-tma.mjs';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { verifyVoicePost } from '../voice/voice-approval.mjs';
-import { approvedPost, richForm } from '../bot/telegram-post.mjs';
+import { approvedPost, richForm, channelAssistantPost } from '../bot/telegram-post.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
@@ -292,6 +292,17 @@ function startWorker(user, pending = []) {
         if (child.connected) child.send({type:'response',id,result});
         return;
       }
+      // The channel assistant's post: the destination is only ever the configured TELEGRAM_POST_CHANNEL, never a payload
+      // address, and it needs the owner's own button press (ch:pub:<id>) within the last minute.
+      if (method === 'publishChannelPost' && user.admin) {
+        const key = `ch:${payload?.id}`;
+        const vote = worker.postVotes.get(key);
+        worker.postVotes.delete(key);
+        const post = channelAssistantPost(payload, vote, process.env.TELEGRAM_POST_CHANNEL);
+        const result = await telegram(post.method, post.body);
+        if (child.connected) child.send({type:'response',id,result});
+        return;
+      }
       if (!authorizeWorkerRequest(user.telegramId, method, payload, worker.files, worker.callbacks, worker.paths,
         user.admin ? worker.chats : null)) {
         throw new Error('Request not authorized for this user');
@@ -381,9 +392,10 @@ async function dispatch(update) {
   if (message) for (const fileId of collectFileIds(message)) remember(worker.files, fileId);
   if (callback?.id) remember(worker.callbacks, callback.id);
   const vote = user.admin && callback?.id && /^orch:yes:([a-f0-9]{20})(?::\d{1,2})?$/.exec(callback.data);
-  if (vote) {
+  const channelVote = user.admin && callback?.id && /^ch:pub:([a-f0-9]{6})$/.exec(callback.data);   // channel assistant: "Publish"
+  if (vote || channelVote) {
     for (const [key,ts] of worker.postVotes) if (Date.now()-ts > 60000) worker.postVotes.delete(key);
-    worker.postVotes.set(vote[1],Date.now());
+    worker.postVotes.set(vote ? vote[1] : `ch:${channelVote[1]}`,Date.now());
   }
   // Telegram delivers updates serially; worker may handle several tasks concurrently.
   await new Promise((resolve, reject) => worker.child.send({ type: 'update', update }, (err) => err ? reject(err) : resolve()));

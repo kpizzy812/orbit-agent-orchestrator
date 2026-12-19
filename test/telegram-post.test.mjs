@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { formatMarkdownToHtml as fmt } from '../src/bot/telegram-format.mjs';
-import { preparePost, approvedPost, validatePost, richForm } from '../src/bot/telegram-post.mjs';
+import { preparePost, approvedPost, validatePost, richForm, channelAssistantPost } from '../src/bot/telegram-post.mjs';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
 
 const channel='@demo_channel';
@@ -170,4 +170,14 @@ test('Siri can propose a channel post but cannot publish without the Telegram bu
   assert.equal(published.length,0);
   await click(true);
   assert.equal(published.length,1);
+});
+
+test('channel assistant post: fresh owner vote, configured channel only, never a payload address',()=>{
+  const now=1_000_000, payload={id:'abc123',chat_id:-1009,rich_message:{html:'<h1>Hi</h1>'},cover:'Zm9v'};
+  const post=channelAssistantPost(payload,now-1000,channel,now);
+  assert.deepEqual(post,{method:'sendRichMessage',body:{chat_id:channel,rich_message:{html:'<h1>Hi</h1>'},cover:'Zm9v'}});
+  assert.throws(()=>channelAssistantPost(payload,undefined,channel,now),/owner confirmation/);
+  assert.throws(()=>channelAssistantPost(payload,now-61000,channel,now),/owner confirmation/);
+  assert.throws(()=>channelAssistantPost(payload,now-1000,'',now),/TELEGRAM_POST_CHANNEL/);
+  assert.throws(()=>channelAssistantPost({rich_message:{html:''}},now-1000,channel,now),/Invalid post/);
 });

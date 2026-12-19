@@ -1499,6 +1499,12 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   dir: path.join(DATA_DIR, 'channel'), owner: OWNER_ID, userbot: createUserbot({ env: ENV }),
   tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
   sendRich: (body) => sendRichPost('sendRichMessage', body), postChannel: ENV.TELEGRAM_POST_CHANNEL,
+  // Under the gateway the worker may not address a channel itself: the gateway posts to TELEGRAM_POST_CHANNEL after the owner's button press.
+  ...(WORKER_MODE ? { publishRich: async (id, body) => {
+    const response = await gatewayCall('publishChannelPost', { id, rich_message: body.rich_message, ...(body.cover ? { cover: body.cover } : {}) });
+    if (!response?.ok) throw new Error(response?.description || t('Publishing error'));
+    return response.result;
+  } } : {}),
   run: (prompt) => {
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
     return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);

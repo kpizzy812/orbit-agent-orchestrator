@@ -181,19 +181,23 @@ export function usageLine(usage) {
   return usage ? t('Usage: 5 hours {five}, week {week}.', { five: pct(usage.fiveHour), week: pct(usage.week) }) : '';
 }
 
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'agy', vast: 'Vast' };
+export const agentTitle = (id) => AGENT_NAMES[id] || (id ? String(id) : 'Claude');
+
 export function summaryText(state, tz, now = Date.now()) {
   const s = limitSummary(state, now);
+  const agent = [...new Set(waitingEntries(state).map(e => agentTitle(e.agentId)))].join('/') || 'Claude';
   const kind = { weekly: t('weekly'), opus: t('Opus'), five_hour: t('5-hour'), usage: '' };
   const label = s.kinds.length === 1 && kind[s.kinds[0]] ? ` (${kind[s.kinds[0]]})` : '';
   if (!s.waiting) {
-    return s.resumed ? t('✅ The limit has reset: {n} paused tasks continued.', { n: s.resumed }) : t('The Claude limit is not active.');
+    return s.resumed ? t('✅ The limit has reset: {n} paused tasks continued.', { n: s.resumed }) : t('The {agent} limit is not active.', { agent });
   }
   const reset = formatOwnerReset(s.until, tz);
   const lines = [reset
-    ? t('⏸ Claude limit{label} until {reset}: {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
-      label, reset, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })
-    : t('⏸ Claude limit{label} (reset time unknown): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
-      label, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
+    ? t('⏸ {agent} limit{label} until {reset}: {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
+      agent, label, reset, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })
+    : t('⏸ {agent} limit{label} (reset time unknown): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
+      agent, label, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
   if (s.resumed) lines.push(t('Already continued: {n}.', { n: s.resumed }));
   if (s.deferred) lines.push(t('Waiting: the {window} window is {used} full.', { window: s.deferred.window === 'week' ? t('weekly') : t('5-hour'), used: `${Math.round(s.deferred.used * 100)}%` }));
   else if (s.nextWaveAt) {

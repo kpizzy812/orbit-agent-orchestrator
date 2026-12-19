@@ -275,4 +275,6 @@ export default {
   '{h} h {m} min': '{h} ч {m} мин',
   'default model': 'модель по умолчанию',
   'Task': 'Задача',
+  'GPT-Live: the fast voice brain is on': 'GPT-Live: быстрый голосовой мозг включён',
+  'GPT-Live needs VOICE_FAST_BRAIN=1': 'Для GPT-Live нужен VOICE_FAST_BRAIN=1',
 };

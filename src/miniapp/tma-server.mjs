@@ -220,6 +220,18 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
           return api.voiceStream.subscribe(req, res);
         case 'POST /api/orchestra/stt':
           return json(res, 200, await api.transcribe(req));
+        case 'GET /api/orchestra/live':
+          return json(res, 200, api.live ? api.live.status() : { available: false, reason: 'key' });
+        case 'POST /api/orchestra/live/session':
+        case 'POST /api/orchestra/live/ask':
+        case 'POST /api/orchestra/live/video':
+        case 'POST /api/orchestra/live/beat':
+        case 'POST /api/orchestra/live/end': {
+          if (!api.live) return json(res, 503, { error: 'GPT-Live is not configured' });
+          const body = await readBody(req);
+          const action = { session: 'start', ask: 'ask', video: 'setVideo', beat: 'beat', end: 'end' }[route.slice(route.lastIndexOf('/') + 1)];
+          return json(res, 200, await api.live[action](body));
+        }
         case 'GET /api/orchestra':
           return json(res, 200, await api.orchestra());
         case 'POST /api/orchestra/interrupt': return await interruptVoice(false);

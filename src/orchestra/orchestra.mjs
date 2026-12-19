@@ -477,6 +477,12 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     parts.push(t('Call format: a single JSON, for example {"action":"sessions"}. The bot passes the JSON to orchestra-call.mjs itself.'));
     return parts.join('\n');
   }
+  // The compact persona (SOUL) for an external realtime voice model. It carries style only: no memory, no session data.
+  function liveStyle() {
+    requireThat(enabled(), t('Enable /orchestrator on first.'));
+    requireThat(!privacy.leaderPrivate(s.agent), t('Voice is off in private orchestrator mode: speech goes through cloud services.'));
+    return style(true);
+  }
   // Exact matches only: never consume an instruction appended to a status query.
   function quickReply(text) {
     if (!enabled()) return;
@@ -625,5 +631,5 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       save();
     });
   }
-  return { setSoulMode, approvals, quickReply, voiceContext, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
+  return { setSoulMode, approvals, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
 }

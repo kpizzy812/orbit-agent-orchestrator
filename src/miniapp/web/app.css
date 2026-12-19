@@ -510,3 +510,11 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
   display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:3; line-clamp:3; }
 .voice .live.open .live-text { display:block; max-height:30vh; overflow-y:auto; }
 .voice .live-x { flex:none; width:32px; height:32px; border:0; border-radius:50%; background:transparent; color:var(--text-2); font-size:16px; cursor:pointer; }
+
+/* GPT-Live */
+.voice .live-setting { display: grid; gap: 10px; }
+.voice .live-setting > label { display: block; }
+.voice .live-setting select { display: block; width: 100%; margin-top: 4px; font-size: 16px; }
+.voice .controls .share-screen, .voice .controls .share-camera { flex: none; min-width: 46px; }
+.voice .controls :is(.share-screen, .share-camera)[aria-pressed="true"] { background: var(--accent); color: #fff; }
+.voice.live-mode .controls .interrupt { display: none; }

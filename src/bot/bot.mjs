@@ -63,6 +63,7 @@ import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
+import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
   listExternalAgyChats,
@@ -3063,13 +3064,22 @@ async function runTaskBody(task) {
 
   const jobId = jobSeq++;
   let statusMsgId = null;
+  const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx);
+  const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
+  const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
+  const statusBase = (elapsedSec, accNow = null) => ({
+    title: statusTitleText, project: label, agentName: agent.shortName,
+    model: resolveModel({ agent, model: statusModel, acc: accNow }), effort: resolveEffort({ agent, effort: statusEffort }),
+    elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
+  });
   const quietCheck = task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
   if (!quietCheck && !task.orchestra?.voice) try {
     const sent = await tgSend(
       chatId,
       threadId,
-      t('⏳ [{convId}] {status}\n🌿 Start: {launchBranch} · {cwd}{siblingWarn}', { convId: formatTag(convId), status: audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId) ? t('Transcribing voice message...') : t('Thinking...'), launchBranch, cwd, siblingWarn }),
+      renderStatus({ ...statusBase(0), action: audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId) ? t('Transcribing voice message...') : t('Thinking...'), note: siblingNote }),
       {
+        parse_mode: 'HTML',
         ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
         reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
       }
@@ -3359,7 +3369,7 @@ async function runTaskBody(task) {
       if (!body || (task.orchestra?.automatic && body === '[QUIET]')) return;
       const first = liveTexts.length === 0;
       const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
-      const header = t('⏳ [{convId}] {elapsed}s\n🌿 Start: {launchBranch} · {cwd}', { convId: formatTag(acc.convId), elapsed, launchBranch, cwd });
+      const header = liveHeader({ title: statusTitleText, project: formatTag(acc.convId), elapsedSec: elapsed });
       const shown = voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body;
       const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
       if (!ids.length) return;
@@ -3386,9 +3396,9 @@ async function runTaskBody(task) {
     const now = Date.now();
     if (!force && now - lastEditAt < 2000) return;
     const elapsed = Math.max(1, Math.round((now - startedAt) / 1000));
-    const preview = !liveTexts.length && acc.streamed.trim() ? `\n\n${acc.streamed.trim().slice(-450)}` : '';
-    const helpers = [...jobObj.subagents.values()].map((item) => `↳ ${item.name} · ${item.model} · ${item.effort}: ${item.action}`).join('\n');
-    const nextText = t('⏳ [{convId}] {elapsed}s\n🌿 Start: {launchBranch} · {cwd}\n{action}{helpers}{siblingWarn}{preview}', { convId: formatTag(acc.convId), elapsed, launchBranch, cwd, action: acc.action, helpers: helpers ? `\n${helpers}` : '', siblingWarn, preview }).slice(0, 3900);
+    const lastWords = liveTexts.length ? liveTexts[liveTexts.length - 1] : acc.streamed;
+    const helpers = [...jobObj.subagents.values()].map((item) => `${item.name} · ${item.model} · ${item.effort}: ${item.action}`);
+    const nextText = renderStatus({ ...statusBase(elapsed, acc), action: acc.action, helpers, note: siblingNote, last: lastWords });
     if (nextText === lastStatusText) return;
     lastStatusText = nextText;
     lastEditAt = now;
@@ -3397,6 +3407,7 @@ async function runTaskBody(task) {
         chat_id: chatId,
         message_id: statusMsgId,
         text: nextText,
+        parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
       });
     } catch {}

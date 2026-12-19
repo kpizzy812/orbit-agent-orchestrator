@@ -575,4 +575,6 @@ export default {
   'Settings are available to the administrator only.': 'Настройки доступны только администратору.',
   'Action failed': 'Не удалось выполнить действие',
   'Bot settings and Vast / Hugging Face keys': 'Настройки бота и ключи Vast / Hugging Face',
+  "The Claude CLI was not found on this server.": "Claude CLI не найден на этом сервере.",
+  "Channel assistant: news cards, rewrite, publish": "Помощник канала: карточки новостей, переписывание, публикация",
 };

@@ -1,0 +1,697 @@
+// Channel assistant ("📣 Channel"): collects fresh posts from source channels chosen by the owner, shows each candidate
+// as a card, rewrites the chosen ones in the owner's voice and publishes ONLY after an explicit button press.
+// Nothing here posts on its own. Telegram access (sending, the userbot, the model) is injected, so the whole flow is testable.
+import { data, t } from '../i18n.mjs';
+import { createChannelStore, DAY } from './store.mjs';
+import { findDuplicate, fingerprint } from './dedupe.mjs';
+import { editPrompt, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
+import {
+  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength,
+} from './text.mjs';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+const MIN_TEXT = 60;               // shorter posts are reactions, not news
+const PREVIEW_MAX = 3900;          // draft preview = header + post, one Telegram message
+const FOOTER_MAX = 900;
+const PENDING_MS = 30 * 60_000;
+const CHUNK = 8;                   // channels per userbot call (its own limiter allows 20 calls a minute)
+const PAGE = 8;
+const TOPIC_HOURS = 30 * 24;
+const MAX_CANDIDATE_AGE = DAY;     // a card nobody saw for a day is stale news
+
+const adWords = () => data('channel.ad_words', ['#ad', '#promo', '#sponsored', 'sponsored', 'advertisement', 'promo code']);
+const digestWords = () => data('channel.digest_words', ['today in crypto', 'weekly recap', 'monthly recap', 'news roundup', 'daily digest', 'this week in']);
+const boostWords = () => data('channel.boost_words', ['claude', 'anthropic', 'openai', 'gemini', 'chatgpt', 'agent', 'bitcoin', 'btc', 'ethereum', 'solana',
+  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin']);
+const folderHints = () => data('channel.folders', ['crypto', 'ai news']);
+
+const btn = (text, cb) => ({ text, callback_data: cb });
+const clip = (s, n) => (String(s).length > n ? `${String(s).slice(0, n - 1)}…` : String(s));
+const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+const urlText = (url) => String(url).replace(/^https?:\/\//, '');
+// "5 min", "3 h", "2 d": units go through the catalog so the card reads naturally in the owner's language.
+const ago = (ms) => {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m < 60) return t('{n} min', { n: m });
+  if (m < 48 * 60) return t('{n} h', { n: Math.round(m / 60) });
+  return t('{n} d', { n: Math.round(m / 1440) });
+};
+const hasAny = (text, words) => { const low = text.toLowerCase(); return words.some((w) => low.includes(w.toLowerCase())); };
+
+export function createChannel({
+  dir, owner, tg, send, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
+  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800,
+}) {
+  const store = createChannelStore(dir, { now });
+  const S = store.state;
+  const busy = new Set();
+  let polling = false;
+
+  // A restart mid-flight must not leave a card stuck: drafting goes back to its card, an unconfirmed publish is flagged.
+  for (const c of Object.values(S.candidates)) {
+    if (c.status === 'drafting') c.status = c.draft ? 'draft' : 'carded';
+    if (c.status === 'publishing') { c.status = 'draft'; c.publishUncertain = true; }
+  }
+  store.save();
+
+  // ---- helpers ----------------------------------------------------------------------------------------------
+  const where = () => S.delivery || { chatId: owner, threadId: 0 };
+  const post = (text, markup, to = where()) => send(to.chatId, to.threadId, text,
+    { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, ...(markup ? { reply_markup: markup } : {}) });
+  const edit = (chatId, messageId, text, markup) => tg('editMessageText', {
+    chat_id: chatId, message_id: messageId, text, parse_mode: 'HTML', link_preview_options: { is_disabled: true },
+    reply_markup: markup || { inline_keyboard: [] },
+  });
+  const sameLocation = (a, b) => a && b && a.chatId === b.chatId && (a.threadId || 0) === (b.threadId || 0);
+  const sources = () => Object.values(S.sources);
+  const enabledSources = () => sources().filter((s) => s.enabled);
+  const persona = () => loadPersona(dir);
+  const footerLimit = () => PREVIEW_MAX - 100 - visibleLength(S.footer || '') - (S.footer ? 2 : 0);
+  const compose = (body) => (S.footer ? `${body}\n\n${S.footer}` : body);
+  const targetLabel = () => (S.target ? (S.target.username ? `${S.target.title} (@${S.target.username})` : S.target.title) : t('not chosen'));
+
+  function allowedLinks(c, extra = []) {
+    return new Set([c.url, ...(c.links || []), ...extra].map(canonicalUrl).filter(Boolean));
+  }
+
+  // ---- delivery place ------------------------------------------------------------------------------------------
+  async function ensureDelivery(here) {
+    if (S.delivery) return S.delivery;
+    const forum = here?.isForum && here.chatId < 0 ? here.chatId : orchestraChat();
+    if (createTopic && forum && forum < 0) {
+      try {
+        const threadId = await createTopic(forum, t('📣 Channel'));
+        if (threadId) { S.delivery = { chatId: forum, threadId }; store.save(); return S.delivery; }
+      } catch (error) { log({ event: 'channel_topic_failed', error: String(error.message).slice(0, 120) }); }
+    }
+    S.delivery = { chatId: owner, threadId: 0 };
+    store.save();
+    return S.delivery;
+  }
+
+  // ---- sources ------------------------------------------------------------------------------------------------
+  function loadLegacy() {
+    try {
+      const rows = JSON.parse(readFileSync(join(dir, 'legacy-sources.json'), 'utf8'));
+      return (Array.isArray(rows) ? rows : []).filter((r) => /^[A-Za-z][\w]{3,31}$/.test(r?.channel_username || ''))
+        .map((r) => ({ username: r.channel_username, title: String(r.channel_name || r.channel_username).slice(0, 80) }));
+    } catch { return []; }
+  }
+
+  function upsert(patch) {
+    const old = S.sources[patch.key] || { enabled: false };
+    S.sources[patch.key] = { ...old, ...patch, enabled: old.enabled };
+    return S.sources[patch.key];
+  }
+
+  async function discover() {
+    const found = await userbot.call('tg_folders');
+    const targetId = S.target?.id;
+    const folders = [];
+    const live = new Set();
+    S.ownChannels = [];
+    for (const f of found.folders || []) {
+      const keys = [];
+      for (const ch of f.channels || []) {
+        if (ch.own || ch.id === targetId) {
+          if (ch.own && !S.ownChannels.some((o) => o.id === ch.id)) S.ownChannels.push({ id: ch.id, hash: ch.hash, username: ch.username, title: ch.title });
+          continue;
+        }
+        const key = String(ch.id);
+        upsert({ key, id: ch.id, hash: ch.hash, username: ch.username, title: ch.title, folder: f.title, origin: 'folder' });
+        live.add(key); keys.push(key);
+      }
+      if (keys.length) folders.push({ title: f.title, keys });
+    }
+    const byName = new Map(sources().filter((s) => s.username).map((s) => [s.username.toLowerCase(), s]));
+    const legacyKeys = [];
+    for (const row of loadLegacy()) {
+      const known = byName.get(row.username.toLowerCase());
+      if (known) continue;                                  // already offered through a folder
+      const key = `u:${row.username.toLowerCase()}`;
+      upsert({ key, id: 0, hash: '', username: row.username, title: row.title, folder: '', origin: 'legacy' });
+      live.add(key); legacyKeys.push(key);
+    }
+    if (legacyKeys.length) folders.push({ title: t('Earlier sources'), keys: legacyKeys, legacy: true });
+    for (const s of sources()) if (!live.has(s.key) && s.origin !== 'manual' && !s.enabled) delete S.sources[s.key];
+    const hints = folderHints().map((x) => x.toLowerCase());
+    for (const f of folders) f.recommended = hints.some((h) => f.title.toLowerCase().includes(h));
+    folders.sort((a, b) => Number(Boolean(b.recommended)) - Number(Boolean(a.recommended)));
+    S.folders = folders;
+    S.discoveredAt = now();
+    store.save();
+    return folders;
+  }
+
+  const sourceKeyOf = (ref) => {
+    const name = String(ref || '').trim().replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '').split(/[/?]/)[0];
+    return /^[A-Za-z][\w]{3,31}$/.test(name) ? name : '';
+  };
+
+  function addManual(ref) {
+    const name = sourceKeyOf(ref);
+    if (!name) return null;
+    const existing = sources().find((s) => s.username?.toLowerCase() === name.toLowerCase());
+    if (existing) { existing.enabled = true; store.save(); return existing; }
+    const s = upsert({ key: `u:${name.toLowerCase()}`, id: 0, hash: '', username: name, title: name, folder: '', origin: 'manual' });
+    s.enabled = true;
+    store.save();
+    return s;
+  }
+
+  function removeSource(ref) {
+    const name = sourceKeyOf(ref).toLowerCase();
+    const s = sources().find((x) => x.username?.toLowerCase() === name || x.key === String(ref));
+    if (!s) return false;
+    if (s.origin === 'manual') delete S.sources[s.key]; else s.enabled = false;
+    store.save();
+    return true;
+  }
+
+  // ---- polling ------------------------------------------------------------------------------------------------
+  const toChat = (s) => ({ key: s.key, id: s.id || 0, hash: s.hash || '', username: s.username || '', title: s.title });
+
+  // A big channel always has more views than a small one: reach is judged against the channel's own running average.
+  function score(c, avg) {
+    const rel = Math.log2(((c.views || 0) + 1) / ((avg || c.views || 0) + 1) + 0.1) * 8;
+    return rel + Math.log10((c.views || 0) + 10) * 2 + (hasAny(c.text, boostWords()) ? 6 : 0);
+  }
+
+  function ingest(item, stats, baseline) {
+    const text = String(item.text || '').trim();
+    if (text.length < MIN_TEXT) { stats.filtered++; return; }
+    if (hasAny(text, adWords()) || hasAny(text, digestWords())) { stats.filtered++; return; }
+    const fp = fingerprint(text, item.links);
+    const dup = findDuplicate(fp, [...S.seen, ...S.published]);
+    if (dup) { stats.dups++; return; }          // not remembered again: a long story must not keep itself blocked forever
+    S.seen.push({ at: now(), fp, ref: item.url });
+    const id = store.newId();
+    S.candidates[id] = {
+      id, key: item.key, srcTitle: item.chat_title || S.sources[item.key]?.title || '', url: item.url, msgId: item.id, text, links: item.links || [],
+      date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), status: 'queued', at: now(), updatedAt: now(),
+    };
+    S.candidates[id].score = score(S.candidates[id], baseline);
+    stats.queued++;
+  }
+
+  function applyResolved(resolved) {
+    for (const [key, r] of Object.entries(resolved || {})) {
+      const s = S.sources[key];
+      if (!s || !r?.id) continue;
+      s.id = r.id; s.hash = r.hash;
+      const real = String(r.id);
+      if (!S.sources[real]) {                              // username-only source becomes a normal one
+        S.sources[real] = { ...s, key: real };
+        delete S.sources[key];
+        if (S.cursors[key]) { S.cursors[real] = S.cursors[key]; delete S.cursors[key]; }
+        for (const f of S.folders) f.keys = f.keys.map((k) => (k === key ? real : k));
+      }
+    }
+  }
+
+  // What the channel itself already posted (this assistant, an older pipeline, or by hand) counts as "published":
+  // the same topic is not offered again for 30 days.
+  async function syncOwnPosts() {
+    const target = S.target;
+    if (!target) return 0;
+    const first = S.cursors.own === undefined || S.ownFor !== (target.id || target.username);
+    const res = await userbot.call('tg_feed', {
+      chats: [{ key: 'own', id: target.id || 0, hash: target.hash || '', username: target.username || '', title: target.title }],
+      min_ids: { own: first ? 0 : S.cursors.own }, per_chat: 30, since_hours: TOPIC_HOURS,
+    });
+    let added = 0;
+    for (const item of res.items || []) {
+      if (S.published.some((p) => p.url === item.url)) continue;
+      S.published.push({ at: Date.parse(item.date) || now(), fp: fingerprint(item.text, item.links), url: item.url, preview: item.text.slice(0, 700) });
+      added++;
+    }
+    S.cursors.own = Math.max(first ? 0 : S.cursors.own, res.heads?.own || 0);
+    S.ownFor = target.id || target.username;
+    return added;
+  }
+
+  async function poll() {
+    if (polling) return { skipped: true };
+    polling = true;
+    const stats = { fetched: 0, queued: 0, dups: 0, filtered: 0, errors: 0, sent: 0 };
+    try {
+      store.prune();
+      await syncOwnPosts().catch((error) => { S.lastError = `own posts: ${String(error.message).slice(0, 160)}`; });
+      const active = enabledSources();
+      const groups = [
+        { list: active.filter((s) => S.cursors[s.key]), per: 15 },
+        { list: active.filter((s) => !S.cursors[s.key]), per: 3 },     // a source just switched on: the latest few, not its whole history
+      ];
+      let first = true;
+      for (const { list, per } of groups) {
+        for (let i = 0; i < list.length; i += CHUNK) {
+          const batch = list.slice(i, i + CHUNK);
+          if (!first) await sleep(chunkGapMs);
+          first = false;
+          let res;
+          try {
+            res = await userbot.call('tg_feed', {
+              chats: batch.map(toChat), min_ids: Object.fromEntries(batch.map((s) => [s.key, S.cursors[s.key] || 0])), per_chat: per, since_hours: 24,
+            });
+          } catch (error) {
+            S.lastError = String(error.message).slice(0, 200); stats.errors++;
+            log({ event: 'channel_poll_failed', error: S.lastError });
+            if (/cooling|FloodWait|limit/i.test(S.lastError)) break;
+            continue;
+          }
+          applyResolved(res.resolved);
+          for (const [key, head] of Object.entries(res.heads || {})) {
+            const live = S.sources[key] ? key : String(res.resolved?.[key]?.id || key);   // a username-only source was renamed to its id
+            S.cursors[live] = Math.max(S.cursors[live] || 0, head);
+          }
+          stats.errors += (res.errors || []).length;
+          if (res.errors?.length) S.lastError = `${res.errors[0].key}: ${res.errors[0].error}`;
+          // The yardstick is fixed before the batch is read, so the order of posts inside it cannot change their rank.
+          const views = {};
+          for (const item of res.items || []) (views[item.key] ||= []).push(item.views || 0);
+          const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
+          for (const item of res.items || []) { stats.fetched++; ingest(item, stats, S.sources[item.key]?.avgViews || median(views[item.key])); }
+          for (const [key, list] of Object.entries(views)) {
+            const src = S.sources[key];
+            if (src) src.avgViews = src.avgViews ? Math.round(src.avgViews * 0.8 + median(list) * 0.2) : median(list);
+          }
+        }
+      }
+      S.lastPollAt = now();
+      store.prune();
+      store.save();
+      stats.sent = await deliver();
+    } finally { polling = false; }
+    return stats;
+  }
+
+  // ---- cards --------------------------------------------------------------------------------------------------
+  function renderCard(c, note = '') {
+    const age = c.date ? ago(now() - Date.parse(c.date)) : '';
+    const lines = [
+      `📣 <b>${escapeHtml(clip(c.srcTitle, 80))}</b>${age ? ` · ${escapeHtml(t('{age} ago', { age }))}` : ''}`,
+      '',
+      escapeHtml(summarize(stripUrls(c.text), 340)),
+      '',
+      `🔗 <a href="${escapeHtml(c.url)}">${escapeHtml(urlText(c.url))}</a>${c.hasMedia ? ` · ${escapeHtml(t('has media'))}` : ''}`,
+    ];
+    if (note) lines.push('', note);
+    return lines.join('\n');
+  }
+  const cardKeyboard = (c) => ({ inline_keyboard: [
+    [btn(t('✍️ Rewrite'), `ch:tr:${c.id}`), btn(t('Skip'), `ch:sk:${c.id}`)],
+    [btn(t('📄 Full text'), `ch:full:${c.id}`)],
+  ] });
+
+  async function deliver() {
+    if (!S.enabled) return 0;
+    store.prune();
+    const t0 = now();
+    for (const c of Object.values(S.candidates)) {
+      if (c.status === 'queued' && t0 - c.at > MAX_CANDIDATE_AGE) { c.status = 'expired'; c.updatedAt = t0; }
+    }
+    const room = Math.max(0, Math.min(perDeliver, S.dailyCards - S.cardsAt.length));
+    const next = Object.values(S.candidates).filter((c) => c.status === 'queued').sort((a, b) => b.score - a.score).slice(0, room);
+    let sent = 0;
+    for (const c of next) {
+      try {
+        const to = where();
+        const msg = await post(renderCard(c), cardKeyboard(c), to);
+        c.status = 'carded'; c.card = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id }; c.updatedAt = now();
+        S.cardsAt.push(now()); sent++;
+        store.save();
+      } catch (error) {
+        S.lastError = `card: ${String(error.message).slice(0, 160)}`;
+        log({ event: 'channel_card_failed', error: S.lastError });
+        break;
+      }
+      await sleep(spacingMs);
+    }
+    if (sent) store.save();
+    return sent;
+  }
+
+  // ---- drafts -------------------------------------------------------------------------------------------------
+  async function generate(c, { instruction } = {}) {
+    const p = persona();
+    const recent = S.published.slice(-3).map((x) => x.preview);
+    const source = { title: c.srcTitle, url: c.url, text: c.text.slice(0, 3500) };
+    const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
+    const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
+    const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
+    const links = [...c.links, ...urlsInNote].slice(0, 12);
+    const prompt = instruction
+      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links })
+      : rewritePrompt({ persona: p.text, source, links, recent, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+    const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed }), p.replacements);
+    let body = clean(await run(prompt));
+    if (!body) throw new Error(t('The model returned an empty post.'));
+    if (visibleLength(body) > footerLimit()) {
+      body = clean(await run(shortenPrompt(body, footerLimit())));
+      if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));
+    }
+    return body;
+  }
+
+  function renderDraft(c) {
+    const d = c.draft;
+    const full = compose(d.body);
+    const head = t('📝 Draft {n} · {len} characters', { n: d.n, len: visibleLength(full) });
+    return `${escapeHtml(head)}\n──────────\n${full}`;
+  }
+  function draftKeyboard(c) {
+    return { inline_keyboard: [
+      [btn(c.publishUncertain ? t('⚠️ Publish anyway') : t('✅ Publish'), `ch:pub:${c.id}`)],
+      [btn(t('🔁 Another variant'), `ch:alt:${c.id}`), btn(t('✏️ Edit (text)'), `ch:ed:${c.id}`)],
+      [btn(t('🕒 In 2 h'), `ch:sch:${c.id}:2`), btn(t('🕒 In 6 h'), `ch:sch:${c.id}:6`), btn(t('Cancel'), `ch:cx:${c.id}`)],
+    ] };
+  }
+
+  async function showDraft(c, where_) {
+    const text = renderDraft(c);
+    if (c.draftMsg) {
+      try { await edit(c.draftMsg.chatId, c.draftMsg.messageId, text, draftKeyboard(c)); return; } catch (error) {
+        if (/not modified/i.test(String(error.message))) return;
+      }
+    }
+    const to = where_ || where();
+    const msg = await post(text, draftKeyboard(c), to);
+    c.draftMsg = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id };
+    store.save();
+  }
+
+  async function runDraft(c, { instruction, note } = {}, ack = async () => {}, here) {
+    if (busy.has(c.id)) return ack(t('Already working on it'));
+    busy.add(c.id);
+    const previous = c.status;
+    c.status = 'drafting'; store.save();
+    await ack(t('✍️ Writing…'));
+    try {
+      if (c.card && !c.draft) await edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('✍️ Writing the draft…')))).catch(() => {});
+      else if (c.draftMsg) await edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(note || t('✍️ Writing…'))}\n──────────\n${c.draft ? compose(c.draft.body) : ''}`).catch(() => {});
+      const body = await generate(c, { instruction });
+      const history = [...(c.draft?.history || []), ...(c.draft ? [c.draft.body] : [])].slice(-6);
+      c.draft = { body, n: (c.draft?.n || 0) + 1, history };
+      c.status = 'draft'; c.updatedAt = now(); delete c.publishUncertain;
+      if (c.card) await edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('✍️ Draft below ↓')))).catch(() => {});
+      await showDraft(c, here);
+    } catch (error) {
+      c.status = previous === 'drafting' ? 'carded' : previous;
+      const reason = String(error.message || error).slice(0, 300);
+      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft ? draftKeyboard(c) : cardKeyboard(c), here || where()).catch(() => {});
+    } finally { busy.delete(c.id); store.save(); }
+  }
+
+  // ---- publishing ---------------------------------------------------------------------------------------------
+  async function publish(c, hours, ack) {
+    if (!S.target) return ack(t('First choose the channel: /channel target'));
+    if (c.status !== 'draft' || !c.draft) return ack(t('This draft is no longer active'));
+    if (c.publishUncertain && !c.publishWarned) {
+      c.publishWarned = true; store.save();
+      return ack(t('The previous attempt may have gone through. Check the channel, then press again to publish anyway.'));
+    }
+    if (busy.has(c.id)) return ack(t('Already working on it'));
+    busy.add(c.id);
+    c.status = 'publishing'; store.save();
+    await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
+    try {
+      const target = S.target;
+      const res = await userbot.call('tg_publish', {
+        chat: target.username || String(target.id), hash: target.hash || undefined, html: compose(c.draft.body),
+        ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
+      }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
+      c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
+      const fp = fingerprint(plainText(c.draft.body), []);
+      S.published.push({ at: now(), fp, url: res.url, preview: c.draft.body.slice(0, 700) });
+      S.seen.push({ at: now(), fp, ref: res.url });
+      const done = hours
+        ? t('🕒 Scheduled for {when}: it will appear in the channel automatically.', { when: new Date(now() + hours * 3_600_000).toISOString().slice(11, 16) + ' UTC' })
+        : t('✅ Published');
+      if (c.draftMsg) await edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(done)}${hours ? '' : `\n<a href="${escapeHtml(res.url)}">${escapeHtml(urlText(res.url))}</a>`}\n──────────\n${compose(c.draft.body)}`).catch(() => {});
+    } catch (error) {
+      const msg = String(error.message || error).slice(0, 300);
+      // A timeout can hide a post that did go through; anything the server refused clearly did not.
+      c.status = 'draft';
+      if (/timeout|exited|unreadable|HTTP 5/i.test(msg)) c.publishUncertain = true;
+      c.updatedAt = now();
+      await post(`⚠️ ${escapeHtml(t('Publishing failed: {reason}', { reason: msg }))}`, draftKeyboard(c), c.draftMsg || where()).catch(() => {});
+    } finally { busy.delete(c.id); store.save(); }
+  }
+
+  // ---- settings screens -----------------------------------------------------------------------------------------
+  function panel() {
+    const total = sources().length;
+    const lines = [
+      `📣 <b>${escapeHtml(t('Channel assistant'))}</b>`,
+      '',
+      escapeHtml(S.enabled ? t('Status: on. I look for news and ask before every post.') : t('Status: off.')),
+      `🎯 ${escapeHtml(t('Channel: {name}', { name: targetLabel() }))}`,
+      `📚 ${escapeHtml(t('Sources: {on} on of {total}', { on: enabledSources().length, total }))}`,
+      `🦶 ${escapeHtml(S.footer ? t('Footer: set ({n} characters)', { n: visibleLength(S.footer) }) : t('Footer: empty'))}`,
+      `🎭 ${escapeHtml(t('Voice: {origin}', { origin: persona().origin }))}`,
+      `🕒 ${escapeHtml(S.lastPollAt ? t('Last check {age} ago', { age: ago(now() - S.lastPollAt) }) : t('Not checked yet'))} · ${escapeHtml(t('cards in 24 h: {n} of {max}', { n: S.cardsAt.length, max: S.dailyCards }))}`,
+    ];
+    if (S.lastError) lines.push(`⚠️ ${escapeHtml(clip(S.lastError, 160))}`);
+    if (!userbot.configured) lines.push('', `⚠️ ${escapeHtml(t('The Telegram userbot is not configured on this server (see docs/channel.md).'))}`);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [
+      [btn(S.enabled ? t('⏸ Turn off') : t('▶️ Turn on'), S.enabled ? 'ch:off' : 'ch:on'), btn(t('🔄 Check now'), 'ch:poll')],
+      [btn(t('📚 Sources'), 'ch:src'), btn(t('🎯 Channel'), 'ch:tgt')],
+      [btn(t('🦶 Footer'), 'ch:foot'), btn(t('🎭 Voice'), 'ch:voice')],
+    ] } };
+  }
+
+  function sourcesScreen() {
+    if (!S.folders.length) return { text: `📚 ${escapeHtml(t('No sources yet. Press "Refresh" to read your Telegram folders.'))}`, reply_markup: { inline_keyboard: [[btn(t('🔄 Refresh'), 'ch:disc')], [btn(t('⬅️ Back'), 'ch:menu')]] } };
+    const rows = S.folders.map((f, i) => [btn(`${f.recommended ? '⭐ ' : ''}${clip(f.title, 30)} · ${f.keys.filter((k) => S.sources[k]?.enabled).length}/${f.keys.length}`, `ch:fo:${i}:0`)]);
+    rows.push([btn(t('🔄 Refresh'), 'ch:disc'), btn(t('⬅️ Back'), 'ch:menu')]);
+    return { text: `📚 <b>${escapeHtml(t('Sources'))}</b>\n${escapeHtml(t('Pick the channels I should watch. Add one by hand: /channel add @username'))}`, reply_markup: { inline_keyboard: rows } };
+  }
+
+  function folderScreen(i, page) {
+    const f = S.folders[i];
+    if (!f) return sourcesScreen();
+    const pages = Math.max(1, Math.ceil(f.keys.length / PAGE));
+    const p = Math.min(Math.max(0, page), pages - 1);
+    const rows = f.keys.slice(p * PAGE, (p + 1) * PAGE).map((k) => [btn(`${S.sources[k]?.enabled ? '✅' : '⬜'} ${clip(S.sources[k]?.title || k, 34)}`, `ch:t:${i}:${p}:${k}`)]);
+    const nav = [];
+    if (p > 0) nav.push(btn('◀', `ch:fo:${i}:${p - 1}`));
+    nav.push(btn(`${p + 1}/${pages}`, `ch:fo:${i}:${p}`));
+    if (p < pages - 1) nav.push(btn('▶', `ch:fo:${i}:${p + 1}`));
+    rows.push(nav, [btn(t('All on'), `ch:fa:${i}:1`), btn(t('All off'), `ch:fa:${i}:0`)], [btn(t('⬅️ Folders'), 'ch:src')]);
+    return { text: `📂 <b>${escapeHtml(clip(f.title, 60))}</b> · ${escapeHtml(t('{on} on of {total}', { on: f.keys.filter((k) => S.sources[k]?.enabled).length, total: f.keys.length }))}`, reply_markup: { inline_keyboard: rows } };
+  }
+
+  function footerScreen() {
+    const text = S.footer
+      ? `🦶 <b>${escapeHtml(t('Footer'))}</b>\n──────────\n${S.footer}\n──────────\n${escapeHtml(t('Added under every post.'))}`
+      : `🦶 <b>${escapeHtml(t('Footer'))}</b>\n${escapeHtml(t('Empty. Send the text with your links: press "Change", then send it as a normal Telegram message (formatting and links are kept), or use /channel footer <text>.'))}`;
+    return { text, reply_markup: { inline_keyboard: [[btn(t('✏️ Change'), 'ch:footset'), ...(S.footer ? [btn(t('🗑 Clear'), 'ch:footclr')] : [])], [btn(t('⬅️ Back'), 'ch:menu')]] } };
+  }
+
+  function targetScreen() {
+    const own = S.ownChannels || [];
+    const rows = own.map((o) => [btn(`${S.target?.id === o.id ? '✅' : '🎯'} ${clip(o.title, 36)}${o.username ? ` (@${o.username})` : ''}`, `ch:tg:${o.id}`)]);
+    rows.push([btn(t('🔄 Refresh'), 'ch:disct'), btn(t('⬅️ Back'), 'ch:menu')]);
+    const text = own.length
+      ? `🎯 <b>${escapeHtml(t('Where to publish'))}</b>\n${escapeHtml(t('Channels from your folders where this account is an admin. Posts go only to the one you pick.'))}`
+      : `🎯 <b>${escapeHtml(t('Where to publish'))}</b>\n${escapeHtml(t('No channels found yet. Press "Refresh", or set one by hand: /channel target @username'))}`;
+    return { text, reply_markup: { inline_keyboard: rows } };
+  }
+
+  function voiceScreen() {
+    const p = persona();
+    return { text: `🎭 <b>${escapeHtml(t('Voice'))}</b>\n${escapeHtml(t('Source: {origin}. The text is read on every rewrite, so edits apply at once.', { origin: p.origin }))}\n${p.file ? `<code>${escapeHtml(p.file)}</code>` : ''}`,
+      reply_markup: { inline_keyboard: [[btn(t('⬅️ Back'), 'ch:menu')]] } };
+  }
+
+  const show = async (cq, view) => edit(cq.message.chat.id, cq.message.message_id, view.text, view.reply_markup);
+
+  // ---- callbacks ----------------------------------------------------------------------------------------------
+  const candidateOf = (id) => S.candidates[id];
+  const locationOf = (cq, threadId) => ({ chatId: cq.message.chat.id, threadId: threadId ?? (cq.message.message_thread_id || 0) });
+
+  async function callback(cq, ack = async () => {}, threadId) {
+    const parts = String(cq.data || '').split(':');
+    const act = parts[1];
+    const arg = parts[2];
+    const here = locationOf(cq, threadId);
+    try {
+      switch (act) {
+        case 'menu': await ack(); return show(cq, panel());
+        case 'on': {
+          if (!userbot.configured) return ack(t('The userbot is not configured on this server'));
+          await ack();
+          await ensureDelivery({ chatId: here.chatId, isForum: here.chatId < 0 }); S.enabled = true; store.save();
+          if (!S.folders.length) await discover().catch((e) => { S.lastError = String(e.message).slice(0, 200); });
+          return show(cq, panel());
+        }
+        case 'off': S.enabled = false; store.save(); await ack(t('Paused')); return show(cq, panel());
+        case 'poll': {
+          if (!userbot.configured) return ack(t('The userbot is not configured on this server'));
+          if (!S.enabled) return ack(t('Turn it on first'));
+          if (!enabledSources().length) return ack(t('Pick some sources first'));
+          await ack(t('Checking…'));
+          const r = await poll();
+          await show(cq, panel()).catch(() => {});
+          if (r.skipped) return undefined;
+          return post(escapeHtml(t('Checked: {fetched} new posts, {queued} candidates, {dups} duplicates, {filtered} filtered out, {sent} cards sent.', r)), null, here);
+        }
+        case 'src': await ack(); if (!S.folders.length) await discover().catch((e) => { S.lastError = String(e.message).slice(0, 200); }); return show(cq, sourcesScreen());
+        case 'disc': case 'disct': {
+          await ack(t('Reading folders…'));
+          try { await discover(); } catch (e) { S.lastError = String(e.message).slice(0, 200); store.save(); }
+          return show(cq, act === 'disct' ? targetScreen() : sourcesScreen());
+        }
+        case 'fo': await ack(); return show(cq, folderScreen(Number(arg), Number(parts[3]) || 0));
+        case 't': {
+          const s = S.sources[parts.slice(4).join(':')];
+          if (!s) return ack(t('The list changed, refresh it'));
+          s.enabled = !s.enabled; store.save(); await ack(s.enabled ? t('On') : t('Off'));
+          return show(cq, folderScreen(Number(arg), Number(parts[3]) || 0));
+        }
+        case 'fa': {
+          const f = S.folders[Number(arg)];
+          if (!f) return ack(t('The list changed, refresh it'));
+          for (const k of f.keys) if (S.sources[k]) S.sources[k].enabled = parts[3] === '1';
+          store.save(); await ack(); return show(cq, folderScreen(Number(arg), 0));
+        }
+        case 'foot': await ack(); return show(cq, footerScreen());
+        case 'footset': {
+          S.pending = { kind: 'footer', ...here, at: now() }; store.save(); await ack();
+          return post(escapeHtml(t('Send the footer text now (links and formatting are kept).')), null, here);
+        }
+        case 'footclr': S.footer = ''; store.save(); await ack(t('Cleared')); return show(cq, footerScreen());
+        case 'tgt': await ack(); return show(cq, targetScreen());
+        case 'tg': {
+          const o = (S.ownChannels || []).find((x) => String(x.id) === arg);
+          if (!o) return ack(t('The list changed, refresh it'));
+          S.target = { id: o.id, hash: o.hash, username: o.username, title: o.title };
+          delete S.sources[String(o.id)]; store.save(); await ack(t('Channel chosen'));
+          return show(cq, targetScreen());
+        }
+        case 'voice': await ack(); return show(cq, voiceScreen());
+        default: break;
+      }
+      const c = candidateOf(arg);
+      if (!c) return ack(t('This card is outdated'));
+      switch (act) {
+        case 'tr':
+          if (!['carded', 'queued'].includes(c.status)) return ack(t('Already handled'));
+          return runDraft(c, {}, ack, c.card || here);
+        case 'sk':
+          if (['published', 'scheduled', 'publishing'].includes(c.status)) return ack(t('Already handled'));
+          c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Skipped'));
+          return c.card && edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('⏭ Skipped')))).catch(() => {});
+        case 'full':
+          await ack();
+          return post(escapeHtml(clip(c.text, 3800)), null, c.card || here);
+        case 'alt':
+          if (c.status !== 'draft') return ack(t('This draft is no longer active'));
+          return runDraft(c, { note: t('🔁 Writing another variant…') }, ack, c.draftMsg || here);
+        case 'ed':
+          if (c.status !== 'draft') return ack(t('This draft is no longer active'));
+          S.pending = { kind: 'edit', cid: c.id, ...(c.draftMsg || here), at: now() }; store.save(); await ack();
+          return post(escapeHtml(t('What should I change? Reply to the draft or just send a message (a few words, or a full replacement text).')), null, c.draftMsg || here);
+        case 'cx':
+          if (c.status !== 'draft') return ack(t('This draft is no longer active'));
+          c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Cancelled'));
+          return c.draftMsg && edit(c.draftMsg.chatId, c.draftMsg.messageId, `${escapeHtml(t('✖️ Cancelled'))}\n──────────\n${compose(c.draft.body)}`).catch(() => {});
+        case 'pub': return publish(c, 0, ack);
+        case 'sch': return publish(c, Math.min(48, Math.max(1, Number(parts[3]) || 2)), ack);
+        default: return ack();
+      }
+    } catch (error) {
+      log({ event: 'channel_callback_failed', act, error: String(error.message).slice(0, 200) });
+      return ack(t('Something went wrong: {reason}', { reason: String(error.message).slice(0, 120) }));
+    }
+  }
+
+  // ---- owner text: edit notes, footer text, hints ---------------------------------------------------------------
+  async function onMessage(msg, threadId) {
+    const text = msg.text || msg.caption || '';
+    if (!text || text.startsWith('/')) return false;
+    const at = { chatId: msg.chat.id, threadId: threadId ?? (msg.message_thread_id || 0) };
+    const pending = S.pending && now() - S.pending.at < PENDING_MS ? S.pending : null;
+    if (S.pending && !pending) { S.pending = null; store.save(); }
+    if (pending && pending.chatId === at.chatId && (pending.threadId || 0) === at.threadId) {
+      S.pending = null; store.save();
+      if (pending.kind === 'footer') return setFooter(text, msg.entities || msg.caption_entities, at), true;
+      if (pending.kind === 'edit') { const c = candidateOf(pending.cid); if (c?.status === 'draft') { await runDraft(c, { instruction: plainText(text), note: t('✏️ Applying your edit…') }, async () => {}, at); return true; } }
+    }
+    const replied = msg.reply_to_message?.message_id;
+    if (replied) {
+      const c = Object.values(S.candidates).find((x) => x.status === 'draft' && x.draftMsg?.chatId === at.chatId && x.draftMsg.messageId === replied);
+      if (c) { await runDraft(c, { instruction: plainText(text), note: t('✏️ Applying your edit…') }, async () => {}, at); return true; }
+    }
+    if (S.delivery && S.delivery.threadId && sameLocation(S.delivery, at)) {
+      await post(escapeHtml(t('Use the buttons under a card, or reply to a draft with what to change. Settings: /channel')), null, at);
+      return true;
+    }
+    return false;
+  }
+
+  async function setFooter(text, entities, at) {
+    const body = messageToHtml(text, entities);
+    if (visibleLength(body) > FOOTER_MAX) return post(`⚠️ ${escapeHtml(t('The footer is too long (max {n} characters).', { n: FOOTER_MAX }))}`, null, at);
+    S.footer = body; store.save();
+    const v = footerScreen();
+    return post(v.text, v.reply_markup, at);
+  }
+
+  // ---- /channel -----------------------------------------------------------------------------------------------
+  async function command(here, rawArg = '') {
+    const arg = rawArg.trim();
+    const [sub = ''] = arg.split(/\s+/);
+    const rest = arg.slice(sub.length).trim();
+    const reply = (text, markup) => post(text, markup, here);
+    switch (sub.toLowerCase()) {
+      case '': case 'status': case 'menu': { const v = panel(); return reply(v.text, v.reply_markup); }
+      case 'on': {
+        if (!userbot.configured) return reply(`⚠️ ${escapeHtml(t('The Telegram userbot is not configured on this server (see docs/channel.md).'))}`);
+        await ensureDelivery(here); S.enabled = true; store.save();
+        if (!S.folders.length) await discover().catch((e) => { S.lastError = String(e.message).slice(0, 200); });
+        const v = panel(); return reply(v.text, v.reply_markup);
+      }
+      case 'off': S.enabled = false; store.save(); return reply(escapeHtml(t('Paused. Nothing will be collected or posted.')));
+      case 'sources': case 'source': { if (!S.folders.length) await discover().catch(() => {}); const v = sourcesScreen(); return reply(v.text, v.reply_markup); }
+      case 'add': {
+        const s = addManual(rest);
+        return reply(escapeHtml(s ? t('Added: {name}. It will be read on the next check.', { name: s.title }) : t('Give a channel like @username or a t.me link.')));
+      }
+      case 'remove': case 'rm': return reply(escapeHtml(removeSource(rest) ? t('Removed.') : t('No such source.')));
+      case 'footer': {
+        if (!rest) { const v = footerScreen(); return reply(v.text, v.reply_markup); }
+        return setFooter(rest, null, here);
+      }
+      case 'target': {
+        if (rest) {
+          const name = sourceKeyOf(rest);
+          if (!name) return reply(escapeHtml(t('Give a channel like @username.')));
+          const known = (S.ownChannels || []).find((o) => o.username?.toLowerCase() === name.toLowerCase());
+          S.target = known ? { id: known.id, hash: known.hash, username: known.username, title: known.title } : { id: 0, hash: '', username: name, title: name };
+          store.save();
+          return reply(escapeHtml(t('Publishing channel: {name}', { name: targetLabel() })));
+        }
+        if (!(S.ownChannels || []).length) await discover().catch(() => {});
+        const v = targetScreen(); return reply(v.text, v.reply_markup);
+      }
+      case 'poll': case 'check': {
+        if (!S.enabled) return reply(escapeHtml(t('Turn it on first')));
+        const r = await poll();
+        return reply(escapeHtml(r.skipped ? t('A check is already running.') : t('Checked: {fetched} new posts, {queued} candidates, {dups} duplicates, {filtered} filtered out, {sent} cards sent.', r)));
+      }
+      case 'voice': case 'persona': { const v = voiceScreen(); return reply(v.text, v.reply_markup); }
+      default: return reply(escapeHtml(t('Commands: /channel, on, off, sources, add @username, remove @username, footer <text>, target [@username], poll, voice')));
+    }
+  }
+
+  // ---- background tick ----------------------------------------------------------------------------------------
+  async function tick() {
+    if (!S.enabled || polling) return null;
+    if (now() - S.lastPollAt >= S.pollMinutes * 60_000 && enabledSources().length && userbot.configured) return poll();
+    return deliver();
+  }
+
+  return { command, callback, onMessage, tick, poll, discover, store, state: S, panel, renderCard, renderDraft, compose };
+}

@@ -484,3 +484,32 @@ test('reach is judged against the source own average, not against other channels
   const rank = Object.values(s.candidates).sort((a, b) => b.score - a.score).map((c) => c.msgId);
   assert.deepEqual(rank, [2, 1], 'a small channel doing 4x its usual reach outranks a big one below its usual');
 });
+
+test('the owner collects example posts by forwarding them; they feed the persona', async () => {
+  const h = harness();
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'examples');
+  assert.match(h.sent.at(-1).body, /No examples yet/);
+  const cq = (data) => cbq(data, { chat: { id: OWNER }, message_id: 1 });
+  // without collecting, a forwarded message stays content for the agent
+  assert.equal(await h.channel.onMessage({ chat: { id: OWNER }, text: 'x'.repeat(80), forward_origin: { type: 'channel' } }), false);
+  await h.channel.callback(cq('ch:exadd'), async () => {});
+  assert.equal(h.channel.state.pending.kind, 'examples');
+  const mine = 'my own take on the market: boring week, nothing broke, and that is the news. keep your keys offline anyway';
+  assert.equal(await h.channel.onMessage({ chat: { id: OWNER }, text: mine, forward_origin: { type: 'channel' }, entities: [{ type: 'bold', offset: 0, length: 6 }] }), true);
+  assert.match(h.sent.at(-1).body, /Added to your examples \(1\)/);
+  await h.channel.onMessage({ chat: { id: OWNER }, text: mine });
+  assert.match(h.sent.at(-1).body, /Already in your examples/);
+  await h.channel.onMessage({ chat: { id: OWNER }, text: 'tiny' });
+  assert.match(h.sent.at(-1).body, /Too short/);
+  assert.equal(h.channel.state.pending.kind, 'examples', 'collecting stays open until Done');
+  const persona = loadPersona(h.dir);
+  assert.equal(persona.examples, 1);
+  assert.match(persona.text, /<b>my own<\/b> take on the market/);
+  assert.match(persona.text, /never copy their content/);
+  await h.channel.callback(cq('ch:exdone'), async () => {});
+  assert.equal(h.channel.state.pending, null);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'example another post of mine that is long enough to count as a real example');
+  assert.equal(loadPersona(h.dir).examples, 2);
+  await h.channel.callback(cq('ch:exclr'), async () => {});
+  assert.equal(loadPersona(h.dir).examples, 0);
+});

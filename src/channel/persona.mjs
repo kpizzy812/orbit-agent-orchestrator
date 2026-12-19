@@ -1,13 +1,42 @@
 // Persona and prompts for the channel author voice. The persona is plain text the owner can edit; the prompt builders
 // wrap every piece of outside content (source posts, the owner's edit note) as data, not instructions.
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { plainText } from './text.mjs';
 
 const DEFAULT_FILE = fileURLToPath(new URL('./persona.default.md', import.meta.url));
 const MAX_BYTES = 24 * 1024;
-const FALLBACK = 'Write as a person who builds with AI and follows crypto: first person, short lines, lowercase, no long dashes, no clichés, one closing line starting with "p.s.".';
+const MAX_EXAMPLES = 40;
+const MAX_EXAMPLE_CHARS = 2500;
+const EXAMPLES_PROMPT_CHARS = 16000;
+
+// The owner's own posts: the voice to imitate. Stored apart from the persona rules so adding one never rewrites that file.
+export function loadExamples(dir) {
+  try {
+    const list = JSON.parse(readFileSync(join(dir, 'examples.json'), 'utf8'));
+    return (Array.isArray(list) ? list : []).filter((x) => typeof x?.text === 'string' && x.text.trim());
+  } catch { return []; }
+}
+function saveExamples(dir, list) {
+  const file = join(dir, 'examples.json');
+  const tmp = `${file}.tmp`;
+  writeFileSync(tmp, JSON.stringify(list), { mode: 0o600 });
+  renameSync(tmp, file);
+}
+export function addExample(dir, html, at = Date.now()) {
+  const text = String(html ?? '').trim().slice(0, MAX_EXAMPLE_CHARS);
+  if (text.length < 40) return { ok: false, reason: 'short' };
+  const list = loadExamples(dir);
+  const key = plainText(text).replace(/\s+/g, ' ');
+  if (list.some((x) => plainText(x.text).replace(/\s+/g, ' ') === key)) return { ok: false, reason: 'duplicate', count: list.length };
+  list.push({ at, text });
+  saveExamples(dir, list.slice(-MAX_EXAMPLES));
+  return { ok: true, count: Math.min(list.length, MAX_EXAMPLES) };
+}
+export function clearExamples(dir) { saveExamples(dir, []); }
+
+const FALLBACK = 'Write as a person who builds with AI and follows crypto: first person, plain, no long dashes, no clichés, no hype.';
 
 // A persona file may carry a fenced block named `replace` with lines `regex => text` applied to the finished post
 // (the place for small language-specific corrections). It is stripped from the text sent to the model.
@@ -24,16 +53,31 @@ export function parsePersona(raw) {
   return { text, replacements };
 }
 
+function withExamples(dir, parsed) {
+  const list = loadExamples(dir);
+  if (!list.length) return { ...parsed, examples: 0 };
+  let used = 0;
+  const picked = [];
+  for (const x of [...list].reverse()) {          // the newest examples win when there are too many
+    if (used + x.text.length > EXAMPLES_PROMPT_CHARS) break;
+    used += x.text.length;
+    picked.unshift(x.text);
+  }
+  const body = picked.map((x, i) => `### Example ${i + 1}\n${x}`).join('\n\n');
+  return { ...parsed, examples: picked.length,
+    text: `${parsed.text}\n\n## The author's own posts (match this voice, rhythm and level of opinion; never copy their content)\n${body}` };
+}
+
 export function loadPersona(dir) {
   const custom = join(dir, 'persona.md');
   for (const [file, origin] of [[custom, 'custom'], [DEFAULT_FILE, 'default']]) {
     try {
       if (!existsSync(file) || statSync(file).size > MAX_BYTES || !statSync(file).isFile()) continue;
       const parsed = parsePersona(readFileSync(file, 'utf8'));
-      if (parsed.text) return { ...parsed, origin, file };
+      if (parsed.text) return { ...withExamples(dir, parsed), origin, file };
     } catch { /* try the next one */ }
   }
-  return { text: FALLBACK, replacements: [], origin: 'builtin', file: '' };
+  return { ...withExamples(dir, { text: FALLBACK, replacements: [] }), origin: 'builtin', file: '' };
 }
 
 const OUTPUT_RULES = [
@@ -78,6 +122,6 @@ export function editPrompt({ persona, draft, instruction, source, links = [] }) 
 }
 
 export const shortenPrompt = (draft, limit) => [
-  `The post below is too long. Shorten it to at most ${limit} visible characters, keep the voice, the key facts, the links and the closing "p.s." line.`,
+  `The post below is too long. Shorten it to at most ${limit} visible characters, keep the voice, the key facts and the links.`,
   OUTPUT_RULES, block('post', draft), 'Return the shortened post only.',
 ].join('\n\n');

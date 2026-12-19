@@ -4840,6 +4840,7 @@ async function handleMessage(msg) {
   if (onboarding && (msg.chat.type !== 'private' || chatId !== OWNER_ID)) return;
   // Forwarded or inline-bot text was written by someone else: it is content for the agent, never a command.
   // Without this, forwarding a stranger's `!curl … | sh` or `/sh …` would run it with the owner's rights.
+  if (channel && isForwarded(msg) && await channel.onMessage(msg, threadId)) return;
   if (isForwarded(msg) || msg.via_bot) {
     if (!onboarding) addToBatch(ctx, msg, { isForumChat, replyOpts: resolveReplyTaskOpts(msg, ctx) || {} });
     return;

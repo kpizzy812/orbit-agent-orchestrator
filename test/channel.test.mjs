@@ -208,6 +208,14 @@ test('the footer is stored as html, shown in drafts and posted under the text', 
   assert.equal(h.channel.state.footer, '');
 });
 
+test('a private t.me/c link of a source with a public username becomes t.me/<username>/<id>; without a username it stays', async () => {
+  const h = harness({ feed: [post({ url: 'https://t.me/c/11/500' }), post({ key: '13', id: 9, chat_title: 'AI Daily', url: 'https://t.me/c/13/9', text: 'Totally different story about a new robotics grant for small labs in Europe, worth 40 million.', links: [] })] });
+  await started(h);
+  await h.channel.poll();
+  const urls = Object.values(h.channel.state.candidates).map((c) => c.url).sort();
+  assert.deepEqual(urls, ['https://t.me/c/13/9', 'https://t.me/one_channel/500']);
+});
+
 test('duplicates: the same story from two sources and a repeat within 30 days produce one card, later it may return', async () => {
   const h = harness({ feed: [post(), post({ key: '13', id: 9, chat_title: 'AI Daily', url: 'https://t.me/c/13/9', text: 'Morpho closes $175M round at $2B valuation, led by Paradigm, a16z, Ribbit. Open credit network.', links: [] })] });
   await started(h);

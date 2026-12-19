@@ -101,6 +101,7 @@ const OUTPUT_RULES = [
   '- Every paragraph in its own <p>. Write & as &amp;. No <img> (the cover picture is attached automatically), no <footer> (the footer is added later), no scripts, styles or attributes other than href.',
   '- Links: only urls from the "Allowed links" list. If none fits, write the post without a link.',
   '- Sources: never write a "Source: ..." line, a link tail at the end or a separate mention of the source. With one or two sources, hyperlink the first verb of the sentence that states that fact (e.g. OpenAI <a href="...">promised</a> to reset the limits). With many sources, hyperlink fitting words of the text for each one.',
+  '- A short news item stays short: 2-3 sentences with the facts from the source, plus at most one short reaction of the author. No "funny that...", no advice, tips or conclusions that are not in the source.',
   '- Length follows the author\'s examples (one line for a minor item, longer for an analysis); never above 6000 characters.',
 ].join('\n');
 

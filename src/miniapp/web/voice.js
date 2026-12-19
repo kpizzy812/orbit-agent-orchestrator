@@ -2,6 +2,7 @@ import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcClient, rtcSupported, rtcVoice } from './rtc.js';
 import { microphone } from './microphone.js';
+import { liveClient, liveSupported, screenShareSupported, cameraSupported } from './live.js';
 import { createKaraoke } from './karaoke.js';
 import { isSpeechNoise, sentenceEnd, speechText } from './speech.js';
 import { t, data as i18nData } from './i18n.js';
@@ -223,7 +224,7 @@ export function liveDraft(row, textEl, closeBtn) {
   return box;
 }
 
-export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}, karaoke = null) {
+export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}, karaoke = null, hooks = {}) {
   const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
   const synth = browser.speechSynthesis;
   const canSpeak = !!(synth && browser.SpeechSynthesisUtterance);
@@ -284,6 +285,9 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   const queue = [];
   const supportsRtc = !!api && rtcSupported(browser);
   let useRtc = false, fellBack = false, rtc, neuralVoice, radio, bargeEnabled = true, silenceMs = 1500;
+  // GPT-Live: OpenAI's full-duplex voice model. It speaks and hears by itself; the standard queue, TTS and VAD stay idle.
+  const supportsLive = !!api && liveSupported(browser);
+  let useLive = false, liveSession, liveOptions = { voice: '', video: false };
   let sayId = 0, rtcPhase = 'listening', awaitingReply = false, capturing = false, issue = '';
   const phases = {
     recognizing:t('Recognizing…'), thinking:t('Thinking…'), synthesizing:t('Synthesizing…'),
@@ -339,6 +343,8 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     clearTimeout(timer);
     rtc?.close();
     rtc = null;
+    liveSession?.close();
+    liveSession = null;
     const old = listener;
     listener = null;
     joiner.reset();
@@ -357,7 +363,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     active = paused = muted = false;
     detach();
     interrupt();
-    status(Recognition || server || useRtc ? message : t('Recognition is unavailable. Use text.'));
+    status(Recognition || server || useRtc || useLive ? message : t('Recognition is unavailable. Use text.'));
   }
   function syncRadio() {
     if (radio !== undefined) rtc?.radio(radio.enabled, radio.targets, rate, neuralVoice);
@@ -376,6 +382,36 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       if (browser.document?.hidden) { recoverTimer = setTimeout(retry, 1000); return; } // wait for the screen, do not burn attempts
       startRtc();
     }, delay);
+  }
+  function startLive() {
+    capturing = false;
+    issue = t('Connecting GPT-Live…');
+    status(issue);
+    liveSession = liveClient(browser, api, {
+      ...liveOptions,
+      ready() {
+        capturing = true;
+        issue = '';
+        showPhase('listening');
+        hooks.liveReady?.(liveSession);
+      },
+      row: role => hooks.row ? hooks.row(role) : () => {},
+      phase: showPhase,
+      usage: info => hooks.usage?.(info),
+      failed(error) {
+        liveSession = null;
+        capturing = false;
+        issue = '';
+        if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') return stop(t('No microphone permission. You can type instead.'));
+        if (error?.name === 'LimitReached') return stop(error.message || t('GPT-Live limit reached'));
+        if (error?.name === 'PlaybackBlocked') return stop(t('The browser blocked audio playback. Tap Start call again.'));
+        if (error?.name === 'TrackEnded') return stop(t('Microphone unavailable'));
+        if (error?.name === 'ConnectionLost') return stop(t('Connection lost'));
+        stop(typeof error?.message === 'string' && error.status ? error.message : t('Could not connect GPT-Live.'));
+      },
+    });
+    liveSession.mute(muted);
+    liveSession.start();
   }
   function startRtc() {
     rtcPhase = 'listening';
@@ -516,9 +552,17 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   }
   return {
     silence() { interrupt(false, true); },
-    get supported() { return !!Recognition || server || useRtc; },
-    get canSpeak() { return canSpeak || useRtc; },
-    supportsRtc,
+    get supported() { return !!Recognition || server || useRtc || useLive; },
+    get canSpeak() { return canSpeak || useRtc || useLive; },
+    supportsRtc, supportsLive,
+    get liveEnabled() { return useLive; },
+    get live() { return liveSession; },
+    useLive(enabled, options) {
+      if (active) return;
+      useLive = supportsLive && enabled === true;
+      if (options) liveOptions = { voice: String(options.voice || ''), video: options.video === true };
+      if (useLive) { useRtc = false; fellBack = false; }
+    },
     get rtcEnabled() { return useRtc; },
     get fallback() { return fellBack && !useRtc; },
     get drafting() { return draftOn; },
@@ -526,7 +570,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     // Full duplex: the microphone is never deaf while a reply is generated or spoken, so this is always on.
     barge() { bargeEnabled = true; rtc?.barge(true); },
     useRtc(enabled) {
-      if (!active) { useRtc = supportsRtc && enabled === true; if (useRtc) fellBack = false; }
+      if (!active) { useRtc = supportsRtc && enabled === true && !useLive; if (useRtc) fellBack = false; }
     },
     useServer(enabled) {
       if (!active) server = Boolean(enabled && api && capture().supported);
@@ -542,9 +586,10 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       syncRadio();
     },
     start() {
-      if ((active && !paused) || hidden() || (!Recognition && !server && !useRtc)) return;
+      if ((active && !paused) || hidden() || (!Recognition && !server && !useRtc && !useLive)) return;
       active = true;
       paused = false;
+      if (useLive) return startLive();
       if (useRtc) return startRtc();
       status(idle());
       listen();
@@ -552,6 +597,11 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     toggleMute() {
       if (!active || paused || hidden()) return;
       muted = !muted;
+      if (liveSession) {
+        liveSession.mute(muted);
+        status(muted ? t('Microphone is off') : idle());
+        return;
+      }
       if (rtc) {
         rtc.mute(muted);
         // The live draft listens to the microphone on its own, apart from the call: it must stop with the mute
@@ -572,7 +622,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     },
     stop, interrupt, pause,
     say(text, slot, range) {
-      if (!active || paused || (!canSpeak && !rtc)) return;
+      if (!active || paused || useLive || (!canSpeak && !rtc)) return;
       // Keep utterances short for mobile synthesis engines.
       const parts = speechText(text).match(/[\s\S]{1,180}(?:\s|$)|[\s\S]{1,180}/gu) || [];
       const total = Math.max(1, parts.reduce((sum, part) => sum + part.length, 0) - (range?.lead || 0));
@@ -660,6 +710,14 @@ export function mountVoice(body, api, initial, tg, reopen) {
     <b>${t('Settings')}</b>
     <div class="participants"></div>
     <small class="meeting"></small>
+    <div class="playback live-setting" hidden>
+      <label>${t('Voice engine')}<select class="engine" autocomplete="off">
+        <option value="std">${t('Standard · browser, Piper or Fish')}</option><option value="live">${t('GPT-Live · full-duplex')}</option>
+      </select></label>
+      <label class="live-only" hidden>${t('GPT-Live voice')}<select class="live-voice" autocomplete="off"></select></label>
+      <label class="background live-only" hidden><input type="checkbox" class="live-video" autocomplete="off"><span>${t('Allow screen and camera')}<small>${t('Video is billed at a higher rate and goes to OpenAI. Applies from the next call.')}</small></span></label>
+      <small class="live-note" role="status"></small>
+    </div>
     <small class="provider"></small>
     <div class="playback soul-setting" hidden>
       <label>${t('Orchestrator style · Telegram, calls and Siri')}<select class="soul-mode">
@@ -667,7 +725,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
       </select></label>
       <small role="status"></small>
     </div>
-    <div class="playback">
+    <div class="playback std-voice">
       <div><label>${t('Voice')}<select class="speaker"></select></label><label hidden>${t('Voice for calls and replay')}<select class="neural"><option value="dmitri">${t('Dmitri · Piper')}</option><option value="irina">${t('Irina · Piper')}</option></select></label><label>${t('Speed')}<select class="speed"></select></label></div>
       <label class="pause-setting">${t('Pause at the end of a phrase')}
         <select class="silence-ms" autocomplete="off">
@@ -690,7 +748,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
       <div class="modes">
         <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
       </div>
-      <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
+      <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="share-screen" hidden aria-pressed="false" aria-label="${t('Share screen')}" title="${t('Share screen')}">${icon('screen')}</button><button class="share-camera" hidden aria-pressed="false" aria-label="${t('Camera')}" title="${t('Camera')}">${icon('camera')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
       <div class="live" role="status" aria-live="polite" hidden><span class="live-text"></span><button type="button" class="live-x" aria-label="${t('Hide')}">✕</button></div>
       <form autocomplete="off"><input aria-label="${t('Your message')}" placeholder="${t('Type a message')}" required><button aria-label="${t('Send')}">${icon('send')}</button></form>
       <small class="fish-notice" hidden>${t('Text to speak is sent to Fish Audio')}</small>
@@ -795,7 +853,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     if (!voice.active && minimized) dispose();
     else controls();
-  }, api, interruptTurn, hidden, liveBox.set, createKaraoke());
+  }, api, interruptTurn, hidden, liveBox.set, createKaraoke(), {
+    row: role => append(role === 'user' ? t('Me') : t('Orchestrator'), ''),
+    usage: info => liveUsage(info),
+  });
   const playback = setupPlayback(panel, voice, controls);
   const silence = find('.silence-ms');
   try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }
@@ -810,19 +871,96 @@ export function mountVoice(body, api, initial, tg, reopen) {
     remember('radio', radioChoice.checked);
     if (!replaying) voice.radio(radioChoice.checked, targets);
   };
+  // GPT-Live settings: engine, voice and video are fixed for a call and change only between calls.
+  const engine = find('.engine'), liveVoice = find('.live-voice'), liveVideo = find('.live-video'), liveNote = find('.live-note');
+  const liveKey = 'voice.live';
+  const videoCapable = screenShareSupported(window) || cameraSupported(window);
+  let liveInfo = null, liveCost = '', liveAvailable = false, liveLoaded = 0, rtcOffered = false;
+  let savedLive;
+  try { savedLive = JSON.parse(window.localStorage.getItem(liveKey)); } catch { /* Private WebView */ }
+  engine.value = savedLive?.engine === 'live' ? 'live' : 'std';
+  liveVideo.checked = savedLive?.video === true;
+  liveVideo.parentElement.hidden = !videoCapable;
+  const reasons = {
+    key: t('GPT-Live is not configured on the server.'),
+    brain: t('GPT-Live needs the fast voice brain on the server (VOICE_FAST_BRAIN=1).'),
+  };
+  function saveLive() {
+    try { window.localStorage.setItem(liveKey, JSON.stringify({ engine: engine.value, voice: liveVoice.value, video: liveVideo.checked })); } catch { /* Session only */ }
+  }
+  function fillVoices(info) {
+    liveVoice.replaceChildren();
+    const groups = new Map();
+    for (const v of info.voices || []) {
+      if (!groups.has(v.group)) groups.set(v.group, Object.assign(document.createElement('optgroup'), { label: v.group }));
+      groups.get(v.group).append(new Option(v.id, v.id));
+    }
+    liveVoice.append(...groups.values());
+    liveVoice.value = [...liveVoice.options].some(o => o.value === savedLive?.voice) ? savedLive.voice : info.voice;
+  }
+  async function loadLive() {
+    liveLoaded = Date.now();
+    try {
+      const info = await api(`${endpoint}/live`);
+      if (disposed) return;
+      liveInfo = info;
+      if (info.available) fillVoices(info);
+      liveUsage(info);
+    } catch { liveInfo = null; liveLoaded = 0; }
+    controls();
+  }
+  function liveUsage(info) {
+    if (!info || !Number.isFinite(info.spentUsd)) return;
+    liveCost = t('Today: ${spent} of ${limit}', { spent: info.spentUsd.toFixed(2), limit: info.dailyLimitUsd });
+    if (!disposed) controls();
+  }
+  const leaderOnly = () => targets.length === 1 && targets[0] === moderator;
+  function syncLive() {
+    find('.live-setting').hidden = !liveAvailable;
+    if (voice.active) return;
+    const wanted = liveAvailable && engine.value === 'live';
+    const usable = wanted && liveInfo?.available === true && leaderOnly();
+    voice.useLive(usable, { voice: liveVoice.value, video: liveVideo.checked && videoCapable });
+    if (!usable && !voice.liveEnabled && rtcOffered) voice.useRtc(true);
+    for (const el of find('.live-setting').querySelectorAll('.live-only')) el.hidden = !wanted || liveInfo?.available !== true || (el.contains(liveVideo) && !videoCapable);
+    liveNote.textContent = !wanted ? ''
+      : liveInfo === null ? t('Loading GPT-Live…')
+      : !liveInfo.available ? reasons[liveInfo.reason] || t('GPT-Live is unavailable.')
+      : !leaderOnly() ? t('GPT-Live talks to the orchestrator only. Pick the Orchestrator as the participant.')
+      : !videoCapable ? t('This WebView cannot capture the screen or camera: voice only.')
+      : liveCost;
+  }
+  engine.onchange = liveVoice.onchange = liveVideo.onchange = () => { saveLive(); controls(); };
+  async function share(kind) {
+    const session = voice.live;
+    if (!session?.open) return;
+    try { if (session.sharing === kind) await session.stopVideo(); else await session.startVideo(kind); }
+    catch (error) {
+      const message = error?.name === 'NotAllowedError' ? t('Permission was not granted.') : t('Could not start sharing in this app.');
+      playbackOptions().error(message);
+    }
+    controls();
+  }
+  find('.share-screen').onclick = () => share('screen');
+  find('.share-camera').onclick = () => share('camera');
   function controls() {
     // While a call is live, ask before Telegram closes the app (a swipe or the close button).
     try { voice.active ? tg?.enableClosingConfirmation?.() : tg?.disableClosingConfirmation?.(); } catch { /* Old client */ }
     const valid = ready && validTargets(targets, names);
     find('.pause-setting').hidden = !voice.rtcEnabled && !serverSpeech;
     find('.radio').hidden = !voice.rtcEnabled || targets.length !== 1 || targets[0] !== moderator;
+    syncLive();
+    const live = voice.liveEnabled;
+    panel.classList.toggle('live-mode', live);
+    find('.std-voice').hidden = live || (liveAvailable && engine.value === 'live' && liveInfo?.available === true);
+    for (const el of [engine, liveVoice, liveVideo]) el.disabled = voice.active;
     const notice = find('.fish-notice');
     const neural = find('.neural');
-    notice.hidden = !isFishVoice(neural.value);
-    choice.textContent = `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
+    notice.hidden = live || !isFishVoice(neural.value);
+    choice.textContent = live ? `${liveVoice.value || t('Voice')} · GPT-Live` : `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
     find('.speaker').parentElement.hidden = voice.rtcEnabled || !voice.canSpeak;
     neural.parentElement.hidden = false;
-    find('.provider').textContent = !notice.hidden ? t('The text to speak is sent to Fish Audio. You can choose local Piper in the settings.')
+    find('.provider').textContent = live ? `${t('GPT-Live · full-duplex voice. Audio goes to OpenAI. Use headphones.')} ${liveCost}`.trim() : !notice.hidden ? t('The text to speak is sent to Fish Audio. You can choose local Piper in the settings.')
       : voice.fallback ? t('Simplified mode: two-way audio is unavailable.')
       : voice.rtcEnabled ? t('WebRTC · server-side recognition and speech.')
       : serverSpeech ? t('Microphone → Groq Whisper. Phrases are sent after a pause.') : '';
@@ -853,7 +991,14 @@ export function mountVoice(body, api, initial, tg, reopen) {
       else mute.setAttribute('aria-pressed', String(voice.muted));
       root.querySelector('.stop').hidden = !voice.active;
     }
-    interrupt.hidden = !voice.active || voice.paused || !(voice.canSpeak || replyingNow);
+    interrupt.hidden = live || !voice.active || voice.paused || !(voice.canSpeak || replyingNow);
+    const session = live && voice.active ? voice.live : null;
+    for (const [kind, supported] of [['screen', screenShareSupported(window)], ['camera', cameraSupported(window)]]) {
+      const button = find(`.share-${kind}`);
+      button.hidden = !(session?.open && session.video && supported);
+      button.setAttribute('aria-pressed', String(session?.sharing === kind));
+      button.classList.toggle('off', session?.sharing === kind);
+    }
     // The way to cut in is prominent exactly while the assistant is answering.
     panel.classList.toggle('replying-now', replyingNow && !interrupt.hidden);
     find('form button').disabled = !valid;
@@ -1008,6 +1153,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
       const updated = new Map([[moderator, t('Orchestrator')]]);
       for (const s of data.sessions) updated.set(s.id, `${s.title || s.id} · ${s.project} / ${s.agent}${s.running ? t(' · working') : ''}`);
       const available = data.rtc === true && voice.supportsRtc;
+      rtcOffered = available;
+      liveAvailable = data.live === true && voice.supportsLive;
+      if (liveAvailable && (!liveInfo || (!liveInfo.available && Date.now() - liveLoaded > 30000)) && Date.now() - liveLoaded > 5000) loadLive();
+      if (!liveAvailable && voice.liveEnabled) { voice.stop(); voice.useLive(false); }
       if (available && !voice.active) voice.useRtc(true);
       if (!mode.disabled && revision === modeRevision && ['work','chill'].includes(data.soulMode)) {
         find('.soul-setting').hidden = false;

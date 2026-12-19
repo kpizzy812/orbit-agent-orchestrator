@@ -27,7 +27,7 @@ export function executable(bin) {
 // Do not forward the bot config to provider processes.
 export function loginEnv() {
   const childEnv = { ...process.env, PATH: SEARCH_PATH };
-  for (const key of ['BOT_TOKEN','OWNER_ID','STT_API_KEY','FISH_API_KEY']) delete childEnv[key];
+  for (const key of ['BOT_TOKEN','OWNER_ID','STT_API_KEY','FISH_API_KEY','OPENAI_LIVE_API_KEY']) delete childEnv[key];
   return childEnv;
 }
 
@@ -102,6 +102,10 @@ export async function doctor(env, { request = fetch, auth = probe, log = console
       await get('https://api.groq.com/openai/v1/models', { Authorization: `Bearer ${env.STT_API_KEY}` });
       check(true, tr('Groq: model access'));
     } catch { check(false, tr('Groq: check STT_API_KEY and the network')); }
+  }
+  if (env.OPENAI_LIVE_API_KEY) {
+    check(!!env.TMA_URL, tr('Mini App voice: TMA_URL is required'));
+    check(env.VOICE_FAST_BRAIN === '1', env.VOICE_FAST_BRAIN === '1' ? tr('GPT-Live: the fast voice brain is on') : tr('GPT-Live needs VOICE_FAST_BRAIN=1'));
   }
   if (env.FISH_API_KEY && validFishVoiceId(env.FISH_VOICE_ID)) {
     try {

@@ -33,6 +33,7 @@ import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
 import { createVoiceBrain, voiceConfig } from '../voice/voice-brain.mjs';
+import { createLive, liveConfig, liveInstructions, liveUsageLines } from '../voice/voice-live.mjs';
 import { createVoiceDialog } from '../voice/voice-dialog.mjs';
 import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
 import { createStt } from '../voice/voice-stt.mjs';
@@ -147,6 +148,7 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   if (ENV.TELEGRAM_POST_CHANNEL) e.TELEGRAM_POST_CHANNEL = ENV.TELEGRAM_POST_CHANNEL;
   delete e.BOT_TOKEN;
   delete e.STT_API_KEY;
+  delete e.OPENAI_LIVE_API_KEY;
   delete e.OWNER_ID;
   // The GPU rental key and weights token stay with the gateway service: no agent process ever sees them.
   for (const key of Object.keys(e)) if (/^VAST_|^HF_TOKEN$|^HUGGING_?FACE/i.test(key)) delete e[key];
@@ -2278,10 +2280,22 @@ async function syncProjectTopics(chatId, threadId) {
 // --- UI Payloads ---
 // /usage: the subscription windows, calibrated capacity, spend tops and the forecast (usage-report.mjs); plain text, owner only.
 function subscriptionUsageText() {
-  try { return usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ }).slice(0, 3900); }
+  try {
+    const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
+    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ });
+    return (live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900);
+  }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
 }
 const usageButtons = () => ({ inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
+
+// GPT-Live minutes and spend for /usage (HTML-escaped lines, empty when GPT-Live was never configured or used).
+function liveUsageHtml() {
+  const lines = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
+  if (!lines.length) return '';
+  const esc = (line) => line.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' })[c]);
+  return [t('🎙 <b>GPT-Live</b>'), ...lines.map((line) => `  ${esc(line)}`)].join('\n');
+}
 
 function usageText(ctx) {
   const convId = ctx.convId;
@@ -2315,6 +2329,7 @@ function usageText(ctx) {
     t('📅 <b>Today ({today}):</b>', { today }),
     `  ${fmtBucket(state.usage.byDay[today])}`,
     weekLines.length ? t('\n📈 <b>Recent days:</b>\n{list}', { list: weekLines.join('\n') }) : '',
+    liveUsageHtml(),
     '',
     t('<i>Note: the remaining % of the account quota is shown by the CLI only in the interactive tmux (/usage).</i>'),
   ].filter(Boolean).join('\n');
@@ -5750,6 +5765,30 @@ const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID
       }));
   })});
 if (shortcutTts) process.once('exit',()=>shortcutTts.shutdown());
+// GPT-Live: OpenAI carries the voice/video, this bot only relays the SDP, meters minutes and answers delegations
+// through the same fast voice brain as Siri. No voiceScope on the route: dangerous actions stay on the approval buttons.
+let liveSettings = null;
+try { liveSettings = liveConfig(ENV); } catch (error) { console.error('Invalid GPT-Live configuration; disabled:', error.message); }
+const live = TMA_URL && TRUSTED_OWNER && liveSettings?.enabled ? createLive({
+  config: liveSettings, state, save: () => saveState(state), log: entry => console.error(JSON.stringify(entry)),
+  brain: voiceBrain && (async ({ text, callId }) => {
+    const s = state.orchestra;
+    const workers = ENV.CODEX_CLAUDE_PROXY_URL ? ['agy'] : ['agy','codex'];
+    const answer = await voiceBrain.ask({ prompt:t('{context}\nAvailable executors: {workers}.\n\n{text}', { context: orchestra.voiceContext(text, null, voiceDialog.recent()), workers: workers.join(', '), text }), route:{
+      generation:s.generation, leader:true, target:'orchestrator', voice:true, automatic:true, callId,
+      voiceWorkers:workers, chatId:s.chatId, threadId:s.threadId, jobKey:'orchestra:voice', projectKey:'_root', agentId:fastConfig.agent,
+      workdir:getProjectDir('_root'), convId:null } });
+    voiceDialog.record(text, answer.text);
+    return answer;
+  }),
+  guard: () => {
+    if (!orchestra.enabled()) throw Object.assign(new Error(t('Enable /orchestrator on first.')), { status: 409 });
+    if (privacy.leaderPrivate(state.orchestra.agent)) throw Object.assign(new Error(t('Voice is off in private orchestrator mode: speech goes through cloud services.')), { status: 403 });
+  },
+  instructions: () => liveInstructions({ style: orchestra.liveStyle() }),
+}) : null;
+if (live) process.once('exit', () => live.close());
+
 // Interactive chat buttons of the Mini App: one registry, the approval provider decides through the same path as Telegram.
 const chatActions = createChatActions({ providers: [approvalProvider({
   approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() })] });
@@ -5760,9 +5799,10 @@ const tmaApi = {
   interruptVoice:voiceQueue.interrupt,
   endCall:id => { warmAgy.endCall(id); orchestra.endCall(id); },
   rtc,
+  live,
   voiceGeneration: () => orchestra.enabled() && state.orchestra.generation,
   voiceStream,
-  orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), serverSpeech: Boolean(ENV.STT_API_KEY) }),
+  orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), live:Boolean(live), serverSpeech: Boolean(ENV.STT_API_KEY) }),
   setPrivate({ project, private: on, cloud }) {
     if (!TRUSTED_OWNER) throw Object.assign(new Error('administrator only'), { status: 403 });
     if (typeof project !== 'string' || !listProjects().includes(project)) throw Object.assign(new Error('unknown project'), { status: 400 });

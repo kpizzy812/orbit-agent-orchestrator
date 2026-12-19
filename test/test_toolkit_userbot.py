@@ -67,6 +67,46 @@ class UserbotCoreTests(unittest.TestCase):
         self.assertNotIn('tg_join', names)
 
 
+class ChannelFeedTests(unittest.TestCase):
+    def test_post_url_and_links(self):
+        self.assertEqual(tg_core.post_url('demo_channel', 5, 7), 'https://t.me/demo_channel/7')
+        self.assertEqual(tg_core.post_url('', 1234, 9), 'https://t.me/c/1234/9')
+        url_entity = type('MessageEntityUrl', (), {})()
+        hidden = NS(url='https://example.org/a')
+        m = NS(get_entities_text=lambda: [(hidden, 'read'), (url_entity, 'https://example.org/b'), (NS(url='javascript:x'), 'x'), (hidden, 'again')])
+        self.assertEqual(tg_core.message_links(m), ['https://example.org/a', 'https://example.org/b'])
+        self.assertEqual(tg_core.message_links(NS()), [])
+
+    def test_feed_item_shape(self):
+        m = msg(42, 10, 900, text='x' * 5000)
+        m.media, m.grouped_id, m.fwd_from = object(), None, None
+        item = tg_core.feed_item(m, {'id': 5, 'username': 'demo_channel', 'title': 'Demo'})
+        self.assertEqual((item['id'], item['url'], item['has_media'], item['forwarded'], item['views']), (42, 'https://t.me/demo_channel/42', True, False, 900))
+        self.assertEqual(len(item['text']), tg_core.FEED_TEXT_CAP)
+
+    def test_publish_allowlist(self):
+        allow = tg_core.publish_allow({'TG_PUBLISH_CHATS': '@Demo_Channel, -100' + '12345' + '67890'})
+        self.assertEqual(allow, {'demo_channel', '12345' + '67890'})
+        self.assertTrue(tg_core.publish_permitted(allow, int('12345' + '67890'), None))
+        self.assertTrue(tg_core.publish_permitted(allow, 99, 'DEMO_channel'))
+        self.assertFalse(tg_core.publish_permitted(allow, 99, 'other_channel'))
+        self.assertFalse(tg_core.publish_permitted(set(), int('12345' + '67890'), 'demo_channel'))  # nothing allowed by default
+
+    def test_publish_tool_hidden_without_allowlist(self):
+        sys.modules.pop('tg_mcp', None)
+        os.environ.pop('TG_PUBLISH_CHATS', None)
+        names = {x[0] for x in __import__('tg_mcp').TOOLS}
+        self.assertTrue({'tg_folders', 'tg_feed'} <= names)
+        self.assertNotIn('tg_publish', names)
+        sys.modules.pop('tg_mcp', None)
+        os.environ['TG_PUBLISH_CHATS'] = '@demo_channel'
+        try:
+            self.assertIn('tg_publish', {x[0] for x in __import__('tg_mcp').TOOLS})
+        finally:
+            os.environ.pop('TG_PUBLISH_CHATS', None)
+            sys.modules.pop('tg_mcp', None)
+
+
 class MultiAccountTests(unittest.TestCase):
     def cfg(self, accounts, env_extra=None, mode=0o600):
         d = tempfile.mkdtemp()

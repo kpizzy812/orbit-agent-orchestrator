@@ -48,6 +48,7 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
+import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
 import { sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
@@ -115,8 +116,10 @@ function hasCcSwitchRoute() {
   }
 }
 
-function hasClaudeSessionFile(convId) {
+function hasClaudeSessionFile(convId, cwd = null) {
   const base = path.join(HOME, '.claude', 'projects');
+  // Claude Code resumes only from the project folder of the current directory.
+  if (cwd) return fs.existsSync(path.join(base, String(cwd).replace(/[^a-zA-Z0-9]/g, '-'), `${convId}.jsonl`));
   try {
     for (const entry of fs.readdirSync(base)) {
       if (fs.existsSync(path.join(base, entry, `${convId}.jsonl`))) return true;
@@ -3074,7 +3077,15 @@ async function runTaskBody(task) {
 
   let convId = task.explicitConvId !== undefined ? task.explicitConvId : (ctx.convId || null);
   if (!task.quotaContinuation && agent.id === 'codex' && agent.claudeFramework && convId &&
-      fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(convId)) {
+      fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(convId, cwd)) {
+    prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
+    convId = null;
+  }
+  // A thread id without a rollout on disk cannot be resumed: start a new thread instead of failing on every launch.
+  if (convId && agent.id === 'codex' && !agent.claudeFramework &&
+      codexRolloutExists(ENV.CODEX_HOME || path.join(HOME, '.codex'), convId) === false) {
+    console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'preflight' }));
+    prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
     convId = null;
   }
   // The subscription is known to be limited: the task waits for the reset in its own queue instead of failing.
@@ -3509,8 +3520,11 @@ async function runTaskBody(task) {
         ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) }));
     } catch (err) { console.error('Usage ledger:', err.message); }
   }
+  // The CLI no longer has the session we tried to resume: retry once in a fresh thread of the same chat.
+  const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&
+    !(acc.finalText || acc.streamed).trim() && isStaleResumeError(stderrBuf, acc.finalText));
   let limitHold = null;
-  if (!wasSteered && !wasStopped && !drainingForRestart) {
+  if (!staleRetry && !wasSteered && !wasStopped && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
     const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
@@ -3528,7 +3542,7 @@ async function runTaskBody(task) {
     if ((limitHold?.until || quota?.until) && agentHeld && recordQuotaHold(state, agent.id, limitHold?.until ?? quota.until)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
-  if (!wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
+  if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
     const failed = (typeof exitCode === 'number' && exitCode !== 0) || Boolean(acc.status && acc.status !== 'SUCCESS');
     const done = exitCode === 0 && !failed && Boolean((acc.finalText || acc.streamed).trim());
     const outcome = limitHold ? null : wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
@@ -3537,7 +3551,9 @@ async function runTaskBody(task) {
   agentFileRoutes.delete(fileToken);
   spoken?.finish(wasStopped || wasSteered ? t('Stopped') : (acc.finalText || acc.streamed).trim() || t('CLI error'));
   // A limit pause is not a result: nothing goes to the orchestrator, its memory or the delivery route one by one.
-  if (!wasSteered && !task.orchestra?.superseded && !limitHold) {
+  if (staleRetry) {
+    // Not a result: the task is rerun below, nothing goes to the orchestrator or the chat as a failure.
+  } else if (!wasSteered && !task.orchestra?.superseded && !limitHold) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
@@ -3638,6 +3654,27 @@ async function runTaskBody(task) {
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
   }
 
+  if (staleRetry) {
+    console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'retry' }));
+    // Forget the dead id everywhere it is stored, so neither this task nor the queue behind it resumes it again.
+    const dead = convId;
+    for (const [key, id] of Object.entries(state.conversations)) if (id === dead) delete state.conversations[key];
+    for (const c of Object.values(state.contexts || {})) if (c?.convId === dead) c.convId = null;
+    for (const list of Object.values(state.history || {})) {
+      const i = Array.isArray(list) ? list.findIndex((c) => c.id === dead) : -1;
+      if (i >= 0) list.splice(i, 1);
+    }
+    for (const queued of getQueue(jobKey)) if (queued.explicitConvId === dead) queued.explicitConvId = null;
+    const tail = loadTranscript(dead, DATA_DIR).slice(-4);
+    const retry = { ...task, id: taskSeq++, explicitConvId: null, freshRetry: true, resumeAfterRestart: false, quotaContinuation: false,
+      prompt: freshThreadPrompt(task.prompt, tail) };
+    saveState(state);
+    await tgSend(chatId, threadId, t('⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.', { tag }),
+      replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+    persistJob(jobKey, retry);
+    await runNextTask(retry);
+    return;
+  }
   if (limitHold) {
     // The paused session becomes the head of its queue; whatever waits behind it stays behind it.
     const { ownerApproval, ...route } = task.orchestra || {};

@@ -4,6 +4,7 @@
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
+import { fetchSourcePage } from './sourcepage.mjs';
 import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
   canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
@@ -42,7 +43,7 @@ const ago = (ms) => {
 const hasAny = (text, words) => { const low = text.toLowerCase(); return words.some((w) => low.includes(w.toLowerCase())); };
 
 export function createChannel({
-  dir, owner, tg, send, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
+  dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null,
 }) {
   const store = createChannelStore(dir, { now });
@@ -400,9 +401,10 @@ export function createChannel({
     const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
     const links = [...c.links, ...urlsInNote].slice(0, 12);
     const required = requiredLink(source, c.links || []);
+    const sourcePage = await fetchSourcePage(required, { fetchImpl }).catch(() => '');
     const prompt = instruction
-      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required })
-      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
+      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, sourcePage, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
     const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true }), p.replacements);
     // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
     const sourced = (b) => hasLink(b, instruction ? allowed : new Set([canonicalUrl(required)]));

@@ -753,3 +753,27 @@ test('a draft without the source link is regenerated once, then refused', async 
   assert.equal(bad.rich.length, 0, 'a linkless post is never shown as a draft');
   assert.match(bad.sent.at(-1).body, /no source link/);
 });
+
+// ---- source page grounding + closing-line rule ----
+const { fetchSourcePage, htmlToText } = await import('../src/channel/sourcepage.mjs');
+test('fetchSourcePage: x.com via fxtwitter, falls back to vxtwitter, never throws', async () => {
+  const calls = [];
+  const fx = async (u) => { calls.push(u); if (u.includes('fxtwitter')) return { ok: false, status: 500, text: async () => '' }; return { ok: true, text: async () => JSON.stringify({ text: 'Reset on Dec 20', user_screen_name: 'demo_channel' }) }; };
+  assert.match(await fetchSourcePage('https://x.com/demo_channel/status/2134162240869916889', { fetchImpl: fx }), /@demo_channel: Reset on Dec 20/);
+  assert.equal(calls.length, 2);
+  assert.equal(await fetchSourcePage('https://x.com/a/status/1', { fetchImpl: async () => { throw new Error('down'); } }), '');
+  assert.equal(await fetchSourcePage('https://t.me/a/1', { fetchImpl: fx }), '');
+  assert.equal(await fetchSourcePage('not a url', { fetchImpl: fx }), '');
+});
+test('fetchSourcePage: plain site is stripped to text', async () => {
+  const f = async () => ({ ok: true, text: async () => '<html><head><title>x</title></head><body><script>bad()</script><p>Hello &amp; welcome</p></body></html>' });
+  assert.equal(await fetchSourcePage('https://blog.example/p', { fetchImpl: f }), 'Hello & welcome');
+  assert.equal(htmlToText('<p>a</p><p>b</p>'), 'a\nb');
+});
+test('prompt carries source_page and the closing-line rule', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'hi' };
+  const withPage = rewritePrompt({ persona: 'x', source: src, sourcePage: 'tweet text' });
+  assert.match(withPage, /<source_page>\ntweet text\n<\/source_page>/);
+  assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<source_page>/);
+  assert.match(withPage, /closing line must agree/);
+});

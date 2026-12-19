@@ -154,6 +154,12 @@ def message_links(msg) -> list[str]:
         url = getattr(entity, "url", None) or (text if type(entity).__name__ == "MessageEntityUrl" else None)
         if url and url.startswith(("http://", "https://")) and url not in out:
             out.append(url)
+    # link preview card: the original source often sits only there (x.com post, blog), not in the text
+    page = getattr(getattr(msg, "media", None), "webpage", None) or getattr(msg, "web_preview", None)
+    for url in (getattr(page, "url", None), getattr(page, "display_url", None)):
+        if isinstance(url, str) and url.startswith(("http://", "https://")) and url not in out:
+            out.append(url)
+            break
     return out[:12]
 
 

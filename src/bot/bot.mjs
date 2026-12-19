@@ -26,7 +26,7 @@ import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-led
 import { createUsageService } from './usage-plan.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
-import { detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
+import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -2838,10 +2838,18 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
         });
       } else if (!task.quiet && !task.orchestra) {
         const reset = formatOwnerReset(entry?.until, QUOTA_TZ);
+        const heldAgent = entry?.agentId || task.agentId;
+        const LIMIT_AGENT = agentTitle(heldAgent);
+        // The owner's own message waits behind another agent's pause: offer the free Claude right away.
+        const altOk = task.userMsgId && !task.quotaContinuation && heldAgent !== 'claude' && registry.getExact('claude')?.resolvedBin &&
+          privacy.check({ project: task.projectKey, agent: 'claude' }).ok && !(claudePool.limitFor({ convId: null }).until > Date.now());
         await tgSend(ctx.chatId, ctx.threadId, reset
-          ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
-          : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
-        task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+          ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })
+          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }),
+        {
+          ...(task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}),
+          ...(altOk ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Run on Claude now'), callback_data: `lq:alt:${task.id}` }]] } } : {}),
+        }).catch(() => null);
       }
       return { queued: true, taskId: task.id, limit: true };
     }
@@ -3048,9 +3056,10 @@ async function runTaskBody(task) {
         }
       } else if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
         const reset = formatOwnerReset(lim.until, QUOTA_TZ);
+        const LIMIT_AGENT = agentTitle(agent.id);
         await tgSend(chatId, threadId, reset
-          ? t('⏸ Claude limit until {reset}: the task is queued and will start by itself after the reset.', { reset })
-          : t('⏸ The Claude limit is on: the task is queued and will start by itself after the reset.'),
+          ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })
+          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }),
           replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
       }
       return;
@@ -3843,6 +3852,29 @@ async function handleCallback(cq) {
   }
   if (data.startsWith('qp:')) {
     return continueQuota(state, data.slice(3), ctx, isForumChat, saveState, enqueueTask, answer);
+  }
+  if (data.startsWith('lq:alt:')) {
+    // Run a message that waits behind another agent's limit pause on Claude right now, as a separate session.
+    const taskId = Number(data.slice(7));
+    let jobKey = null, task = null;
+    for (const k of limitHeld.keys()) {
+      const hit = getQueue(k).find(x => x.id === taskId);
+      if (hit && hit.chatId === ctx.chatId) { jobKey = k; task = hit; break; }
+    }
+    if (!task || !registry.getExact('claude')?.resolvedBin || !privacy.check({ project: task.projectKey, agent: 'claude' }).ok) {
+      await answer(t('Already started or no longer waiting'));
+      return;
+    }
+    const q = getQueue(jobKey);
+    q.splice(q.indexOf(task), 1);
+    persistJob(jobKey);
+    await answer(t('Running on Claude'));
+    const { id: _id, jobKey: _jk, agentId: _ag, queuedAt: _qa, ...rest } = task;
+    await enqueueTask(ctx, {
+      ...rest, agentIdOverride: 'claude', jobKeyOverride: `sess:${task.chatId}:${task.threadId ?? 0}:alt-${taskId}`,
+      explicitConvId: null, parallelInTopic: true, preserveMainConv: true,
+    });
+    return;
   }
   if (data === 'lq:now' || data === 'lq:drop') {
     if (data === 'lq:now') {

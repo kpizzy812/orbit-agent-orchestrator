@@ -85,7 +85,8 @@ TOOLS += [
 if PUBLISH_ALLOW:
     TOOLS.append(("tg_publish", "WRITE: post HTML text to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
                   {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("post text, Telegram HTML"),
-                   "schedule_ts": I("unix seconds, optional")}, ["chat", "html"]))
+                   "schedule_ts": I("unix seconds, optional"),
+                   "media_from": {"type": "object", "description": "optional: attach the photo of this post {id, hash, username, msg}"}}, ["chat", "html"]))
 
 
 TOOLS = [(n, d, p if n == "tg_accounts" else {**p, "account": ACCT}, r) for n, d, p, r in TOOLS]
@@ -188,6 +189,24 @@ async def feed(c, acct, a):
     return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
 
 
+async def _source_photo(c, acct, src):
+    """The photo of a source post as an in-memory file, or None (no source, no photo, or the post is gone)."""
+    if not src:
+        return None
+    import io
+    from telethon.tl.types import InputPeerChannel
+    peer = InputPeerChannel(int(src["id"]), int(src["hash"])) if src.get("hash") and src.get("id") else src.get("username")
+    if not peer:
+        return None
+    msg = await call(acct, lambda: c.get_messages(peer, ids=int(src["msg"])))
+    if not msg or not getattr(msg, "photo", None):
+        return None
+    data = await call(acct, lambda: c.download_media(msg, bytes))
+    buf = io.BytesIO(data)
+    buf.name = "photo.jpg"
+    return buf
+
+
 async def publish(c, acct, a):
     from telethon.tl.types import InputPeerChannel
     ref = a["chat"]
@@ -202,7 +221,11 @@ async def publish(c, acct, a):
     if not html or len(html) > 16000:
         raise RuntimeError("Post text is empty or far too long.")  # Telegram itself enforces the 4096 visible characters
     when = datetime.fromtimestamp(int(a["schedule_ts"]), timezone.utc) if a.get("schedule_ts") else None
-    m = await call(acct, lambda: c.send_message(entity, html, parse_mode="html", link_preview=False, schedule=when))
+    photo = await _source_photo(c, acct, a.get("media_from"))
+    if photo:
+        m = await call(acct, lambda: c.send_file(entity, photo, caption=html, parse_mode="html", schedule=when))
+    else:
+        m = await call(acct, lambda: c.send_message(entity, html, parse_mode="html", link_preview=False, schedule=when))
     return json.dumps({"id": m.id, "scheduled": bool(when), "url": tg_core.post_url(getattr(entity, "username", None), entity.id, m.id)})
 
 

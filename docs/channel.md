@@ -27,9 +27,9 @@ source channels ──► card (summary + link to the original post) ──► [
 - **Collecting**: every 20 minutes (setting `pollMinutes` in `<data>/channel/state.json`) the enabled sources are read through the userbot, 8 channels per call, paced under the userbot's own rate limit; FloodWait is never slept through. A newly enabled source yields only its latest few posts.
 - **Filtering**: posts shorter than 60 characters, ads (`#ad`, promo words), recaps and digests are dropped. At most 8 cards per rolling 24 hours (`dailyCards`), best first (views and topic words); the rest wait up to a day.
 - **Duplicates**: the same story from several channels is shown once. Posts match by the same link, by overlapping words, or by shared names, numbers and tickers (so a translation is caught too). A topic is not offered again for 30 days, and published topics count as well.
-- **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, long dashes are replaced, and a draft over the Telegram limit is shortened once.
+- **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, and a draft over the Telegram limit is shortened once.
 - **Edit**: press *Edit* and send a message, or just reply to the draft with what to change (a few words, or a full replacement text that is polished into the voice).
-- **Publish**: only the button posts. *In 2 h / 6 h* uses Telegram's own scheduled posts. A publish that timed out is not retried silently: the next press warns that it may already be in the channel.
+- **Publish**: only the button posts. *In 2 h / 6 h* uses Telegram's own scheduled posts. A publish that timed out is not retried silently: the next press warns that it may already be in the channel. If the source post had a photo, the same photo is attached to the post (a single photo; albums and video are not carried over).
 
 Cards show the first sentences of the source and the link `t.me/<channel>/<post>`; *Full text* sends the whole source post.
 
@@ -37,7 +37,7 @@ Cards show the first sentences of the source and the link `t.me/<channel>/<post>
 
 The style comes from **your own posts**, not from a fixed template. Send `/channel examples` (or **🎭 Voice**), press **➕ Add my posts**, then forward your posts to the bot or paste their text, one message per post (links and formatting are kept; duplicates and tiny texts are refused). Press **✅ Done** when finished. While collecting is open, forwarded messages are taken as examples instead of going to an agent. `/channel example <text>` adds one directly, **🗑 Clear examples** empties the list. Up to 40 examples are kept, the newest 16 000 characters go into every rewrite.
 
-Rules live in `<data>/channel/persona.md` (who writes, hard bans such as long dashes, jargon table, topics); examples are stored apart in `<data>/channel/examples.json`. Without a custom file the generic `src/channel/persona.default.md` is used. Both are read on every rewrite, no restart. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post. The persona is trusted input for the model, so keep secrets and commands out of it.
+Rules live in `<data>/channel/persona.md` (who writes, voice, post shapes, topics); examples are stored apart in `<data>/channel/examples.json`. Without a custom file the generic `src/channel/persona.default.md` is used. Both are read on every rewrite, no restart. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post. The persona is trusted input for the model, so keep secrets and commands out of it.
 
 ## Data and safety
 

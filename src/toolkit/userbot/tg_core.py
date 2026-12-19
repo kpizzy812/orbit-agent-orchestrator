@@ -149,6 +149,23 @@ def pick_proxy(env=os.environ, index=0):
     return (scheme, u.hostname, u.port or (1080 if scheme.startswith("socks") else 8080), True, u.username, u.password)
 
 
+# ---- device fingerprint -----------------------------------------------------------------------
+# One consistent profile of the official Telegram Android client on a real phone. Used for the QR login AND for every
+# later connection (tg_mcp), so Telegram sees the same device/app/language set for the whole session lifetime.
+# Telethon cannot set lang_pack (it is always empty); everything it can set is below.
+DEVICE_PROFILE = {
+    "device_model": "samsung SM-S918B",   # Galaxy S23 Ultra
+    "system_version": "SDK 34",           # Android 14, the way the official client reports it
+    "app_version": "11.5.4 (5258)",       # Telegram for Android
+    "lang_code": "en",
+    "system_lang_code": "en-US",
+}
+
+
+def device_params() -> dict:
+    return dict(DEVICE_PROFILE)
+
+
 def task_dir(env=os.environ, cwd=None) -> str:
     """Same folder the Node toolkit uses (src/toolkit/workspace.mjs): <workdir>/<task id>."""
     import hashlib

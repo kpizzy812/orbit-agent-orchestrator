@@ -5,7 +5,7 @@
 // fix commit added or changed pass on the model's result (they are copied in AFTER the run). The diff is saved for a blind review.
 //   BENCH_TASKS=/path/tasks.json node scripts/vast-bench.mjs validate [ids]
 //   BENCH_TASKS=... VAST_ENDPOINT=http://127.0.0.1:4100 DPH=1.26 node scripts/vast-bench.mjs run <label> <self|contract|claude> [ids]
-// tasks.json (kept outside the repository): [{id, kind, repo, fix, tests:[files], cmd, link:[paths], text}]
+// tasks.json (kept outside the repository): [{id, kind, repo, fix, tests:[files], cmd, shared:[paths], text}]
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
@@ -31,8 +31,8 @@ function prepare(task, dir, commit = `${task.fix}~1`) {
   const tar = spawnSync('sh', ['-c', `git -C ${JSON.stringify(task.repo)} archive ${commit} | tar -x -C ${JSON.stringify(repo)}`]);
   if (tar.status) throw new Error(`archive failed: ${tar.stderr}`);
   git(repo, 'init', '-q', '-b', 'main');
-  for (const l of task.link || []) { fs.mkdirSync(path.dirname(path.join(repo, l)), { recursive: true }); fs.symlinkSync(path.join(task.repo, l), path.join(repo, l)); }
-  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), (task.link || []).map((l) => `/${l}`).join('\n') + '\n');
+  for (const l of task.shared || []) { fs.mkdirSync(path.dirname(path.join(repo, l)), { recursive: true }); fs.symlinkSync(path.join(task.repo, l), path.join(repo, l)); }
+  fs.appendFileSync(path.join(repo, '.git', 'info', 'exclude'), (task.shared || []).map((l) => `/${l}`).join('\n') + '\n');
   git(repo, 'add', '-A'); git(repo, 'commit', '-qm', 'baseline');
   return repo;
 }

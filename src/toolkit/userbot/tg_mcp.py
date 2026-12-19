@@ -21,6 +21,8 @@ READ_CAP = int(os.environ.get("TG_MAX_MESSAGES", "200"))        # per read/searc
 STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/export call
 MAX_OUT = 12000
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
+PUBLISH_ALLOW = tg_core.publish_allow()   # channels the account may post to (TG_PUBLISH_CHATS); independent of TG_ALLOW_WRITE
+JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish"}  # machine-readable replies: never truncated (they cap themselves)
 _pool = None
 _clients: dict = {}
 
@@ -71,6 +73,21 @@ if ALLOW_WRITE:
     ]
 
 
+CHAT_LIST = {"type": "array", "description": "Channels to read: [{key, id, hash, username, title}]; id/hash come from tg_folders, a bare username is resolved once", "maxItems": 15,
+             "items": {"type": "object", "properties": {"key": {"type": "string"}, "id": {"type": "integer"}, "hash": {"type": "string"}, "username": {"type": "string"},
+                                                        "title": {"type": "string"}}, "required": ["key"]}}
+TOOLS += [
+    ("tg_folders", "JSON: the account's chat folders with their broadcast channels (id, access hash, username, title, own/admin flag). Read-only.", {}, []),
+    ("tg_feed", "JSON: new posts of several channels. min_ids maps each chat key -> last seen post id (only newer posts are returned).",
+     {"chats": CHAT_LIST, "min_ids": {"type": "object", "description": "chat key -> last seen post id"},
+      "per_chat": I("max posts per channel, default 15"), "since_hours": I("ignore posts older than this, default 24")}, ["chats"]),
+]
+if PUBLISH_ALLOW:
+    TOOLS.append(("tg_publish", "WRITE: post HTML text to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
+                  {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("post text, Telegram HTML"),
+                   "schedule_ts": I("unix seconds, optional")}, ["chat", "html"]))
+
+
 TOOLS = [(n, d, p if n == "tg_accounts" else {**p, "account": ACCT}, r) for n, d, p, r in TOOLS]
 
 
@@ -102,21 +119,103 @@ async def call(name, coro_factory):
         raise Flood(e.seconds) from None
 
 
-async def collect(c, chat, limit, days=None, search=None, offset_id=0):
+async def collect(c, chat, limit, days=None, search=None, offset_id=0, min_id=0):
     since = datetime.now(timezone.utc) - timedelta(days=days) if days else None
     out = []
     # iter_messages fetches in batches of 100; wait_time paces the batches.
-    async for m in c.iter_messages(chat if chat else None, limit=limit, search=search, offset_id=offset_id, wait_time=float(os.environ.get("TG_MIN_INTERVAL", "1.5"))):
+    async for m in c.iter_messages(chat if chat else None, limit=limit, search=search, offset_id=offset_id, min_id=min_id, wait_time=float(os.environ.get("TG_MIN_INTERVAL", "1.5"))):
         if since and m.date < since:
             break
         out.append(m)
     return out
 
 
+def _title_text(title):
+    return str(getattr(title, "text", title) or "")
+
+
+async def folders(c, acct):
+    from telethon.tl.functions.messages import GetDialogFiltersRequest
+    from telethon.tl.types import InputPeerChannel
+    res = await call(acct, lambda: c(GetDialogFiltersRequest()))
+    out = []
+    for f in getattr(res, "filters", res):
+        peers = [p for p in (getattr(f, "include_peers", None) or []) if isinstance(p, InputPeerChannel)]
+        if not peers:
+            continue
+        ents = await call(acct, lambda peers=peers: c.get_entity(peers))  # one batched request per folder
+        chans = []
+        for p, e in zip(peers, ents if isinstance(ents, list) else [ents]):
+            if not getattr(e, "broadcast", False):
+                continue
+            chans.append({"id": e.id, "hash": str(p.access_hash),  # string: 64-bit values do not survive JSON numbers in JS
+                           "username": getattr(e, "username", None) or "", "title": getattr(e, "title", "") or "",
+                           "own": bool(getattr(e, "creator", False) or getattr(e, "admin_rights", None))})
+        if chans:
+            out.append({"title": _title_text(getattr(f, "title", "")), "channels": chans})
+    return json.dumps({"folders": out}, ensure_ascii=False)
+
+
+async def feed(c, acct, a):
+    from telethon.tl.types import InputPeerChannel
+    per = max(1, min(int(a.get("per_chat") or 15), 30))
+    since = datetime.now(timezone.utc) - timedelta(hours=max(1, int(a.get("since_hours") or 24)))
+    mins = {str(k): int(v) for k, v in (a.get("min_ids") or {}).items()}
+    items, errors, heads, resolved = [], [], {}, {}
+    for chat in (a.get("chats") or [])[:15]:
+        cid = int(chat.get("id") or 0)
+        key = str(chat.get("key") or cid)  # the caller's own handle for this source (id, or u:<username> for manual ones)
+        floor = mins.get(key, 0)
+        try:
+            if chat.get("hash") and cid:
+                peer = InputPeerChannel(cid, int(chat["hash"]))
+            else:  # username only: resolve once and hand the id/hash back so the next polls skip the lookup
+                peer = await call(acct, lambda chat=chat: c.get_input_entity(chat["username"]))
+                if isinstance(peer, InputPeerChannel):
+                    resolved[key] = {"id": peer.channel_id, "hash": str(peer.access_hash)}
+                    chat = {**chat, "id": peer.channel_id}
+            ms = await call(acct, lambda peer=peer, floor=floor: collect(c, peer, per, min_id=floor))
+        except Flood:
+            raise
+        except Exception as e:  # noqa: BLE001  (one broken channel must not hide the others)
+            errors.append({"key": key, "error": str(e)[:160]})
+            continue
+        if ms:
+            heads[key] = max(m.id for m in ms)  # the cursor moves past posts that were filtered out too
+        for m in ms:
+            if (getattr(m, "message", None) or "").strip() and (floor or m.date >= since):
+                items.append({**tg_core.feed_item(m, chat), "key": key})
+    return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
+
+
+async def publish(c, acct, a):
+    from telethon.tl.types import InputPeerChannel
+    ref = a["chat"]
+    if isinstance(ref, str) and ref.lstrip("-").isdigit():
+        ref = int(ref)
+    if isinstance(ref, int) and a.get("hash"):
+        ref = InputPeerChannel(abs(ref), int(a["hash"]))  # positive channel id + access hash from tg_folders
+    entity = await call(acct, lambda: c.get_entity(ref))
+    if not tg_core.publish_permitted(PUBLISH_ALLOW, entity.id, getattr(entity, "username", None)):
+        raise RuntimeError("This channel is not in TG_PUBLISH_CHATS; publishing refused.")
+    html = (a.get("html") or "").strip()
+    if not html or len(html) > 16000:
+        raise RuntimeError("Post text is empty or far too long.")  # Telegram itself enforces the 4096 visible characters
+    when = datetime.fromtimestamp(int(a["schedule_ts"]), timezone.utc) if a.get("schedule_ts") else None
+    m = await call(acct, lambda: c.send_message(entity, html, parse_mode="html", link_preview=False, schedule=when))
+    return json.dumps({"id": m.id, "scheduled": bool(when), "url": tg_core.post_url(getattr(entity, "username", None), entity.id, m.id)})
+
+
 async def run_tool(name, a, acct):
     cap = lambda v, d, m: max(1, min(int(v or d), m))  # noqa: E731
     c = await client(acct)
     chat = a.get("chat")
+    if name == "tg_folders":
+        return await folders(c, acct)
+    if name == "tg_feed":
+        return await feed(c, acct, a)
+    if name == "tg_publish" and PUBLISH_ALLOW:
+        return await publish(c, acct, a)
     if name == "tg_dialogs":
         ds = await call(acct, lambda: c.get_dialogs(limit=cap(a.get("limit"), 30, 100)))
         return "\n".join(f"{d.id}\t{d.name}\tunread={d.unread_count}" for d in ds)
@@ -161,10 +260,13 @@ async def dispatch(name, a):
     a = dict(a)
     requested = a.pop("account", None)
     tried = []
-    for acct in pool().candidates(requested, os.environ.get("AGY_TASK_ID") or os.getcwd()):
+    cands = pool().candidates(requested, os.environ.get("AGY_TASK_ID") or os.getcwd())
+    if name == "tg_publish":
+        cands = cands[:1]  # never post from another account just because the first one is cooling down
+    for acct in cands:
         try:
             text = await run_tool(name, a, acct)
-            return (f"[account: {acct}]\n" if len(pool().order) > 1 else "") + text
+            return (f"[account: {acct}]\n" if len(pool().order) > 1 and name not in JSON_TOOLS else "") + text
         except Flood as e:
             pool().flood(acct, e.seconds)
             tried.append(f"{acct} ({e.seconds}s)")
@@ -191,7 +293,7 @@ async def handle(m):
             if p.get("name") not in {t[0] for t in TOOLS}:
                 raise RuntimeError(f"Unknown tool: {p.get('name')}")
             text = await dispatch(p["name"], p.get("arguments") or {})
-            if len(text) > MAX_OUT:
+            if len(text) > MAX_OUT and p["name"] not in JSON_TOOLS:
                 text = text[:MAX_OUT] + f"\n…[truncated {len(text) - MAX_OUT} chars; narrow the request or use tg_export_csv]"
             return ok({"content": [{"type": "text", "text": text}], "isError": False})
         except Exception as e:  # noqa: BLE001  (message only: never echo env/secrets)

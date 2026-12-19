@@ -134,6 +134,57 @@ def to_csv(messages) -> str:
     return buf.getvalue()
 
 
+# ---- channel feed helpers (structured reads for the channel assistant) ----------------------------
+FEED_TEXT_CAP = 3500
+
+
+def post_url(username, channel_id, msg_id) -> str:
+    """Public link of a channel post: t.me/<username>/<id>, or t.me/c/<id>/<id> for channels without a username."""
+    if username:
+        return f"https://t.me/{username}/{msg_id}"
+    return f"https://t.me/c/{channel_id}/{msg_id}"
+
+
+def message_links(msg) -> list[str]:
+    """http(s) links of a message: hidden text links and visible urls (Telethon resolves UTF-16 offsets for us)."""
+    out: list[str] = []
+    getter = getattr(msg, "get_entities_text", None)
+    pairs = getter() if callable(getter) else []
+    for entity, text in pairs:
+        url = getattr(entity, "url", None) or (text if type(entity).__name__ == "MessageEntityUrl" else None)
+        if url and url.startswith(("http://", "https://")) and url not in out:
+            out.append(url)
+    return out[:12]
+
+
+def feed_item(msg, chat: dict) -> dict:
+    date = getattr(msg, "date", None)
+    text = (getattr(msg, "message", None) or "").replace("\r", "")
+    return {
+        "chat_id": chat.get("id"), "chat_username": chat.get("username") or "", "chat_title": chat.get("title") or "",
+        "id": msg.id, "date": date.astimezone(timezone.utc).isoformat() if date else "",
+        "text": text[:FEED_TEXT_CAP], "links": message_links(msg),
+        "url": post_url(chat.get("username"), chat.get("id"), msg.id),
+        "views": getattr(msg, "views", None) or 0, "forwards": getattr(msg, "forwards", None) or 0,
+        "has_media": bool(getattr(msg, "media", None)), "grouped_id": getattr(msg, "grouped_id", None) or 0,
+        "forwarded": bool(getattr(msg, "fwd_from", None)),
+    }
+
+
+def publish_allow(env=os.environ) -> set[str]:
+    """TG_PUBLISH_CHATS: comma separated @username or numeric channel ids that the account may post to. Empty = no publishing."""
+    out = set()
+    for raw in (env.get("TG_PUBLISH_CHATS", "") or "").split(","):
+        item = raw.strip().lstrip("@").lower()
+        if item:
+            out.add(item[4:] if item.startswith("-100") else item)
+    return out
+
+
+def publish_permitted(allow: set[str], entity_id, username) -> bool:
+    return bool(allow) and (str(entity_id) in allow or (bool(username) and username.lower() in allow))
+
+
 # ---- proxy (same sources as the Node side: TOOLKIT_PROXIES / TOOLKIT_PROXY_FILE) ----------------
 def pick_proxy(env=os.environ, index=0):
     from urllib.parse import urlparse

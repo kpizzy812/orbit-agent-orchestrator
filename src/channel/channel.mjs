@@ -6,7 +6,7 @@ import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
 import { addExample, clearExamples, editPrompt, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
+  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -399,7 +399,7 @@ export function createChannel({
     const prompt = instruction
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts })
       : rewritePrompt({ persona: p.text, source, links, recent, facts, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
-    const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true }), p.replacements);
+    const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
     let body = clean(await run(prompt));
     if (!body) throw new Error(t('The model returned an empty post.'));
     if (visibleLength(body) > footerLimit()) {

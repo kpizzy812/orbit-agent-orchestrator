@@ -28,6 +28,7 @@ Every post is a Telegram Rich Message written as Rich HTML, never markdown and n
 - use only facts that are in the source text; do not add numbers, quotes or names from memory
 - if the source is unclear or unconfirmed, say so in plain words
 - put links only from the list given to you, as `<a href="...">few words</a>`; never invent a link
+- sources are never shown as a "Source: ..." line, a link tail or a separate mention. With 1-2 sources the link goes on the first verb of the sentence that states the fact (OpenAI <a href="...">promised</a> to reset the limits); with many sources each link goes on fitting words of the text
 
 ## Topics the reader cares about
 Crypto markets and the big protocols (ETH, DeFi lending, tokenomics), security threats with concrete numbers,

@@ -115,6 +115,7 @@ const VOICE_RULES = [
   '- Proofread before answering: natural, grammatically correct sentences (agreement of subject and verb, cases, tenses); the hook must read like a normal headline.',
   '- Never bend the meaning of the source. Keep its tense and direction: "reset landing by 4pm PST" means the reset will arrive by that time, it is NOT "valid until 4pm". Do not turn a deadline into a validity period or the reverse.',
   '- Weekdays must match the dates: work out the weekday of every date you mention from the source post date given to you; if you cannot verify a weekday, drop it and keep the date.',
+  '- NEVER use the long dash (U+2014) or the en dash (U+2013), anywhere: not in the hook, not in lists, not in ranges. Replace by meaning: a comma (\"It is out, and free\"), a colon before an explanation or list (\"Price: 10 dollars\"), a period for a new sentence, or brackets for an aside. For ranges write a plain hyphen (10-20). A plain hyphen inside a word is fine. Any such dash is removed from the post automatically, so write it right the first time.',
   '- Keep every number, date, name and condition from the source exactly. Do not link to the source Telegram post itself; link only an original article or site from the allowed list when it helps the reader.',
 ].join('\n');
 

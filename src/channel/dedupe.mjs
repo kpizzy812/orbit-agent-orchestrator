@@ -34,6 +34,9 @@ export function compare(fa, fb) {
   const inter = overlap(wa, wb);
   const jac = wa.size && wb.size ? inter / (wa.size + wb.size - inter) : 0;
   if (jac >= 0.5 && inter >= 5) return { dup: true, score: jac, why: 'text' };
+  // A short news item against a long own analysis of the same story: most of the short one's words sit inside the long one.
+  const smallW = Math.min(wa.size, wb.size);
+  if (smallW >= 8 && inter >= 8 && inter / smallW >= 0.6 && Math.max(wa.size, wb.size) >= smallW * 1.8) return { dup: true, score: inter / smallW, why: 'contained' };
   const aa = new Set(fa.a), ab = new Set(fb.a);
   const shared = overlap(aa, ab);
   const small = Math.min(aa.size, ab.size);

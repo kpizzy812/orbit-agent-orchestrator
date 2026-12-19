@@ -50,3 +50,10 @@ Rules live in `<data>/channel/persona.md` (who writes, voice, post shapes, topic
 ## Commands
 
 `/channel` (panel), `on`, `off`, `sources`, `add @username`, `remove @username`, `footer [text]`, `target [@username]`, `poll`, `voice`, `examples`, `example <text>`.
+
+## Delivery place, freshness, repeats and facts about the author
+
+- **Cards topic.** Cards go to the topic "📣 Channel" in the orchestrator forum. If the topic cannot be created (no forum known, rights, Telegram error) the cards still arrive in the private chat, the owner is told the reason once, the panel shows it, and the topic is retried at every delivery. `/channel here` makes the current chat or topic the place; `/channel topic` recreates the topic. A deleted topic is recreated automatically.
+- **Freshness.** A source post older than 24 hours is never turned into a card (also after a pause, when a source already has a cursor); a queued card expires after 36 hours counted from the post, not from the fetch.
+- **Repeats.** The channel's own posts of the last 30 days (rich posts included) are loaded on every check ("Own posts known" in the panel). Repeats are found by links, words, a short item contained in a long analysis, and finally by meaning: one model call per card that is about to be shown asks whether it is the same story as a recently published post. A model failure never hides news.
+- **Facts about the author.** The writer may state holdings, positions or plans only from `<data>/channel/facts.md` (quotes from the author's own posts, e.g. the portfolio post). Without that file it is told to leave holdings out and never to claim that a position changed or stayed.

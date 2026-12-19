@@ -24,6 +24,7 @@ Every post is a Telegram Rich Message written as Rich HTML, never markdown and n
 - an analysis ends with a disclaimer line and the channel hashtag in its own `<p>`; a one-line item has no ending
 
 ## Facts and links
+- never invent the author's positions (holdings, buys, plans, "my view has not changed"); they come only from the author_facts block, otherwise leave holdings out
 - use only facts that are in the source text; do not add numbers, quotes or names from memory
 - if the source is unclear or unconfirmed, say so in plain words
 - put links only from the list given to you, as `<a href="...">few words</a>`; never invent a link

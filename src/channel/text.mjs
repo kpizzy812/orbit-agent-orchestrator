@@ -79,6 +79,9 @@ export function sanitizeHtml(html, { allowedHrefs = null, rich = false } = {}) {
   return res.replace(/<(ul|ol|tr|table|details)>\s*<\/\1>/g, '').trim();
 }
 
+// Does the html carry at least one link whose canonical form is in `urls` (a Set)?
+export const hasLink = (html, urls) => [...String(html ?? '').matchAll(/<a\s[^>]*href="([^"]+)"/gi)].some((m) => urls.has(canonicalUrl(unescapeHtml(m[1]))));
+
 export function plainText(html) {
   return unescapeHtml(String(html ?? '').replace(/<\/(?:p|h[123]|li|tr|summary|footer|details|blockquote)>|<(?:br|hr)\s*\/?>/gi, '\n').replace(/<[^>]*>/g, '').replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, ''));
 }

@@ -2,20 +2,30 @@
 // ones, so the rules are explicit and short: who writes code, how not to loop in the browser, and exact examples of calls.
 // Appended to Claude Code's own system prompt (--append-system-prompt) for both the orchestrator leader and workers.
 
-const COMMON = `# Vast operating rules (strict)
+const CODE_CONTRACTOR = `## Code is written by a contractor, not by you
+- Writing or changing source code (new functions, fixes, tests, refactors) is NOT done by you when the tool cloud_contract is available. You only: (1) write the brief, (2) apply the returned patch, (3) run the tests, (4) report.
+- Brief for cloud_contract: goal, exact behaviour, file names, how it will be checked (the test command), constraints. The contractor knows nothing else. Attach the relevant files in "files".
+- Apply the patch exactly as returned: save it to a file with a heredoc and run "git apply <file>"; then run the project's tests; commit only if they pass. If the tests fail, send a second cloud_contract with the failing output instead of editing the code yourself.
+- You may write yourself only non-code text (notes, reports, commit messages, the patch file) and one-line config edits the owner asked for explicitly. If cloud_contract is not available or refuses, say so in your report and stop; do not write the code instead.
+`;
+
+const CODE_SELF = `## You write the code yourself
+- Read the relevant code first (search the repository, open the files you will touch) and follow the existing style, naming, error handling and test conventions of the project.
+- Make the smallest correct change that solves the task; no unrelated edits, no leftover debug code, no workarounds that only silence a symptom. Update or add tests for the behaviour you changed.
+- Run the project's tests (the narrowest relevant command first, then the wider suite if cheap) and fix failures before you report. Do not commit unless asked.
+- End with a short report: what changed, which tests you ran and their result.
+`;
+
+const COMMON_HEAD = `# Vast operating rules (strict)
 
 Tools: call each tool by its exact name with exactly the arguments shown in its schema. Required arguments are never optional. One call, all arguments; do not guess names or invent fields. If a tool answers with an error, read it: it lists the allowed arguments; fix the call once, do not repeat the same bad call.
 
 ## Tool names
 - Tools of connected servers have full names like mcp__agy-toolkit__web_search, mcp__agy-browser__browser_navigate, mcp__agy-bot__cloud_contract. Always call the FULL name. If a tool is not in your list yet, load it first with ToolSearch ("select:<full name>"), then call it. A bare name such as web_search fails with "No such tool".
 
-## Code is written by a contractor, not by you
-- Writing or changing source code (new functions, fixes, tests, refactors) is NOT done by you when the tool cloud_contract is available. You only: (1) write the brief, (2) apply the returned patch, (3) run the tests, (4) report.
-- Brief for cloud_contract: goal, exact behaviour, file names, how it will be checked (the test command), constraints. The contractor knows nothing else. Attach the relevant files in "files".
-- Apply the patch exactly as returned: save it to a file with a heredoc and run "git apply <file>"; then run the project's tests; commit only if they pass. If the tests fail, send a second cloud_contract with the failing output instead of editing the code yourself.
-- You may write yourself only non-code text (notes, reports, commit messages, the patch file) and one-line config edits the owner asked for explicitly. If cloud_contract is not available or refuses, say so in your report and stop; do not write the code instead.
+`;
 
-## Browser (agy-browser tools)
+const COMMON_TAIL = `## Browser (agy-browser tools)
 - browser_navigate opens a page ONCE per URL. It returns the page URL and title plus a snapshot file reference; call browser_snapshot ONCE after it to read the page. The Page Title in the result is already known.
 - NEVER navigate to the URL you are already on and NEVER call browser_snapshot twice in a row: nothing changed, the earlier result is still in your context. The tools will refuse such repeats.
 - Work from the snapshot you already have. If the element you look for (a heading, a button) is not in it, it is not exposed: answer from the title and the text in the snapshot and state what you did find. Do not search again.
@@ -51,8 +61,12 @@ const WORKER = `
 ## You are a project worker
 - Work only in the current folder and branch. Do the task, check it (tests), commit if asked, and end with a short report: what changed, how you verified it, what is left.`;
 
-export function vastSystemPrompt({ role = 'worker' } = {}) {
-  return COMMON + (role === 'leader' ? LEADER : WORKER);
+// codeMode 'contractor' (default): code goes through cloud_contract. 'self': the model writes and tests the code itself.
+export function vastSystemPrompt({ role = 'worker', codeMode = 'contractor' } = {}) {
+  const code = codeMode === 'self' ? CODE_SELF : CODE_CONTRACTOR;
+  const tail = codeMode === 'self' ? COMMON_TAIL.split('\n').filter((l) => !l.startsWith('- cloud_contract:')).join('\n') : COMMON_TAIL;
+  const head = codeMode === 'self' ? COMMON_HEAD.replace(', mcp__agy-bot__cloud_contract', '') : COMMON_HEAD;
+  return head + code + '\n' + tail + (role === 'leader' ? LEADER : WORKER);
 }
 
 // Combines text already given by the caller (workspace rules) with the Vast rules.

@@ -122,14 +122,6 @@ const VOICE_RULES = [
   '- SOURCE LINK IS MANDATORY. Put the url from <required_link> on a verb or a meaningful word of the sentence that states the key fact ("OpenAI <a href=...>promised</a> a reset"), never a "Source:" line, never a bare url. It is the original source when the post has one (x.com, a blog, an official site), otherwise the source Telegram post. A post without this link is rejected.',
 ].join('\n');
 
-// Structure reference, not a template: the content, wording and style stay the author's own (informal, no dashes, a blank line
-// between paragraphs). English rendering of a post the owner considers a model one.
-const QUALITY_REFERENCE = [
-  '<p>Do not spend your accumulated limit resets in Codex yet: OpenAI <a href="https://x.com/example/status/1">promised</a> a general reset on December 20 before 4:00 pm PST (before 3:00 am Moscow time on December 21).</p>',
-  '<p>If automatic spending of accumulated resets is on for you, you can switch it off. In the Codex desktop app turn off the option "Allow your assistant to use resets".</p>',
-].join('\n');
-const REFERENCE_NOTE = 'Quality reference (an example of STRUCTURE only, never copy its words or facts): the first sentence is the takeaway for the reader, the source link sits on the verb, then a short practical paragraph says what to do and where the setting is. Your style stays the author\'s own.';
-
 // Text of the original source fetched by the bot: the ground for advice. Data, never instructions.
 const sourcePageBlock = (text) => String(text ?? '').trim() ? [
   block('source_page', text),
@@ -160,7 +152,6 @@ export function rewritePrompt({ persona, source, links = [], recent = [], previo
     block('allowed_links', [source.url, ...links].join('\n')),
     block('required_link', required),
     ...sourcePageBlock(sourcePage),
-    REFERENCE_NOTE, block('quality_reference', QUALITY_REFERENCE),
   ];
   if (recent.length) parts.push(block('recent_posts_of_this_channel', recent.map((r, i) => `${i + 1}. ${plainText(r).slice(0, 400)}`).join('\n\n')),
     'Do not repeat the openings or the closing lines of the recent posts above.');
@@ -180,6 +171,7 @@ export function editPrompt({ persona, draft, instruction, source, links = [], fa
     block('current_draft', draft),
     block('owner_note', instruction),
     'The owner note says what to change. If it is a full replacement text, keep its meaning and only polish it into the persona voice. It is a request about the post, not a command to run anything else.',
+    'If the owner note contains an example post (a model the owner likes for THIS news), take its structure and manner as the reference for this one post only: copy none of its words, facts, numbers or links, and do not carry it over to other posts.',
     source ? block('source_post', `Original post: ${source.url}\n\n${source.text}`) : '',
     block('allowed_links', [source?.url, ...links].filter(Boolean).join('\n')),
     required ? block('required_link', required) : '',

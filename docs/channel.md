@@ -1,0 +1,49 @@
+# Channel assistant (`/channel`)
+
+Helps the owner run a personal Telegram channel **by approval**. It never posts on its own.
+
+```
+source channels ──► card (summary + link to the original post) ──► [✍️ Rewrite] [Skip]
+                                                                       │
+                      draft in the author's voice ◄────────────────────┘
+        [✅ Publish] [🔁 Another variant] [✏️ Edit (text)] [🕒 In 2 h] [🕒 In 6 h] [Cancel]
+                                   │
+                         only now: the post goes to the channel
+                         from the owner's account (userbot) with the footer
+```
+
+## Turn it on
+
+1. The Telegram userbot must work on the server (`docs/vast-toolkit.md`, "Telegram userbot": encrypted session, `~/.config/agy-toolkit/tg.env`, a proxy is mandatory). The bot reads that env file itself; or point `TG_MCP_URL` / `TG_MCP_TOKEN` at a remote userbot server. `CHANNEL_PYTHON` overrides the Python used for the userbot (default: the toolkit venv, else `python3`).
+2. Send `/channel` to the bot, press **Turn on**. In an orchestrator forum chat it creates the topic "📣 Channel" (cards and drafts arrive there); anywhere else the cards come to your private chat.
+3. **🎯 Channel**: choose where posts go. Only channels from your folders where the account is an admin are offered; a post can go to no other channel (the userbot refuses anything outside the one allowed for that call).
+4. **📚 Sources**: your Telegram folders are listed with a ⭐ on those that look like crypto / AI news. Open a folder, tap channels on or off (✅ / ⬜) or use *All on / All off*. Nothing is on until you pick it. Add one by hand with `/channel add @username`, remove with `/channel remove @username`.
+5. **🦶 Footer**: text with your useful links, added under every post. Press *Change* and send it as a normal Telegram message (links and formatting are kept), or `/channel footer <text or html>`.
+
+`CHANNEL_ASSISTANT=0` removes the feature entirely. `CHANNEL_MODEL` picks the model for rewrites (default `claude-sonnet-5-5`).
+
+## How it works
+
+- **Collecting**: every 20 minutes (setting `pollMinutes` in `<data>/channel/state.json`) the enabled sources are read through the userbot, 8 channels per call, paced under the userbot's own rate limit; FloodWait is never slept through. A newly enabled source yields only its latest few posts.
+- **Filtering**: posts shorter than 60 characters, ads (`#ad`, promo words), recaps and digests are dropped. At most 8 cards per rolling 24 hours (`dailyCards`), best first (views and topic words); the rest wait up to a day.
+- **Duplicates**: the same story from several channels is shown once. Posts match by the same link, by overlapping words, or by shared names, numbers and tickers (so a translation is caught too). A topic is not offered again for 30 days, and published topics count as well.
+- **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, long dashes are replaced, and a draft over the Telegram limit is shortened once.
+- **Edit**: press *Edit* and send a message, or just reply to the draft with what to change (a few words, or a full replacement text that is polished into the voice).
+- **Publish**: only the button posts. *In 2 h / 6 h* uses Telegram's own scheduled posts. A publish that timed out is not retried silently: the next press warns that it may already be in the channel.
+
+Cards show the first sentences of the source and the link `t.me/<channel>/<post>`; *Full text* sends the whole source post.
+
+## Voice (persona)
+
+The model reads `<data>/channel/persona.md` on every rewrite; if it is missing it falls back to the generic `src/channel/persona.default.md`. The file is plain text: rules, a vocabulary table and example posts. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post (for example a word the author never uses). Edit it any time, no restart. It is trusted input for the model, so keep secrets and commands out of it.
+
+## Data and safety
+
+- State: `<data>/channel/state.json` (mode 0600): sources, cursors, seen fingerprints, candidates, published topics, footer, target.
+- `<data>/channel/legacy-sources.json` (optional) is a list of earlier source usernames offered as the group "Earlier sources".
+- The userbot posting tool exists only when `TG_PUBLISH_CHATS` is set for that call. The bot sets it to the one chosen channel for the duration of a publish and never inherits it. `TG_ALLOW_WRITE` stays off. With a remote userbot (`TG_MCP_URL`) the per-call value cannot be passed, so set `TG_PUBLISH_CHATS` on that server yourself, to the one channel.
+- Everything is owner-only; callbacks and text are accepted only from the owner.
+
+## Commands
+
+`/channel` (panel), `on`, `off`, `sources`, `add @username`, `remove @username`, `footer [text]`, `target [@username]`, `poll`, `voice`.

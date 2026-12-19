@@ -187,7 +187,7 @@ async def feed(c, acct, a):
             heads[key] = max(m.id for m in ms)  # the cursor moves past posts that were filtered out too
         for m in ms:
             item = tg_core.feed_item(m, chat)
-            if item["text"].strip() and (floor or m.date >= since):
+            if item["text"].strip() and m.date >= since:  # the age limit holds after a pause too, not only on the first read
                 items.append({**item, "key": key})
     return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
 

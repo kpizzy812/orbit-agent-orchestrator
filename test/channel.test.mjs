@@ -1,7 +1,7 @@
 process.env.ORBIT_LANG = 'en';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, statSync, existsSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -31,11 +31,12 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, folders, postChannel = '' } = {}) {
+function harness({ feed = [], draft, folders, postChannel = '', failTopic = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
   const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
+  let topicFails = failTopic;
   const queue = [...feed];
   const userbot = {
     configured: true,
@@ -65,11 +66,12 @@ function harness({ feed = [], draft, folders, postChannel = '' } = {}) {
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
     run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
-    createTopic: async () => 555, orchestraChat: () => -100, postChannel,
+    createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
+const fresh = (h) => new Date(h.clock - 3_600_000).toISOString();
 const cbq = (data, message) => ({ data, message });
 const cards = (h) => h.sent.filter((m) => m.extra?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('ch:tr:'));
 // Replace what the fake userbot answers to tg_feed, keep everything else.
@@ -204,9 +206,10 @@ test('duplicates: the same story from two sources and a repeat within 30 days pr
   assert.equal(stats.dups, 1);
   assert.equal(cards(h).length, 1);
   h.tick(10 * 86_400_000);
-  feedWith(h, [post({ id: 777, text: NEWS('Update from another channel.'), links: [] })]);
+  feedWith(h, [post({ id: 777, date: fresh(h), text: NEWS('Update from another channel.'), links: [] })]);
   assert.equal((await h.channel.poll()).dups, 1, 'ten days later it is still the same topic');
   h.tick(25 * 86_400_000);
+  feedWith(h, [post({ id: 777, date: fresh(h), text: NEWS('Update from another channel.'), links: [] })]);
   assert.equal((await h.channel.poll()).queued, 1, 'after 30 days it is allowed again');
 });
 
@@ -221,7 +224,7 @@ test('published topics are remembered: the same news in another channel is not o
   await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
   assert.equal(h.channel.state.published.length, 1);
   h.tick(86_400_000 * 2);
-  feedWith(h, [post({ id: 900, key: '13', text: 'Morpho got $175M, valuation $2B, Paradigm and a16z led, credit network for everyone', links: [] })]);
+  feedWith(h, [post({ id: 900, key: '13', date: fresh(h), text: 'Morpho got $175M, valuation $2B, Paradigm and a16z led, credit network for everyone', links: [] })]);
   assert.equal((await h.channel.poll()).dups, 1);
 });
 
@@ -568,4 +571,62 @@ test('the channel admin bot posts the Rich Message itself; scheduling and unconf
   await h3.channel.callback(cbq(`ch:tr:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
   await h3.channel.callback(cbq(`ch:pub:${cid3}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
   assert.equal(h3.calls.filter((c) => c.tool === 'tg_publish').length, 1, 'the bot never posts to a channel it is not configured for');
+});
+
+test('freshness: an old source post never becomes a card, even for a source that already has a cursor', async () => {
+  const h = harness({ feed: [post({ date: new Date(Date.parse('2026-12-19T10:00:00Z') - 3 * 86_400_000).toISOString() })] });
+  await started(h);
+  const stats = await h.channel.poll();
+  assert.equal(stats.queued, 0);
+  assert.equal(stats.stale, 1);
+  assert.equal(cards(h).length, 0);
+});
+
+test('a card for a story the channel already covered is dropped by meaning; a model failure never hides news', async () => {
+  const replies = [];
+  const h = harness({ feed: [post()], draft: (prompt) => (/already_published/.test(prompt) ? replies.shift() : '<p>x</p>') });
+  await started(h);
+  h.channel.state.published.push({ at: h.clock - 5 * 86_400_000, fp: { w: [], a: [], u: [] }, url: 'https://t.me/demo_channel/1', preview: '<h1>Lender raised money</h1>' });
+  replies.push('DUPLICATE 1');
+  const stats = await h.channel.poll();
+  assert.equal(stats.sent, 0);
+  assert.equal(Object.values(h.channel.state.candidates)[0].skipReason, 'topic');
+  const h2 = harness({ feed: [post()], draft: (prompt) => { if (/already_published/.test(prompt)) throw new Error('model down'); return '<p>x</p>'; } });
+  await started(h2);
+  h2.channel.state.published.push({ at: h2.clock - 5 * 86_400_000, fp: { w: [], a: [], u: [] }, url: 'https://t.me/demo_channel/1', preview: '<p>Lender</p>' });
+  assert.equal((await h2.channel.poll()).sent, 1);
+});
+
+test('a short news item inside a long analysis of the same story is a repeat', () => {
+  const long = 'Ethereum Foundation says quantum computer and AI attacks protection is the top priority; cryptography update of user accounts planned for the first quarter of 2027. Bitcoin developers discuss alternative signature schemes. Practical break of secp256k1 is still not proven. Ethereum developers react ahead of time, bitcoin developers react too, market shrugs. Many more words follow here about the reaction of developers, markets, funds and analysts to this threat. ' .repeat(1);
+  const short = 'Ethereum Foundation made quantum protection the top priority, cryptography update of accounts planned for the first quarter of 2027, bitcoin developers discuss alternative signature schemes';
+  assert.equal(compare(fingerprint(short), fingerprint(long)).dup, true);
+});
+
+test('the author facts reach the prompt; without them the writer is told to leave holdings out', async () => {
+  const h = harness({ feed: [post()] });
+  await started(h);
+  writeFileSync(join(h.dir, 'facts.md'), 'Holds $ETH and $LINK. Portfolio post of the author.');
+  await h.channel.poll();
+  const card = lastCard(h); const cid = cidOf(card);
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  assert.match(h.prompts.at(-1), /<author_facts>[\s\S]*Holds \$ETH/);
+  rmSync(join(h.dir, 'facts.md'));
+  await h.channel.callback(cbq(`ch:alt:${cid}`, { chat: { id: -100 }, message_id: 5 }), async () => {});
+  assert.match(h.prompts.at(-1), /No facts about the author are provided/);
+});
+
+test('cards fall back to the private chat with an explanation and retry the topic later', async () => {
+  const h = harness({ feed: [post()], failTopic: true });
+  await started(h);
+  assert.equal(h.channel.state.delivery.fallback, true);
+  assert.match(h.channel.state.deliveryNote, /forum is closed/);
+  assert.ok(h.sent.some((m) => /could not be created/.test(m.body) && m.chatId === OWNER), 'the owner is told why');
+  await h.channel.poll();
+  assert.equal(lastCard(h).chatId, OWNER);
+  h.channel.state.sources['11'].enabled = true;
+  h.setTopicFailure(false);
+  feedWith(h, [post({ id: 501, date: fresh(h), text: STORIES[3], links: [] })]);
+  await h.channel.poll();
+  assert.equal(h.channel.state.delivery.threadId, 555, 'the topic is created as soon as it works');
 });

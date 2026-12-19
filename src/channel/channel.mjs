@@ -4,9 +4,9 @@
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
-import { addExample, clearExamples, editPrompt, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
+import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
+  canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -399,12 +399,17 @@ export function createChannel({
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
     const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
     const links = [...c.links, ...urlsInNote].slice(0, 12);
+    const required = requiredLink(source, c.links || []);
     const prompt = instruction
-      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts })
-      : rewritePrompt({ persona: p.text, source, links, recent, facts, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required })
+      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
     const clean = (raw) => polish(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true }), p.replacements);
+    // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
+    const sourced = (b) => hasLink(b, instruction ? allowed : new Set([canonicalUrl(required)]));
     let body = clean(await run(prompt));
+    if (body && !sourced(body)) body = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact.`));
     if (!body) throw new Error(t('The model returned an empty post.'));
+    if (!sourced(body)) throw new Error(t('The draft has no source link. Try again.'));
     if (visibleLength(body) > footerLimit()) {
       body = clean(await run(shortenPrompt(body, footerLimit())));
       if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));

@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 const { createChannel } = await import('../src/channel/channel.mjs');
 const text = await import('../src/channel/text.mjs');
 const { fingerprint, compare } = await import('../src/channel/dedupe.mjs');
-const { loadPersona, parsePersona, rewritePrompt } = await import('../src/channel/persona.mjs');
+const { loadPersona, parsePersona, requiredLink, rewritePrompt } = await import('../src/channel/persona.mjs');
 const { createUserbot, parseEnvFile } = await import('../src/channel/userbot.mjs');
 const { claudeTextRunner } = await import('../src/channel/rewriter.mjs');
 
@@ -72,6 +72,7 @@ function harness({ feed = [], draft, folders, postChannel = '', failTopic = fals
   });
   return { channel, gw, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
+const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
 const fresh = (h) => new Date(h.clock - 3_600_000).toISOString();
 const cbq = (data, message) => ({ data, message });
@@ -280,7 +281,7 @@ test('skip, cancel and stale callbacks are harmless', async () => {
 
 test('another variant and a text edit rewrite the same draft; invented links are removed', async () => {
   let n = 0;
-  const h = harness({ feed: [post()], draft: () => [`<p>first <a href="https://invented.example/x">link</a> p.s. one</p>`, `<p>second variant p.s. two</p>`, `<p>third with <a href="https://docs.example/new">docs</a> p.s. three</p>`][n++] });
+  const h = harness({ feed: [post()], draft: () => [`<p>first ${SRC} <a href="https://invented.example/x">link</a> p.s. one</p>`, `<p>second ${SRC} variant p.s. two</p>`, `<p>third with <a href="https://docs.example/new">docs</a> p.s. three</p>`][n++] });
   await started(h);
   await h.channel.poll();
   const card = lastCard(h); const cid = cidOf(card);
@@ -307,7 +308,7 @@ test('another variant and a text edit rewrite the same draft; invented links are
 
 test('a model failure leaves the card usable; an over-long draft is shortened once', async () => {
   let n = 0;
-  const h = harness({ feed: [post()], draft: (prompt) => { n++; if (n === 1) throw new Error('model down'); if (/too long/.test(prompt)) return '<p>short enough p.s. ok</p>'; return `<p>${'x'.repeat(13000)}</p>`; } });
+  const h = harness({ feed: [post()], draft: (prompt) => { n++; if (n === 1) throw new Error('model down'); if (/too long/.test(prompt)) return `<p>short enough ${SRC} p.s. ok</p>`; return `<p>${SRC} ${'x'.repeat(13000)}</p>`; } });
   await started(h);
   await h.channel.poll();
   const card = lastCard(h); const cid = cidOf(card);
@@ -711,4 +712,44 @@ test('the tick keeps retrying the topic after a failed creation until cards have
   h.tick(11 * 60_000);
   await h.channel.tick();
   assert.deepEqual(h.channel.state.delivery, { chatId: -100, threadId: 555 });
+});
+
+test('the prompt demands the takeaway first, practical advice and the source link; the reference is only a structure example', () => {
+  const prompt = rewritePrompt({ persona: 'x', source: { title: 'T', url: 'https://t.me/a/1', text: 'hi' }, links: ['https://t.me/b/2', 'https://blog.example/post', 'https://x.com/someone/status/42?s=20'] });
+  assert.match(prompt, /<required_link>\nhttps:\/\/x\.com\/someone\/status\/42\?s=20\n<\/required_link>/, 'x.com beats a blog and a relay');
+  assert.match(prompt, /SOURCE LINK IS MANDATORY/);
+  assert.match(prompt, /Open with the takeaway/);
+  assert.match(prompt, /Practical advice and context are welcome/);
+  assert.match(prompt, /<quality_reference>[\s\S]*Allow your assistant to use resets[\s\S]*<\/quality_reference>/);
+  assert.match(prompt, /STRUCTURE only/);
+  assert.doesNotMatch(prompt, /one to three plain sentences|without a link|Do not link to the source Telegram post/);
+  assert.match(prompt, /NEVER use the long dash/);
+  assert.match(prompt, /Weekdays must match/);
+});
+
+test('required link priority: x.com, then an outside site, then the telegram post', () => {
+  const src = { url: 'https://t.me/a/1' };
+  assert.equal(requiredLink(src, ['https://t.me/b/2', 'https://blog.example/p']), 'https://blog.example/p');
+  assert.equal(requiredLink(src, ['https://blog.example/p', 'https://twitter.com/u/status/9']), 'https://twitter.com/u/status/9');
+  assert.equal(requiredLink(src, ['https://t.me/b/2', 'https://x.com/u']), 'https://t.me/a/1');
+  assert.equal(requiredLink(src, []), 'https://t.me/a/1');
+});
+
+test('a draft without the source link is regenerated once, then refused', async () => {
+  let n = 0;
+  const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: () => (++n === 1 ? '<p>no link here</p>' : `<p>OpenAI <a href="https://x.com/u/status/9">promised</a> it</p>`) });
+  await started(h);
+  await h.channel.poll();
+  const card = lastCard(h); const cid = cidOf(card);
+  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  assert.equal(n, 2);
+  assert.match(h.prompts.at(-1), /had no source link/);
+  assert.match(h.rich.at(-1).rich_message.html, /href="https:\/\/x\.com\/u\/status\/9"/);
+  const bad = harness({ feed: [post()], draft: () => '<p>never a link</p>' });
+  await started(bad);
+  await bad.channel.poll();
+  const c2 = lastCard(bad);
+  await bad.channel.callback(cbq(`ch:tr:${cidOf(c2)}`, { chat: { id: -100 }, message_id: c2.message_id }), async () => {});
+  assert.equal(bad.rich.length, 0, 'a linkless post is never shown as a draft');
+  assert.match(bad.sent.at(-1).body, /no source link/);
 });

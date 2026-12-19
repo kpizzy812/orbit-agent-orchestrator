@@ -70,6 +70,7 @@ export default {
   '[link]': '[ссылка]',
   'Copy': 'Копировать',
   'Stop': 'Стоп',
+  'Hide': 'Скрыть',
   'Listen again': 'Переслушать',
   'Synthesizing…': 'Озвучиваю…',
   'No text to speak': 'Нет текста для озвучки',

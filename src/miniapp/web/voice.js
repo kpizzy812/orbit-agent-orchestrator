@@ -205,6 +205,24 @@ const speechLang = () => i18nData('voice.speechLang', 'en-US');
 const localVoices = synth => synth?.getVoices().filter(v => v.lang.toLowerCase().split(/[-_]/)[0] === speechLang().split('-')[0].toLowerCase()) || [];
 const voiceId = v => v.voiceURI || v.name;
 
+// The live draft row: a short clamp (tap expands), a close button, and a dismissal that holds until new speech.
+export function liveDraft(row, textEl, closeBtn) {
+  let dismissed = false;
+  const hide = () => { textEl.textContent = ''; row.hidden = true; row.classList?.remove('open'); };
+  const box = {
+    set(text) {
+      if (!text) { dismissed = false; return hide(); }
+      if (dismissed) return;
+      textEl.textContent = text;
+      row.hidden = false;
+    },
+    clear() { dismissed = false; hide(); },
+  };
+  if (closeBtn) closeBtn.onclick = e => { e?.stopPropagation?.(); dismissed = true; hide(); };
+  textEl.onclick = () => row.classList?.toggle('open');
+  return box;
+}
+
 export function speech(browser, send, status, api, onInterrupt, hidden = () => false, live = () => {}, karaoke = null) {
   const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
   const synth = browser.speechSynthesis;
@@ -673,7 +691,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
         <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
       </div>
       <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
-      <div class="live" role="status" aria-live="polite" hidden></div>
+      <div class="live" role="status" aria-live="polite" hidden><span class="live-text"></span><button type="button" class="live-x" aria-label="${t('Hide')}">✕</button></div>
       <form autocomplete="off"><input aria-label="${t('Your message')}" placeholder="${t('Type a message')}" required><button aria-label="${t('Send')}">${icon('send')}</button></form>
       <small class="fish-notice" hidden>${t('Text to speak is sent to Fish Audio')}</small>
     </div>`;
@@ -736,7 +754,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
   mini.className = 'voice voice-mini';
   mini.innerHTML = `<div class="state" role="status"></div><div class="controls">
     <button class="mute"></button><button class="stop">${t('Stop')}</button><button class="open">${t('Open')}</button></div>`;
-  const radioChoice = find('.radio input'), liveRow = find('.live');
+  const radioChoice = find('.radio input');
+  const liveBox = liveDraft(find('.live'), find('.live-text'), find('.live-x'));
   let serverSpeech = false;
   const settings = find('.voice-settings');
   const gear = find('.settings-toggle');
@@ -767,6 +786,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
     if (!voice.active || voice.paused) { endCall(); if (replaying) stopReplay(); }
     if (disposed) return;
     replyingNow = ['thinking', 'synthesizing', 'speaking'].includes(phase) || message.startsWith(t('Speaking'));
+    // The phrase is sent and the reply began, or the microphone went off: the draft has nothing left to show.
+    if (replyingNow || !voice.active || voice.muted) liveBox.clear();
     for (const root of [panel, mini]) {
       const state = root.querySelector('.state');
       state.dataset.phase = phase || (message.startsWith(t('Listening')) ? 'listening' : message.startsWith(t('Speaking')) ? 'speaking' : '');
@@ -774,7 +795,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     if (!voice.active && minimized) dispose();
     else controls();
-  }, api, interruptTurn, hidden, text => { liveRow.textContent = text; liveRow.hidden = !text; }, createKaraoke());
+  }, api, interruptTurn, hidden, liveBox.set, createKaraoke());
   const playback = setupPlayback(panel, voice, controls);
   const silence = find('.silence-ms');
   try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }

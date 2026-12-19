@@ -96,6 +96,19 @@ export function polish(html, replacements = []) {
   }).join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// The owner wants no "Source: ..." lines or link tails: a source is a hyperlink on a word of the sentence itself.
+// A model that adds one anyway (label with or without a link, or a bare link anchored on the label) is cleaned up.
+const SRC_LABEL = '(?:sources?|src|via|link|\\u0438\\u0441\\u0442\\u043e\\u0447\\u043d\\u0438\\u043a\\p{L}*|\\u0441\\u0441\\u044b\\u043b\\u043a\\p{L}*)';
+const SRC_PATTERNS = [
+  new RegExp(`\\s*[\\[(]?\\s*${SRC_LABEL}\\s*:\\s*(?:<a\\b[^>]*>[^<]*<\\/a>|https?:\\/\\/[^\\s<]+)?\\s*[\\])]?`, 'giu'),
+  new RegExp(`\\s*[\\[(]?\\s*<a\\b[^>]*>\\s*${SRC_LABEL}\\s*<\\/a>\\s*[\\])]?`, 'giu'),
+];
+export function stripSourceTail(html) {
+  let s = String(html ?? '');
+  for (const re of SRC_PATTERNS) s = s.replace(re, '');
+  return s.replace(/<p>\s*[()[\]|\u00b7\u2014-]*\s*<\/p>\s*/g, '').replace(/\s+(<\/p>)/g, '$1').trim();
+}
+
 // A model that ignores "no code fences / no preamble" is cleaned up instead of rejected.
 export function stripModelWrapper(raw) {
   let s = String(raw ?? '').trim();

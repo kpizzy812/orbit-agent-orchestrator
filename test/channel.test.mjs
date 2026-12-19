@@ -105,6 +105,16 @@ test('polish trims blank lines and applies persona replacements to text only', (
   assert.equal(text.polish('colour <a href="https://a.example/colour">colour</a>', [[/colour/giu, 'color']]), 'color <a href="https://a.example/colour">color</a>');
 });
 
+test('stripSourceTail removes source lines and label links but keeps inline hyperlinks', () => {
+  const ru = '\u0418\u0441\u0442\u043e\u0447\u043d\u0438\u043a';
+  const inline = '<p>OpenAI <a href="https://a.example/1">promised</a> a reset.</p>';
+  assert.equal(text.stripSourceTail(inline), inline);
+  assert.equal(text.stripSourceTail(`<p>A reset. <a href="https://a.example/1">${ru}</a></p>`), '<p>A reset.</p>');
+  assert.equal(text.stripSourceTail(`<p>A reset.</p>\n<p>${ru}: <a href="https://a.example/1">t.me/x</a></p>\n<p>#tag</p>`), '<p>A reset.</p>\n<p>#tag</p>');
+  assert.equal(text.stripSourceTail('<p>A reset (<a href="https://a.example/1">Source</a>)</p>'), '<p>A reset</p>');
+  assert.equal(text.stripSourceTail('<p>Reset. Source: https://a.example/1</p>'), '<p>Reset.</p>');
+});
+
 test('owner messages become Telegram html: entities, literal tags and plain text', () => {
   assert.equal(text.messageToHtml('Docs here & more', [{ type: 'text_link', offset: 0, length: 4, url: 'https://example.org/d' }]), '<a href="https://example.org/d">Docs</a> here &amp; more');
   assert.equal(text.messageToHtml('read <a href="https://example.org/x">this</a>'), 'read <a href="https://example.org/x">this</a>');

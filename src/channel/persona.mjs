@@ -100,6 +100,7 @@ const OUTPUT_RULES = [
   '- The post is a Telegram Rich Message in Rich HTML only, never markdown and never legacy formatting. Allowed: <h1> (the hook, first), <h2>, <h3>, <p>, <ul>/<ol> with <li>, <table> with <tr>, <th>, <td> (figures that compare), <blockquote>, <details><summary>..</summary>..</details> (optional depth), <hr/> (between big sections), <b>, <i>, <code>, <a href="url">text</a>.',
   '- Every paragraph in its own <p>. Write & as &amp;. No <img> (the cover picture is attached automatically), no <footer> (the footer is added later), no scripts, styles or attributes other than href.',
   '- Links: only urls from the "Allowed links" list. If none fits, write the post without a link.',
+  '- Sources: never write a "Source: ..." line, a link tail at the end or a separate mention of the source. With one or two sources, hyperlink the first verb of the sentence that states that fact (e.g. OpenAI <a href="...">promised</a> to reset the limits). With many sources, hyperlink fitting words of the text for each one.',
   '- Length follows the author\'s examples (one line for a minor item, longer for an analysis); never above 6000 characters.',
 ].join('\n');
 

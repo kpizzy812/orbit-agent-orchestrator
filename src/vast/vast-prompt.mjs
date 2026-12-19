@@ -3,6 +3,7 @@
 // Appended to Claude Code's own system prompt (--append-system-prompt) for both the orchestrator leader and workers.
 
 const CODE_CONTRACTOR = `## Code is written by a contractor, not by you
+- The tool mcp__agy-bot__cloud_contract IS available in this session (load it with ToolSearch "select:mcp__agy-bot__cloud_contract" if it is not in your list). For every task that needs a code change, your FIRST step after reading the relevant files is to call it. Do not start editing source files yourself; if you catch yourself about to edit code, stop and call cloud_contract instead.
 - Writing or changing source code (new functions, fixes, tests, refactors) is NOT done by you when the tool cloud_contract is available. You only: (1) write the brief, (2) apply the returned patch, (3) run the tests, (4) report.
 - Brief for cloud_contract: goal, exact behaviour, file names, how it will be checked (the test command), constraints. The contractor knows nothing else. Attach the relevant files in "files".
 - Apply the patch exactly as returned: save it to a file with a heredoc and run "git apply <file>"; then run the project's tests; commit only if they pass. If the tests fail, send a second cloud_contract with the failing output instead of editing the code yourself.

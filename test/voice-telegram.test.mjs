@@ -30,8 +30,6 @@ test('missing key, unsupported type, empty answer and HTTP failure give a reason
 });
 
 test('size and text limits are reported, not truncated', async () => {
-  const big = await transcribeTelegramVoice(file('d.ogg', 512001), createStt('k', ok({ text: 'x' })));
-  assert.equal(big.final, true);
   const long = await transcribeTelegramVoice(file('e.ogg'), createStt('k', ok({ text: 'words '.repeat(900), duration: 9 })));
   assert.equal(long.final, true); assert.match(long.error, /4000/);
   const edge = await transcribeTelegramVoice(file('f.ogg', 512000), createStt('k', ok({ text: 'words '.repeat(660), duration: 9 })));
@@ -100,4 +98,29 @@ for (const [label, admin, sender, key, allowed] of [
 test('unexpected STT errors stay private', async () => {
   const result = await transcribeTelegramVoice(file('private.ogg'), async () => { throw Error('secret'); });
   assert.doesNotMatch(result.error, /secret/);
+});
+
+import { execFileSync } from 'node:child_process';
+const longAudio = (name, seconds) => {
+  const f = path.join(dir, name);
+  // Noisy tone so the Opus file is large (>500 KB) like a long real recording.
+  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `anoisesrc=d=${seconds}:c=pink:r=48000`, '-c:a', 'libopus', '-b:a', '64k', f]);
+  return f;
+};
+
+test('long voice (10 min, >500 KB) is split into chunks and joined', async () => {
+  const f = longAudio('long.ogg', 600);
+  assert.ok(fs.statSync(f).size > 512000);
+  const sizes = [];
+  let n = 0;
+  const stt = createStt('k', async (_, o) => { sizes.push(o.body.get('file').size); return ok({ text: `part${++n}`, duration: 100 })(); });
+  const r = await transcribeTelegramVoice(f, stt);
+  assert.equal(r.text, 'part1 part2 part3 part4 part5');
+  assert.ok(sizes.every(x => x < 512000));
+  assert.deepEqual(fs.readdirSync(os.tmpdir()).filter(x => x.startsWith('tgvoice-split-')), []);
+});
+
+test('voice longer than 15 minutes is refused with a reason', async () => {
+  const r = await transcribeTelegramVoice(longAudio('huge.ogg', 1000), createStt('k', ok({ text: 'x' })));
+  assert.equal(r.final, true); assert.match(r.error, /15 minutes/);
 });

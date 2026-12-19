@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 const { createChannel } = await import('../src/channel/channel.mjs');
 const text = await import('../src/channel/text.mjs');
 const { fingerprint, compare } = await import('../src/channel/dedupe.mjs');
-const { loadPersona, parsePersona, requiredLink, rewritePrompt } = await import('../src/channel/persona.mjs');
+const { loadPersona, parsePersona, requiredLink, rewritePrompt, editPrompt } = await import('../src/channel/persona.mjs');
 const { createUserbot, parseEnvFile } = await import('../src/channel/userbot.mjs');
 const { claudeTextRunner } = await import('../src/channel/rewriter.mjs');
 
@@ -714,14 +714,13 @@ test('the tick keeps retrying the topic after a failed creation until cards have
   assert.deepEqual(h.channel.state.delivery, { chatId: -100, threadId: 555 });
 });
 
-test('the prompt demands the takeaway first, practical advice and the source link; the reference is only a structure example', () => {
+test('the prompt demands the takeaway first, practical advice and the source link, and carries no hardcoded reference post', () => {
   const prompt = rewritePrompt({ persona: 'x', source: { title: 'T', url: 'https://t.me/a/1', text: 'hi' }, links: ['https://t.me/b/2', 'https://blog.example/post', 'https://x.com/someone/status/42?s=20'] });
   assert.match(prompt, /<required_link>\nhttps:\/\/x\.com\/someone\/status\/42\?s=20\n<\/required_link>/, 'x.com beats a blog and a relay');
   assert.match(prompt, /SOURCE LINK IS MANDATORY/);
   assert.match(prompt, /Open with the takeaway/);
   assert.match(prompt, /Practical advice and context are welcome/);
-  assert.match(prompt, /<quality_reference>[\s\S]*Allow your assistant to use resets[\s\S]*<\/quality_reference>/);
-  assert.match(prompt, /STRUCTURE only/);
+  assert.doesNotMatch(prompt, /quality_reference|Quality reference|Allow your assistant to use resets|STRUCTURE only/, 'no post is hardcoded as the template for all posts');
   assert.doesNotMatch(prompt, /one to three plain sentences|without a link|Do not link to the source Telegram post/);
   assert.match(prompt, /NEVER use the long dash/);
   assert.match(prompt, /Weekdays must match/);
@@ -776,4 +775,15 @@ test('prompt carries source_page and the closing-line rule', () => {
   assert.match(withPage, /<source_page>\ntweet text\n<\/source_page>/);
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<source_page>/);
   assert.match(withPage, /closing line must agree/);
+});
+
+test('an example the owner attaches to one post shapes that edit only, never the prompts of other posts', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'hi' };
+  const model = '<p>Model post about some other news: switch the option off.</p>';
+  const edit = editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: `make it like this: ${model}`, source: src, links: [], required: src.url });
+  assert.match(edit, /<owner_note>[\s\S]*Model post about some other news[\s\S]*<\/owner_note>/);
+  assert.match(edit, /for this one post only: copy none of its words, facts, numbers or links/);
+  const next = rewritePrompt({ persona: 'x', source: { ...src, url: 'https://t.me/a/2' } });
+  assert.doesNotMatch(next, /Model post about some other news|owner_note|quality_reference/);
+  assert.doesNotMatch(editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: 'shorter', source: src, links: [], required: src.url }), /Model post about some other news/);
 });

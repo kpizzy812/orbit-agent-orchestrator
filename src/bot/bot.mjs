@@ -45,8 +45,10 @@ import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
+import { sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
+import { createCloudContract } from '../private/cloud-contract.mjs';
 import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
 import { createVastKeyStore } from '../private/vast-keys.mjs';
 import { createSecretInput } from '../private/secret-input.mjs';
@@ -125,6 +127,16 @@ function worktreeRules() {
   return t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
 }
 
+// Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
+function vastSandboxCommand(cwd) {
+  const script = path.join(BOT_DIR, 'scripts', 'vast-sandbox.sh');
+  const plan = sandboxPlan({ cwd, env: { ...process.env, HOME, BOT_DIR }, botDir: BOT_DIR, dataDir: DATA_DIR, projectsDir: PROJECTS_DIR, worktreesDir: worktreesRoot() });
+  const file = path.join(TMP_DIR, `vast-plan-${process.pid}-${Date.now()}.json`);
+  fs.writeFileSync(file, JSON.stringify(plan), { mode: 0o600 });
+  setTimeout(() => fs.rmSync(file, { force: true }), 30000).unref();
+  return [script, file, '--'];
+}
+
 function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ...extra };
   for (const key of ['CODEX_BIN','CLAUDE_BIN','AGY_BIN']) if (ENV[key]) e[key] = ENV[key];
@@ -165,7 +177,10 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   }
   e.AGY_CODEX_BRIDGE_ENABLED = state.codexBridgeEnabled ? '1' : '0';
   if (agentId === 'claude' && claudeSub && !ccSwitchRoute) return applySubscription(e, claudeSub);
-  return agentId === 'vast' ? vastAgentEnv(e, VAST_ENDPOINT) : e;
+  if (agentId !== 'vast') return e;
+  // Isolation is an opt-in (VAST_JAIL=1): by default vast has the same rights as the Claude orchestrator.
+  const jail = ENV.VAST_JAIL === '1';
+  return { ...vastAgentEnv(e, VAST_ENDPOINT, { scrub: jail }), ...(jail ? { BOT_DIR, BOT_DATA_DIR: DATA_DIR } : {}) };
 }
 const BOT_TOKEN = ENV.BOT_TOKEN;
 const OWNER_ID = Number(ENV.OWNER_ID);
@@ -226,13 +241,18 @@ function startAgentFileSocket() {
       try {
         if (overflow) return;
         const req = JSON.parse(raw);
-        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post') throw Error('Request too large.');
+        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post' && !req.cloudContract) throw Error('Request too large.');
         const supplied = Buffer.from(String(req.token || ''));
         const route = agentFileRoutes.get(String(req.token || ''));
         if (!route || supplied.length !== route.token.length || !timingSafeEqual(supplied, Buffer.from(route.token))) throw new Error('No active Telegram route for this agent task.');
         if (route.shortcutId && (!req.orchestra || !jarvis.waiting(route.shortcutId))) throw Error('Siri session unavailable');
         if (req.orchestra) {
           const result = await orchestra.tool(route, req.orchestra);
+          conn.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
+        if (req.cloudContract) {
+          const result = await cloudContract.call(route, req.cloudContract);
           conn.end(JSON.stringify({ ok: true, result }));
           return;
         }
@@ -359,11 +379,20 @@ const PRIVATE_DIRS_FILE = path.join(DATA_DIR, 'private-dirs.json');
 function syncPrivateDirs() {
   try {
     const tmp = `${PRIVATE_DIRS_FILE}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ dirs: privacy.sealedDirs(PROJECTS_DIR) }), { mode: 0o600 });
+    fs.writeFileSync(tmp, JSON.stringify({ dirs: privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()) }), { mode: 0o600 });
     fs.renameSync(tmp, PRIVATE_DIRS_FILE);
   } catch (error) { console.error('private dirs sync failed:', error.message); }
 }
 const privacy = createPrivacy({ state, env: ENV, save: () => { saveStateNow(); syncPrivateDirs(); } });
+// Cloud contractor for the private agent (docs/private-mode.md): the cloud works in a throwaway folder outside the projects directory.
+const cloudContract = createCloudContract({
+  privacy, env: ENV, projectsDir: PROJECTS_DIR, tmpRoot: os.tmpdir(),
+  resolveBin: id => registry.getExact(id)?.resolvedBin || id,
+  envFor: id => agentEnv({}, id),
+  codexModels: () => registry.getExact('codex')?.listModels?.(registry.getExact('codex').resolvedBin) || [],
+  guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'contract-guard.mjs'))}`,
+  audit: entry => { console.log(`Vast called ${entry.agent} as a cloud contractor (${entry.ok ? 'ok' : entry.error})`); try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
+});
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 
 // Several Claude subscriptions: sessions are balanced by load and pinned to the account they started on.
@@ -3084,14 +3113,15 @@ async function runTaskBody(task) {
     !drainingForRestart && ENV.AGY_WARM_VOICE !== '0' ? meta.callId : null;
   const turnNonce = warmCall ? randomBytes(16).toString('hex') : '';
   try {
-    const fallback = usesClaudeFramework && agent.id !== 'vast' ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
+    const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
   } catch (error) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));
     return;
   }
-  const usesClaudeBridge = usesClaudeFramework && agent.id !== 'vast';
+  // The Vast agent gets the same bridge (orchestra_*, ask_agent, generate_image, send_files, youtube_*) as the Claude orchestrator; VAST_BRIDGE=0 returns the old CLI-only mode.
+  const usesClaudeBridge = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0');
   if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
   const { model, effort } = orchestra.launch(task, agent, ctx);
   const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());
@@ -3103,10 +3133,13 @@ async function runTaskBody(task) {
   // Cloud agents also pass every tool call through the private-folder guard (the folder list is read at call time).
   if (!privacy.isPrivateAgent(agent.id)) guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
     command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'private-guard.mjs'))}` }] });
+  // Opt-in (VAST_JAIL=1): the Vast agent also gets the strict jail (fails closed). Off by default.
+  if (agent.id === 'vast' && ENV.VAST_JAIL === '1') guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'vast-jail.mjs'))}` }] });
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks } } : null;
   const workspaceRules = worktreeRules();
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
-  if (!privateRun && privacy.sealedDirs(PROJECTS_DIR).length) {
+  if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {
     prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
   }
   const useLiveStdin = Boolean(agent.supportsLiveStdin);
@@ -3118,7 +3151,7 @@ async function runTaskBody(task) {
   const args = agent.buildArgs({ prompt, convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
     model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
     disallowedTools: disallowedTools.length ? disallowedTools : null, settings: guardSettings,
-    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, liveStdin: useLiveStdin });
+    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin });
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
@@ -3136,7 +3169,7 @@ async function runTaskBody(task) {
   const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
   const launchOptions = token => ({
     cwd,
-    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(agent.env || {}) }, agent.id, subLease?.sub),
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   const warm = warmAgy.run({call:warmCall,conv:convId,prompt,
@@ -3147,7 +3180,8 @@ async function runTaskBody(task) {
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
-  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', agent.resolvedBin, ...args], launchOptions(secret));
+  const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
+  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
   if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }
 

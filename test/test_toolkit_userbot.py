@@ -162,5 +162,32 @@ class MultiAccountTests(unittest.TestCase):
         self.assertFalse(mod.token_ok('Bearer ', ''))
 
 
+class RichMessageTests(unittest.TestCase):
+    def test_rich_post_becomes_feed_text_links_and_photo(self):
+        class Rich:
+            def to_dict(self):
+                return {"blocks": [
+                    {"_": "PageBlockHeading1", "text": {"_": "TextPlain", "text": "Hook"}},
+                    {"_": "PageBlockPhoto"},
+                    {"_": "PageBlockParagraph", "text": {"_": "TextConcat", "texts": [
+                        {"_": "TextPlain", "text": "see "},
+                        {"_": "TextUrl", "text": {"_": "TextPlain", "text": "docs"}, "url": "https://example.org/d"}]}},
+                    {"_": "PageBlockList", "items": [{"_": "PageListItemText", "text": {"_": "TextPlain", "text": "item"}}]},
+                ]}
+
+        class Msg:
+            id = 5
+            message = ""
+            date = None
+            rich_message = Rich()
+            media = None
+            photo = None
+
+        item = tg_core.feed_item(Msg(), {"id": 1, "username": "demo_channel", "title": "Demo"})
+        self.assertEqual(item["text"], "Hook\nsee docs\nitem")
+        self.assertIn("https://example.org/d", item["links"])
+        self.assertTrue(item["photo"])
+
+
 if __name__ == '__main__':
     unittest.main()

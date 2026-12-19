@@ -33,7 +33,7 @@ const STORIES = [
 
 function harness({ feed = [], draft, folders } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [];
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
   const queue = [...feed];
@@ -54,18 +54,20 @@ function harness({ feed = [], draft, folders } = {}) {
         for (const i of items) heads[i.key] = Math.max(heads[i.key] || 0, i.id);
         return { items, errors: [], heads, resolved: {} };
       }
+      if (tool === 'tg_photo') return { data: Buffer.from('jpeg-bytes').toString('base64'), bytes: 10 };
       if (tool === 'tg_publish') return { id: 7, url: 'https://t.me/demo_channel/7', scheduled: Boolean(args.schedule_ts) };
       throw new Error(`unexpected ${tool}`);
     },
   };
   const channel = createChannel({
     dir, owner: OWNER, userbot, now: () => clock, chunkGapMs: 0, spacingMs: 0,
-    tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); return {}; },
+    tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
+    sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? 'morpho raised <a href="https://example.org/blog/x">$175m</a>\n\nwhy it matters\n\np.s. watch the lenders'); },
+    run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
     createTopic: async () => 555, orchestraChat: () => -100,
   });
-  return { channel, dir, sent, edits, calls, prompts, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
 const cbq = (data, message) => ({ data, message });
@@ -83,9 +85,17 @@ async function started(h) {
 
 test('html sanitiser keeps a small safe subset and unwraps invented links', () => {
   const out = text.sanitizeHtml('x <b>bold</b> <a href="https://evil.example/x">bad</a> <a href=\'https://ok.example/a/?utm_source=z\'>ok</a> <script>y</script> a < b & c <i>open', { allowedHrefs: new Set(['ok.example/a']) });
-  assert.equal(out, 'x <b>bold</b> bad <a href="https://ok.example/a/?utm_source=z">ok</a> y a &lt; b &amp; c <i>open</i>');
+  assert.equal(out, 'x <b>bold</b> bad <a href="https://ok.example/a/?utm_source=z">ok</a>  a &lt; b &amp; c <i>open</i>');
   assert.equal(text.sanitizeHtml('<a href="javascript:alert(1)">x</a>'), 'x');
   assert.equal(text.sanitizeHtml('<b></b>text'), 'text');
+});
+
+test('rich html: blocks stay, unknown tags and attributes go, void tags close, the cover sits under the heading', () => {
+  const out = text.sanitizeHtml('<h1 class="x">Hook</h1><p>a <b>b</b> &amp; c</p><p></p><ul><li>x</li></ul><hr><table><tr><th>A</th></tr><tr><td>1</td></tr></table><img src="x"/><footer>no</footer><script>z()</script>', { rich: true });
+  assert.equal(out, '<h1>Hook</h1><p>a <b>b</b> &amp; c</p><ul><li>x</li></ul><hr/><table><tr><th>A</th></tr><tr><td>1</td></tr></table>no');
+  assert.equal(text.withCover('<h1>Hook</h1><p>x</p>'), '<h1>Hook</h1>\n<img src="tg://photo?id=cover"/><p>x</p>');
+  assert.equal(text.withCover('<p>x</p>'), '<img src="tg://photo?id=cover"/>\n<p>x</p>');
+  assert.equal(text.plainText('<p>a</p><p>b</p>'), 'a\nb');
 });
 
 test('polish trims blank lines and applies persona replacements to text only', () => {
@@ -139,11 +149,15 @@ test('full flow: poll -> card with original link -> rewrite -> publish only afte
   const cid = cidOf(card);
   const toasts = [];
   await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id, message_thread_id: 555 }), async (x) => toasts.push(x));
-  const draftMsg = h.sent.at(-1);
-  assert.match(draftMsg.body, /Draft 1/);
-  assert.match(draftMsg.body, /<a href="https:\/\/example\.org\/blog\/x">\$175m<\/a>/);
-  assert.deepEqual(draftMsg.extra.reply_markup.inline_keyboard.flat().map((b) => b.text),
+  const draftMsg = h.rich.at(-1);
+  assert.match(draftMsg.rich_message.html, /<a href="https:\/\/example\.org\/blog\/x">\$175m<\/a>/);
+  assert.match(draftMsg.rich_message.html, /<\/h1>\n<img src="tg:\/\/photo\?id=cover"\/>/, 'the preview carries the cover like the channel post');
+  assert.deepEqual(draftMsg.rich_message.media, [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }]);
+  assert.equal(Buffer.from(draftMsg.cover, 'base64').toString(), 'jpeg-bytes');
+  assert.deepEqual(draftMsg.reply_markup.inline_keyboard.flat().map((b) => b.text).slice(1),
     ['✅ Publish', '🔁 Another variant', '✏️ Edit (text)', '🕒 In 2 h', '🕒 In 6 h', 'Cancel']);
+  assert.match(draftMsg.reply_markup.inline_keyboard[0][0].text, /Draft 1 · \d+ characters/);
+  assert.equal(h.sent.some((m) => /Draft 1/.test(m.body)), false, 'no text header around the preview');
   assert.equal(h.calls.some((c) => c.tool === 'tg_publish'), false);
 
   await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: draftMsg.message_id }), async (x) => toasts.push(x));
@@ -154,9 +168,11 @@ test('full flow: poll -> card with original link -> rewrite -> publish only afte
   assert.equal(pub.args.chat, 'demo_channel');
   assert.deepEqual(pub.args.media_from, { id: '11', hash: '111', username: 'one_channel', msg: 500 }, 'the photo of the source post goes along');
   assert.match(pub.args.html, /p\.s\. watch the lenders/);
+  assert.match(pub.args.html, /^<h1>[\s\S]*<\/h1>\n<img src="tg:\/\/photo\?id=cover"\/>/);
   assert.equal(pub.extraEnv.TG_PUBLISH_CHATS, '99,demo_channel', 'the userbot may post to the chosen channel only');
   assert.equal(h.channel.state.candidates[cid].status, 'published');
-  assert.match(h.edits.at(-1).text, /Published/);
+  assert.match(h.sent.at(-1).body, /Published/);
+  assert.deepEqual(h.ops.at(-1).body.reply_markup, { inline_keyboard: [] }, 'the buttons are removed after publishing');
   // a second press does nothing
   await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: draftMsg.message_id }), async (x) => toasts.push(x));
   assert.equal(h.calls.filter((c) => c.tool === 'tg_publish').length, 1);
@@ -174,8 +190,8 @@ test('the footer is stored as html, shown in drafts and posted under the text', 
   await h.channel.poll();
   const cid = cidOf(lastCard(h));
   await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: 1 }), async () => {});
-  assert.match(h.sent.at(-1).body, /Links: <a href="https:\/\/example\.org\/docs">Docs<\/a>$/);
-  assert.equal(h.channel.compose('body'), 'body\n\nLinks: <a href="https://example.org/docs">Docs</a>');
+  assert.match(h.rich.at(-1).rich_message.html, /<footer>Links: <a href="https:\/\/example\.org\/docs">Docs<\/a><\/footer>$/);
+  assert.equal(h.channel.compose('<p>body</p>'), '<p>body</p>\n<footer>Links: <a href="https://example.org/docs">Docs</a></footer>');
   await h.channel.callback(cbq('ch:footclr', { chat: { id: OWNER }, message_id: 1 }), async () => {});
   assert.equal(h.channel.state.footer, '');
 });
@@ -242,31 +258,34 @@ test('skip, cancel and stale callbacks are harmless', async () => {
 
 test('another variant and a text edit rewrite the same draft; invented links are removed', async () => {
   let n = 0;
-  const h = harness({ feed: [post()], draft: () => [`first <a href="https://invented.example/x">link</a> p.s. one`, `second variant p.s. two`, `third with <a href="https://docs.example/new">docs</a> p.s. three`][n++] });
+  const h = harness({ feed: [post()], draft: () => [`<p>first <a href="https://invented.example/x">link</a> p.s. one</p>`, `<p>second variant p.s. two</p>`, `<p>third with <a href="https://docs.example/new">docs</a> p.s. three</p>`][n++] });
   await started(h);
   await h.channel.poll();
   const card = lastCard(h); const cid = cidOf(card);
   await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
-  assert.doesNotMatch(h.sent.at(-1).body, /invented/);
+  assert.doesNotMatch(h.rich.at(-1).rich_message.html, /invented/);
   await h.channel.callback(cbq(`ch:alt:${cid}`, { chat: { id: -100 }, message_id: 5 }), async () => {});
-  assert.match(h.edits.at(-1).text, /Draft 2/);
+  assert.match(h.rich.at(-1).reply_markup.inline_keyboard[0][0].text, /Draft 2/);
+  assert.equal(h.ops.filter((o) => o.method === 'deleteMessage').length, 1, 'the previous preview is replaced');
   assert.match(h.prompts.at(-1), /<previous_variants>/);
   await h.channel.callback(cbq(`ch:ed:${cid}`, { chat: { id: -100 }, message_id: 5 }), async () => {});
   assert.equal(h.channel.state.pending.kind, 'edit');
   const draftMsg = h.channel.state.candidates[cid].draftMsg;
   assert.equal(await h.channel.onMessage({ chat: { id: draftMsg.chatId }, message_thread_id: draftMsg.threadId, text: 'add the docs https://docs.example/new' }), true);
-  assert.match(h.edits.at(-1).text, /Draft 3/);
-  assert.match(h.edits.at(-1).text, /href="https:\/\/docs\.example\/new"/, 'a link the owner typed is allowed');
+  assert.match(h.rich.at(-1).reply_markup.inline_keyboard[0][0].text, /Draft 3/);
+  assert.match(h.rich.at(-1).rich_message.html, /href="https:\/\/docs\.example\/new"/, 'a link the owner typed is allowed');
   assert.match(h.prompts.at(-1), /<owner_note>[\s\S]*add the docs/);
   // replying to the draft works without the button
   n = 1;
-  assert.equal(await h.channel.onMessage({ chat: { id: draftMsg.chatId }, message_thread_id: draftMsg.threadId, text: 'shorter please', reply_to_message: { message_id: draftMsg.messageId } }), true);
-  assert.match(h.edits.at(-1).text, /Draft 4/);
+  const live = h.channel.state.candidates[cid].draftMsg;
+  assert.notEqual(live.messageId, draftMsg.messageId, 'every variant is a new message');
+  assert.equal(await h.channel.onMessage({ chat: { id: live.chatId }, message_thread_id: live.threadId, text: 'shorter please', reply_to_message: { message_id: live.messageId } }), true);
+  assert.match(h.rich.at(-1).reply_markup.inline_keyboard[0][0].text, /Draft 4/);
 });
 
 test('a model failure leaves the card usable; an over-long draft is shortened once', async () => {
   let n = 0;
-  const h = harness({ feed: [post()], draft: (prompt) => { n++; if (n === 1) throw new Error('model down'); if (/too long/.test(prompt)) return 'short enough p.s. ok'; return 'x'.repeat(5000); } });
+  const h = harness({ feed: [post()], draft: (prompt) => { n++; if (n === 1) throw new Error('model down'); if (/too long/.test(prompt)) return '<p>short enough p.s. ok</p>'; return `<p>${'x'.repeat(13000)}</p>`; } });
   await started(h);
   await h.channel.poll();
   const card = lastCard(h); const cid = cidOf(card);
@@ -274,7 +293,7 @@ test('a model failure leaves the card usable; an over-long draft is shortened on
   assert.equal(h.channel.state.candidates[cid].status, 'carded');
   assert.match(h.sent.at(-1).body, /model down/);
   await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
-  assert.match(h.sent.at(-1).body, /short enough/);
+  assert.match(h.rich.at(-1).rich_message.html, /short enough/);
 });
 
 test('a failed publish keeps the draft; a timeout asks for confirmation before posting again', async () => {

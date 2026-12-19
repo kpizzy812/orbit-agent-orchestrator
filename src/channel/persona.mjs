@@ -83,9 +83,10 @@ export function loadPersona(dir) {
 const OUTPUT_RULES = [
   'Output rules:',
   '- Reply with the finished post only: no preamble, no explanation, no code fences.',
-  '- Telegram HTML only: <a href="url">text</a>, <b>, <i>, <code>, <blockquote>. Escape nothing else.',
+  '- The post is a Telegram Rich Message in Rich HTML only, never markdown and never legacy formatting. Allowed: <h1> (the hook, first), <h2>, <h3>, <p>, <ul>/<ol> with <li>, <table> with <tr>, <th>, <td> (figures that compare), <blockquote>, <details><summary>..</summary>..</details> (optional depth), <hr/> (between big sections), <b>, <i>, <code>, <a href="url">text</a>.',
+  '- Every paragraph in its own <p>. Write & as &amp;. No <img> (the cover picture is attached automatically), no <footer> (the footer is added later), no scripts, styles or attributes other than href.',
   '- Links: only urls from the "Allowed links" list. If none fits, write the post without a link.',
-  '- Length follows the author\'s examples (one line for a minor item, longer for an analysis); never above 3500 characters. No footer: it is added later.',
+  '- Length follows the author\'s examples (one line for a minor item, longer for an analysis); never above 6000 characters.',
 ].join('\n');
 
 const block = (label, body) => `<${label}>\n${String(body).trim()}\n</${label}>`;

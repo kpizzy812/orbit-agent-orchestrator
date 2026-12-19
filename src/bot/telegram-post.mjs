@@ -79,7 +79,7 @@ function postPayload(chat_id, text, format, cover) {
   return {method:'sendRichMessage',body:{chat_id,rich_message,...(cover ? {cover:cover.toString('base64')} : {})}};
 }
 
-export function richForm({chat_id,message_thread_id,rich_message,cover}) {
+export function richForm({chat_id,message_thread_id,rich_message,cover,reply_markup}) {
   assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
   const bytes = Buffer.from(cover,'base64');
   assert(bytes.length && bytes.length <= 10*1024*1024, 'Invalid cover size');
@@ -89,6 +89,7 @@ export function richForm({chat_id,message_thread_id,rich_message,cover}) {
   form.set('chat_id',String(chat_id));
   if (message_thread_id) form.set('message_thread_id',String(message_thread_id));
   form.set('rich_message',JSON.stringify(rich_message));
+  if (reply_markup) form.set('reply_markup',JSON.stringify(reply_markup));
   form.set('cover',new Blob([bytes],{type:png ? 'image/png' : 'image/jpeg'}),png ? 'cover.png' : 'cover.jpg');
   return form;
 }

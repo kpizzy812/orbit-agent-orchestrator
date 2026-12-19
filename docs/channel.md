@@ -33,9 +33,11 @@ source channels ──► card (summary + link to the original post) ──► [
 
 Cards show the first sentences of the source and the link `t.me/<channel>/<post>`; *Full text* sends the whole source post.
 
-## Voice (persona)
+## Voice (persona) and your own examples
 
-The model reads `<data>/channel/persona.md` on every rewrite; if it is missing it falls back to the generic `src/channel/persona.default.md`. The file is plain text: rules, a vocabulary table and example posts. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post (for example a word the author never uses). Edit it any time, no restart. It is trusted input for the model, so keep secrets and commands out of it.
+The style comes from **your own posts**, not from a fixed template. Send `/channel examples` (or **🎭 Voice**), press **➕ Add my posts**, then forward your posts to the bot or paste their text, one message per post (links and formatting are kept; duplicates and tiny texts are refused). Press **✅ Done** when finished. While collecting is open, forwarded messages are taken as examples instead of going to an agent. `/channel example <text>` adds one directly, **🗑 Clear examples** empties the list. Up to 40 examples are kept, the newest 16 000 characters go into every rewrite.
+
+Rules live in `<data>/channel/persona.md` (who writes, hard bans such as long dashes, jargon table, topics); examples are stored apart in `<data>/channel/examples.json`. Without a custom file the generic `src/channel/persona.default.md` is used. Both are read on every rewrite, no restart. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post. The persona is trusted input for the model, so keep secrets and commands out of it.
 
 ## Data and safety
 
@@ -46,4 +48,4 @@ The model reads `<data>/channel/persona.md` on every rewrite; if it is missing i
 
 ## Commands
 
-`/channel` (panel), `on`, `off`, `sources`, `add @username`, `remove @username`, `footer [text]`, `target [@username]`, `poll`, `voice`.
+`/channel` (panel), `on`, `off`, `sources`, `add @username`, `remove @username`, `footer [text]`, `target [@username]`, `poll`, `voice`, `examples`, `example <text>`.

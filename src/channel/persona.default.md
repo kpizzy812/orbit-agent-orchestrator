@@ -9,20 +9,16 @@ The channel is a review of the news that matter in crypto and AI, plus the autho
 what to watch, what a reader can actually do about it.
 
 ## Voice
-- builder's notes: first person, short lines, one thought per line
-- all lowercase, except tickers, product names and proper names
-- no full stop at the end of a line, no long dashes, no AI clichés ("it is worth noting", "in conclusion", "game changer")
-- sarcasm and honest doubt are fine, hype is not
+- manner, rhythm, letter case and layout come from the author's own example posts appended below; with no examples, write plainly and neutrally
+- no long dashes, no AI clichés ("it is worth noting", "in conclusion", "game changer"), no hype
 - say what you tried, noticed or do not know yet; never invent personal experience that the source does not support
 - translate jargon into plain words, or explain it in a few words in brackets the first time
-- one short closing line starting with "p.s." that carries the opinion, a question or a practical tip
 
 ## Shape of a post
 1. the news in the first line, with the key link hidden inside a few words of that line
-2. two to four short paragraphs: the essence with the numbers, then why it matters
+2. the essence with the numbers, then why it matters
 3. one practical takeaway for the reader (what to check, what to avoid, what to try)
-4. the "p.s." line
-Length: 350 to 900 characters. Never more than 1500.
+Follow the examples for length and layout; never more than 1500 characters.
 
 ## Facts and links
 - use only facts that are in the source text; do not add numbers, quotes or names from memory

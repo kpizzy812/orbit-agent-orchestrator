@@ -4,7 +4,7 @@
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
-import { editPrompt, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
+import { addExample, clearExamples, editPrompt, loadExamples, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
   canonicalUrl, escapeHtml, messageToHtml, plainText, polish, sanitizeHtml, stripModelWrapper, stripUrls, summarize, visibleLength,
 } from './text.mjs';
@@ -501,8 +501,22 @@ export function createChannel({
 
   function voiceScreen() {
     const p = persona();
-    return { text: `🎭 <b>${escapeHtml(t('Voice'))}</b>\n${escapeHtml(t('Source: {origin}. The text is read on every rewrite, so edits apply at once.', { origin: p.origin }))}\n${p.file ? `<code>${escapeHtml(p.file)}</code>` : ''}`,
-      reply_markup: { inline_keyboard: [[btn(t('⬅️ Back'), 'ch:menu')]] } };
+    const collecting = S.pending?.kind === 'examples';
+    const text = [`🎭 <b>${escapeHtml(t('Voice'))}</b>`,
+      escapeHtml(t('Rules: {origin}. Your own posts: {n}.', { origin: p.origin, n: loadExamples(dir).length })),
+      escapeHtml(loadExamples(dir).length ? t('Every rewrite imitates your posts. Add more to sharpen it.') : t('No examples yet. Send me several of your own posts and the rewrites will follow them.')),
+      collecting ? `\n📥 ${escapeHtml(t('Collecting: forward or paste your posts one by one, then press "Done".'))}` : '',
+      p.file ? `<code>${escapeHtml(p.file)}</code>` : ''].filter(Boolean).join('\n');
+    const rows = [[collecting ? btn(t('✅ Done'), 'ch:exdone') : btn(t('➕ Add my posts'), 'ch:exadd')]];
+    if (loadExamples(dir).length) rows.push([btn(t('🗑 Clear examples'), 'ch:exclr')]);
+    rows.push([btn(t('⬅️ Back'), 'ch:menu')]);
+    return { text, reply_markup: { inline_keyboard: rows } };
+  }
+
+  function takeExample(text, entities) {
+    const r = addExample(dir, messageToHtml(text, entities), now());
+    if (r.ok) return t('✅ Added to your examples ({n}).', { n: r.count });
+    return r.reason === 'duplicate' ? t('Already in your examples.') : t('Too short to be a useful example.');
   }
 
   const show = async (cq, view) => edit(cq.message.chat.id, cq.message.message_id, view.text, view.reply_markup);
@@ -571,6 +585,10 @@ export function createChannel({
           return show(cq, targetScreen());
         }
         case 'voice': await ack(); return show(cq, voiceScreen());
+        case 'exadd': S.pending = { kind: 'examples', ...here, at: now() }; store.save(); await ack(); await show(cq, voiceScreen()).catch(() => {});
+          return post(escapeHtml(t('Send your posts now: forward them or paste the text, one message per post. Press "Done" when finished.')), null, here);
+        case 'exdone': if (S.pending?.kind === 'examples') S.pending = null; store.save(); await ack(); return show(cq, voiceScreen());
+        case 'exclr': clearExamples(dir); await ack(t('Cleared')); return show(cq, voiceScreen());
         default: break;
       }
       const c = candidateOf(arg);
@@ -614,7 +632,14 @@ export function createChannel({
     const at = { chatId: msg.chat.id, threadId: threadId ?? (msg.message_thread_id || 0) };
     const pending = S.pending && now() - S.pending.at < PENDING_MS ? S.pending : null;
     if (S.pending && !pending) { S.pending = null; store.save(); }
-    if (pending && pending.chatId === at.chatId && (pending.threadId || 0) === at.threadId) {
+    const here = pending && pending.chatId === at.chatId && (pending.threadId || 0) === at.threadId;
+    if (here && pending.kind === 'examples') {            // stays open until "Done": forwarded posts are collected, not sent to an agent
+      S.pending.at = now(); store.save();
+      await post(escapeHtml(takeExample(text, msg.entities || msg.caption_entities)), null, at);
+      return true;
+    }
+    if (msg.forward_origin || msg.forward_date || msg.forward_from) return false;   // otherwise forwards stay content for the agent
+    if (here) {
       S.pending = null; store.save();
       if (pending.kind === 'footer') return setFooter(text, msg.entities || msg.caption_entities, at), true;
       if (pending.kind === 'edit') { const c = candidateOf(pending.cid); if (c?.status === 'draft') { await runDraft(c, { instruction: plainText(text), note: t('✏️ Applying your edit…') }, async () => {}, at); return true; } }
@@ -681,8 +706,12 @@ export function createChannel({
         const r = await poll();
         return reply(escapeHtml(r.skipped ? t('A check is already running.') : t('Checked: {fetched} new posts, {queued} candidates, {dups} duplicates, {filtered} filtered out, {sent} cards sent.', r)));
       }
+      case 'example': case 'examples': {
+        if (rest) return reply(escapeHtml(takeExample(rest, null)));
+        const v = voiceScreen(); return reply(v.text, v.reply_markup);
+      }
       case 'voice': case 'persona': { const v = voiceScreen(); return reply(v.text, v.reply_markup); }
-      default: return reply(escapeHtml(t('Commands: /channel, on, off, sources, add @username, remove @username, footer <text>, target [@username], poll, voice')));
+      default: return reply(escapeHtml(t('Commands: /channel, on, off, sources, add @username, remove @username, footer <text>, target [@username], poll, voice, examples')));
     }
   }
 

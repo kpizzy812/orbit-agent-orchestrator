@@ -36,7 +36,7 @@ export function addExample(dir, html, at = Date.now()) {
 }
 export function clearExamples(dir) { saveExamples(dir, []); }
 
-const FALLBACK = 'Write as a person who builds with AI and follows crypto: first person, plain, no long dashes, no clichés, no hype.';
+const FALLBACK = 'Write as a person who builds with AI and follows crypto: first person, plain, no clichés, no hype.';
 
 // A persona file may carry a fenced block named `replace` with lines `regex => text` applied to the finished post
 // (the place for small language-specific corrections). It is stripped from the text sent to the model.
@@ -85,7 +85,7 @@ const OUTPUT_RULES = [
   '- Reply with the finished post only: no preamble, no explanation, no code fences.',
   '- Telegram HTML only: <a href="url">text</a>, <b>, <i>, <code>, <blockquote>. Escape nothing else.',
   '- Links: only urls from the "Allowed links" list. If none fits, write the post without a link.',
-  '- Stay under 1500 characters unless the persona says otherwise. No footer: it is added later.',
+  '- Length follows the author\'s examples (one line for a minor item, longer for an analysis); never above 3500 characters. No footer: it is added later.',
 ].join('\n');
 
 const block = (label, body) => `<${label}>\n${String(body).trim()}\n</${label}>`;

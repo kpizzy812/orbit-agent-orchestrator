@@ -88,8 +88,8 @@ test('html sanitiser keeps a small safe subset and unwraps invented links', () =
   assert.equal(text.sanitizeHtml('<b></b>text'), 'text');
 });
 
-test('polish removes long dashes and applies persona replacements to text only', () => {
-  assert.equal(text.polish('one — two – three\n\n\n\nfour'), 'one - two - three\n\nfour');
+test('polish trims blank lines and applies persona replacements to text only', () => {
+  assert.equal(text.polish('one \u2014 two\n\n\n\nfour'), 'one \u2014 two\n\nfour');
   assert.equal(text.polish('colour <a href="https://a.example/colour">colour</a>', [[/colour/giu, 'color']]), 'color <a href="https://a.example/colour">color</a>');
 });
 
@@ -123,7 +123,7 @@ test('persona: custom file wins, replace block is parsed and hidden from the pro
 });
 
 test('full flow: poll -> card with original link -> rewrite -> publish only after the button', async () => {
-  const h = harness({ feed: [post()] });
+  const h = harness({ feed: [post({ has_media: true, photo: true })] });
   await started(h);
   assert.deepEqual(h.channel.state.delivery, { chatId: -100, threadId: 555 }, 'cards go to a dedicated topic');
   const stats = await h.channel.poll();
@@ -152,6 +152,7 @@ test('full flow: poll -> card with original link -> rewrite -> publish only afte
   await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: draftMsg.message_id }), async () => {});
   const pub = h.calls.find((c) => c.tool === 'tg_publish');
   assert.equal(pub.args.chat, 'demo_channel');
+  assert.deepEqual(pub.args.media_from, { id: '11', hash: '111', username: 'one_channel', msg: 500 }, 'the photo of the source post goes along');
   assert.match(pub.args.html, /p\.s\. watch the lenders/);
   assert.equal(pub.extraEnv.TG_PUBLISH_CHATS, '99,demo_channel', 'the userbot may post to the chosen channel only');
   assert.equal(h.channel.state.candidates[cid].status, 'published');

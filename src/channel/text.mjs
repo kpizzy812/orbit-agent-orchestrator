@@ -76,11 +76,11 @@ export function plainText(html) {
 // Telegram limits a message by its visible characters, not by markup.
 export const visibleLength = (html) => plainText(html).length;
 
-// No long dashes in the author's voice, no wall of blank lines. Applied to text only, never inside a tag.
+// No wall of blank lines; the persona's `replace` rules. Applied to text only, never inside a tag.
 export function polish(html, replacements = []) {
   return String(html ?? '').split(/(<[^>]*>)/).map((part) => {
     if (part.startsWith('<')) return part;
-    let s = part.replace(/\s*[—–]\s*/g, ' - ');
+    let s = part;
     for (const [re, to] of replacements) s = s.replace(re, to);
     return s;
   }).join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();

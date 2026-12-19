@@ -166,7 +166,7 @@ def feed_item(msg, chat: dict) -> dict:
         "text": text[:FEED_TEXT_CAP], "links": message_links(msg),
         "url": post_url(chat.get("username"), chat.get("id"), msg.id),
         "views": getattr(msg, "views", None) or 0, "forwards": getattr(msg, "forwards", None) or 0,
-        "has_media": bool(getattr(msg, "media", None)), "grouped_id": getattr(msg, "grouped_id", None) or 0,
+        "has_media": bool(getattr(msg, "media", None)), "photo": bool(getattr(msg, "photo", None)), "grouped_id": getattr(msg, "grouped_id", None) or 0,
         "forwarded": bool(getattr(msg, "fwd_from", None)),
     }
 

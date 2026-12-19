@@ -189,7 +189,7 @@ export function createChannel({
     const id = store.newId();
     S.candidates[id] = {
       id, key: item.key, srcTitle: item.chat_title || S.sources[item.key]?.title || '', url: item.url, msgId: item.id, text, links: item.links || [],
-      date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), status: 'queued', at: now(), updatedAt: now(),
+      date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), hasPhoto: Boolean(item.photo), status: 'queued', at: now(), updatedAt: now(),
     };
     S.candidates[id].score = score(S.candidates[id], baseline);
     stats.queued++;
@@ -417,7 +417,10 @@ export function createChannel({
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
     try {
       const target = S.target;
+      const src = S.sources[c.key];
+      const media = c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
       const res = await userbot.call('tg_publish', {
+        ...(media ? { media_from: media } : {}),
         chat: target.username || String(target.id), hash: target.hash || undefined, html: compose(c.draft.body),
         ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
       }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });

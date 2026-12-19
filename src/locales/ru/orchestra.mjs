@@ -147,6 +147,7 @@ export default {
   "The call has ended.": "Звонок завершён.",
   "Topic #{id}": "Тема #{id}",
   "Private chat with the bot": "Личный чат с ботом",
+  "Could not create a topic for project {project} in the orchestrator forum: {reason}. Fix the bot rights (manage topics) or create the topic by hand.": "Не удалось создать топик проекта {project} в форуме оркестратора: {reason}. Проверьте права бота (управление темами) или создайте топик вручную.",
   "General topic": "Общая тема",
   "This session needs a different executor.": "Для этой сессии нужен другой исполнитель.",
   "The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.": "Папка занята другим агентом. Дождись завершения или выбери сессию в другом worktree.",

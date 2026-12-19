@@ -210,8 +210,9 @@ test('delegated and historical workers use the project topic without replacing i
   assert.equal(primary.convId,'main');
   primary.closed = true;
   await tool({action:'delegate',project:'app',agent:'b',text:'new'});
-  assert.equal(tasks[3].chatId,owner);
-  assert.equal(tasks[3].threadId,0);
+  // No open topic left: a new one is created in the forum, not the private chat.
+  assert.equal(tasks[3].chatId,s.chatId);
+  assert.ok(tasks[3].threadId > 1 && tasks[3].threadId !== 20);
 });
 
 test('all queued replies follow a pending session ID; full queues refuse additional work', async t => {
@@ -712,4 +713,28 @@ test('newSession is accepted only for send as a boolean; plain send marks the ho
   const asked=tasks.at(-1);
   assert.equal(asked.orchestra.continueSession,true);
   assert.equal(asked.jobKey,key);
+});
+
+test('a delegation to a project without a topic creates one in the forum and never falls back to the private chat', async t => {
+  const { cmd, tool, state, s, tasks, hooks } = setup(t);
+  await cmd('on');
+  const made = [];
+  const base = hooks.createProjectTopic;
+  hooks.createProjectTopic = async (...args) => { made.push(args); return base(...args); };
+  await Promise.all([1, 2].map(() => tool({ action:'delegate', project:'lib', agent:'a', text:'go' }).catch(e => e)));
+  assert.equal(made.length, 1);
+  assert.equal(made[0][0], s.chatId);
+  assert.equal(made[0][1], 'lib');
+  assert.ok(tasks.length >= 1);
+  assert.ok(tasks.every(task => task.chatId === s.chatId && task.threadId > 1), JSON.stringify(tasks.map(x => [x.chatId, x.threadId])));
+  assert.ok(Object.values(state.contexts).some(c => c.projectKey === 'lib' && c.threadId > 1));
+});
+
+test('a failed topic creation is one clear error, not a private-chat fallback', async t => {
+  const { cmd, tool, tasks, hooks } = setup(t);
+  await cmd('on');
+  hooks.createProjectTopic = async () => { throw Error('not enough rights to create a topic'); };
+  const out = await tool({ action:'delegate', project:'lib', agent:'a', text:'go' }).then(() => null, e => e);
+  assert.match(String(out?.message || JSON.stringify(out)), /rights/);
+  assert.equal(tasks.length, 0);
 });

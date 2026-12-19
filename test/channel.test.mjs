@@ -630,3 +630,13 @@ test('cards fall back to the private chat with an explanation and retry the topi
   await h.channel.poll();
   assert.equal(h.channel.state.delivery.threadId, 555, 'the topic is created as soon as it works');
 });
+
+test('the tick keeps retrying the topic after a failed creation until cards have their own topic', async () => {
+  const h = harness({ failTopic: true });
+  await h.channel.command({ chatId: -100, threadId: 0, isForum: true }, 'on');
+  assert.ok(h.channel.state.delivery.fallback);
+  h.setTopicFailure(false);
+  h.tick(11 * 60_000);
+  await h.channel.tick();
+  assert.deepEqual(h.channel.state.delivery, { chatId: -100, threadId: 555 });
+});

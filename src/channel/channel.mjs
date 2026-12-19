@@ -841,8 +841,14 @@ export function createChannel({
   }
 
   // ---- background tick ----------------------------------------------------------------------------------------
+  let lastEnsureAt = 0;
   async function tick() {
     if (!S.enabled || polling) return null;
+    // Cards must not stay in the private chat: retry the topic every 10 minutes until it exists.
+    if ((!S.delivery || S.delivery.fallback) && now() - lastEnsureAt >= 600_000) {
+      lastEnsureAt = now();
+      await ensureDelivery().catch((error) => log({ event: 'channel_topic_failed', error: String(error.message || error).slice(0, 160) }));
+    }
     if (now() - S.lastPollAt >= S.pollMinutes * 60_000 && enabledSources().length && userbot.configured) return poll();
     return deliver();
   }

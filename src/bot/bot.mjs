@@ -2841,7 +2841,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
         const heldAgent = entry?.agentId || task.agentId;
         const LIMIT_AGENT = agentTitle(heldAgent);
         // The owner's own message waits behind another agent's pause: offer the free Claude right away.
-        const altOk = ownerTurn(task) && heldAgent !== 'claude' && registry.getExact('claude')?.resolvedBin &&
+        const altOk = task.userMsgId && !task.quotaContinuation && heldAgent !== 'claude' && registry.getExact('claude')?.resolvedBin &&
           privacy.check({ project: task.projectKey, agent: 'claude' }).ok && !(claudePool.limitFor({ convId: null }).until > Date.now());
         await tgSend(ctx.chatId, ctx.threadId, reset
           ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })

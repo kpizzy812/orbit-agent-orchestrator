@@ -586,7 +586,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
         const base = typeof settings === 'string' ? JSON.parse(settings) : (settings || {});
         settings = { ...base, hooks: { ...(base.hooks || {}), PreToolUse: [...(base.hooks?.PreToolUse || []), guard] } };
       }
-      return claudeAgent.buildArgs({ ...opts, extraMcpServers, settings, disallowedTools, appendSystemPrompt: withVastPrompt(opts.appendSystemPrompt, { role: opts.role }) });
+      return claudeAgent.buildArgs({ ...opts, extraMcpServers, settings, disallowedTools, appendSystemPrompt: withVastPrompt(opts.appendSystemPrompt, { role: opts.role, codeMode: opts.codeMode }) });
     },
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });

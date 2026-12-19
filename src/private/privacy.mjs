@@ -92,8 +92,9 @@ export function createPrivacy({ state, save = () => {}, env = {}, now = Date.now
   const recallAllowed = ({ project, agent }) => check({ project, agent }).ok;
 
   // Folders the cloud agents must stay out of (for the PreToolUse guard and the ask_agent bridge).
-  function sealedDirs(projectsDir) {
-    return Object.keys(root().projects).filter(sealed).map(key => path.join(projectsDir, key));
+  // Linked worktrees live outside the projects folder (<worktreesDir>/<project>/<name>): seal them too.
+  function sealedDirs(projectsDir, worktreesDir) {
+    return Object.keys(root().projects).filter(sealed).flatMap(key => [path.join(projectsDir, key), ...(worktreesDir ? [path.join(worktreesDir, key)] : [])]);
   }
 
   // Private orchestrator mode: swap the leader agent and remember the previous one.

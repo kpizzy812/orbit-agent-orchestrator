@@ -3,6 +3,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execFile } from 'node:child_process';
 import { t } from '../i18n.mjs';
+import { fileURLToPath } from 'node:url';
+import { toolkitMcpServers } from '../toolkit/config.mjs';
+import { withVastPrompt } from '../vast/vast-prompt.mjs';
 
 const commonEfforts = ['low', 'medium', 'high', 'xhigh'];
 const delegateLevels = {
@@ -194,6 +197,22 @@ export async function prewarmModels(registry) {
   await Promise.all(modelRefreshes.values());
 }
 
+// The host's user-level Claude config can declare the same agent bridge under another name (the bot's own copy is "agy-bot").
+// Two copies give the model two identical tool sets and it mixes them up, so every other copy is switched off for Vast.
+export function duplicateBridgeServers(env = process.env) {
+  const files = [env.CLAUDE_CONFIG_DIR && path.join(env.CLAUDE_CONFIG_DIR, '.claude.json'), path.join(env.HOME || os.homedir(), '.claude.json')].filter(Boolean);
+  const names = new Set();
+  for (const file of files) {
+    try {
+      const servers = JSON.parse(fs.readFileSync(file, 'utf8'))?.mcpServers || {};
+      for (const [name, def] of Object.entries(servers)) {
+        if (name !== 'agy-bot' && /^[\w-]+$/.test(name) && (def?.args || []).some((a) => /agent-bridge\.mjs$/.test(String(a)))) names.add(name);
+      }
+    } catch { /* no user config */ }
+  }
+  return [...names];
+}
+
 export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
   const builtin = [
     {
@@ -275,11 +294,12 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
           { id: 'haiku', label: 'Claude Haiku' },
         ];
       },
-      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt }) {
+      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, extraMcpServers }) {
         const args = liveStdin
           ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages', '--verbose', '--forward-subagent-text']
           : ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--forward-subagent-text'];
-        if (bridgePath) args.push('--mcp-config', JSON.stringify({ mcpServers: { 'agy-bot': { command: process.execPath, args: [bridgePath] } } }));
+        const mcpServers = { ...(bridgePath ? { 'agy-bot': { command: process.execPath, args: [bridgePath] } } : {}), ...(extraMcpServers || {}) };
+        if (Object.keys(mcpServers).length) args.push('--mcp-config', JSON.stringify({ mcpServers }));
         if (convId) args.push('--resume', convId);
         if (model) args.push('--model', model);
         if (effort) args.push('--effort', effort);
@@ -552,6 +572,22 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     supportsImage: false,
     installHint: t('Set up orbit-vast@.service and Claude Code on the server'),
     supportsEffort: false,
+    // Open models get the ready toolkit (search, fetch, workspace, optional browser/userbot) without extra setup.
+    buildArgs(opts) {
+      const extraMcpServers = toolkitMcpServers(env);
+      const browser = Boolean(extraMcpServers['agy-browser']);
+      // The served models are text-only: an image tool result makes vLLM answer 400 and kills the turn. Page text comes from browser_snapshot.
+      const blind = browser ? ['mcp__agy-browser__browser_take_screenshot'] : [];
+      // One web fetcher (the toolkit's web_fetch) and no second copy of the bridge the host's user config may also define.
+      const disallowedTools = [...new Set([...(Array.isArray(opts.disallowedTools) ? opts.disallowedTools : []), ...blind, 'WebFetch', ...duplicateBridgeServers(env).map((name) => `mcp__${name}`)])];
+      let settings = opts.settings;
+      if (browser) {
+        const guard = { matcher: 'mcp__agy-browser__.*', hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'vast-browser-guard.mjs'))}` }] };
+        const base = typeof settings === 'string' ? JSON.parse(settings) : (settings || {});
+        settings = { ...base, hooks: { ...(base.hooks || {}), PreToolUse: [...(base.hooks?.PreToolUse || []), guard] } };
+      }
+      return claudeAgent.buildArgs({ ...opts, extraMcpServers, settings, disallowedTools, appendSystemPrompt: withVastPrompt(opts.appendSystemPrompt, { role: opts.role }) });
+    },
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });
   // Optional custom agents from agents.custom.json

@@ -52,6 +52,9 @@ SERVE_SH = os.environ.get("SERVE_SH", "/opt/vast-agent/vast/serve.sh")
 IMAGE = os.environ.get("VLLM_IMAGE", "vllm/vllm-openai:v0.32.0")
 SPEC = os.environ.get("SPEC", "spec")
 KEEP_WARM = os.environ.get("KEEP_WARM", "0") == "1"
+# BROWSER_MCP=1: serve.sh also starts headless Chromium + Playwright MCP on the instance (port 8001, TLS + bearer);
+# the local gateway exposes it at http://127.0.0.1:$PROXY_PORT/browser/mcp so the bot's master never runs a browser.
+BROWSER_MCP = os.environ.get("BROWSER_MCP", "0") == "1"
 HF_TOKEN = os.environ.get("HF_TOKEN", "")
 UPSTREAM_TIMEOUT = int(os.environ.get("UPSTREAM_TIMEOUT", "1800"))
 MAX_ATTEMPTS = int(os.environ.get("MAX_ATTEMPTS", "3"))
@@ -172,6 +175,24 @@ def endpoint(inst: dict) -> tuple[str, int] | None:
     return (ip, int(mapped)) if ip and mapped else None
 
 
+_browser_cache: dict = {}
+
+
+def browser_port() -> int | None:
+    """Host port mapped to the instance's 8001/tcp (Playwright MCP), looked up lazily and cached."""
+    iid = UP.state.get("id")
+    if not BROWSER_MCP or not iid:
+        return None
+    if _browser_cache.get("id") != iid:
+        try:
+            mapped = ((vast().show_instance(iid) or {}).get("ports") or {}).get("8001/tcp") or [{}]
+            _browser_cache.update(id=iid, port=int(mapped[0]["HostPort"]) if mapped[0].get("HostPort") else None)
+        except Exception as e:  # noqa: BLE001
+            log(f"browser port lookup failed: {e}")
+            return None
+    return _browser_cache.get("port")
+
+
 # ---------------------------------------------------------------- TLS
 
 def make_cert() -> tuple[str, str]:
@@ -256,6 +277,7 @@ class Upstream:
         api_key = secrets.token_hex(32)  # hex, no '-'/'_': a urlsafe token could start with '-' and broke vLLM's argparse
         env = {
             "-p 8000:8000": "1",
+            **({"-p 8001:8001": "1", "BROWSER_MCP": "1"} if BROWSER_MCP else {}),
             "VLLM_API_KEY": api_key,
             "TLS_CERT_B64": base64.b64encode(cert.encode()).decode(),
             "TLS_KEY_B64": base64.b64encode(key.encode()).decode(),
@@ -492,6 +514,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._forward()
 
+    def do_DELETE(self):  # streamable-HTTP MCP closes a session with DELETE
+        self._forward()
+
     def do_HEAD(self):
         self._send(200, b"")
 
@@ -507,7 +532,14 @@ class Handler(BaseHTTPRequestHandler):
         if not UP.ready.wait(STARTUP_SECONDS) or UP.failed:
             return self._send(529, _anthropic_error("overloaded_error", f"model is not up: {UP.failed or 'timeout'}"))
 
-        if body and "json" in (self.headers.get("Content-Type") or ""):
+        upstream_port, upstream_path = UP.state["port"], self.path
+        browser = self.path == "/browser" or self.path.startswith("/browser/")
+        if browser:
+            upstream_port = browser_port()
+            if not upstream_port:
+                return self._send(404, b'{"error":"browser is not enabled (BROWSER_MCP=1) or not up yet"}')
+            upstream_path = self.path[len("/browser"):] or "/"
+        if body and not browser and "json" in (self.headers.get("Content-Type") or ""):
             try:
                 data = json.loads(body)
                 if isinstance(data, dict) and "model" in data:
@@ -537,10 +569,10 @@ class Handler(BaseHTTPRequestHandler):
         headers["Accept-Encoding"] = "identity"
         headers["Content-Length"] = str(len(body))
 
-        conn = http.client.HTTPSConnection(UP.state["host"], UP.state["port"],
+        conn = http.client.HTTPSConnection(UP.state["host"], upstream_port,
                                            timeout=UPSTREAM_TIMEOUT, context=UP.ctx)
         try:
-            conn.request(self.command, self.path, body=body, headers=headers)
+            conn.request(self.command, upstream_path, body=body, headers=headers)
             resp = conn.getresponse()
         except Exception as e:
             conn.close()

@@ -1,0 +1,14 @@
+# Self-hosted SearXNG for the Vast toolkit web_search tool. Listens on loopback only.
+#   export SEARXNG_SECRET=$(openssl rand -hex 32)   # keep it in the environment, not in git
+#   docker compose -f deploy/searxng/docker-compose.yml up -d
+# Then in the bot .env: SEARXNG_URL=http://127.0.0.1:8888
+services:
+  searxng:
+    image: searxng/searxng:latest
+    restart: unless-stopped
+    ports: ["127.0.0.1:8888:8080"]
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?set SEARXNG_SECRET}
+    volumes:
+      - ./settings.yml:/etc/searxng/settings.yml:ro
+    mem_limit: 512m

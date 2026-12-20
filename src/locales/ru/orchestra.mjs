@@ -14,6 +14,7 @@ export default {
   'This launch is already recorded.': 'Этот запуск уже зафиксирован.',
   'Use the metrics or metrics_journal action (JSON on stdin: {example}).': 'Для деталей используй действие metrics или metrics_journal (JSON в stdin: {example}).',
   'Use orchestra_metrics for details (project optional; omit for the portfolio), and orchestra_metrics_journal for launch comparisons.': 'Для деталей используй orchestra_metrics (без проекта — общая сводка), для сравнений по запускам — orchestra_metrics_journal.',
+  '{slug}: not launched. Real deposits: 0. QA activity is excluded.': '{slug}: проект не запущен, реальных депозитов: 0. Данные стенда и QA исключены.',
   'Core metrics are unavailable; do not treat missing data as zero.': 'Метрики Core недоступны; не считай отсутствие данных нулём.',
   'No Core projects are visible to this orchestrator.': 'Этому оркестратору недоступны проекты Core.',
   '{slug}: 24h new {newPlayers}, first deposits {first}, deposits {deposits} ({dayAmount} {currency}, change {dayDelta}), payouts {payout}, mature conversion {conversion}, D1/D7 {d1}/{d7}; 7d deposits {weekDeposits} ({weekAmount} {currency}, change {weekDelta}).': '{slug}: за сутки новых игроков {newPlayers}, первых депозитов {first}, всего депозитов {deposits} ({dayAmount} {currency}, изменение {dayDelta}), выплаты {payout}, конверсия зрелой когорты {conversion}, D1/D7 {d1}/{d7}; за неделю депозитов {weekDeposits} ({weekAmount} {currency}, изменение {weekDelta}).',

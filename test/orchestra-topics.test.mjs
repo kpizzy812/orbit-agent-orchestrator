@@ -743,7 +743,7 @@ test('a failed topic creation is one clear error, not a private-chat fallback', 
 test('only the private owner chat records a confirmed rollout for a project decision', async t => {
   let now = Date.parse('2026-02-01T12:00:00Z');
   const period = { firstDepositAmount: null, depositAmount: '0', repeatDepositAmount: null, payoutAmount: '0', reinvestAmount: null };
-  const row = { slug: 'app', lastDepositAt: null, day: period, previousDay: period, week: period, previousWeek: period };
+  const row = { slug: 'app', phase: 'live', launchedAt: new Date(now).toISOString(), lastDepositAt: null, day: period, previousDay: period, week: period, previousWeek: period };
   const metrics = { at: async () => null, refresh: async () => ({ status: 'fresh', snapshot: { asOf: new Date(now).toISOString(), projects: [row] } }) };
   const { cmd, tool, dm, general, sent } = setup(t, undefined, undefined, () => now, { metrics });
   const alerts = async () => (await tool({ action: 'metrics', project: 'app' })).projects[0].anomalies;

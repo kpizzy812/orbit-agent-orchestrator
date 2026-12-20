@@ -262,6 +262,8 @@ export default {
   'Exit code: {exitCode}': 'Код выхода: {exitCode}',
   '❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.': '❌ [{tag}] Ошибка запуска:\n{errSnippet}\n\nЕсли сломался старый чат — нажми /new.',
   '(reply is empty)': '(ответ пустой)',
+  '📎 Telegram file receipts (bot): {count} confirmed.': '📎 Доставка файлов в Telegram (бот): подтверждено {count}.',
+  '📎 Telegram file receipts (bot): {count} confirmed, {unconfirmed} unsuccessful or unconfirmed.': '📎 Доставка файлов в Telegram (бот): подтверждено {count}, не доставлено или не подтверждено {unconfirmed}.',
   '\n↩️ Replying to this message will continue this chat': '\n↩️ Reply на этот ответ продолжит этот чат',
   '⏸ The loop stopped after a failed pass. Check the agent\'s reply and run /loop <goal> again.': '⏸ Цикл остановлен после неудачного прохода. Проверь ответ агента и запусти /loop <цель> снова.',
   'Stopping...': 'Останавливаю...',

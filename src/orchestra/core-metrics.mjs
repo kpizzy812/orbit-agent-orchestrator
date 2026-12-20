@@ -59,6 +59,8 @@ function period(raw, end, duration) {
 }
 
 function parseSnapshot(raw, asOf, now) {
+  // An older endpoint may include QA and team balances. Never publish or archive it.
+  check(raw?.audience === 'real-players-v1');
   check(utc(raw?.asOf) && (!asOf || raw.asOf === asOf) && Date.parse(raw.asOf) <= now + 60_000);
   check(Array.isArray(raw.projects) && raw.projects.length <= MAX_PROJECTS);
   const seen = new Set();
@@ -72,7 +74,7 @@ function parseSnapshot(raw, asOf, now) {
     return { slug, currency, lastDepositAt, day: period(row.day, end, DAY), previousDay: period(row.previousDay, end - DAY, DAY),
       week: period(row.week, end, 7 * DAY), previousWeek: period(row.previousWeek, end - 7 * DAY, 7 * DAY) };
   });
-  return { asOf: raw.asOf, projects };
+  return { audience: raw.audience, asOf: raw.asOf, projects };
 }
 
 async function boundedJSON(response) {

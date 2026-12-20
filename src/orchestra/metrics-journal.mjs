@@ -1,14 +1,15 @@
-import { DAY, metricDelta, validMetricSlug } from './core-metrics.mjs';
+import { DAY, RETENTION_LAG, metricDelta, validMetricSlug } from './core-metrics.mjs';
 import { canReadDecisionLaunches, decisionWindowStatus } from './memory-core.mjs';
 
 const RETRY_START = 5 * 60_000;
 const RETRY_MAX = DAY / 2;
 const RETRY_GRACE = 14 * DAY;
-const FUNNEL_LAG = DAY;
+const RETENTION_KINDS = Object.keys(RETENTION_LAG);
+const SAMPLE_LAGS = { period: 0, funnel: DAY, ...RETENTION_LAG };
 const BATCH_SIZE = 32;
 const SOURCES = new Set(['owner', 'trusted-bot']);
 const BASIS = 'historical-reconstruction';
-const CAVEAT = 'Historical comparisons are not causal. Funnel cohorts are matched to the window after a 24h maturity lag. D1/D7 describe eligible, matured cohorts at each anchor, not final retention of the full post-launch cohort.';
+const CAVEAT = 'Historical comparisons are not causal. Funnel, D1 and D7 cohorts match their original windows and are sampled independently with 24h, 2d and 8d maturity lags. D1/D7 measure eligible signups in those aligned windows, not final retention of the full post-launch cohort.';
 const iso = value => new Date(value).toISOString();
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const decisionNumber = value => typeof value === 'string' && /^\d+$/.test(value) ? Number(value) : value;
@@ -16,7 +17,7 @@ const validDecision = id => Number.isSafeInteger(id) && id > 0;
 const projectSlug = value => value !== 'global' && validMetricSlug(value);
 const launchReference = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(value) && !value.includes('://');
 const validFeature = value => typeof value === 'string' && value.length <= 160 && value.isWellFormed() && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
-const MAX_LAUNCH_TIME = Date.parse('9999-12-31T23:59:59.999Z') - (8 * DAY + RETRY_GRACE);
+const MAX_LAUNCH_TIME = Date.parse('9999-12-31T23:59:59.999Z') - (7 * DAY + Math.max(...Object.values(SAMPLE_LAGS)) + RETRY_GRACE);
 
 function timestamp(value) {
   if (Number.isSafeInteger(value)) return value;
@@ -26,12 +27,14 @@ function timestamp(value) {
 }
 
 function samplesFor(launchedAt) {
-  return [1, 7].flatMap(windowDays => [0, 1].flatMap(isAfter => ['period', 'funnel'].map(kind => {
+  return [1, 7].flatMap(windowDays => [0, 1].flatMap(isAfter => Object.entries(SAMPLE_LAGS).map(([kind, lag]) => {
     const asOf = launchedAt + isAfter * windowDays * DAY;
-    const requestAt = asOf + (kind === 'funnel' ? FUNNEL_LAG : 0);
+    const requestAt = asOf + lag;
     return { windowDays, isAfter, kind, asOf, requestAt, expiresAt: requestAt + RETRY_GRACE };
   })));
 }
+
+function basePeriod({ funnel, retention, matureRetention, ...metrics }) { return metrics; }
 
 function extractSample(snapshot, row) {
   if (snapshot?.asOf !== iso(row.requestAt) || !Array.isArray(snapshot.projects)) return null;
@@ -39,17 +42,23 @@ function extractSample(snapshot, row) {
   if (typeof project?.currency !== 'string' || !/^[A-Z0-9]{2,12}$/.test(project.currency)) return null;
   const period = row.windowDays === 1 ? project.day : project.week;
   if (!object(period)) return null;
-  if (row.kind === 'period') return { currency: project.currency, sample: { ...period, funnel: null } };
-  const { funnel } = period;
-  if (!object(funnel) || timestamp(funnel.from) !== row.asOf - row.windowDays * DAY || timestamp(funnel.toExclusive) !== row.asOf) return null;
-  return { currency: project.currency, sample: funnel };
+  if (row.kind === 'period') return { currency: project.currency, sample: basePeriod(period) };
+  const cohort = row.kind === 'funnel' ? period.funnel : period.matureRetention?.[row.kind];
+  if (!object(cohort) || timestamp(cohort.from) !== row.asOf - row.windowDays * DAY || timestamp(cohort.toExclusive) !== row.asOf) return null;
+  return { currency: project.currency, sample: cohort };
 }
 
-function endpoint({ period, funnel }) {
+const cohortView = ({ status, requestAt, currency, sample }) => ({ status, asOf: iso(requestAt), currency, metrics: sample });
+
+function endpoint({ period, funnel, ...retentionSamples }) {
+  const retention = Object.fromEntries(RETENTION_KINDS.map(kind => [kind, cohortView(retentionSamples[kind] ?? {
+    status: 'expired', requestAt: period.asOf + RETENTION_LAG[kind], currency: null, sample: null,
+  })]));
   return {
     asOf: iso(period.asOf), status: period.status, currency: period.currency,
-    metrics: period.sample === null ? null : { ...period.sample, funnel: period.currency === funnel.currency ? funnel.sample : null },
-    funnel: { status: funnel.status, asOf: iso(funnel.requestAt), currency: funnel.currency, metrics: funnel.sample },
+    metrics: period.sample === null ? null : { ...basePeriod(period.sample), funnel: period.currency === funnel.currency ? funnel.sample : null,
+      retention: Object.fromEntries(Object.entries(retention).map(([kind, cohort]) => [kind, period.currency === cohort.currency ? cohort.metrics : null])) },
+    funnel: cohortView(funnel), retention,
   };
 }
 
@@ -57,10 +66,11 @@ function windowComparison(samples) {
   const before = endpoint(samples.before), after = endpoint(samples.after);
   const status = decisionWindowStatus(before, after);
   const funnelStatus = decisionWindowStatus(before.funnel, after.funnel);
-  // Funnel is independently collected. Compare it in the period delta only when
-  // each funnel and its matching period carry the same currency.
+  const retentionStatus = Object.fromEntries(RETENTION_KINDS.map(kind => [kind, decisionWindowStatus(before.retention[kind], after.retention[kind])]));
+  // The financial comparison is independent; cohort deltas stay null until
+  // both cohorts are aligned and compatible with the matching base periods.
   const delta = status === 'complete' ? metricDelta(after.metrics, before.metrics) : null;
-  return { status, funnelStatus, before, after, delta };
+  return { status, funnelStatus, retentionStatus, before, after, delta };
 }
 
 async function readBeforeDeadline(metrics, asOf, remainingMs) {

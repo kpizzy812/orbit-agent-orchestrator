@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DAY } from '../src/orchestra/core-metrics.mjs';
+import { DAY, RETENTION_LAG } from '../src/orchestra/core-metrics.mjs';
 import { createMemory } from '../src/orchestra/memory-core.mjs';
 import { createMetricsJournal } from '../src/orchestra/metrics-journal.mjs';
 
@@ -22,7 +22,11 @@ function snapshot(asOf, { project = 'orbit', currency = 'USD', shift = DAY, anch
     repeatDepositAmount: '0.2', payoutAmount: null, reinvestAmount: null,
     funnel: { from: iso(end - length * DAY - shift), toExclusive: iso(end - shift),
       visits: 50, signups: 20, eligibleSignups: 20, firstDeposits: 2 + days },
-    retention: { d1: { eligible: 10, returned: 2 + days }, d7: null },
+    retention: { d1: { eligible: 10, returned: 8 }, d7: { eligible: 10, returned: 9 } },
+    matureRetention: Object.fromEntries(Object.entries(RETENTION_LAG).map(([kind, lag]) => {
+      const returned = 2 + Math.max(0, days - lag / DAY);
+      return [kind, { from: iso(end - length * DAY - lag), toExclusive: iso(end - lag), eligible: 10, returned, percent: returned * 10 }];
+    })),
   });
   return { asOf: anchor, projects: [{ slug: project, currency, day: period(1), week: period(7),
     previousDay: null, previousWeek: null }] };
@@ -101,9 +105,12 @@ test('compares exact 24h and 7d windows, with later aligned funnels and durable 
   assert.equal(daily.delta.newPlayers, 1);
   assert.equal(daily.delta.payoutAmount, null);
   assert.equal(daily.delta.conversionPp, null);
-  assert.equal(daily.delta.d1Pp, 10);
+  assert.equal(daily.delta.d1Pp, null);
   assert.equal(daily.delta.d7Pp, null);
+  assert.deepEqual(daily.retentionStatus, { d1: 'pending', d7: 'pending' });
   assert.equal(daily.after.metrics.funnel, null);
+  assert.equal(daily.after.metrics.matureRetention, undefined);
+  assert.deepEqual(daily.after.metrics.retention, { d1: null, d7: null });
   run.reopen();
   run.move(launch + 2 * DAY);
   await run.journal.tick();
@@ -113,16 +120,40 @@ test('compares exact 24h and 7d windows, with later aligned funnels and durable 
   assert.equal(daily.after.metrics.funnel.toExclusive, iso(launch + DAY));
   assert.equal(daily.after.funnel.asOf, iso(launch + 2 * DAY));
   assert.equal(daily.delta.conversionPp, 5);
+  assert.equal(daily.delta.d1Pp, null);
   run.move(launch + 8 * DAY);
   await run.journal.tick();
-  const weekly = run.list()[0].windows['7d'];
+  let windows = run.list()[0].windows, weekly = windows['7d'];
+  daily = windows['24h'];
+  assert.deepEqual(daily.retentionStatus, { d1: 'complete', d7: 'pending' });
+  assert.equal(daily.after.retention.d1.asOf, iso(launch + 3 * DAY));
+  assert.equal(daily.after.metrics.retention.d1.from, iso(launch));
+  assert.equal(daily.after.metrics.retention.d1.toExclusive, iso(launch + DAY));
+  assert.equal(daily.delta.d1Pp, 10);
+  assert.equal(daily.delta.d7Pp, null);
   assert.equal(weekly.status, 'complete');
   assert.equal(weekly.funnelStatus, 'complete');
   assert.equal(weekly.delta.newPlayers, 7);
   assert.equal(weekly.delta.conversionPp, 35);
   assert.equal(weekly.before.metrics.from, iso(launch - 7 * DAY));
   assert.equal(weekly.after.metrics.from, iso(launch));
-  assert.deepEqual(run.calls, [launch, launch + DAY, launch + 2 * DAY, launch + 7 * DAY, launch + 8 * DAY].map(iso));
+  assert.deepEqual(weekly.retentionStatus, { d1: 'pending', d7: 'pending' });
+  run.move(launch + 9 * DAY);
+  await run.journal.tick();
+  windows = run.list()[0].windows;
+  assert.equal(windows['24h'].delta.d7Pp, 10);
+  assert.equal(windows['7d'].delta.d1Pp, 70);
+  assert.equal(windows['7d'].delta.d7Pp, null);
+  run.move(launch + 15 * DAY);
+  await run.journal.tick();
+  run.reopen();
+  weekly = run.list()[0].windows['7d'];
+  assert.deepEqual(weekly.retentionStatus, { d1: 'complete', d7: 'complete' });
+  assert.equal(weekly.after.retention.d7.asOf, iso(launch + 15 * DAY));
+  assert.equal(weekly.after.metrics.retention.d7.from, iso(launch));
+  assert.equal(weekly.after.metrics.retention.d7.toExclusive, iso(launch + 7 * DAY));
+  assert.equal(weekly.delta.d7Pp, 70);
+  assert.deepEqual(run.calls, [0, 1, 2, 3, 7, 8, 9, 15].map(days => iso(launch + days * DAY)));
 });
 
 test('privacy gates all journal reads and memory show/export, including pagination', async t => {
@@ -169,6 +200,34 @@ test('rejects stale timestamps, missing projects and unaligned funnel coverage; 
   assert.equal(weekly.after.funnel.metrics, null);
 });
 
+test('rejects unaligned before and after retention without delaying cash or funnel', async t => {
+  const run = setup(t, asOf => {
+    const result = snapshot(asOf);
+    const mature = result.projects[0].day.matureRetention;
+    if (asOf === iso(launch + RETENTION_LAG.d1)) mature.d1.from = iso(Date.parse(mature.d1.from) + 1);
+    if (asOf === iso(launch + DAY + RETENTION_LAG.d7)) mature.d7.toExclusive = iso(Date.parse(mature.d7.toExclusive) - 1);
+    return result;
+  });
+  run.add();
+  run.record();
+  run.move(launch + 3 * DAY);
+  await run.journal.tick();
+  run.move(launch + 9 * DAY);
+  await run.journal.tick();
+  const { before, after, status, funnelStatus, retentionStatus, delta } = run.list()[0].windows['24h'];
+  assert.equal(status, 'complete');
+  assert.equal(funnelStatus, 'complete');
+  assert.deepEqual(retentionStatus, { d1: 'pending', d7: 'pending' });
+  assert.equal(before.metrics.retention.d1, null);
+  assert.equal(after.metrics.retention.d1.returned, 3);
+  assert.equal(before.metrics.retention.d7.returned, 2);
+  assert.equal(after.metrics.retention.d7, null);
+  assert.equal(delta.d1Pp, null);
+  assert.equal(delta.d7Pp, null);
+  assert.equal(delta.depositAmount, '1');
+  assert.equal(delta.conversionPp, 5);
+});
+
 test('persists backoff and expiry, retries original anchors, and does not erase captured samples', async t => {
   let available = false;
   const run = setup(t, asOf => available && asOf === iso(launch) ? snapshot(asOf) : null);
@@ -181,11 +240,12 @@ test('persists backoff and expiry, retries original anchors, and does not erase 
   assert.equal((await run.journal.tick()).requests, 0);
   run.move(launch + 5 * 60_000);
   assert.equal((await run.journal.tick()).captured, 2);
-  run.move(launch + 23 * DAY);
-  assert.equal((await run.journal.tick()).expired, 6);
-  const { before, after, status, funnelStatus, delta } = run.list()[0].windows['24h'];
+  run.move(launch + 30 * DAY);
+  assert.equal((await run.journal.tick()).expired, 14);
+  const { before, after, status, funnelStatus, retentionStatus, delta } = run.list()[0].windows['24h'];
   assert.equal(status, 'unavailable');
   assert.equal(funnelStatus, 'unavailable');
+  assert.deepEqual(retentionStatus, { d1: 'unavailable', d7: 'unavailable' });
   assert.equal(before.status, 'captured');
   assert.equal(after.status, 'expired');
   assert.equal(after.metrics, null);

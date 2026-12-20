@@ -77,3 +77,13 @@ test('gh run view gets a git cwd or -R, failing watches back off', () => {
   assert.equal(b1.retryAt, 20000); assert.equal(watchBackoff(w, 0).retryAt, 40000);
   assert.equal(watchBackoff({ failures:20 }, 0).retryAt, 300000);
 });
+
+test('pending Telegram audio and adjacent owner text keep separate queue entries', () => {
+  const queue = [];
+  const voice = (id) => ({ ...lead(id, 'voice placeholder'), telegramVoice: { fileId: `file-${id}` } });
+  placeVoiceTask(queue, voice(1));
+  placeVoiceTask(queue, lead(2, 'A text instruction'));
+  placeVoiceTask(queue, voice(3));
+  assert.deepEqual(queue.map(task => task.id), [1, 2, 3]);
+  assert.equal(queue[1].prompt, 'A text instruction');
+});

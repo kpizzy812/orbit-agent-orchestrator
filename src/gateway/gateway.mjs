@@ -17,7 +17,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createDrainLedger, formatRestartSummary } from '../bot/restart-summary.mjs';
-import { authorizeWorkerRequest, collectFileIds, recoveryEntries } from './gateway-policy.mjs';
+import { authorizeWorkerRequest, collectFileIds, recoveryEntries, recoveredOwnerVoiceIds } from './gateway-policy.mjs';
 import { enforceWorkerFirewall } from './network-policy.mjs';
 
 const dir = APP_ROOT;
@@ -256,9 +256,9 @@ function startWorker(user, pending = []) {
   const voiceKey = user.admin ? randomBytes(32).toString('hex') : null;
   const usedVoiceVotes = new Map();
   if (voiceKey) child.send({type:'voiceSigningKey',key:voiceKey});
-  const recoveredChats = pending.flatMap((entry) => [entry.active, ...(entry.queued || [])])
+  const recoveredChats = pending.flatMap((entry) => [entry.active, entry.steer, ...(entry.queued || [])])
     .map((task) => task?.chatId).filter((id) => Number.isSafeInteger(id) && id < 0);
-  const worker = { child, group:!user.admin, controller:new AbortController(), status:requestStatus(child), postVotes:new Map(), files: new Set(), callbacks: new Set(), paths: new Set(),
+  const worker = { child, group:!user.admin, controller:new AbortController(), status:requestStatus(child), postVotes:new Map(), files: new Set(recoveredOwnerVoiceIds(pending, user.telegramId, user.admin)), callbacks: new Set(), paths: new Set(),
     chats: new Set(user.admin ? recoveredChats : []) };
   worker.ledger = ledger.track(child);
   workers.set(user.telegramId, worker);

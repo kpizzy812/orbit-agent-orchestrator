@@ -33,11 +33,11 @@ export function filterTranscript(data, metrics, max = 4000) {
 const VOCABULARY = 'Hello! This is an ordinary conversation in English with technical terms: Orbit, Codex, Claude, Opus, Sonnet, Telegram, worktree, deploy, orchestrator.';
 const ARTIFACT = /^(?:thanks for watching|thank you(?: for (?:watching|listening))?|bye|to be continued|(?:subtitles?|captions?)(?: by .*)?)$/;
 
-export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
+export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL, { concurrency = 1 } = {}) {
   const modelId = model?.trim() || 'whisper-large-v3';
   const fail = (status, error) => { throw Object.assign(new Error(error), { status }); };
-  let attempts = [], busy = false;
-  return async function transcribe(req, { full = false } = {}) {
+  let attempts = [], inFlight = 0;
+  return async function transcribe(req, { full = false, signal, allowed = () => true } = {}) {
     if (!key?.trim()) fail(503, t('Recognition is disabled'));
     const startedAt = Date.now();
     const mime = req.headers['content-type']?.split(';')[0];
@@ -54,8 +54,8 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
     if (metrics && (metrics.rms < 230 || metrics.duration < .2)) return {text:''};
     const now = Date.now();
     attempts = attempts.filter(time => time > now - 3600000);
-    if (busy || attempts.length >= 360 || attempts.filter(time => time > now - 60000).length >= 25) fail(429, t('Recognition limit reached'));
-    busy = true;
+    if (inFlight >= concurrency || attempts.length >= 360 || attempts.filter(time => time > now - 60000).length >= 25) fail(429, t('Recognition limit reached'));
+    inFlight++;
     attempts.push(now);
     try {
       const form = new FormData();
@@ -65,8 +65,10 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
       form.append('language', langData('voice.stt.language', 'en'));
       form.append('response_format', 'verbose_json');
       form.append('temperature', '0');
+      if (signal?.aborted || !allowed()) fail(499, t('Recognition is disabled'));
+      const timeout = AbortSignal.timeout(15000);
       const response = await fetcher('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method:'POST', headers:{ authorization:`Bearer ${key.trim()}` }, body:form, signal:AbortSignal.timeout(15000), redirect:'error',
+        method:'POST', headers:{ authorization:`Bearer ${key.trim()}` }, body:form, signal:signal ? AbortSignal.any([signal, timeout]) : timeout, redirect:'error',
       });
       if (!response.ok) throw Error();
       const data = await response.json();
@@ -74,6 +76,6 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL) {
       const meta = { provider:'groq', model:modelId, stt_ms:Date.now() - startedAt };
       return full ? { text, tooLong: text.length > 4000, ...meta } : { text, ...meta };
     } catch { fail(502, t('Could not recognize the speech')); }
-    finally { busy = false; }
+    finally { inFlight--; }
   };
 }

@@ -42,6 +42,16 @@ test('STT checks configuration, size and MIME before proxying audio', async () =
   assert.ok(Number.isFinite(res.stt_ms));
 });
 
+test('STT checks that upload is still allowed after reading the audio', async () => {
+  let uploads = 0;
+  const stt = createStt('fixture', async () => { uploads++; return Response.json({ text: 'Example' }); });
+  let allowed = true;
+  async function* recording() { yield Buffer.alloc(2400); allowed = false; }
+  const req = { headers: { 'content-type': 'audio/ogg' }, [Symbol.asyncIterator]: recording };
+  await assert.rejects(stt(req, { allowed: () => allowed }));
+  assert.equal(uploads, 0);
+});
+
 test('STT supports two overlapping notes without removing its concurrency limit', async () => {
   const started = Promise.withResolvers();
   const release = Promise.withResolvers();

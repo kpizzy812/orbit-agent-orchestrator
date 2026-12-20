@@ -13,7 +13,7 @@ const owner = { id: 123, language_code: 'en' };
 const chat = { id: 123, type: 'private' };
 const baseline = process.env.ORBIT_VOICE_LATENCY_BASELINE === '1';
 
-async function replay(t, { overlap = false, holdStatus = false } = {}) {
+async function replay(t, { overlap = false, holdStatus = false, discard = false } = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'orbit-voice-latency-'));
   const admin = process.getuid?.() === 0;
   const data = admin ? path.join(dir, 'data') : path.join(dir, '.local/share/agy-bot');
@@ -172,7 +172,19 @@ globalThis.fetch = async (url, opts) => {
   const probeAt = callback('probe', 'status');
   const probe = await ack('probe');
   const menu = await waitFor(e => e.method === 'sendMessage' && e.payload.reply_markup?.inline_keyboard?.flat().some(b => b.callback_data.startsWith('steer:')), 'second voice queue menu');
-  const steer = menu.payload.reply_markup.inline_keyboard.flat().find(b => b.callback_data.startsWith('steer:'));
+  const buttons = menu.payload.reply_markup.inline_keyboard.flat();
+  if (discard) {
+    const action = buttons.find(b => b.callback_data.startsWith('unqueue:'));
+    await waitFor(e => e.method === 'getFile' && e.payload.file_id === '2', 'second file lookup is pending');
+    const tapAt = callback('discard', action.callback_data, menu.messageId);
+    assert.ok((await ack('discard')).at - tapAt < 500);
+    await waitFor(e => e.method === 'downloadFile' && e.payload.file_path === '2.ogg', 'pending download finishes');
+    await delay(150);
+    assert.ok(!events.some(e => e.fixture === 'stt' && e.id === 2), 'discarded audio must not reach recognition');
+    assert.ok(!events.some(e => e.fixture === 'prompt' && e.frame.includes('Second request')), 'discarded audio must not launch');
+    return;
+  }
+  const steer = buttons.find(b => b.callback_data.startsWith('steer:'));
   if (holdStatus) {
     await recognized(2); // exercise the fast path with the next instruction already prepared
     let saved;
@@ -226,3 +238,5 @@ globalThis.fetch = async (url, opts) => {
 test('Telegram worker: busy voice menu, callback, and interrupt latency', { timeout: 12_000 }, t => replay(t));
 test('Telegram worker: interrupt replaces voice still in recognition', { timeout: 12_000, skip: baseline }, t => replay(t, { overlap: true }));
 test('Telegram worker: old status deletion and new status delivery cannot delay handoff', { timeout: 12_000, skip: baseline }, t => replay(t, { holdStatus: true }));
+
+test('Telegram worker: discarding during media download prevents speech recognition', { timeout: 12_000, skip: baseline }, t => replay(t, { discard: true }));

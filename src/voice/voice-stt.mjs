@@ -37,7 +37,7 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL, {
   const modelId = model?.trim() || 'whisper-large-v3';
   const fail = (status, error) => { throw Object.assign(new Error(error), { status }); };
   let attempts = [], inFlight = 0;
-  return async function transcribe(req, { full = false } = {}) {
+  return async function transcribe(req, { full = false, signal, allowed = () => true } = {}) {
     if (!key?.trim()) fail(503, t('Recognition is disabled'));
     const startedAt = Date.now();
     const mime = req.headers['content-type']?.split(';')[0];
@@ -65,8 +65,10 @@ export function createStt(key, fetcher = fetch, model = process.env.STT_MODEL, {
       form.append('language', langData('voice.stt.language', 'en'));
       form.append('response_format', 'verbose_json');
       form.append('temperature', '0');
+      if (signal?.aborted || !allowed()) fail(499, t('Recognition is disabled'));
+      const timeout = AbortSignal.timeout(15000);
       const response = await fetcher('https://api.groq.com/openai/v1/audio/transcriptions', {
-        method:'POST', headers:{ authorization:`Bearer ${key.trim()}` }, body:form, signal:AbortSignal.timeout(15000), redirect:'error',
+        method:'POST', headers:{ authorization:`Bearer ${key.trim()}` }, body:form, signal:signal ? AbortSignal.any([signal, timeout]) : timeout, redirect:'error',
       });
       if (!response.ok) throw Error();
       const data = await response.json();

@@ -13,15 +13,33 @@ const pick = read => { try { const v = read(); return typeof v === 'string' || t
 export const safeReason = error => [pick(() => error?.message), pick(() => error)]
   .find(r => r && !/^(?:undefined|null|nan|\[object \w+\])$/i.test(r)) || t('Unknown error');
 const validSummary = value => typeof value === 'string' && value.trim() && value.length <= 240 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value);
+// Bounded so five complete rows, including full refs and commits, fit on a Telegram card.
+const reviewFields = { id: 80, runId: 80, project: 100, branch: 255, commit: 64 };
+const reviewRowKey = item => JSON.stringify(Object.keys(reviewFields).map(key => item[key]));
+const manifestKey = items => JSON.stringify(items.map(reviewRowKey).sort());
+const isTask = a => a.kind !== 'post' && a.kind !== 'review_batch';
+const isOpen = a => a.status === 'pending' || (a.kind === 'review_batch' && a.status === 'reviewing');
+// Telegram identifies the request by ID alone, so its displayed manifest cannot be replaced.
+function freezeManifest(a) {
+  for (const item of a.items) Object.freeze(item);
+  Object.defineProperty(a, 'items', { value: Object.freeze(a.items), enumerable: true, writable: false, configurable: false });
+}
 
 // State belongs to one worker. Both human confirmation paths use the same claim.
-export function createApprovals({ s, owner, posts, enabled, save, now, notify, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents, log = entry => console.error(JSON.stringify(entry)) }) {
+export function createApprovals({ s, owner, posts, enabled, save, now, notify, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents, reviewBatch, log = entry => console.error(JSON.stringify(entry)) }) {
   const records = s.approvals ||= [];
+  const activeReviews = new Set();
+  for (const a of records) if (a.kind === 'review_batch') freezeManifest(a);
   const codes = voiceApprovals({now,decide,enabled:()=>enabled() && s.voiceCodes === true,update:updateCard});
   function expire(opts) {
     codes.prune();
     let changed = false;
     for (const a of records) {
+      if (a.kind === 'review_batch' && a.status === 'reviewing' && !activeReviews.has(a.id)) {
+        a.status = 'failed'; // Restarted mid-decision: don't replay a possibly recorded review.
+        a.error = t('Recording the review was interrupted. Check the current review status.');
+        changed = true;
+      }
       if (a.status !== 'pending') continue;
       if (!enabled() || a.generation !== s.generation || a.owner !== owner || a.expiresAt <= now()) {
         a.status = a.expiresAt <= now() ? 'expired' : 'cancelled';
@@ -41,8 +59,8 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
   // Pending requests plus the latest decided ones (so a card keeps its result for a while), newest first.
   function list(recent = 5, maxAge = DAY) {
     expire();
-    const closed = records.filter(a => a.status !== 'pending' && a.createdAt > now() - maxAge).slice(-recent);
-    return [...records.filter(a => a.status === 'pending'), ...closed].sort((a, b) => b.createdAt - a.createdAt);
+    const closed = records.filter(a => !isOpen(a) && a.createdAt > now() - maxAge).slice(-recent);
+    return [...records.filter(isOpen), ...closed].sort((a, b) => b.createdAt - a.createdAt);
   }
   // Folder identity from structured fields only: an explicit workdir, else a known project's root.
   // Unknown or unresolved folders return null so they never block a whole project.
@@ -56,7 +74,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
   function holder(dest, exceptId = null) {
     const folder = folderOf(dest || {});
     if (!folder) return null;
-    return pending().find(a => a.kind !== 'post' && a.id !== exceptId && folderOf(a) === folder) || null;
+    return pending().find(a => isTask(a) && a.id !== exceptId && folderOf(a) === folder) || null;
   }
   async function request(dest, text, summary, meta, origin) {
     check(Number.isSafeInteger(owner) && notify, t('Approvals are not configured.'));
@@ -69,14 +87,42 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     check(posts && post.channel && post.previewId && Number.isSafeInteger(owner) && notify,t('No preview.'));
     return store({...post,kind:'post',summary:t('Publish a post to {channel}', { channel: post.channel })},origin);
   }
+  async function requestBatch(items) {
+    check(enabled() && typeof reviewBatch === 'function' && Number.isSafeInteger(owner) && notify, t('Approvals are not configured.'));
+    const invalid = t('Expected one to five ready branches with item ID, run ID, project, branch and commit.');
+    check(Array.isArray(items) && items.length > 0 && items.length <= 5, invalid);
+    const byId = new Map();
+    for (const item of items) {
+      const row = {};
+      for (const [key, limit] of Object.entries(reviewFields)) {
+        const value = item?.[key];
+        check(typeof value === 'string' && value.trim() && value.length <= limit && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(value), invalid);
+        row[key] = value;
+      }
+      const prior = byId.get(row.id);
+      check(!prior || reviewRowKey(prior) === reviewRowKey(row), invalid);
+      byId.set(row.id, row);
+    }
+    expire();
+    const manifest = [...byId.values()];
+    const key = manifestKey(manifest);
+    const at = now();
+    const current = records.filter(a => a.kind === 'review_batch' && a.owner === owner && a.generation === s.generation);
+    const same = current.findLast(a => (a.status === 'reviewing' || (a.expiresAt > at && !['expired','cancelled'].includes(a.status))) && manifestKey(a.items) === key);
+    if (same) return { id:same.id,status:same.status,expiresAt:same.expiresAt };
+    // store() claims synchronously before its first await, including while Telegram is sending.
+    check(!current.some(isOpen), t('A branch review is already open.'));
+    return store({ kind:'review_batch',items:manifest });
+  }
   async function store(fields,origin) {
     check(pending().length < 30, t('Too many open approvals.'));
     const createdAt = now();
     const a = { ...fields,id:randomBytes(10).toString('hex'),owner,generation:s.generation,chatId:s.chatId,threadId:s.threadId,
       status:'pending',createdAt,expiresAt:createdAt+DAY };
+    if (a.kind === 'review_batch') freezeManifest(a);
     // Never evict live approvals. Keep recent terminal states for old buttons.
     for (let i=records.length-1, kept=0; i>=0; i--) {
-      if (records[i].status !== 'pending' && ++kept > 100 && records[i].expiresAt <= createdAt) records.splice(i,1);
+      if (!isOpen(records[i]) && ++kept > 100 && records[i].expiresAt <= createdAt) records.splice(i,1);
     }
     records.push(a);
     save();
@@ -107,7 +153,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     const reason = safeReason(error);
     const code = pick(() => error?.code) || null;
     log({event:'orchestra.approval.error', id:a.id, kind:a.kind || 'task', code, reason});
-    if (code === 'WORKSPACE_BUSY' && a.kind !== 'post' && a.taskId == null) {
+    if (code === 'WORKSPACE_BUSY' && isTask(a) && a.taskId == null) {
       // Confirmed grant is kept: it waits for the folder and starts by itself (see drain).
       a.status = 'queued';
       a.queuedAt ||= now();
@@ -121,7 +167,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     draining = true;
     try {
       expire();
-      for (const a of records.filter(x => x.status === 'queued')) {
+      for (const a of records.filter(x => x.status === 'queued' && isTask(x))) {
         a.status = 'approved'; // verify() needs it while the task is bound
         try { await launch(a); } catch (error) { fail(a, error); }
         save();
@@ -129,11 +175,32 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       }
     } finally { draining = false; }
   }
+  async function decideBatch(a, approve, method) {
+    if (method === 'voice') return {record:a,changed:false};
+    // Claim both yes and no before the callback or another surface can process the same card.
+    a.status = 'reviewing';
+    activeReviews.add(a.id);
+    try {
+      if (approve) a.approvedAt = now();
+      a.approvalMethod = method;
+      save();
+      try {
+        check(typeof reviewBatch === 'function', t('Approvals are not configured.'));
+        await reviewBatch(a.items, approve);
+        a.status = approve ? 'approved' : 'rejected';
+      } catch (error) {
+        fail(a, error);
+      }
+      save();
+      return {record:a,changed:true};
+    } finally { activeReviews.delete(a.id); }
+  }
   async function decide(id, approve, actor, method='telegram') {
     check(Number.isSafeInteger(owner) && actor === owner, t('Owner only.'));
     expire();
     const a = records.find(x => x.id === id && x.owner === actor && x.generation === s.generation);
     if (!a || a.status !== 'pending') return {record:a, changed:false};
+    if (a.kind === 'review_batch') return decideBatch(a, Boolean(approve), method);
     if (!approve) {
       a.status = 'rejected';
       save();
@@ -166,7 +233,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     const proof = meta?.ownerApproval;
     if (!proof || !enabled() || meta.generation !== s.generation || meta.from !== 'orchestrator' || meta.leader) return null;
     const a = records.find(x => x.id === proof.id);
-    if (!a || a.owner !== owner || a.status !== 'approved' || a.generation !== s.generation ||
+    if (!a || !isTask(a) || a.owner !== owner || a.status !== 'approved' || a.generation !== s.generation ||
         a.summary !== proof.summary || a.approvedAt !== proof.approvedAt || a.target !== meta.target ||
         a.project !== task.projectKey || a.agent !== task.agentId || a.text !== task.prompt ||
         (a.workdir && a.workdir !== task.workdir) || a.taskId !== task.id || task.id == null || a.boundKey !== task.jobKey || (a.target && a.target !== task.explicitConvId)) return null;
@@ -175,7 +242,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
   function bind(task) {
     if (!task.orchestra?.ownerApproval) return;
     const a = records.find(x => x.id === task.orchestra.ownerApproval.id);
-    check(a && a.taskId == null, t('The approval has already been used.'));
+    check(a && isTask(a) && a.taskId == null, t('The approval has already been used.'));
     a.taskId = task.id;
     a.boundKey = task.jobKey;
     check(verify(task), t('The approval is not valid.'));
@@ -186,5 +253,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
+  return {request, requestPost, requestBatch, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
 }

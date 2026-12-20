@@ -39,6 +39,7 @@ import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
 import { createStt } from '../voice/voice-stt.mjs';
 import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
 import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
+import { stripEvidence } from '../orchestra/result-critic.mjs';
 import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
 import { claudeTextRunner, CHANNEL_MODEL } from '../channel/rewriter.mjs';
@@ -213,7 +214,7 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-function sendAgentFiles(chatId, threadId, files) {
+function sendAgentFiles(chatId, threadId, files, onReceipt) {
   return (async () => {
     const results = [];
     for (const file of files) {
@@ -230,7 +231,9 @@ function sendAgentFiles(chatId, threadId, files) {
           caption: file.caption?.slice(0, 900), filename: path.basename(file.path), bytes: bytes.toString('base64') })
         : await (await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form })).json();
       if (!data.ok) throw new Error(`Telegram ${method} failed: ${data.description || 'unknown error'}`);
-      results.push(path.basename(file.path));
+      const name = path.basename(file.path);
+      results.push(name);
+      if (data.result?.message_id) onReceipt?.({ name, messageId: data.result.message_id });
     }
     return results;
   })();
@@ -254,6 +257,7 @@ function startAgentFileSocket() {
         const supplied = Buffer.from(String(req.token || ''));
         const route = agentFileRoutes.get(String(req.token || ''));
         if (!route || supplied.length !== route.token.length || !timingSafeEqual(supplied, Buffer.from(route.token))) throw new Error('No active Telegram route for this agent task.');
+        if ((route.heartbeat || route.backlogRun) && !req.orchestra) throw Error('Background backlog routes do not permit this operation.');
         if (route.shortcutId && (!req.orchestra || !jarvis.waiting(route.shortcutId))) throw Error('Siri session unavailable');
         if (req.orchestra) {
           const result = await orchestra.tool(route, req.orchestra);
@@ -280,7 +284,9 @@ function startAgentFileSocket() {
           if (!st.isFile() || st.size < 1 || st.size > 45 * 1024 * 1024) throw new Error('Each file must be a non-empty regular file smaller than 45 MB.');
           return { path: resolved, caption: typeof f.caption === 'string' ? f.caption : '' };
         });
-        const names = await sendAgentFiles(route.chatId, route.threadId, safe);
+        const names = await sendAgentFiles(route.chatId, route.threadId, safe, receipt => {
+          if (route.receipts && route.receipts.length < 50) route.receipts.push(receipt);
+        });
         conn.end(JSON.stringify({ ok: true, sent: names }));
       } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
     });
@@ -3133,7 +3139,8 @@ async function runTaskBody(task) {
     model: resolveModel({ agent, model: statusModel, acc: accNow }), effort: resolveEffort({ agent, effort: statusEffort }),
     elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
   });
-  const quietCheck = task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
+  const quietAutonomy = Boolean(task.orchestra?.heartbeat || task.orchestra?.backlogRun);
+  const quietCheck = quietAutonomy || task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
   if (!quietCheck && !task.orchestra?.voice) try {
     const sent = await tgSend(
       chatId,
@@ -3229,7 +3236,7 @@ async function runTaskBody(task) {
     if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
     return skipUnstartedTask(jobKey);
   }
-  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
+  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation || (quietAutonomy && !orchestra.autonomy.on()))) {
     if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
     return skipUnstartedTask(jobKey);
   }
@@ -3250,7 +3257,8 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  const fileReceipts = [];
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
@@ -3557,7 +3565,7 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed })
+    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, cwd, receipts: fileReceipts })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
@@ -3607,8 +3615,8 @@ async function runTaskBody(task) {
     }
     await runNextTask(nextSteerTask);
     return;
-  } else if (task.orchestra?.superseded || task.orchestra?.shortcutId) {
-    // Keep session and usage bookkeeping, not the obsolete Telegram response.
+  } else if (task.orchestra?.superseded || task.orchestra?.shortcutId || quietAutonomy) {
+    // Background backlog and planning turns surface through the review card, not raw Telegram replies.
   } else if (limitHold) {
     // The owner gets one edited summary for all paused sessions instead of a message from each of them.
   } else if (wasStopped) {
@@ -3635,7 +3643,8 @@ async function runTaskBody(task) {
     }).catch(() => null);
     if (sent?.message_id && acc.convId) recordMsgRoutes(chatId, [sent.message_id], acc.convId, projectKey, agent.id, cwd);
   } else {
-    const body = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim() || t('(reply is empty)');
+    const cleaned = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim();
+    const body = (task.orchestra?.replyTo === 'orchestrator' ? stripEvidence(cleaned) : cleaned) || t('(reply is empty)');
     if (acc.convId) {
       logBrief(acc.convId); // normally written at the start; this covers a conversation id that only appeared at the end
       appendLocalTranscript(DATA_DIR, acc.convId, 'assistant', body);

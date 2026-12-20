@@ -13,9 +13,10 @@ export function metricsView({ status, snapshot }, { project, allowsProject, inac
   const rows = snapshot.projects.filter(row => allowsProject(row.slug));
   if (project && !rows.some(row => row.slug === project)) return { status: 'project_unavailable' };
   return { status, audience: snapshot.audience, asOf: snapshot.asOf, projects: rows.filter(row => !project || row.slug === project).map(row => {
-    const { slug, currency, lastDepositAt, day, week, previousDay, previousWeek } = row;
+    const { slug, currency, phase, launchedAt, lastDepositAt, day, week, previousDay, previousWeek } = row;
+    if (phase === 'prelaunch') return { slug, currency, phase, deposits: 0, depositAmount: row.depositAmount, anomalies: [] };
     return {
-      slug, currency, ...(project ? { lastDepositAt, day, previousDay, week, previousWeek } : { day: headline(day), week: headline(week) }),
+      slug, currency, phase, launchedAt, ...(project ? { lastDepositAt, day, previousDay, week, previousWeek } : { day: headline(day), week: headline(week) }),
       dayDelta: project ? liveDelta(day, previousDay) : headline(liveDelta(day, previousDay)),
       weekDelta: project ? liveDelta(week, previousWeek) : headline(liveDelta(week, previousWeek)),
       ...(status === 'fresh' ? { anomalies: metricsAnomalies(row, snapshot.asOf, inactiveHours, firstOwnerLaunch?.(row.slug)) } : {}),
@@ -32,7 +33,8 @@ export function metricsContext({ status, snapshot }, { allowsProject, query = ''
   if (!rows.length) return [t('No Core projects are visible to this orchestrator.'), help].filter(Boolean).join(' ');
   const priority = row => Number(row.slug === project) * 2 + Number(query.includes(row.slug));
   rows.sort((a, b) => priority(b) - priority(a) || a.slug.localeCompare(b.slug));
-  const lines = rows.slice(0, 4).map(({ slug, currency, day, previousDay, week, previousWeek }) => {
+  const lines = rows.slice(0, 4).map(({ slug, phase, currency, day, previousDay, week, previousWeek }) => {
+    if (phase === 'prelaunch') return t('{slug}: not launched. Real deposits: 0. QA activity is excluded.', { slug });
     const d = liveDelta(day, previousDay), w = liveDelta(week, previousWeek);
     return t('{slug}: 24h new {newPlayers}, first deposits {first}, deposits {deposits} ({dayAmount} {currency}, change {dayDelta}), payouts {payout}, mature conversion {conversion}, D1/D7 {d1}/{d7}; 7d deposits {weekDeposits} ({weekAmount} {currency}, change {weekDelta}).', {
       slug, newPlayers: shown(day.newPlayers), first: shown(day.firstDeposits), deposits: shown(day.deposits), dayAmount: shown(day.depositAmount), currency,

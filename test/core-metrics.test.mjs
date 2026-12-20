@@ -22,7 +22,7 @@ const tickPeriod = (end, width) => ({
   email: 'ignored@example.org',
 });
 function fixture(end = epoch) {
-  return { audience: 'real-players-v1', asOf: iso(end), projects: [{ slug, currency: 'USDT', lastDepositAt: iso(end - 2 * HOUR),
+  return { audience: 'real-players-v1', asOf: iso(end), projects: [{ slug, currency: 'USDT', phase: 'live', launchedAt: iso(end - 30 * DAY), lastDepositAt: iso(end - 2 * HOUR),
     day: tickPeriod(end, DAY), previousDay: tickPeriod(end - DAY, DAY), week: tickPeriod(end, 7 * DAY), previousWeek: tickPeriod(end - 7 * DAY, 7 * DAY),
     bearer: credential }], requestHeaders: { authorization: credential } };
 }
@@ -86,6 +86,48 @@ test('an older or unfiltered Core response cannot enter the summary or journal',
     const core = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json({ ...fixture(), audience }) });
     assert.deepEqual(await core.refresh(), { status: 'unavailable' });
     assert.equal(await core.at(iso(epoch)), null);
+  }
+});
+
+const stand = { slug: 'stand', currency: 'USDT', phase: 'prelaunch', deposits: 0, depositAmount: '0.000000000000' };
+
+test('stand reports display an explicit real zero without QA amounts, stale comparisons or alerts', async () => {
+  const data = fixture();
+  // Even an extra stand ledger from a producer must not escape the allowlist.
+  data.projects = [{ ...data.projects[0], ...stand, lastDepositAt: null, testBalance: '9999' }];
+  const core = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json(data) });
+  const sample = await core.refresh();
+  assert.deepEqual(sample.snapshot.projects, [stand]);
+  assert.deepEqual((await core.at(data.asOf)).projects, [stand]);
+  const view = { allowsProject: () => true, firstOwnerLaunch: () => epoch - 8 * DAY, inactiveHours: 1 };
+  for (const project of [undefined, 'stand']) {
+    assert.deepEqual(metricsView(sample, { ...view, project }).projects, [{ ...stand, anomalies: [] }]);
+  }
+  const prompt = metricsContext(sample, view);
+  assert.match(prompt, /stand: not launched\. Real deposits: 0\. QA activity is excluded/);
+  assert.doesNotMatch(prompt, /9999|100\.000|conversion|payouts|anomaly signal/);
+  const sent = [];
+  await createMetricsMonitor({ ...view, metrics: core, s: {}, save() {}, notify: async text => sent.push(text) })();
+  assert.deepEqual(sent, []);
+});
+
+test('a stand does not hide a live project, and missing data is not a real zero', async () => {
+  const data = fixture();
+  data.projects.push(stand);
+  const core = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json(data) });
+  const sample = await core.refresh();
+  const view = { allowsProject: () => true };
+  const rows = metricsView(sample, view).projects;
+  assert.equal(rows[0].phase, 'live');
+  assert.equal(rows[0].day.depositAmount, '100.000000000001');
+  assert.equal(rows[1].phase, 'prelaunch');
+  assert.equal(rows[1].deposits, 0);
+  assert.doesNotMatch(metricsContext(sample, { allowsProject: project => project === slug }), /stand:|Real deposits: 0/);
+  assert.doesNotMatch(metricsContext({ status: 'unavailable' }, view), /Real deposits: 0/);
+  for (const bad of [{ ...stand, deposits: 1 }, { ...stand, depositAmount: '20' }, { ...data.projects[0], phase: undefined },
+    { ...data.projects[0], launchedAt: iso(epoch + DAY) }, { ...data.projects[0], launchedAt: iso(epoch - HOUR) }]) {
+    const invalid = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json({ ...data, projects: [bad] }) });
+    assert.deepEqual(await invalid.refresh(), { status: 'unavailable' });
   }
 });
 

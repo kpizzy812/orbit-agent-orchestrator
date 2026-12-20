@@ -67,11 +67,17 @@ function parseSnapshot(raw, asOf, now) {
   const projects = raw.projects.map(row => {
     check(validMetricSlug(row?.slug) && !seen.has(row.slug));
     check(typeof row.currency === 'string' && /^[A-Z0-9]{2,12}$/.test(row.currency));
-    check(row.lastDepositAt === null || (utc(row.lastDepositAt) && row.lastDepositAt <= raw.asOf));
     seen.add(row.slug);
-    const { slug, currency, lastDepositAt } = row;
+    const { slug, currency, phase, launchedAt, lastDepositAt } = row;
+    if (phase === 'prelaunch') {
+      check(row.deposits === 0 && row.depositAmount === '0.000000000000');
+      // Do not forward stand windows, balances, or account-level fields, even if supplied.
+      return { slug, currency, phase, deposits: 0, depositAmount: row.depositAmount };
+    }
+    check(phase === 'live' && utc(launchedAt) && launchedAt <= raw.asOf);
+    check(lastDepositAt === null || (utc(lastDepositAt) && lastDepositAt >= launchedAt && lastDepositAt <= raw.asOf));
     const end = Date.parse(raw.asOf);
-    return { slug, currency, lastDepositAt, day: period(row.day, end, DAY), previousDay: period(row.previousDay, end - DAY, DAY),
+    return { slug, currency, phase, launchedAt, lastDepositAt, day: period(row.day, end, DAY), previousDay: period(row.previousDay, end - DAY, DAY),
       week: period(row.week, end, 7 * DAY), previousWeek: period(row.previousWeek, end - 7 * DAY, 7 * DAY) };
   });
   return { audience: raw.audience, asOf: raw.asOf, projects };
@@ -184,6 +190,9 @@ export function metricsAnomalies(row, asOf, inactiveHours, launchAt) {
   // deployment, another project's launch or a pre-launch snapshot cannot.
   const end = Date.parse(asOf);
   if (!Number.isSafeInteger(launchAt) || launchAt < 0 || !(end >= launchAt)) return [];
+  if (row.phase !== 'live' || !utc(row.launchedAt)) return [];
+  launchAt = Math.max(launchAt, Date.parse(row.launchedAt));
+  if (launchAt > end) return [];
   const { day, previousDay } = row;
   const signals = [];
   const elapsed = (end - Math.max(launchAt, row.lastDepositAt ? Date.parse(row.lastDepositAt) : launchAt)) / HOUR;

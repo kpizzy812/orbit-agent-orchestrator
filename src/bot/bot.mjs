@@ -262,7 +262,12 @@ function startAgentFileSocket() {
           return;
         }
         if (!route.artifacts) throw new Error('This task has no Telegram file route.');
-        const result = await deliverArtifacts(req.files, route.artifactScope, route.artifacts, (file) => uploadArtifact(route, file));
+        const scope = artifactScope(route.artifactBase, route.workdir, { managedDir: worktreesRoot(), dataDir: DATA_DIR,
+          blockedDirs: privacy.isPrivateAgent(route.agentId) ? [] : privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()) });
+        const result = await deliverArtifacts(req.files, scope, route.artifacts, (file) => {
+          if (agentFileRoutes.get(route.token) !== route) throw new Error('The task has ended.');
+          return uploadArtifact(route, file);
+        });
         conn.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
     });
@@ -3168,6 +3173,7 @@ async function runTaskBody(task) {
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
+    if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
     if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
       const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
       prompt = appendDelegationProjectContext(prompt, { projectDir: base,
@@ -3239,9 +3245,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const artifacts = meta?.shortcutId ? null : artifactTracker();
   const artifactBase = projectKey !== '_root' && base === PROJECTS_DIR ? null : base;
-  const fileScope = artifacts && artifactScope(artifactBase, cwd, { managedDir: worktreesRoot(), dataDir: DATA_DIR,
-    blockedDirs: privacy.isPrivateAgent(agent.id) ? [] : privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()) });
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactBase });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});

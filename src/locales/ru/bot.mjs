@@ -262,6 +262,7 @@ export default {
   'Exit code: {exitCode}': 'Код выхода: {exitCode}',
   '❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.': '❌ [{tag}] Ошибка запуска:\n{errSnippet}\n\nЕсли сломался старый чат — нажми /new.',
   '(reply is empty)': '(ответ пустой)',
+  'To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.': 'Чтобы прикрепить файл к этому топику Telegram, передай JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} в stdin команды {command}. Доставка подтверждена только для файлов, по которым Telegram вернул ID сообщения.',
   '📎 Telegram file receipts (bot): {count} confirmed.': '📎 Доставка файлов в Telegram (бот): подтверждено {count}.',
   '📎 Telegram file receipts (bot): {count} confirmed, {unconfirmed} unsuccessful or unconfirmed.': '📎 Доставка файлов в Telegram (бот): подтверждено {count}, не доставлено или не подтверждено {unconfirmed}.',
   '\n↩️ Replying to this message will continue this chat': '\n↩️ Reply на этот ответ продолжит этот чат',

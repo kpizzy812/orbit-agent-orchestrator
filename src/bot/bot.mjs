@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { APP_ROOT, WEB_DIR } from '../paths.mjs';
 import { loadEnv, validOwner, validToken } from '../config.mjs';
-import { t, data as langData, localeFromTelegram, setDefaultLocale, withLocale } from '../i18n.mjs';
+import { LOCALES, t, data as langData, localeFromTelegram, setDefaultLocale, withLocale } from '../i18n.mjs';
 import fs from 'node:fs';
 import { readiness, readinessText } from './readiness.mjs';
 import os from 'node:os';
@@ -2848,7 +2848,7 @@ async function prepareTelegramVoice(task, { agent = registry.get(task.agentId), 
   const permitted = () => !privacy.isPrivateAgent(agent.id) && privacy.check({ project: task.projectKey, agent: agent.id }).ok;
   if (!media || !permitted()) return;
   const saved = media.prepared;
-  if (saved?.agentId === agent.id && (saved.transcript || (saved.audioPath && fs.existsSync(saved.audioPath)))) return saved;
+  if (saved?.agentId === agent.id && (saved.transcript || (agent.supportsAudio && saved.audioPath && fs.existsSync(saved.audioPath)))) return saved;
   const previous = telegramVoicePreparation.get(media);
   if (previous?.agentId === agent.id) {
     const result = await previous.promise;
@@ -2891,6 +2891,50 @@ function telegramAudioPrompt(audioPath, caption) {
     t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.'),
     caption ? t('Message caption: {caption}', { caption }) : '',
   ].filter(Boolean).join('\n');
+}
+
+function rawTelegramAudioPromptMatch(text) {
+  if (!text) return null;
+  const s = String(text);
+  for (const lang of LOCALES) {
+    const listenLine = t('Be sure to listen to this audio file with the file-reading tool.', null, { ORBIT_LANG: lang });
+    if (!s.includes(listenLine)) continue;
+    const headerTpl = t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath: '\x00' }, { ORBIT_LANG: lang });
+    const [prefix, suffix] = headerTpl.split('\x00');
+    let audioPath = null;
+    const start = s.indexOf(prefix);
+    if (start !== -1) {
+      const pathStart = start + prefix.length;
+      const pathEnd = suffix ? s.indexOf(suffix, pathStart) : s.indexOf('\n', pathStart);
+      const found = (pathEnd === -1 ? s.slice(pathStart) : s.slice(pathStart, pathEnd)).trim();
+      if (found) audioPath = found;
+    }
+    return { lang, audioPath };
+  }
+  return null;
+}
+
+function replaceRawTelegramAudioPrompt(text, replacement, audioPath, caption) {
+  const match = rawTelegramAudioPromptMatch(text);
+  if (!match) return replacement;
+  const { lang } = match;
+  const targetPath = audioPath || match.audioPath;
+  if (targetPath) {
+    const fullWithCaption = caption ? [
+      t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath: targetPath }, { ORBIT_LANG: lang }),
+      t('Be sure to listen to this audio file with the file-reading tool.', null, { ORBIT_LANG: lang }),
+      t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.', null, { ORBIT_LANG: lang }),
+      t('Message caption: {caption}', { caption }, { ORBIT_LANG: lang }),
+    ].join('\n') : null;
+    if (fullWithCaption && text.includes(fullWithCaption)) return text.replace(fullWithCaption, replacement);
+    const fullBase = [
+      t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath: targetPath }, { ORBIT_LANG: lang }),
+      t('Be sure to listen to this audio file with the file-reading tool.', null, { ORBIT_LANG: lang }),
+      t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.', null, { ORBIT_LANG: lang }),
+    ].join('\n');
+    if (text.includes(fullBase)) return text.replace(fullBase, replacement);
+  }
+  return replacement;
 }
 
 function quotaRouteAvailable({ agentIdOverride, projectKeyOverride, workdirOverride, explicitConvId, orchestra }) {
@@ -3122,7 +3166,7 @@ async function runTaskBody(task) {
     return;
   }
   const privateRun = privacy.isPrivateAgent(agent.id) || privacy.sealed(projectKey);
-  if (privateRun && (audioPath || task.telegramVoice || task.orchestra?.voice)) {
+  if (privateRun && (audioPath || task.telegramVoice || task.orchestra?.voice || rawTelegramAudioPromptMatch(task.prompt))) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
     return;
@@ -3250,11 +3294,11 @@ async function runTaskBody(task) {
   });
   const quietCheck = task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
   if (!quietCheck && !task.orchestra?.voice) {
-    const audioPending = (audioPath || task.telegramVoice) && !(task.resumeAfterRestart && convId);
+    const needsStt = !agent.supportsAudio && Boolean(audioPath || task.telegramVoice || rawTelegramAudioPromptMatch(task.prompt));
     const sendStatus = tgSend(
       chatId,
       threadId,
-      renderStatus({ ...statusBase(0), action: audioPending && !agent.supportsAudio ? t('Transcribing voice message...') : t('Thinking...'), note: siblingNote }),
+      renderStatus({ ...statusBase(0), action: needsStt ? t('Transcribing voice message...') : t('Thinking...'), note: siblingNote }),
       {
         parse_mode: 'HTML',
         ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
@@ -3305,16 +3349,32 @@ async function runTaskBody(task) {
     if (prepared.transcript) {
       transcriptPrefix = voiceTranscriptPrefix(prepared.transcript);
       task.prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript: prepared.transcript, caption }) : prepared.transcript;
+      delete task.audioPath;
+      audioPath = null;
     } else {
       audioPath = task.audioPath = prepared.audioPath;
       task.prompt = telegramAudioPrompt(audioPath, caption);
     }
     task.hasVoice = true;
+    saveState(state);
     prompt = task.prompt;
-  } else if (audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId)) {
-    // Existing audio jobs (restored or from other media paths).
-    const { transcript, error } = await recognizeTelegramAudio(task, audioPath);
+  } else if (!agent.supportsAudio && (audioPath || rawTelegramAudioPromptMatch(task.prompt))) {
+    // Existing audio jobs (including resumed after restart or switched from an audio-capable agent):
+    // an agent without audio support must never receive a raw audio file prompt.
+    const rawMatch = rawTelegramAudioPromptMatch(task.prompt);
+    const sourceAudio = audioPath || rawMatch?.audioPath || null;
+    const permitted = () => !privacy.isPrivateAgent(agent.id) && privacy.check({ project: projectKey, agent: agent.id }).ok;
+    const { transcript, error } = sourceAudio && fs.existsSync(sourceAudio)
+      ? await recognizeTelegramAudio(task, sourceAudio, { allowed: permitted })
+      : { transcript: null, error: null };
     if (!ownsStart()) { closeStatus(); return; }
+    if (!permitted()) {
+      closeStatus();
+      skipUnstartedTask(jobKey);
+      const notice = sealedNotice(projectKey);
+      await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
+      return;
+    }
     if (!transcript) {
       closeStatus();
       skipUnstartedTask(jobKey);
@@ -3322,7 +3382,13 @@ async function runTaskBody(task) {
       return;
     }
     transcriptPrefix = voiceTranscriptPrefix(transcript);
-    prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript, caption }) : transcript;
+    const spokenPrompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript, caption }) : transcript;
+    task.prompt = replaceRawTelegramAudioPrompt(task.prompt, spokenPrompt, sourceAudio, caption);
+    delete task.audioPath;
+    audioPath = null;
+    task.hasVoice = true;
+    saveState(state);
+    prompt = task.prompt;
   }
 
   if (ownsCwd) {

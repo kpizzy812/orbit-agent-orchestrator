@@ -40,10 +40,8 @@ export function createBacklog(s, { save, now = Date.now }) {
   };
   function fields(d, item, args, visible) {
     if (args.title !== undefined) item.title = text(args.title, 160, 'title');
-    if (args.brief !== undefined) {
-      item.brief = text(args.brief, 3000, 'brief');
-      check(!needsApproval(item.brief), 'Backlog work must stay local. Request sensitive actions separately through owner approval.');
-    }
+    if (args.brief !== undefined) item.brief = text(args.brief, 3000, 'brief');
+    check(!needsApproval(`${item.title}\n${item.brief}`), 'Backlog work must stay local. Request sensitive actions separately through owner approval.');
     if (args.depositImpact !== undefined) {
       item.depositImpact = number(args.depositImpact, 'depositImpact');
       check(item.depositImpact >= 0, 'Expected non-negative depositImpact.');
@@ -68,11 +66,15 @@ export function createBacklog(s, { save, now = Date.now }) {
       item.dependsOn.forEach(visit);
     }
   }
-  function add(args, visible) {
+  function add(args, visible, planningId) {
     check(visible(args.project), 'Project not available to the orchestrator.');
     check(args.title !== undefined && args.brief !== undefined && args.depositImpact !== undefined, 'Title, brief and depositImpact are required.');
     return write(d => {
       check(d.items.length < MAX_ITEMS, 'Backlog is full.');
+      if (planningId) {
+        check(d.planId === planningId && d.lastPlanAdded !== planningId, 'This heartbeat can add at most one item.');
+        d.lastPlanAdded = planningId;
+      }
       const item = { id: randomUUID(), project: args.project, status: 'todo', dependsOn: [], session: null, agent: null, createdAt: now(), updatedAt: now() };
       fields(d, item, args, visible);
       d.items.push(item);
@@ -102,13 +104,18 @@ export function createBacklog(s, { save, now = Date.now }) {
   }
   const eligible = (d, item) => item.status === 'todo' && item.dependsOn.every(id => d.items.some(x => x.id === id && x.status === 'done'));
   const candidates = visible => structuredClone(read().items.filter(x => visible(x.project) && eligible(read(), x)).sort(rank));
-  function claim(id, visible, generation) {
+  function claim(id, visible, generation, automatic = false) {
     return write(d => {
       const item = get(d, id, visible);
       check(eligible(d, item) && !d.items.some(x => x.project === item.project && x.status === 'running'), 'Backlog item is not available.');
       item.status = 'running';
       item.run = { id: randomUUID(), generation, at: now() };
       item.updatedAt = now();
+      if (automatic && d.decisions.length < MAX_DECISIONS && !d.decisions.some(x => x.itemId === id && x.source === 'heartbeat')) {
+        d.decisions.push({ id: randomUUID(), itemId: id, project: item.project, source: 'heartbeat', at: item.updatedAt,
+          decision: `Select backlog objective: ${item.title}`, why: 'Highest-priority eligible objective with a free project and executor.',
+          metric: 'Additional deposits vs baseline (7 days after selection)', expected: item.depositImpact, checkAt: item.updatedAt + 7 * 86_400_000 });
+      }
       return item;
     });
   }

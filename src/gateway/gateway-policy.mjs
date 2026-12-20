@@ -39,11 +39,25 @@ export function collectFileIds(message) {
   return ids;
 }
 
+// Recovery of the trusted admin state only. Client state is writable by the
+// tenant and must never add entries to the gateway's inbound file allowlist.
+export function recoveredOwnerVoiceIds(entries, ownerId, admin) {
+  if (!admin) return [];
+  const ids = new Set();
+  for (const entry of entries) {
+    for (const task of [entry.active, entry.steer, ...(entry.queued || [])]) {
+      const id = task?.telegramVoice?.fileId;
+      if (task?.voiceSenderId === ownerId && typeof id === 'string' && id.length > 0) ids.add(id);
+    }
+  }
+  return [...ids].slice(-2000);
+}
+
 export function recoveryEntries(state, admin) {
   return [
     ...(state.orchestra?.enabled ? [{ active: { chatId: state.orchestra.chatId } }] : []),
     ...Object.values(state.deploymentWatches || {}).map(w => ({ active: { chatId: w.chatId } })),
-    ...Object.values(state.jobs || {}).filter((entry) => entry?.active || entry?.queued?.length),
+    ...Object.values(state.jobs || {}).filter((entry) => entry?.active || entry?.steer || entry?.queued?.length),
     ...Object.values(state.loops || {}).map((loop) => ({ active: { chatId: loop.chatId } })),
     ...(admin && state.vastSession?.phase === 'starting'
       ? [{ active: { chatId: state.vastSession.chatId } }] : []),

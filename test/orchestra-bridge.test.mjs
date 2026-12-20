@@ -68,6 +68,8 @@ test('lists all actions and sends exactly the task token and orchestra payload',
   const schedule = specs.find(s => s.name === 'orchestra_schedule').inputSchema;
   const delegate=specs.find(s=>s.name==='orchestra_delegate').inputSchema;
   assert.ok(delegate.properties.effort.enum.includes('high'));
+  assert.deepEqual(delegate.required, ['project','text']);
+  assert.equal(delegate.properties.visual.type, 'boolean');
   assert.ok(!delegate.required.includes('effort'));
   assert.deepEqual(schedule.required, ['reason']);
   assert.deepEqual(schedule.properties.event.enum, ['completed','failed','stalled']);
@@ -80,6 +82,18 @@ test('lists all actions and sends exactly the task token and orchestra payload',
     if (action === 'send') assert.equal(content[0].text, 'Sent');
     else assert.deepEqual(JSON.parse(content[0].text), orchestra);
   }
+});
+
+test('automatic visual delegation reaches the socket without provider or model', async t => {
+  const requests = [];
+  const env = await route(t, ({ orchestra }) => {
+    requests.push(orchestra);
+    return { ok:true, result:{ executor:'codex' } };
+  });
+  const args = { project:'demo', text:'Compare the screenshots', visual:true };
+  const [reply] = await run(env, [call('delegate', args)]);
+  assert.equal(reply.result.isError, false);
+  assert.deepEqual(requests, [{ action:'delegate', ...args }]);
 });
 
 test('publication uses only the configured channel; previews work without configuration', async t => {
@@ -149,7 +163,7 @@ test('open-model slips are coerced and every refusal names a correct example cal
   assert.equal(replies[1].result.isError, false);
   assert.deepEqual(requests, [{action:'schedule', reason:'check', minutes:2}, {action:'cancel_timer', id:'42'}]);
   const text = replies.slice(2).map(r => r.result.content[0].text);
-  assert.match(text[0], /Missing required argument: project\..*Correct call: orchestra_delegate \{"project":"<text>","agent":"<text>","text":"<text>"\}/);
+  assert.match(text[0], /Missing required argument: project\..*Correct call: orchestra_delegate \{"project":"<text>","text":"<text>"\}/);
   assert.match(text[1], /Missing required argument: text\..*Correct call: orchestra_send/);
   assert.match(text[2], /Unknown argument: reasn\. Allowed: minutes, reason, repeatMinutes, event, target\..*Correct call: orchestra_schedule/);
   assert.equal(requests.length, 2);

@@ -37,12 +37,13 @@ const orchestraTools = [
     target, text:string, approval, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
     newSession:{type:'boolean', description:'Rare: true starts a NEW parallel session in its own git worktree instead of queueing in the addressed busy session. Default false: the message always goes to that session. New tasks should use delegate.'},
   }, ['target','text']),
-  orchestraTool('delegate', 'Delegate a task to an agent in a project.', {
-    project:string, agent:string, text:string, approval,
-    effort:{type:'string', enum:delegateEfforts, description:'Per task: low/medium/high/xhigh. Claude and agy also accept max, agy also none.'},
-    model:{...string, maxLength:80, description:'Optional model id for the NEW session only (see /model); omit for the default.'},
+  orchestraTool('delegate', 'Delegate a new task in a project. Omit agent for quota-aware automatic executor selection.', {
+    project:string, agent:{...string, description:'Explicit provider, or omit (or use auto) to let ORBIT choose.'}, text:string, approval,
+    effort:{type:'string', enum:delegateEfforts, description:'Requires an explicit agent. Per task: low/medium/high/xhigh. Claude and agy also accept max, agy also none.'},
+    model:{...string, maxLength:80, description:'Optional model id for the new session (see /model). Requires an explicit agent.'},
+    visual:{type:'boolean', description:'Set true only when the task needs to reason about actual images, screenshots or video frames; not for ordinary UI code.'},
     heavy:{type:'boolean', description:'Heavy task (headless browser, render, Blender, long tests): limited to MAX_HEAVY at a time, extra ones queue and start by themselves. Detected from the text when omitted.'},
-  }, ['project','agent','text']),
+  }, ['project','text']),
   orchestraTool('report', 'Read a full agent report by reportId in pages of 3500 characters.', {id:string, page:number}, ['id']),
   orchestraTool('recall', 'Search memory for relevant goals, tasks and lessons.', {text:string}),
   orchestraTool('suggest', 'Suggest a goal, task or lesson for long-term memory.', {text:string}),

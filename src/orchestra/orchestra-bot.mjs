@@ -5,6 +5,7 @@ import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
 import { createTopicWorktree } from '../agents/git-workspaces.mjs';
+import { codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
@@ -64,6 +65,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   const callPrefix = 'orchestra:call:';
   const callSessions = new Map(), endedCalls = new Set();
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
+    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
@@ -470,12 +472,14 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
     }
     save();
   }
-  function launch(task, agent, ctx) {
+  function launch(task, agent, ctx, convId = task.explicitConvId !== undefined ? task.explicitConvId : ctx.convId) {
     const meta = task.orchestra;
     // Voice and workers bypass leader preferences. turnEffort still applies the existing per-turn rules.
     const lead = meta?.leader && !meta.voice && task.agentId === s.agent && meta.generation === s.generation ? leaderPick() : {};
     const model = meta?.model || resolvePick(lead.model, ctx.models?.[agent.id]);
-    return { model, effort:turnEffort(agent, task, resolvePick(lead.effort, ctx.efforts?.[agent.id])) };
+    const effort = turnEffort(agent, task, resolvePick(lead.effort, ctx.efforts?.[agent.id]));
+    if (agent.id !== 'codex' || meta?.voice) return { model, effort };
+    return codexLaunchDefaults({ convId, model: model ?? lead.model, effort: effort ?? lead.effort });
   }
   function modelPage(ctx) {
     const button = keyboard(ctx);

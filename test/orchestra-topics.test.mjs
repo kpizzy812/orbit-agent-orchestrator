@@ -738,3 +738,27 @@ test('a failed topic creation is one clear error, not a private-chat fallback', 
   assert.match(String(out?.message || JSON.stringify(out)), /rights/);
   assert.equal(tasks.length, 0);
 });
+
+
+test('only the private owner chat records a confirmed rollout for a project decision', async t => {
+  const metrics = { at: async () => null, refresh: async () => ({ status: 'unavailable' }) };
+  const { cmd, tool, dm, general, sent } = setup(t, undefined, undefined, undefined, { metrics });
+  await cmd('on');
+  await cmd('decision Compare the release results', dm, '/memory');
+  const id = /#(\d+)/.exec(sent.at(-1).text)[1];
+  const args = `app #${id} demo-rollout`;
+  await cmd(args, general, '/feature_launch');
+  assert.match(sent.at(-1).text, /private chat/);
+  assert.deepEqual(await tool({ action: 'metrics_journal' }), { launches: [] });
+  await cmd(`lib ${id} demo-rollout`, dm, '/feature_launch');
+  assert.match(sent.at(-1).text, /exact project scope/);
+  await cmd(args, dm, '/feature_launch');
+  assert.match(sent.at(-1).text, /Launch recorded/);
+  await cmd(args, dm, '/feature_launch');
+  assert.match(sent.at(-1).text, /already recorded/);
+  const { launches } = await tool({ action: 'metrics_journal', project: 'app' });
+  assert.equal(launches.length, 1);
+  assert.equal(launches[0].windows['24h'].status, 'pending');
+  await cmd(`show ${id}`, dm, '/memory');
+  assert.match(sent.at(-1).text, /demo-rollout.*24h: pending/);
+});

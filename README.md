@@ -193,6 +193,8 @@ Everything lives in `.env` (see the commented [`.env.example`](.env.example)); `
 
 **Update notices.** At start and once a day the bot reads the latest GitHub Release of the upstream repository and, if it is newer than your `package.json` version, sends you one Telegram message per version (what's new, link, how to update) and shows a banner in the Mini App. It is one anonymous `GET` to the public API: nothing about your installation is sent, failures are ignored. To update: `git pull --ff-only && npm ci`, then restart the service (or `docker compose up -d --build`). Turn it off with `ORBIT_UPDATE_CHECK=off`. Maintainers: [docs/releasing.md](docs/releasing.md).
 
+Optional [Investment Core metrics](docs/core-metrics.md) give the orchestrator read-only project aggregates, anomaly alerts and a before/after record linked to feature decisions.
+
 Advanced topics (forum topics, worktrees, multi-user gateway, Mini App, voice, Vast): [docs/advanced.md](docs/advanced.md). The orchestrator persona is a Markdown file: start from [docs/SOUL.default.md](docs/SOUL.default.md).
 
 ## Security

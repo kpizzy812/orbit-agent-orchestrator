@@ -81,7 +81,7 @@ test('an upload without a Telegram message ID is never reported delivered', asyn
   assert.equal(tracker.confirmed.size, 1);
 });
 
-test('the MCP tool forwards worktree paths and exposes partial delivery as an error with receipts', async (t) => {
+test('MCP and CLI forward worktree paths and expose partial delivery with receipts', async (t) => {
   const { root, project, workdir, file, scope } = fixture(t);
   const server = net.createServer({ allowHalfOpen: true }, conn => {
     let input = '';
@@ -98,19 +98,27 @@ test('the MCP tool forwards worktree paths and exposes partial delivery as an er
   server.listen(socket);
   await once(server, 'listening');
   t.after(() => server.close());
-  const child = spawn(process.execPath, ['scripts/agent-bridge.mjs'], {
-    env: { ...process.env, AGY_AGENT_BRIDGE_DEPTH: '0', AGY_CODEX_BRIDGE_ENABLED: '0', PROJECTS_DIR: project, AGY_FILE_SOCKET: socket, AGY_FILE_TOKEN: 'test-route' },
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-  t.after(() => { if (child.exitCode == null) child.kill(); });
-  const request = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_files', arguments: { files: [{ path: file(workdir) }, { path: file(workdir, '.env') }] } } };
-  child.stdin.end(JSON.stringify(request) + '\n');
-  let output = '';
-  for await (const chunk of child.stdout.setEncoding('utf8')) output += chunk;
-  const result = JSON.parse(output).result;
+  const files = [{ path: file(workdir) }, { path: file(workdir, '.env') }];
+  const run = async (script, request) => {
+    const child = spawn(process.execPath, [script], {
+      env: { ...process.env, AGY_AGENT_BRIDGE_DEPTH: '0', AGY_CODEX_BRIDGE_ENABLED: '0', PROJECTS_DIR: project, AGY_FILE_SOCKET: socket, AGY_FILE_TOKEN: 'test-route' },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    t.after(() => { if (child.exitCode == null) child.kill(); });
+    const closed = once(child, 'close');
+    child.stdin.end(JSON.stringify(request) + '\n');
+    let output = '';
+    for await (const chunk of child.stdout.setEncoding('utf8')) output += chunk;
+    const [exit] = await closed;
+    return { exit, output: JSON.parse(output) };
+  };
+  const { output: { result } } = await run('scripts/agent-bridge.mjs', { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'send_files', arguments: { files } } });
   assert.equal(result.isError, true);
-  const report = JSON.parse(result.content[0].text);
-  assert.equal(report.status, 'partial');
-  assert.equal(report.sent[0].messageId, 123);
-  assert.equal(report.failed[0].status, 'rejected');
+  const cli = await run('scripts/orchestra-call.mjs', { action: 'send_files', files });
+  assert.equal(cli.exit, 1);
+  for (const report of [JSON.parse(result.content[0].text), cli.output]) {
+    assert.equal(report.status, 'partial');
+    assert.equal(report.sent[0].messageId, 123);
+    assert.equal(report.failed[0].status, 'rejected');
+  }
 });

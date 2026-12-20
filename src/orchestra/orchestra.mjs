@@ -547,7 +547,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const target = meta.leader ? LEAD : (meta.target || convId);
     // The agent's last message may be a service line ("commit done"): then the earlier substantive text is the report.
     const picked = ok ? pickAnswer(answer, extra.streamed) : answer;
-    const full = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const clean = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const full = extra.fileReceipt && clean !== '[QUIET]' ? `${clean}\n\n${extra.fileReceipt}` : clean;
     const reportId = full.length > 1000 ? reports.save(task.id, full) : null;
     const text = headTail(full, REPORT_LIMIT, omitted => reportId ? t('\n…[{omitted} characters omitted; full report {id}]…\n', { omitted, id: reportId }) : t('\n…[{omitted} characters omitted]…\n', { omitted }));
     const reference = reportId && (full.length > REPORT_LIMIT || picked !== answer) ? reportId : null;

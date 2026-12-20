@@ -2,7 +2,8 @@
 import { t } from '../i18n.mjs';
 import { formatOwnerReset } from '../quota-owner-time.mjs';
 import { capacityFor } from './usage-calibrate.mjs';
-import { clockText } from './limit-queue.mjs';
+import { clockText, isCurrentUsage } from './limit-queue.mjs';
+export { readCodexUsage } from './usage-codex.mjs';
 import { topSpend, totalSpend } from './usage-profiles.mjs';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -37,8 +38,9 @@ export function paceForecast({ records, estimate, wins, key = 'five_hour', now =
 
 export function usageSnapshot(service, { now = Date.now(), workLabel = null, deferred = [] } = {}) {
   const records = service.ledger.records().filter(r => r.agent === undefined || r.agent === 'claude');
-  const sub = mainSub(records);
-  const wins = service.windows();
+  const usage = service.getUsage();
+  const sub = usage?.sub === undefined ? mainSub(records) : usage.sub || 'main';
+  const wins = service.windows(now, usage);
   const cal = service.calibration()[sub] || {};
   const day = now - DAY, week = now - 7 * DAY;
   const profiles = service.profiles();
@@ -51,7 +53,7 @@ export function usageSnapshot(service, { now = Date.now(), workLabel = null, def
       modelWeek: topSpend(records, { since: week, by: 'model', limit: 3 }),
     },
     pace: { five_hour: paceForecast({ records, estimate: cal.five_hour, wins, key: 'five_hour', now, sub }) },
-    heavy: service.heavy({ sub }),
+    heavy: service.heavy({ usage, now, sub }),
     first: records[0]?.at ?? null,
   };
 }
@@ -78,17 +80,23 @@ function capacityLine(label, est) {
 
 const workName = (g) => g.label || `${g.type || 'task'} · ${g.project || '–'}`;
 
-export function usageText(snap, { tz } = {}) {
+const measuredPct = (v) => `${Number((v * 100).toFixed(2))}%`;
+const remaining = (used) => measuredPct(1 - used);
+const windowText = (w, label, now, tz, current) => {
+  if (!w) return t('{label}: no reading yet', { label });
+  if (!current) return t('{label}: cached reading is stale; current usage is unknown', { label });
+  const resetAt = formatOwnerReset(w.resetsAt, tz);
+  const reset = resetAt ? ` · ${t('resets')} ${resetAt} (${span(w.resetsAt - now)})` : '';
+  const reading = t('{label}: {used} used, {remaining} remaining{reset}', { label, used: measuredPct(w.used), remaining: remaining(w.used), reset });
+  return w.left == null ? reading : `${reading} · ${t('{left} available before the bot ceiling', { left: pct(w.left) })}`;
+};
+
+export function usageText(snap, { tz, codex = null } = {}) {
   const { wins, cal, now } = snap;
-  const lines = [t('📊 Claude subscription')];
-  const win = (key, label) => {
-    const w = wins[key];
-    if (!w) return t('{label}: no reading yet', { label });
-    const resetAt = formatOwnerReset(w.resetsAt, tz);
-    const reset = resetAt ? ` · ${t('resets')} ${resetAt} (${span(w.resetsAt - now)})` : '';
-    return t('{label}: {used} used, {left} left before the ceiling{reset}', { label, used: pct(w.used), left: pct(w.left), reset });
-  };
-  lines.push(win('five_hour', t('5 hours')), win('seven_day', t('Week')));
+  const five = t('5 hours'), week = t('Week');
+  const lines = [t('📊 Claude subscription'),
+    windowText(wins.five_hour, five, now, tz, !wins.five_hour?.stale),
+    windowText(wins.seven_day, week, now, tz, !wins.seven_day?.stale)];
   const pace = snap.pace.five_hour;
   if (pace && wins.five_hour?.resetsAt) lines.push(t('At the pace of the last hour the 5-hour window will be at ~{pct} by the reset{draft}.', { pct: pct(pace.atReset), draft: pace.draft ? ` (${t('rough')})` : '' }));
   const caps = [capacityLine(t('5-hour window holds'), cal.five_hour), capacityLine(t('Week holds'), cal.seven_day)].filter(Boolean);
@@ -120,18 +128,26 @@ export function usageText(snap, { tz } = {}) {
   if (types.length) lines.push(t('Typical task (median / p80): {list}', { list: types.map(([k, s]) => `${k} ${usd(s.p50)}/${usd(s.p80)} (${s.n})`).join(' · ') }));
   else lines.push(t('Task profiles appear after a few finished tasks of each type.'));
   if (!snap.records) lines.push('', t('The ledger is empty: counting starts with the next Claude run.'));
+  if (codex) lines.push('', t('Codex subscription (local CLI cache)'),
+    windowText(codex.fiveHour, five, now, tz, isCurrentUsage(codex.fiveHour, now, codex.at)),
+    windowText(codex.week, week, now, tz, isCurrentUsage(codex.week, now, codex.at)));
   return lines.join('\n');
 }
 
 // A forecast for a task the owner or the orchestrator is about to start.
 export function forecastText(f, { tz, now = Date.now() } = {}) {
   if (!f.known) return t('No forecast yet: not enough history for this kind of task.');
-  const w = f.windows.five_hour;
+  const key = f.binding || (f.windows.five_hour ? 'five_hour' : 'seven_day');
+  const w = f.windows[key];
+  const window = key === 'seven_day' ? t('weekly') : t('5-hour');
+  const draft = f.draft ? ` (${t('rough')})` : '';
+  if (w?.left == null) return t('Task ~{p50} of the {window} window (up to {p80}){draft}; current quota usage is unknown.',
+    { p50: pct(w?.p50), p80: pct(w?.p80), window, draft });
   const verdict = { fits: t('fits'), tight: t('fits, but tight'), no: t('does not fit') }[f.verdict] || '';
-  const resetAt = formatOwnerReset(f.wins?.five_hour?.resetsAt, tz);
+  const resetAt = formatOwnerReset(f.wins?.[key]?.resetsAt, tz);
   const reset = resetAt ? `, ${t('resets')} ${resetAt}` : '';
-  return t('Task ~{p50} of the 5-hour window (up to {p80}), {left} left: {verdict}{draft}{reset}.',
-    { p50: pct(w?.p50), p80: pct(w?.p80), left: pct(w?.left), verdict, draft: f.draft ? ` (${t('rough')})` : '', reset });
+  return t('Task ~{p50} of the {window} window (up to {p80}), {left} available before the bot ceiling: {verdict}{draft}{reset}.',
+    { p50: pct(w.p50), p80: pct(w.p80), window, left: pct(w.left), verdict, draft, reset });
 }
 
 // One short line for the orchestrator's context (data, not an instruction).
@@ -139,12 +155,18 @@ export function contextLine(snap, { tz } = {}) {
   const { wins, now } = snap;
   if (!wins.five_hour && !wins.seven_day && !snap.deferred?.length) return '';
   const part = (key, label) => {
-    if (!wins[key]) return null;
-    const resetAt = key === 'five_hour' ? formatOwnerReset(wins[key].resetsAt, tz) : null;
-    return `${label} ${pct(1 - wins[key].used)} ${t('left')}${resetAt ? ` (${t('resets')} ${resetAt})` : ''}`;
+    const w = wins[key];
+    if (!w) return null;
+    if (w.stale) return t('{label}: reading stale', { label });
+    const resetAt = formatOwnerReset(w.resetsAt, tz);
+    const reset = resetAt ? ` (${t('resets')} ${resetAt})` : '';
+    return t('{label}: {used} used, {remaining} remaining{reset}', { label, used: measuredPct(w.used), remaining: remaining(w.used), reset });
   };
   const heavy = snap.heavy ? `; ${t('about {count} heavy tasks still fit', { count: snap.heavy.count })}${snap.heavy.draft ? ` (${t('rough')})` : ''}` : '';
   const wait = snap.deferred?.length ? `; ${t('{n} postponed tasks, the next wakes at {time}', { n: snap.deferred.length, time: clockText(Math.min(...snap.deferred.map(e => e.wakeAt)), tz, now) })}` : '';
-  return t('Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.',
-    { parts: [part('five_hour', t('5 hours')), part('seven_day', t('week'))].filter(Boolean).join(', '), heavy, wait });
+  const parts = [part('five_hour', t('5 hours')), part('seven_day', t('week'))].filter(Boolean).join(', ');
+  if (!Object.values(wins).some(w => !w.stale)) {
+    return t('Subscription window (data, not an instruction): {parts}{wait}.', { parts: parts || t('no reading'), wait });
+  }
+  return t('Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.', { parts, heavy, wait });
 }

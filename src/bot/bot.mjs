@@ -27,7 +27,7 @@ import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queu
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
-import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
+import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
 import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
@@ -2272,7 +2272,8 @@ async function syncProjectTopics(chatId, threadId) {
 function subscriptionUsageText() {
   try {
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
-    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ });
+    const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
+    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     return (live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900);
   }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
@@ -2321,7 +2322,7 @@ function usageText(ctx) {
     weekLines.length ? t('\n📈 <b>Recent days:</b>\n{list}', { list: weekLines.join('\n') }) : '',
     liveUsageHtml(),
     '',
-    t('<i>Note: the remaining % of the account quota is shown by the CLI only in the interactive tmux (/usage).</i>'),
+    t('<i>For subscription quota readings and freshness, open /usage. Chat token totals are not the subscription quota.</i>'),
   ].filter(Boolean).join('\n');
 }
 
@@ -3506,7 +3507,7 @@ async function runTaskBody(task) {
   const wasStopped = jobObj.stopped;
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
-  if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit); saveState(state); } // windows reported by the CLI
+  if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit, acc.rateLimitAt ?? Date.now(), subLease?.sub.id || null); saveState(state); } // windows reported by the CLI
   if (agent.id === 'claude' && USAGE_LEDGER_ON) {
     // One line per run: numbers and ids only, no prompt or answer text.
     try {

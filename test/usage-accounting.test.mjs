@@ -10,7 +10,7 @@ import { appendRecord, buildRecord, classifyTask, compactLedger, createLedger, m
 import { calibrate, capacityFor, fitWindow, nnls } from '../src/bot/usage-calibrate.mjs';
 import { buildProfiles, groupWorks, percentile, profileFor, topSpend } from '../src/bot/usage-profiles.mjs';
 import { createUsageService, forecastTask, heavyTasksLeft, planWave, windowsNow } from '../src/bot/usage-plan.mjs';
-import { contextLine, forecastText, usageSnapshot, usageText } from '../src/bot/usage-report.mjs';
+import { contextLine, forecastText, readCodexUsage, usageSnapshot, usageText } from '../src/bot/usage-report.mjs';
 
 const H = 3_600_000, D = 24 * H;
 const T0 = Date.UTC(2026, 0, 5);
@@ -251,15 +251,30 @@ function fixtureCtx({ used = 0.5, week = 0.2, now = T0 + 10 * H } = {}) {
   return { usage, cal, profiles, now };
 }
 
-test('windowsNow: the ceiling is subtracted, and a window past its reset is fresh', () => {
+test('windowsNow: bot ceiling is separate; an expired or old reading is unknown, not zero', () => {
   const { usage, now } = fixtureCtx({ used: 0.6 });
   const w = windowsNow(usage, now);
   assert.ok(Math.abs(w.five_hour.left - 0.3) < 1e-9);
   assert.ok(Math.abs(w.seven_day.left - 0.77) < 1e-9);
-  const stale = windowsNow({ fiveHour: { used: 0.95, resetsAt: now - 1 } }, now);
-  assert.equal(stale.five_hour.used, 0);
-  assert.equal(stale.five_hour.stale, true);
+  const stale = windowsNow({ at: now - H, fiveHour: { at: now - 60, used: 0.95, resetsAt: now }, week: usage.week }, now);
+  for (const w of Object.values(stale)) {
+    assert.equal(w.used, null);
+    assert.equal(w.left, null);
+    assert.equal(w.stale, true);
+  }
   assert.deepEqual(windowsNow(null, now), {});
+});
+
+test('stale measurements do not supply a forecast verdict or artificial headroom', () => {
+  const c = fixtureCtx({ used: 0.99, week: 0.98 });
+  c.usage.at -= H;
+  const task = { id: 'a', type: 'audit', family: 'opus' };
+  const f = forecastTask(task, c);
+  assert.equal(f.verdict, null);
+  assert.match(forecastText(f), /current quota usage is unknown/);
+  assert.deepEqual(planWave([task], c).left, {});
+  assert.equal(planWave([task], c).decisions[0].decision, 'run');
+  assert.equal(heavyTasksLeft(c), null);
 });
 
 test('forecast: share of the window, remainder, and fits / tight / does not fit', () => {
@@ -335,6 +350,7 @@ test('a deferral beyond a day is flagged, a full window with no profile defers t
   const d = plan.decisions[0];
   assert.equal(d.decision, 'defer');
   assert.equal(d.binding, 'seven_day');
+  assert.match(forecastText(d.forecast), /weekly window.*0% available before the bot ceiling: does not fit/);
   assert.equal(d.long, true);
   const full = planWave([{ id: 'u', type: 'bug', family: 'opus' }], { ...fixtureCtx({ used: 0.95 }), profiles: null });
   assert.equal(full.decisions[0].decision, 'defer');
@@ -366,11 +382,58 @@ test('service, /usage text and the orchestrator line work on a calibrated ledger
   for (const needle of ['5 hours: 35% used', 'Week: 12% used', '5-hour window holds', 'opus ~$', 'Projects, week', 'Tasks, week']) assert.ok(text.includes(needle), `${needle}\n${text}`);
   const line = contextLine(snap, { tz: 'UTC' });
   assert.match(line, /data, not an instruction/);
-  assert.match(line, /5 hours 65% left/);
-  assert.match(line, /week 88% left/);
+  assert.match(line, /5 hours: 35% used, 65% remaining/);
+  assert.match(line, /week: 12% used, 88% remaining/);
   assert.ok(line.length < 400, `${line.length}`);
   assert.ok(svc.forecast({ type: 'feature', family: 'opus' }).known);
   assert.ok(Array.isArray(svc.plan([{ id: 'p', type: 'feature', family: 'opus' }]).decisions));
+});
+
+test('the Claude trace distinguishes 2% five-hour used from 2% weekly remaining', () => {
+  const now = T0 + 400 * H;
+  const usage = { at: now - 60_000, fiveHour: { used: 0.02, resetsAt: now + 4 * H }, week: { used: 0.98, resetsAt: now + D } };
+  const svc = service([], () => usage);
+  const snap = usageSnapshot(svc, { now });
+  const text = usageText(snap, { tz: 'UTC' });
+  assert.match(text, /5 hours: 2% used, 98% remaining/);
+  assert.match(text, /Week: 98% used, 2% remaining .*0% available before the bot ceiling/);
+  assert.match(contextLine(snap), /week: 98% used, 2% remaining .*resets/);
+  const stale = usageSnapshot(svc, { now: now + H });
+  assert.match(usageText(stale), /Week: cached reading is stale; current usage is unknown/);
+  assert.match(contextLine(stale), /week: reading stale/);
+  assert.doesNotMatch(contextLine(stale), /% remaining/);
+});
+
+test('Codex cache reads percent points by window duration, excluding non-default limits and unrelated records', (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-codex-usage-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const now = T0 + 400 * H;
+  const date = new Date(now).toISOString().slice(0, 10);
+  const dir = path.join(home, 'sessions', ...date.split('-'));
+  fs.mkdirSync(dir, { recursive: true });
+  const line = (at, limit, type = 'token_count') => JSON.stringify({ timestamp: new Date(at).toISOString(), type: 'event_msg', payload: { type, rate_limits: limit, extra: 'not quota data' } });
+  const primary = { used_percent: 2, window_minutes: 10080, resets_at: (now + D) / 1000 };
+  const secondary = { used_percent: 75.5, window_minutes: 300, resets_at: (now + 4 * H) / 1000 };
+  const rollout = path.join(dir, `rollout-${date}T16-00-00-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa.jsonl`);
+  fs.writeFileSync(rollout, [
+    'x'.repeat(256 * 1024),
+    line(now - 60_000, { limit_id: 'codex', primary, secondary }),
+    line(now - 120_000, { limit_id: 'codex', primary: { ...primary, used_percent: 51 } }),
+    line(now - 30_000, { limit_id: 'special-model', primary: { ...primary, used_percent: 99 } }),
+    line(now - 10_000, { primary: { ...primary, used_percent: 60 } }, 'other_event'),
+    line(now + 1, { primary }),
+    '{"rate_limits":',
+  ].join('\n'));
+  const decoy = path.join(home, 'unrelated.jsonl');
+  fs.writeFileSync(decoy, line(now - 1, { primary: { ...primary, used_percent: 100 } }));
+  fs.symlinkSync(decoy, path.join(dir, `rollout-${date}T16-00-01-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb.jsonl`));
+  const codex = readCodexUsage(home, now);
+  assert.deepEqual(codex, { at: now - 60_000, fiveHour: { used: 0.755, resetsAt: now + 4 * H }, week: { used: 0.02, resetsAt: now + D } });
+  const report = (at) => usageText(usageSnapshot(service([], () => null), { now: at }), { codex, tz: 'UTC' });
+  assert.match(report(now), /Codex subscription \(local CLI cache\)\n5 hours: 75\.5% used, 24\.5% remaining/);
+  assert.match(report(now), /Week: 2% used, 98% remaining/);
+  assert.match(report(now + H), /Codex subscription .*\n5 hours: cached reading is stale[^\n]*\nWeek: cached reading is stale/);
+  assert.equal(readCodexUsage(path.join(home, 'does-not-exist'), now), null);
 });
 
 test('an empty ledger gives no line and no crash', () => {

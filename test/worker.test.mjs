@@ -216,7 +216,9 @@ conn.on('error', (error) => fs.writeFileSync(process.env.AGY_TEST_PROBE, JSON.st
   }
   assert.equal(uploaded, true, stderr);
   assert.ok(fs.existsSync(probe), stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(probe, 'utf8')), { ok: true, sent: ['photo.png'] });
+  assert.deepEqual(JSON.parse(fs.readFileSync(probe, 'utf8')), {
+    ok: true, status: 'delivered', sent: [{ index: 0, name: 'photo.png', messageId: 42 }], failed: [],
+  });
 });
 
 test('worker sends both photos in a Telegram album to one Codex task', ADMIN_ONLY, async (t) => {

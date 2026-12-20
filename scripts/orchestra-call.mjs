@@ -23,12 +23,14 @@ if (Object.hasOwn(orchestra,'model')) {
 }
 if (orchestra.action === 'publish_post' && (!orchestra.text?.trim() ||
     Object.keys(orchestra).some(k=>!['action','mode','text','channel','photo','format'].includes(k)))) throw Error('Expected publish_post with Rich text, mode?, channel?, photo?, format?');
+const filesCall = orchestra.action === 'send_files';
+if (filesCall && (!Array.isArray(orchestra.files) || Object.keys(orchestra).some(k => !['action', 'files'].includes(k)))) throw Error('Expected send_files with files.');
 const nonce = process.argv[2];
-const request = JSON.stringify({ token:nonce ? `${token}.${nonce}` : token, orchestra });
+const request = JSON.stringify({ token:nonce ? `${token}.${nonce}` : token, ...(filesCall ? { files: orchestra.files } : { orchestra }) });
 const conn = net.createConnection(socket, () => conn.end(request));
-conn.setTimeout(15000, () => conn.destroy(new Error('Timeout')));
+conn.setTimeout(filesCall ? 625_000 : 15_000, () => conn.destroy(new Error('Timeout')));
 let output = '';
 for await (const chunk of conn.setEncoding('utf8')) output += chunk;
 const result = JSON.parse(output);
 console.log(JSON.stringify(result));
-if (!result.ok) process.exitCode = 1;
+if (!result.ok || (filesCall && result.status !== 'delivered')) process.exitCode = 1;

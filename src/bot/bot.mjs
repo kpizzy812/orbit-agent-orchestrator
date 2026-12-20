@@ -10,6 +10,8 @@ import net from 'node:net';
 import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './telegram-format.mjs';
 import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
+import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts, restrictArtifactScope } from './agent-artifacts.mjs';
+import { appendDelegationProjectContext } from './project-config.mjs';
 import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
 import { createStateStore } from './state-store.mjs';
 import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
@@ -25,7 +27,7 @@ import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queu
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
-import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText } from './usage-report.mjs';
+import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
 import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
@@ -213,27 +215,16 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-function sendAgentFiles(chatId, threadId, files) {
-  return (async () => {
-    const results = [];
-    for (const file of files) {
-      const bytes = fs.readFileSync(file.path);
-      const isImage = /\.(png|jpe?g|webp)$/i.test(file.path) && bytes.length <= 9 * 1024 * 1024;
-      const method = isImage ? 'sendPhoto' : 'sendDocument';
-      const form = new FormData();
-      form.append('chat_id', String(chatId));
-      if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
-      if (file.caption) form.append('caption', file.caption.slice(0, 900));
-      form.append(isImage ? 'photo' : 'document', new Blob([bytes], { type: isImage ? 'image/*' : 'application/octet-stream' }), path.basename(file.path));
-      const data = WORKER_MODE
-        ? await gatewayCall(method, { chat_id: chatId, message_thread_id: threadId || undefined,
-          caption: file.caption?.slice(0, 900), filename: path.basename(file.path), bytes: bytes.toString('base64') })
-        : await (await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form })).json();
-      if (!data.ok) throw new Error(`Telegram ${method} failed: ${data.description || 'unknown error'}`);
-      results.push(path.basename(file.path));
-    }
-    return results;
-  })();
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, caption }) {
+  const method = photo ? 'sendPhoto' : 'sendDocument';
+  if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+  if (caption) form.append('caption', caption);
+  form.append(photo ? 'photo' : 'document', new Blob([bytes]), name);
+  const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
+  return response.json();
 }
 
 function startAgentFileSocket() {
@@ -270,18 +261,14 @@ function startAgentFileSocket() {
           conn.end(JSON.stringify({ ok: true, watch }));
           return;
         }
-        if (!Array.isArray(req.files) || req.files.length < 1 || req.files.length > 10) throw new Error('Send between 1 and 10 files per call.');
-        const safe = req.files.map((f) => {
-          if (!f || typeof f.path !== 'string' || !path.isAbsolute(f.path)) throw new Error('Each file path must be absolute.');
-          const resolved = fs.realpathSync(f.path);
-          if (resolved !== PROJECTS_DIR && !resolved.startsWith(PROJECTS_DIR + path.sep)) throw new Error('Files must stay under PROJECTS_DIR.');
-          if (secretLookingFile(resolved)) throw new Error('Refusing to send a secret-looking file (.env, keys, credentials).');
-          const st = fs.statSync(resolved);
-          if (!st.isFile() || st.size < 1 || st.size > 45 * 1024 * 1024) throw new Error('Each file must be a non-empty regular file smaller than 45 MB.');
-          return { path: resolved, caption: typeof f.caption === 'string' ? f.caption : '' };
+        if (!route.artifacts) throw new Error('This task has no Telegram file route.');
+        const scope = privacy.isPrivateAgent(route.agentId) ? route.artifactScope
+          : restrictArtifactScope(route.artifactScope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()));
+        const result = await deliverArtifacts(req.files, scope, route.artifacts, (file) => {
+          if (agentFileRoutes.get(route.token) !== route) throw new Error('The task has ended.');
+          return uploadArtifact(route, file);
         });
-        const names = await sendAgentFiles(route.chatId, route.threadId, safe);
-        conn.end(JSON.stringify({ ok: true, sent: names }));
+        conn.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
     });
   });
@@ -2324,7 +2311,8 @@ async function syncProjectTopics(chatId, threadId) {
 function subscriptionUsageText() {
   try {
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
-    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ });
+    const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
+    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     return (live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900);
   }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
@@ -2373,7 +2361,7 @@ function usageText(ctx) {
     weekLines.length ? t('\n📈 <b>Recent days:</b>\n{list}', { list: weekLines.join('\n') }) : '',
     liveUsageHtml(),
     '',
-    t('<i>Note: the remaining % of the account quota is shown by the CLI only in the interactive tmux (/usage).</i>'),
+    t('<i>For subscription quota readings and freshness, open /usage. Chat token totals are not the subscription quota.</i>'),
   ].filter(Boolean).join('\n');
 }
 
@@ -3252,7 +3240,7 @@ async function runTaskBody(task) {
     if (statusMsgId) return tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
   }
   starting.closeStatus = closeStatus;
-  const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx);
+  const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx, convId);
   const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
   const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
   const statusBase = (elapsedSec, accNow = null) => ({
@@ -3357,6 +3345,12 @@ async function runTaskBody(task) {
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
+    if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
+    if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
+      const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
+      prompt = appendDelegationProjectContext(prompt, { projectDir: base,
+        isRepoVisible: repo => !hidden.has(repo.split('/').at(-1).toLowerCase()) });
+    }
   } catch (error) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));
@@ -3365,7 +3359,7 @@ async function runTaskBody(task) {
   // The Vast agent gets the same bridge (orchestra_*, ask_agent, generate_image, send_files, youtube_*) as the Claude orchestrator; VAST_BRIDGE=0 returns the old CLI-only mode.
   const usesClaudeBridge = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0');
   if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
-  const { model, effort } = orchestra.launch(task, agent, ctx);
+  const { model, effort } = orchestra.launch(task, agent, ctx, convId);
   const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());
   // Agents must not spawn their own worktrees: Claude's native EnterWorktree is disabled and `git worktree add`
   // outside the managed directory is rejected by a PreToolUse hook (see scripts/worktree-guard.mjs).
@@ -3414,6 +3408,9 @@ async function runTaskBody(task) {
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  const artifacts = meta?.shortcutId ? null : artifactTracker();
+  const artifactBase = projectKey !== '_root' && base === PROJECTS_DIR ? null : base;
+  const fileScope = artifacts && artifactScope(artifactBase, cwd, { projectsDir: PROJECTS_DIR, managedDir: worktreesRoot(), dataDir: DATA_DIR });
   const warm = warmAgy.run({call:warmCall,conv:convId,prompt,
     key:JSON.stringify([jobKey,cwd,projectKey,agent.id,model,effort,meta?.generation,meta?.leader]),
     create:token=>({command:'/usr/bin/nice', options:launchOptions(token),
@@ -3421,7 +3418,7 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -3696,7 +3693,7 @@ async function runTaskBody(task) {
   const wasStopped = jobObj.stopped;
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
-  if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit); saveState(state); } // windows reported by the CLI
+  if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit, acc.rateLimitAt ?? Date.now(), subLease?.sub.id || null); saveState(state); } // windows reported by the CLI
   if (agent.id === 'claude' && USAGE_LEDGER_ON) {
     // One line per run: numbers and ids only, no prompt or answer text.
     try {
@@ -3712,9 +3709,10 @@ async function runTaskBody(task) {
   if (!staleRetry && !wasSteered && !wasStopped && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
-    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
+    const quotaStderr = `${stderrBuf}\n${acc.cliError || ''}`;
+    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, quotaStderr, shortText) : null;
     // Any of the limit wordings ("5-hour", weekly, Opus ...): the exact reset from the CLI event, else the text, else +5 h.
-    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: stderrBuf, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
+    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: quotaStderr, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
     if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task) &&
         (limitStore(state).entries[jobKey]?.attempts || 0) < 6) limitHold = limit; // a session that keeps hitting it is an ordinary failure
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
@@ -3724,7 +3722,8 @@ async function runTaskBody(task) {
     } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
     // Automatic ticks of the agent pause only when no other account can take them.
     const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.exhaustedUntil);
-    if ((limitHold?.until || quota?.until) && agentHeld && recordQuotaHold(state, agent.id, limitHold?.until ?? quota.until)) saveState(state);
+    const providerUntil = limitHold?.until ?? quota?.until ?? (agent.id === 'codex' ? limit?.until : null);
+    if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
   if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
@@ -3734,6 +3733,7 @@ async function runTaskBody(task) {
     if (outcome) { recordOutcome(state.restartLog, task, outcome); saveState(state); }
   }
   agentFileRoutes.delete(fileToken);
+  const fileReceipt = artifactReceipt(artifacts);
   spoken?.finish(wasStopped || wasSteered ? t('Stopped') : (acc.finalText || acc.streamed).trim() || t('CLI error'));
   // A limit pause is not a result: nothing goes to the orchestrator, its memory or the delivery route one by one.
   if (staleRetry) {
@@ -3742,7 +3742,7 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed })
+    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
@@ -3832,9 +3832,10 @@ async function runTaskBody(task) {
     // except when the result contains new text that did not arrive in an assistant event.
     const finalText = acc.finalText.trim();
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
+    const footer = `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}${fileReceipt ? `\n${fileReceipt}` : ''}`;
     const full = alreadyDelivered
-      ? `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`
-      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`;
+      ? footer
+      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
     const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
   }
@@ -5053,14 +5054,6 @@ function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
   if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);
   else b.timer = setTimeout(() => flushBatch(ctx.key), BATCH_IDLE_MS);
   return b;
-}
-
-// send_files is reachable by agents that may be prompt-injected; never let them post secrets into a chat.
-function secretLookingFile(file) {
-  const name = path.basename(file).toLowerCase();
-  if (file === path.join(BOT_DIR, '.env') || file.startsWith(DATA_DIR + path.sep)) return true;
-  return /^\.env(\.|$)|\.env$|^\.netrc$|^\.npmrc$|^\.pgpass$|^credentials?(\.|$)|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|kdbx)$/.test(name)
-    || /\/\.(ssh|gnupg|aws|docker|kube)\//.test(file);
 }
 
 const photoAlbums = new Map();

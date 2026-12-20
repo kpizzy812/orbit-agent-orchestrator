@@ -42,6 +42,24 @@ test('STT checks configuration, size and MIME before proxying audio', async () =
   assert.ok(Number.isFinite(res.stt_ms));
 });
 
+test('STT supports two overlapping notes without removing its concurrency limit', async () => {
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  let requests = 0;
+  const stt = createStt('fixture', async () => {
+    if (++requests === 2) started.resolve();
+    await release.promise;
+    return Response.json({ text: 'Example' });
+  }, undefined, { concurrency: 2 });
+  const first = stt(audio('audio/ogg'));
+  const second = stt(audio('audio/ogg'));
+  await started.promise;
+  await assert.rejects(stt(audio('audio/ogg')), { status: 429 });
+  release.resolve();
+  assert.deepEqual((await Promise.all([first, second])).map(r => r.text), ['Example', 'Example']);
+  assert.equal((await stt(audio('audio/ogg'))).text, 'Example');
+});
+
 test('Groq receives the full Whisper model or STT_MODEL override and a static RU+EN glossary', async t => {
   const previous = process.env.STT_MODEL;
   t.after(() => {

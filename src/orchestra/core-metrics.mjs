@@ -86,7 +86,7 @@ async function boundedJSON(response) {
 // Only the bot service constructs a client. No tool arguments select the host,
 // headers, or path. Do not propagate upstream bodies, URLs, or exceptions.
 export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken = readFileSync, now = Date.now,
-  timeoutMs = 3500, cacheMs = 60_000, failureMs = 30_000, staleMs = 10 * 60_000 } = {}) {
+  timeoutMs = 6500, cacheMs = 60_000, failureMs = 30_000, staleMs = 10 * 60_000 } = {}) {
   if (!url && !tokenFile) return null;
   let endpoint;
   try {
@@ -95,12 +95,12 @@ export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken
       !source.username && !source.password && !source.search && !source.hash && source.pathname === '/' && typeof tokenFile === 'string' && isAbsolute(tokenFile));
     endpoint = new URL('/api/metrics/orbit', source);
   } catch { return { refresh: async () => ({ status: 'misconfigured' }), cached: () => ({ status: 'misconfigured' }), at: async () => null }; }
-  let latest, refreshedAt = -Infinity, nextAttempt = -Infinity, pending;
+  let latest, refreshedAt = -Infinity, nextAttempt = -Infinity, pending, activeRequest;
 
   async function load(asOf) {
     try {
-      const token = readToken(tokenFile, 'utf8').trim();
-      check(/^[A-Za-z0-9._~+\/=-]{24,512}$/.test(token));
+      const token = readToken(tokenFile, 'utf8').replace(/\r?\n$/, '');
+      check(/^[A-Za-z0-9._~+/-]{32,256}={0,2}$/.test(token));
       const target = new URL(endpoint);
       if (asOf) target.searchParams.set('asOf', asOf);
       const result = await fetchImpl(target, {
@@ -113,6 +113,14 @@ export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken
       return asOf || now() - Date.parse(snapshot.asOf) <= staleMs ? snapshot : null;
     } catch { return null; }
   }
+  // Core admits one aggregate report at a time. The monitor and journal can
+  // wake on the same tick; serialize their reads rather than causing one to 503.
+  async function serializedLoad(asOf) {
+    while (activeRequest) await activeRequest;
+    activeRequest = load(asOf);
+    try { return await activeRequest; }
+    finally { activeRequest = null; }
+  }
   function cached() {
     if (!latest || now() - Date.parse(latest.asOf) > staleMs) return { status: 'unavailable' };
     return { status: now() - refreshedAt < cacheMs && now() - Date.parse(latest.asOf) <= cacheMs + 60_000 ? 'fresh' : 'stale', snapshot: latest };
@@ -121,7 +129,7 @@ export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken
     if (pending) return pending;
     if (now() < nextAttempt) return cached();
     pending = (async () => {
-      const snapshot = await load();
+      const snapshot = await serializedLoad();
       const completed = now();
       nextAttempt = completed + (snapshot ? cacheMs : failureMs);
       if (snapshot) { latest = snapshot; refreshedAt = completed; }
@@ -130,7 +138,7 @@ export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken
     try { return await pending; }
     finally { pending = null; }
   }
-  return { refresh, cached, at: asOf => utc(asOf) && Date.parse(asOf) <= now() ? load(asOf) : Promise.resolve(null) };
+  return { refresh, cached, at: asOf => utc(asOf) && Date.parse(asOf) <= now() ? serializedLoad(asOf) : Promise.resolve(null) };
 }
 
 // Use exact decimal arithmetic for amounts (including samples past Number.MAX_SAFE_INTEGER).

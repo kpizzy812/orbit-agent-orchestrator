@@ -51,7 +51,7 @@ test('orchestra tools require both task credentials, including direct calls', as
 
 test('lists all actions and sends exactly the task token and orchestra payload', async t => {
   const actions = {
-    publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, approval:{}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
+    publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, approval:{}, metrics:{project:'repo'}, metrics_journal:{project:'repo',decisionId:2,offset:3}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
     delegate:{project:'repo', agent:'agy', text:'Review', effort:'high', approval:'Push branch'}, recall:{text:'Goals'}, suggest:{text:'Lesson'},
     schedule:{reason:'Check', minutes:1.5, repeatMinutes:10, event:'stalled', target:'s1'},
     timers:{}, report:{id:'r-1', page:2}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},
@@ -119,8 +119,9 @@ test('invalid arguments and unknown actions never reach the socket', async t => 
     call('send', {target:'s1', text:'hi', reply:1}), call('delegate', {agent:'agy', text:'hi'}),
     call('schedule', {reason:'check', event:'done'}), call('schedule', {reason:'check', minutes:'soon'}),
     call('stop', {target:' '}), call('status', []), call('cancel_timer', {}),
+    call('metrics', {url:'https://example.org'}), call('metrics_journal', {decisionId:'not-a-number'}),
   ]);
-  assert.equal(replies.length, 11);
+  assert.equal(replies.length, 13);
   for (const reply of replies) assert.equal(reply.result.isError, true);
 });
 

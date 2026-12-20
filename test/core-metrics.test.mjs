@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { createCoreMetrics, metricsAnomalies, metricDelta, DAY, HOUR } from '../src/orchestra/core-metrics.mjs';
+import { createOrchestra } from '../src/orchestra/orchestra.mjs';
+import { createPrivacy } from '../src/private/privacy.mjs';
 import { createMetricsMonitor, metricsContext, metricsView } from '../src/orchestra/metrics-view.mjs';
 
 const epoch = Date.parse('2026-01-21T12:00:00.000Z');
 const iso = ms => new Date(ms).toISOString();
-const credential = 'fixture_metrics_read_only_token';
+const credential = 'fixture_metrics_read_only_token_v1';
 const slug = 'demo-game';
 const tickPeriod = (end, width) => ({
   from: iso(end - width), toExclusive: iso(end),
@@ -136,4 +138,54 @@ test('anomaly monitor retries failures, deduplicates across restart and rearms o
   healthy = false;
   await poll();
   assert.equal(delivered, 2);
+});
+
+
+test('portfolio/tool/wake context are leader-only and respect sealed project policy', async () => {
+  const state = { onboarding: { step: 'done' } };
+  const privacy = createPrivacy({ state });
+  const snapshot = fixture();
+  snapshot.projects.push({ ...snapshot.projects[0], slug: 'sealed-game' });
+  privacy.setPrivate('sealed-game', true);
+  const core = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json(snapshot) });
+  const journal = { list: ({ visible }) => ['demo-game', 'sealed-game'].filter(visible.allowsProject) };
+  const bus = createOrchestra({ state, privacy, save() {}, agents: () => ['agy'], sessions: () => [],
+    memory: { context: () => '', tool: () => ({ items: [] }) },
+    scheduler: { list: () => [] }, metrics: core, metricsJournal: journal });
+  bus.configure({ chatId: 1, threadId: 0, agent: 'agy' });
+  const { generation } = state.orchestra;
+  const lead = { leader: true, generation };
+  const worker = { leader: false, generation, projectKey: 'demo-game' };
+  for (const action of ['metrics', 'metrics_journal']) await assert.rejects(bus.tool(worker, { action }), /Orchestrator only/);
+  await assert.rejects(bus.tool({ ...lead, generation: 'old' }, { action: 'metrics' }), /Orchestration is off or has changed/);
+  const portfolio = await bus.tool(lead, { action: 'metrics' });
+  assert.deepEqual(portfolio.projects.map(p => p.slug), ['demo-game']);
+  assert.deepEqual(await bus.tool(lead, { action: 'metrics', project: 'sealed-game' }), { status: 'project_unavailable' });
+  assert.deepEqual(await bus.tool(lead, { action: 'metrics_journal' }), { launches: ['demo-game'] });
+  const prompt = bus.context({ agentId: 'agy', orchestra: { ...lead, automatic: true } }, 'Wake-up');
+  assert.match(prompt, /Core metrics at .*demo-game:/s);
+  assert.doesNotMatch(prompt, /sealed-game|fixture_metrics/);
+  const workerPrompt = bus.context({ projectKey: 'demo-game', agentId: 'agy', orchestra: worker }, 'Wake-up');
+  assert.doesNotMatch(workerPrompt, /Core metrics at/);
+});
+
+
+test('current and historical polls do not contend for the single Core collection slot', async () => {
+  const requests = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const core = createCoreMetrics({ ...opts, fetchImpl: async (target) => {
+    const asOf = target.searchParams.get('asOf');
+    requests.push(asOf);
+    if (!asOf) await gate;
+    return Response.json(fixture(asOf ? Date.parse(asOf) : epoch));
+  } });
+  const fresh = core.refresh();
+  const then = iso(epoch - DAY);
+  const past = core.at(then);
+  assert.deepEqual(requests, [null]);
+  release();
+  assert.equal((await fresh).status, 'fresh');
+  assert.equal((await past).asOf, then);
+  assert.deepEqual(requests, [null, then]);
 });

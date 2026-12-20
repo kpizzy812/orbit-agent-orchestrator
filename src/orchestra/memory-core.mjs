@@ -53,6 +53,18 @@ function similarity(a, b) {
 }
 const idOf = token => Number(/^#?(\d+)$/.exec(token)?.[1]) || 0;
 
+// `visible` is derived by the Bot from its authenticated route, never from tool input.
+export function canReadDecisionLaunches(visible, project) {
+  return visible?.owner === true || (visible?.leader === true &&
+    typeof visible.allowsProject === 'function' && visible.allowsProject(project) === true);
+}
+
+export function decisionWindowStatus(before, after) {
+  if (before.status === 'expired' || after.status === 'expired') return 'unavailable';
+  if (before.status !== 'captured' || after.status !== 'captured') return 'pending';
+  return before.currency === after.currency ? 'complete' : 'currency-mismatch';
+}
+
 function describe(item) {
   const { text, state, pinned } = current(item);
   return `${item.global ? 'global ' : ''}#${item.id} ${item.type} v${item.versions.length}${item.parent ? ` ↑#${item.parent}` : ''}${pinned ? ' *' : ''}${state === 'active' ? '' : ` [${state}]`}: ${text}`;
@@ -171,6 +183,25 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     CREATE TABLE IF NOT EXISTS impressions(scope TEXT, item INTEGER, n INTEGER, PRIMARY KEY(scope,item));
     CREATE TABLE IF NOT EXISTS metrics(scope TEXT PRIMARY KEY, contexts INTEGER, recalls INTEGER, hits INTEGER);`);
 
+  // Ordinary memory users (including other tenants) don't initialize the journal.
+  let journalReady = false;
+  function ensureJournal() {
+    if (journalReady) return;
+    transaction(() => db.exec(`CREATE TABLE IF NOT EXISTS decision_launches(
+      decisionId INTEGER NOT NULL REFERENCES items(id), launchId TEXT NOT NULL, project TEXT NOT NULL,
+      source TEXT NOT NULL, launchedAt INTEGER NOT NULL, feature TEXT, PRIMARY KEY(decisionId,launchId));
+    CREATE INDEX IF NOT EXISTS decision_launches_by_project ON decision_launches(project,launchedAt DESC);
+    CREATE TABLE IF NOT EXISTS decision_launch_samples(
+      decisionId INTEGER NOT NULL, launchId TEXT NOT NULL, windowDays INTEGER NOT NULL, isAfter INTEGER NOT NULL,
+      kind TEXT NOT NULL, asOf INTEGER NOT NULL, requestAt INTEGER NOT NULL, expiresAt INTEGER NOT NULL, nextAt INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, currency TEXT, sample TEXT,
+      PRIMARY KEY(decisionId,launchId,windowDays,isAfter,kind),
+      FOREIGN KEY(decisionId,launchId) REFERENCES decision_launches(decisionId,launchId));
+    CREATE INDEX IF NOT EXISTS decision_launch_samples_due ON decision_launch_samples(nextAt) WHERE status='pending';`));
+    journalReady = true;
+  }
+  const hasJournal = () => journalReady || Boolean(db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='decision_launches'").get());
+
   // Schema/data migration (user_version < SCHEMA): back the database up first, then curate each scope once.
   // A failure leaves the data as it was; the memory keeps working without the one-time cleanup.
   function migrate() {
@@ -220,6 +251,72 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     if (id) db.prepare('UPDATE items SET data=? WHERE scope=? AND id=?').run(json, key, id);
     else item.id = db.prepare('INSERT INTO items(scope,data) VALUES(?,?)').run(key, json).lastInsertRowid;
     return item;
+  }
+  // Internal storage adapter. Validation and insertion share the same transaction and exact scope;
+  // no global/leader fallbacks and no implicit decision creation from a task outcome.
+  const decisionLaunches = {
+    record(launch, samples) {
+      ensureJournal();
+      return transaction(() => {
+        const { project, decisionId, launchId, source, launchedAt, feature } = launch;
+        const decision = db.prepare('SELECT data FROM items WHERE scope=? AND id=?').get(scope(project), decisionId);
+        if (!decision || JSON.parse(decision.data).type !== 'decision') return { ok: false, code: 'invalid-decision' };
+        const inserted = db.prepare(`INSERT INTO decision_launches VALUES(?,?,?,?,?,?)
+          ON CONFLICT(decisionId,launchId) DO NOTHING`).run(decisionId, launchId, project, source, launchedAt, feature);
+        if (inserted.changes) {
+          const insert = db.prepare(`INSERT INTO decision_launch_samples
+            (decisionId,launchId,windowDays,isAfter,kind,asOf,requestAt,expiresAt,nextAt) VALUES(?,?,?,?,?,?,?,?,?)`);
+          for (const { windowDays, isAfter, kind, asOf, requestAt, expiresAt } of samples) {
+            insert.run(decisionId, launchId, windowDays, isAfter, kind, asOf, requestAt, expiresAt, requestAt);
+          }
+        }
+        return { ok: true, created: Boolean(inserted.changes) };
+      });
+    },
+    due(at, limit) {
+      if (!hasJournal()) return [];
+      return db.prepare(`SELECT s.*, l.project FROM decision_launch_samples s JOIN decision_launches l USING(decisionId,launchId)
+        WHERE s.status='pending' AND s.nextAt<=? ORDER BY s.nextAt LIMIT ?`).all(at, limit);
+    },
+    settle(row, { status, nextAt, currency = null, sample = null }) {
+      // A stale tick in another process cannot overwrite a later attempt or a terminal sample.
+      return Boolean(db.prepare(`UPDATE decision_launch_samples SET status=?, nextAt=?, attempts=attempts+1, currency=?, sample=?
+        WHERE decisionId=? AND launchId=? AND windowDays=? AND isAfter=? AND kind=? AND status='pending' AND attempts=?`)
+        .run(status, nextAt, currency, sample === null ? null : JSON.stringify(sample),
+          row.decisionId, row.launchId, row.windowDays, row.isAfter, row.kind, row.attempts).changes);
+    },
+    projects() {
+      return hasJournal() ? db.prepare('SELECT DISTINCT project FROM decision_launches ORDER BY project').all().map(row => row.project) : [];
+    },
+    read({ project, projects, decisionId, limit = -1, offset = 0, summaries = false }) {
+      if (!hasJournal()) return [];
+      const filters = [], params = [];
+      if (project !== undefined) { filters.push('project=?'); params.push(project); }
+      if (projects !== undefined) { filters.push('project IN (SELECT value FROM json_each(?))'); params.push(JSON.stringify(projects)); }
+      if (decisionId !== undefined) { filters.push('decisionId=?'); params.push(decisionId); }
+      const where = filters.length ? 'WHERE ' + filters.join(' AND ') : '';
+      const rows = db.prepare(`SELECT l.*, s.windowDays, s.isAfter, s.kind, s.asOf, s.requestAt, s.status, s.currency${summaries ? '' : ', s.sample'} FROM
+        (SELECT * FROM decision_launches ${where} ORDER BY launchedAt DESC, decisionId DESC, launchId LIMIT ? OFFSET ?) l
+        JOIN decision_launch_samples s USING(decisionId,launchId)
+        ORDER BY l.launchedAt DESC, l.decisionId DESC, l.launchId`).all(...params, limit, offset);
+      const launches = [];
+      for (const { windowDays, isAfter, kind, asOf, requestAt, status, currency, sample, ...launch } of rows) {
+        let entry = launches.at(-1);
+        if (entry?.decisionId !== launch.decisionId || entry.launchId !== launch.launchId) {
+          entry = { ...launch, samples: { '24h': { before: {}, after: {} }, '7d': { before: {}, after: {} } } };
+          launches.push(entry);
+        }
+        entry.samples[windowDays === 1 ? '24h' : '7d'][isAfter ? 'after' : 'before'][kind] =
+          { asOf, requestAt, status, currency, sample: sample == null ? null : JSON.parse(sample) };
+      }
+      return launches;
+    },
+  };
+  function launchSummaries(project, decisionId, limit) {
+    return decisionLaunches.read({ project, decisionId, limit, summaries: true }).map(({ decisionId, launchId, launchedAt, samples }) => ({
+      decisionId, launchId, launchedAt: new Date(launchedAt).toISOString(),
+      ...Object.fromEntries(Object.entries(samples).map(([window, { before, after }]) => [window, decisionWindowStatus(before.period, after.period)])),
+    }));
   }
   // The write-time decision (as in mem0/LangMem): add a new pending card, update a twin, or do nothing.
   function twin(items, type, text) {
@@ -391,7 +488,7 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     return { rows, page, pages, notice, pending:pending.length, revision:fingerprint(pending) };
   }
 
-  function command(project, input) {
+  function command(project, input, { visible } = {}) {
     let key = scope(project);
     let line = typeof input === 'string' ? input.trim().replace(/^\/memory(?:@\w+)?(?:\s+|$)/i, '') : '';
     if (/^global(?:\s|$)/i.test(line)) {
@@ -449,7 +546,9 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
       return JSON.stringify({ ...stats(key), counts, curation });
     }
     if (op === 'export') {
-      const data = JSON.stringify({ schema: 1, global: key === GLOBAL, items, metrics: stats(key) });
+      const launches = key !== GLOBAL && canReadDecisionLaunches(visible, project) ? launchSummaries(project) : [];
+      const data = JSON.stringify({ schema: 1, global: key === GLOBAL, items, metrics: stats(key),
+        ...(launches.length ? { decisionLaunches: launches } : {}) });
       if (data.length <= 3800 && !first) return data;
       const chunks = [];
       for (let start = 0; start < data.length;) {
@@ -464,7 +563,14 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     if (!['show', 'history', 'edit', 'rollback', 'approve', 'reject', 'archive', 'pin', 'unpin', 'done', 'reopen'].includes(op)) return HELP();
     const item = find(idOf(first));
     if (!item) return t('Entry not found.');
-    if (op === 'show') return `${describe(item)} · ${item.source} ×${item.signals}`;
+    if (op === 'show') {
+      const description = `${describe(item)} · ${item.source} ×${item.signals}`;
+      if (item.type !== 'decision' || key === GLOBAL || !canReadDecisionLaunches(visible, project)) return description;
+      const launches = launchSummaries(project, item.id, 4);
+      if (!launches.length) return description;
+      const lines = launches.map(launch => `${launch.launchedAt} · ${launch.launchId} · 24h: ${launch['24h']} · 7d: ${launch['7d']}`);
+      return `${description}\n${lines.join('\n')}\n${t('See metrics outcomes for comparison details.')}`;
+    }
     if (op === 'history') return page(item.versions.map((v, i) => `v${i + 1} ${v.op} ${v.state}${v.pinned ? ' *' : ''} ${new Date(v.at).toISOString()} ${v.text}`).reverse(), second);
     const old = current(item);
     const next = { ...old };
@@ -512,8 +618,9 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
     },
     close: () => db.close(),
     finish,
+    decisionLaunches,
     review: (project, tab, number, change) => transaction(() => review(project, tab, number, change)),
-    command: (project, text) => transaction(() => command(project, text)),
+    command: (project, text, options) => transaction(() => command(project, text, options)),
     tool(project, args) {
       const key = scope(project);
       if (typeof args?.text !== 'string') return { ok: false, error: t('The text field is required.') };

@@ -10,6 +10,7 @@ import net from 'node:net';
 import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './telegram-format.mjs';
 import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
+import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts } from './agent-artifacts.mjs';
 import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
 import { createStateStore } from './state-store.mjs';
 import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
@@ -213,27 +214,16 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-function sendAgentFiles(chatId, threadId, files) {
-  return (async () => {
-    const results = [];
-    for (const file of files) {
-      const bytes = fs.readFileSync(file.path);
-      const isImage = /\.(png|jpe?g|webp)$/i.test(file.path) && bytes.length <= 9 * 1024 * 1024;
-      const method = isImage ? 'sendPhoto' : 'sendDocument';
-      const form = new FormData();
-      form.append('chat_id', String(chatId));
-      if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
-      if (file.caption) form.append('caption', file.caption.slice(0, 900));
-      form.append(isImage ? 'photo' : 'document', new Blob([bytes], { type: isImage ? 'image/*' : 'application/octet-stream' }), path.basename(file.path));
-      const data = WORKER_MODE
-        ? await gatewayCall(method, { chat_id: chatId, message_thread_id: threadId || undefined,
-          caption: file.caption?.slice(0, 900), filename: path.basename(file.path), bytes: bytes.toString('base64') })
-        : await (await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form })).json();
-      if (!data.ok) throw new Error(`Telegram ${method} failed: ${data.description || 'unknown error'}`);
-      results.push(path.basename(file.path));
-    }
-    return results;
-  })();
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, caption }) {
+  const method = photo ? 'sendPhoto' : 'sendDocument';
+  if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+  if (caption) form.append('caption', caption);
+  form.append(photo ? 'photo' : 'document', new Blob([bytes]), name);
+  const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
+  return response.json();
 }
 
 function startAgentFileSocket() {
@@ -270,18 +260,9 @@ function startAgentFileSocket() {
           conn.end(JSON.stringify({ ok: true, watch }));
           return;
         }
-        if (!Array.isArray(req.files) || req.files.length < 1 || req.files.length > 10) throw new Error('Send between 1 and 10 files per call.');
-        const safe = req.files.map((f) => {
-          if (!f || typeof f.path !== 'string' || !path.isAbsolute(f.path)) throw new Error('Each file path must be absolute.');
-          const resolved = fs.realpathSync(f.path);
-          if (resolved !== PROJECTS_DIR && !resolved.startsWith(PROJECTS_DIR + path.sep)) throw new Error('Files must stay under PROJECTS_DIR.');
-          if (secretLookingFile(resolved)) throw new Error('Refusing to send a secret-looking file (.env, keys, credentials).');
-          const st = fs.statSync(resolved);
-          if (!st.isFile() || st.size < 1 || st.size > 45 * 1024 * 1024) throw new Error('Each file must be a non-empty regular file smaller than 45 MB.');
-          return { path: resolved, caption: typeof f.caption === 'string' ? f.caption : '' };
-        });
-        const names = await sendAgentFiles(route.chatId, route.threadId, safe);
-        conn.end(JSON.stringify({ ok: true, sent: names }));
+        if (!route.artifacts) throw new Error('This task has no Telegram file route.');
+        const result = await deliverArtifacts(req.files, route.artifactScope, route.artifacts, (file) => uploadArtifact(route, file));
+        conn.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
     });
   });
@@ -3250,7 +3231,11 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
+  const artifacts = meta?.shortcutId ? null : artifactTracker();
+  const artifactBase = projectKey !== '_root' && base === PROJECTS_DIR ? null : base;
+  const fileScope = artifacts && artifactScope(artifactBase, cwd, { managedDir: worktreesRoot(), dataDir: DATA_DIR,
+    blockedDirs: privacy.isPrivateAgent(agent.id) ? [] : privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()) });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});
@@ -3549,6 +3534,7 @@ async function runTaskBody(task) {
     if (outcome) { recordOutcome(state.restartLog, task, outcome); saveState(state); }
   }
   agentFileRoutes.delete(fileToken);
+  const fileReceipt = artifactReceipt(artifacts);
   spoken?.finish(wasStopped || wasSteered ? t('Stopped') : (acc.finalText || acc.streamed).trim() || t('CLI error'));
   // A limit pause is not a result: nothing goes to the orchestrator, its memory or the delivery route one by one.
   if (staleRetry) {
@@ -3557,7 +3543,7 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed })
+    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
@@ -3647,9 +3633,10 @@ async function runTaskBody(task) {
     // except when the result contains new text that did not arrive in an assistant event.
     const finalText = acc.finalText.trim();
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
+    const footer = `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}${fileReceipt ? `\n${fileReceipt}` : ''}`;
     const full = alreadyDelivered
-      ? `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`
-      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}`;
+      ? footer
+      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
     const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
   }
@@ -4861,14 +4848,6 @@ function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
   if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);
   else b.timer = setTimeout(() => flushBatch(ctx.key), BATCH_IDLE_MS);
   return b;
-}
-
-// send_files is reachable by agents that may be prompt-injected; never let them post secrets into a chat.
-function secretLookingFile(file) {
-  const name = path.basename(file).toLowerCase();
-  if (file === path.join(BOT_DIR, '.env') || file.startsWith(DATA_DIR + path.sep)) return true;
-  return /^\.env(\.|$)|\.env$|^\.netrc$|^\.npmrc$|^\.pgpass$|^credentials?(\.|$)|^id_(rsa|dsa|ecdsa|ed25519)$|\.(pem|key|p12|pfx|keystore|kdbx)$/.test(name)
-    || /\/\.(ssh|gnupg|aws|docker|kube)\//.test(file);
 }
 
 const photoAlbums = new Map();

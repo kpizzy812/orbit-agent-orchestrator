@@ -6,7 +6,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts } from '../src/bot/agent-artifacts.mjs';
+import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts, restrictArtifactScope } from '../src/bot/agent-artifacts.mjs';
 import { withLocale } from '../src/i18n.mjs';
 
 function fixture(t) {
@@ -62,6 +62,21 @@ test('only the project and the session registered worktree can supply artifacts'
   const notRegistered = artifactScope(project, workdir);
   const rejected = await deliverArtifacts([{ path: activeFile }], notRegistered, artifactTracker(), () => assert.fail('upload must not be reached'));
   assert.equal(rejected.status, 'failed');
+});
+
+test('an artifact route cannot be redirected by a checkout alias, and can be restricted when privacy changes', async (t) => {
+  const { root, project, workdir, file } = fixture(t);
+  const scope = artifactScope(project, workdir, { projectsDir: root, register: (_base, candidate) => candidate });
+  const source = file(project);
+  const alias = path.join(root, 'other-project');
+  fs.symlinkSync(project, alias);
+  const redirect = artifactScope(alias, workdir, { projectsDir: root, register: (_base, candidate) => candidate });
+  for (const candidate of [redirect, restrictArtifactScope(scope, [project])]) {
+    const result = await deliverArtifacts([{ path: source }], candidate, artifactTracker(), () => assert.fail('upload must not be reached'));
+    assert.equal(result.status, 'failed');
+  }
+  const result = await deliverArtifacts([{ path: source }], scope, artifactTracker(), async () => ack(10));
+  assert.equal(result.status, 'delivered');
 });
 
 test('an upload without a Telegram message ID is never reported delivered', async (t) => {

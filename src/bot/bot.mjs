@@ -10,7 +10,7 @@ import net from 'node:net';
 import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './telegram-format.mjs';
 import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
-import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts } from './agent-artifacts.mjs';
+import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts, restrictArtifactScope } from './agent-artifacts.mjs';
 import { appendDelegationProjectContext } from './project-config.mjs';
 import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
 import { createStateStore } from './state-store.mjs';
@@ -262,8 +262,8 @@ function startAgentFileSocket() {
           return;
         }
         if (!route.artifacts) throw new Error('This task has no Telegram file route.');
-        const scope = artifactScope(route.artifactBase, route.workdir, { managedDir: worktreesRoot(), dataDir: DATA_DIR,
-          blockedDirs: privacy.isPrivateAgent(route.agentId) ? [] : privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()) });
+        const scope = privacy.isPrivateAgent(route.agentId) ? route.artifactScope
+          : restrictArtifactScope(route.artifactScope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()));
         const result = await deliverArtifacts(req.files, scope, route.artifacts, (file) => {
           if (agentFileRoutes.get(route.token) !== route) throw new Error('The task has ended.');
           return uploadArtifact(route, file);
@@ -3237,6 +3237,9 @@ async function runTaskBody(task) {
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
+  const artifacts = meta?.shortcutId ? null : artifactTracker();
+  const artifactBase = projectKey !== '_root' && base === PROJECTS_DIR ? null : base;
+  const fileScope = artifacts && artifactScope(artifactBase, cwd, { projectsDir: PROJECTS_DIR, managedDir: worktreesRoot(), dataDir: DATA_DIR });
   const warm = warmAgy.run({call:warmCall,conv:convId,prompt,
     key:JSON.stringify([jobKey,cwd,projectKey,agent.id,model,effort,meta?.generation,meta?.leader]),
     create:token=>({command:'/usr/bin/nice', options:launchOptions(token),
@@ -3244,9 +3247,7 @@ async function runTaskBody(task) {
   });
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
-  const artifacts = meta?.shortcutId ? null : artifactTracker();
-  const artifactBase = projectKey !== '_root' && base === PROJECTS_DIR ? null : base;
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactBase });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
   child.stdin?.on('error', () => {});

@@ -10,11 +10,21 @@ const canonical = (dir) => {
 };
 
 // Snapshot the workspace selected by the bot, never a path supplied in the tool request.
-export function artifactScope(projectDir, workdir, { managedDir, dataDir, blockedDirs = [], register = registeredWorktree } = {}) {
-  const project = canonical(projectDir);
+export function artifactScope(projectDir, workdir, { projectsDir, managedDir, dataDir, blockedDirs = [], register = registeredWorktree } = {}) {
+  let project = canonical(projectDir);
+  if (project && projectsDir) {
+    const root = canonical(projectsDir);
+    // The operator's projects root may be a symlink; a project's folder may not redirect the route.
+    const expected = root && path.resolve(root, path.relative(projectsDir, projectDir));
+    if (!within(root, expected) || project !== expected) project = null;
+  }
   const cwd = canonical(workdir);
-  const workspace = project && cwd && cwd !== project && register(project, cwd) === cwd && isLinkedWorktreeDir(cwd) ? cwd : null;
+  const workspace = project && cwd && cwd === path.resolve(workdir) && cwd !== project && register(project, cwd) === cwd && isLinkedWorktreeDir(cwd) ? cwd : null;
   return { project, workspace, managed: canonical(managedDir), blocked: [dataDir, ...blockedDirs].map(canonical).filter(Boolean) };
+}
+
+export function restrictArtifactScope(scope, blockedDirs) {
+  return { ...scope, blocked: [...scope.blocked, ...blockedDirs.map(canonical).filter(Boolean)] };
 }
 
 export function secretLookingFile(file) {

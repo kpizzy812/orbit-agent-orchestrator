@@ -31,6 +31,16 @@ Switch in one tap with `/agent` (or `ag -a <agent>` in the terminal):
 - Push notifications in Telegram when a reply finishes in `tmux` (`src/bot/notify-hook.mjs` + `~/.gemini/config/hooks.json`)
 - Interactive `tmux` launcher `scripts/ag`
 
+## Link a repository to a project
+
+To tell delegated agents which GitHub repository belongs to a project, add `.orbit-project.json` to the canonical project folder (`<PROJECTS_DIR>/<project>`, not a task worktree):
+
+```json
+{ "linkedRepo": "example-org/example-repo" }
+```
+
+Use a GitHub `owner/repo` identifier, not a URL, path, or credential. The bot reads this optional setting when preparing the delegated agent's prompt. It appends the configured repository and instructs the agent to make code changes on a separate task branch, using its assigned branch if one is already prepared. A missing or invalid config leaves the brief unchanged. This setting does not clone a repository, change a Git remote, provide access, create a worktree, or grant approval for operations such as push, merge, or deploy.
+
 ## Shared bot for a team (pilot)
 
 [Isolation and Mini App](tenant-security.md) · [Client management and doctor](tenant-cli.md)

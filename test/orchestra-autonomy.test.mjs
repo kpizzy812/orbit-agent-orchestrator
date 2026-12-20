@@ -25,9 +25,10 @@ function fixture(t) {
 function harness(dir) {
   let clock = 20 * minute;
   const state = { onboarding: { step: 'done' }, jobs: {} };
-  const launches = [], cards = [], recalls = [];
+  const launches = [], cards = [], recalls = [], alerts = [];
   const make = () => createOrchestra({ state, dir: join(dir, '..'), owner: 25, now: () => clock, save() {}, agents: () => ['agy'], projects: () => ['app', 'other'],
     getProjectDir: () => dir, notifyApproval: async row => { cards.push(row); return { message_id: 1 }; }, sessions: () => [],
+    notifyAutonomy: async rows => { alerts.push(rows.map(x => x.id)); return true; },
     memory: { context: () => '', tool: key => { recalls.push(key); return { items: ['Goal: more first deposits'] }; }, finish() {} },
     scheduler: { list: () => [], tick() {}, observe() {} }, leaderIdle: () => !state.jobs.planner,
     async submit(dest, text, meta) {
@@ -40,7 +41,7 @@ function harness(dir) {
   let bus = make();
   bus.configure({ chatId: 25, threadId: 0, agent: 'agy' });
   const leader = () => ({ leader: true, generation: state.orchestra.generation });
-  return { get bus() { return bus; }, state, launches, cards, recalls, leader, restart() { bus = make(); }, advance(ms) { clock += ms; } };
+  return { get bus() { return bus; }, state, launches, cards, recalls, alerts, leader, restart() { bus = make(); }, advance(ms) { clock += ms; } };
 }
 const add = (h, props = {}) => h.bus.tool(h.leader(), { action: 'backlog_add', project: 'app', title: 'Improve signup', brief: 'Add a local test', depositImpact: 5, ...props });
 const evidence = x => 'Work summary\nORBIT_EVIDENCE ' + JSON.stringify(x);
@@ -114,6 +115,29 @@ test('loss is held instead of retried; stale commits invalidate the whole review
   const { record } = await h.bus.approvals.decide(h.cards[0].id, true, 25);
   assert.equal(record.status, 'failed');
   assert.equal(h.bus.autonomy.summary().backlog[0].review, 'stale');
+});
+
+test('branch changed before batching is blocked and alerts only once', async t => {
+  const dir = fixture(t), h = harness(dir);
+  const item = await add(h);
+  h.bus.autonomy.toggle(true);
+  await h.bus.tick([]);
+  writeFileSync(join(dir, 'example.txt'), 'new');
+  git(dir, 'commit', '-am', 'Result');
+  await h.bus.finish(h.state.jobs[1].active, 'executor-1', evidence({ commit: await readHead(dir) }), true);
+  delete h.state.jobs[1];
+  writeFileSync(join(dir, 'example.txt'), 'uncommitted');
+  h.advance(6 * minute);
+  await h.bus.tick([]);
+  assert.equal(h.cards.length, 0);
+  assert.deepEqual(h.alerts, [[item.id]]);
+  assert.equal(h.bus.autonomy.summary().backlog[0].status, 'blocked');
+  h.advance(20 * minute);
+  await h.bus.tick([]);
+  assert.deepEqual(h.alerts, [[item.id]]);
+  const { entries } = await h.bus.tool(h.leader(), { action: 'journal' });
+  assert.equal(entries[0].expected, 5);
+  assert.equal(entries[0].actual, undefined);
 });
 
 test('critic verifies local file, HEAD and a real delivery receipt independently', async t => {

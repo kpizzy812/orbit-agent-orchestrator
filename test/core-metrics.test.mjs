@@ -22,7 +22,7 @@ const tickPeriod = (end, width) => ({
   email: 'ignored@example.org',
 });
 function fixture(end = epoch) {
-  return { asOf: iso(end), projects: [{ slug, currency: 'USDT', lastDepositAt: iso(end - 2 * HOUR),
+  return { audience: 'real-players-v1', asOf: iso(end), projects: [{ slug, currency: 'USDT', lastDepositAt: iso(end - 2 * HOUR),
     day: tickPeriod(end, DAY), previousDay: tickPeriod(end - DAY, DAY), week: tickPeriod(end, 7 * DAY), previousWeek: tickPeriod(end - 7 * DAY, 7 * DAY),
     bearer: credential }], requestHeaders: { authorization: credential } };
 }
@@ -78,6 +78,14 @@ test('connector rejects malformed or secret-echoing responses and never returns 
   for (const url of ['http://core.example.org', 'https://core.example.org/other', 'https://user:pass@core.example.org', 'https://core.example.org/?q=1']) {
     const core = createCoreMetrics({ ...opts, url, fetchImpl: async () => assert.fail('must not fetch') });
     assert.deepEqual(await core.refresh(), { status: 'misconfigured' });
+  }
+});
+
+test('an older or unfiltered Core response cannot enter the summary or journal', async () => {
+  for (const audience of [undefined, 'all']) {
+    const core = createCoreMetrics({ ...opts, fetchImpl: async () => Response.json({ ...fixture(), audience }) });
+    assert.deepEqual(await core.refresh(), { status: 'unavailable' });
+    assert.equal(await core.at(iso(epoch)), null);
   }
 });
 

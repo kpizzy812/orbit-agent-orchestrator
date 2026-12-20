@@ -174,6 +174,9 @@ test('portfolio/tool/wake context are leader-only and respect sealed project pol
   const prompt = bus.context({ agentId: 'agy', orchestra: { ...lead, automatic: true } }, 'Wake-up');
   assert.match(prompt, /Core metrics at .*demo-game:.*D1\/D7 20%\/20%/s);
   assert.doesNotMatch(prompt, /sealed-game|fixture_metrics/);
+  const voice = bus.voiceContext('What is the conversion?', null);
+  assert.match(voice, /Core metrics at/);
+  assert.doesNotMatch(voice, /orchestra_metrics|sealed-game/);
   const workerPrompt = bus.context({ projectKey: 'demo-game', agentId: 'agy', orchestra: worker }, 'Wake-up');
   assert.doesNotMatch(workerPrompt, /Core metrics at/);
 });

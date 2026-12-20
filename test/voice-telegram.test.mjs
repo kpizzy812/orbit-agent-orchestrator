@@ -72,7 +72,7 @@ for (const [label, admin, sender, key, allowed] of [
   const queue = [], uploads = [];
   let fallbacks = 0;
   const result = await worker.runInNewContext({
-    t: translate, queue, fs, path, Buffer, randomBytes, TMP_DIR: dir, cleanupOldTmp() {}, voiceTranscriptPrefix,
+    t: translate, queue, fs, path, Buffer, AbortController, randomBytes, TMP_DIR: dir, cleanupOldTmp() {}, voiceTranscriptPrefix,
     WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42, ENV: { STT_API_KEY: key },
     msg: { voice: { file_id: 'id' }, from: { id: sender }, caption: '  details  ' },
     ctx: {}, newCtx: {}, isForumChat: false, agent: { id: 'claude', supportsAudio: false },
@@ -97,6 +97,23 @@ for (const [label, admin, sender, key, allowed] of [
   assert.equal(fallbacks, allowed ? 0 : 1);
   assert.equal(path.extname(result.audioPath), '.ogg');
   assert.equal(result.prompt, `${allowed ? 'Hello world' : 'fallback'}\n\nAddition: details`);
+});
+
+test('sealing a project during recognition prevents fallback upload', async () => {
+  let permitted = true;
+  const recognize = vm.runInNewContext(`(async () => {
+    ${block('async function recognizeTelegramAudio', 'const telegramVoicePreparation')}
+    return recognizeTelegramAudio({ voiceSenderId: 42 }, 'file.ogg', { allowed });
+  })()`, {
+    TRUSTED_OWNER: true, ENV: { STT_API_KEY: 'fixture' }, OWNER_ID: 42, allowed: () => permitted,
+    transcribeVoice: async () => { throw Error('provider failed'); },
+    async transcribeTelegramVoice(_file, transcribe) {
+      try { await transcribe({}); } catch { permitted = false; }
+      return { text: null };
+    },
+    transcribeAudioViaFallback: () => assert.fail('sealed audio must not go to fallback'),
+  });
+  assert.equal((await recognize).transcript, null);
 });
 
 test('unexpected STT errors stay private', async () => {

@@ -62,7 +62,7 @@ export function ownerTurn(x) {
 const MERGE_MAX = 8000;
 const mergeable = (a, b) => ownerTurn(a) && ownerTurn(b) && a.orchestra.target && a.orchestra.target === b.orchestra.target &&
   a.jobKey === b.jobKey && Boolean(a.orchestra.voice) === Boolean(b.orchestra.voice) &&
-  a.orchestra.callId === b.orchestra.callId && !a.audioPath && !b.audioPath && !a.attachments && !b.attachments &&
+  a.orchestra.callId === b.orchestra.callId && !a.audioPath && !b.audioPath && !a.telegramVoice && !b.telegramVoice && !a.attachments && !b.attachments &&
   typeof a.prompt === 'string' && typeof b.prompt === 'string';
 
 // An owner turn goes ahead of queued automatic work, FIFO among owner turns. It never preempts the

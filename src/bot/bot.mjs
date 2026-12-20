@@ -1364,7 +1364,7 @@ function resolveReplyTaskOpts(msg, ctx) {
   if (ctx.isTopic && replyId === ctx.threadId) return null;
   const route = getMsgRoute(ctx.chatId, replyId);
   if (!route) return null;
-  const live = route.jobKey ? activeJobs.get(route.jobKey) : null;
+  const live = route.jobKey ? activeJobs.get(route.jobKey) || startingJobs.get(route.jobKey) : null;
   if (live && live.chatId === ctx.chatId && live.statusMsgId === replyId) {
     return {
       jobKeyOverride: live.jobKey,
@@ -1897,7 +1897,7 @@ function findJobById(jobId) {
 
 function getJobsInContext(chatId, threadId) {
   const out = [];
-  for (const job of activeJobs.values()) {
+  for (const job of [...activeJobs.values(), ...startingJobs.values()]) {
     if (job.chatId === chatId && (job.threadId || 0) === (threadId || 0)) out.push(job);
   }
   return out;
@@ -1993,7 +1993,11 @@ function clearQueuedTasksInContext(chatId, threadId) {
     if (loop.chatId === chatId && (loop.threadId || 0) === (threadId || 0)) stopLoop(key);
   }
   for (const [key, q] of queues) {
-    const remaining = q.filter((task) => task.chatId !== chatId || (task.threadId || 0) !== (threadId || 0));
+    const remaining = q.filter(task => {
+      const keep = task.chatId !== chatId || (task.threadId || 0) !== (threadId || 0);
+      if (!keep) cancelTelegramVoice(task);
+      return keep;
+    });
     if (remaining.length) queues.set(key, remaining);
     else queues.delete(key);
   }
@@ -2002,9 +2006,6 @@ function clearQueuedTasksInContext(chatId, threadId) {
 function stopJobsInContext(chatId, threadId) {
   clearQueuedTasksInContext(chatId, threadId);
   let n = 0;
-  for (const { task } of [...startingJobs.values()]) {
-    if (task.chatId === chatId && (task.threadId || 0) === (threadId || 0) && stopJob(task.jobKey, true)) n++;
-  }
   for (const job of getJobsInContext(chatId, threadId)) {
     if (stopJob(job.jobKey, true)) n++;
   }
@@ -2028,6 +2029,7 @@ function findOtherJobInSameCwd(jobKey, cwd) {
 
 function stopJob(jobKey, clearQueue = true) {
   if (clearQueue) {
+    for (const task of queues.get(jobKey) || []) cancelTelegramVoice(task);
     queues.delete(jobKey);
     stopLoop(jobKey);
   }
@@ -2041,11 +2043,13 @@ function stopJob(jobKey, clearQueue = true) {
   if (!job) {
     const start = startingJobs.get(jobKey);
     if (!start) return false;
+    cancelTelegramVoice(start.task);
     start.closeStatus?.();
     skipUnstartedTask(jobKey);
     return true;
   }
   job.stopped = true;
+  if (job.steerTask) cancelTelegramVoice(job.steerTask);
   persistJob(jobKey, null);
   if (!job.steerKillTimer && !job.finishing) {
     signalJob(job, 'SIGTERM');
@@ -2057,6 +2061,7 @@ function stopJob(jobKey, clearQueue = true) {
 
 function stopAllJobs() {
   for (const key of Object.keys(state.loops)) stopLoop(key);
+  for (const q of queues.values()) for (const task of q) cancelTelegramVoice(task);
   queues.clear();
   let count = 0;
   for (const k of [...activeJobs.keys(), ...startingJobs.keys()]) {
@@ -2085,6 +2090,7 @@ function triggerSteer(jobKey, task) {
   const idx = q.findIndex((t) => t.id === task.id);
   if (idx !== -1) q.splice(idx, 1);
   if (start) {
+    cancelTelegramVoice(start.task);
     start.closeStatus?.();
     startingJobs.delete(jobKey);
     task.fastSteer = true;
@@ -2794,7 +2800,8 @@ function runQuickShell(ctx, cmd) {
   });
 }
 
-async function transcribeAudioViaFallback(audioPath) {
+async function transcribeAudioViaFallback(audioPath, signal) {
+  if (signal?.aborted) return null;
   const transcriber = registry.list().find((a) => a.supportsAudio && a.resolvedBin);
   if (!transcriber) return null;
 
@@ -2818,49 +2825,75 @@ async function transcribeAudioViaFallback(audioPath) {
         try { transcriber.parseLine(line, acc); } catch {}
       }
     });
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolve(null); }, 45000);
-    child.on('close', () => { clearTimeout(timer); resolve((acc.finalText || acc.streamed).trim() || null); });
-    child.on('error', () => { clearTimeout(timer); resolve(null); });
+    const kill = () => { try { child.kill('SIGKILL'); } catch {} finish(null); };
+    const timer = setTimeout(kill, 45000);
+    function finish(text) {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', kill);
+      resolve(text);
+    }
+    signal?.addEventListener('abort', kill, { once: true });
+    child.on('close', () => finish((acc.finalText || acc.streamed).trim() || null));
+    child.on('error', () => finish(null));
   });
 }
 
-async function recognizeTelegramAudio(task, audioPath) {
+async function recognizeTelegramAudio(task, audioPath, { allowed = () => true, signal } = {}) {
   const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
-  const stt = sttAllowed ? await transcribeTelegramVoice(audioPath, transcribeVoice) : { text: null, error: null };
-  const transcript = stt.text || (stt.final ? null : await transcribeAudioViaFallback(audioPath));
+  const stt = sttAllowed && allowed() ? await transcribeTelegramVoice(audioPath, (req, opts) => {
+    if (!allowed()) throw new Error('Voice no longer available');
+    return transcribeVoice(req, { ...opts, signal, allowed });
+  }) : { text: null, error: null };
+  const transcript = stt.text || (stt.final || !allowed() ? null : await transcribeAudioViaFallback(audioPath, signal));
   return { transcript, error: stt.error };
 }
 
-const telegramVoicePreparation = new WeakMap(); // serializable media descriptor -> per-agent promise
+const telegramVoicePreparation = new WeakMap(); // serializable media descriptor -> current preparation
 let preparingTelegramVoice = 0;
 
-function prepareTelegramVoice(task, { agent = registry.get(task.agentId), eager = false } = {}) {
+function cancelTelegramVoice(task) {
+  if (task.telegramVoice) telegramVoicePreparation.get(task.telegramVoice)?.controller.abort();
+}
+
+async function prepareTelegramVoice(task, { agent = registry.get(task.agentId), eager = false } = {}) {
   const media = task.telegramVoice;
-  if (!media || privacy.isPrivateAgent(agent.id) || !privacy.check({ project: task.projectKey, agent: agent.id }).ok) return;
+  const permitted = () => !privacy.isPrivateAgent(agent.id) && privacy.check({ project: task.projectKey, agent: agent.id }).ok;
+  if (!media || !permitted()) return;
   const saved = media.prepared;
   if (saved?.agentId === agent.id && (saved.transcript || (saved.audioPath && fs.existsSync(saved.audioPath)))) return saved;
-  let byAgent = telegramVoicePreparation.get(media);
-  if (!byAgent) telegramVoicePreparation.set(media, byAgent = new Map());
-  if (byAgent.has(agent.id)) return byAgent.get(agent.id);
+  const previous = telegramVoicePreparation.get(media);
+  if (previous?.agentId === agent.id) {
+    const result = await previous.promise;
+    if (result?.transcript || (agent.supportsAudio && result?.audioPath) || eager || !previous.eager || previous.controller.signal.aborted) return result;
+    // Retry a failed speculative attempt when the task actually takes its lane.
+    if (telegramVoicePreparation.get(media) === previous) telegramVoicePreparation.delete(media);
+    return prepareTelegramVoice(task, { agent });
+  }
   if (eager && preparingTelegramVoice >= 2) return;
+  previous?.controller.abort();
+  const controller = new AbortController();
+  const allowed = () => !controller.signal.aborted && permitted();
   preparingTelegramVoice++;
-  const preparation = (async () => {
-    const audioPath = await downloadTelegramFile(media.fileId, media.ext, '', media.voice);
+  const promise = (async () => {
+    const audioPath = media.audioPath && fs.existsSync(media.audioPath) ? media.audioPath
+      : await downloadTelegramFile(media.fileId, media.ext, '', media.voice);
+    if (!allowed()) return {};
+    // Persist the downloaded file as soon as possible; a restarted gateway may not
+    // otherwise have permission to redownload the recording.
+    media.audioPath = audioPath;
+    saveState(state);
     if (agent.supportsAudio) return { audioPath };
-    // Recheck privacy after the download, before sending audio to any speech service.
-    if (!privacy.check({ project: task.projectKey, agent: agent.id }).ok) return {};
-    return { audioPath, ...await recognizeTelegramAudio(task, audioPath) };
+    return { audioPath, ...await recognizeTelegramAudio(task, audioPath, { allowed, signal: controller.signal }) };
   })().then(prepared => {
+    if (!allowed()) return {};
     if (prepared.transcript || (agent.supportsAudio && prepared.audioPath)) {
-      // A restarted gateway may no longer authorize the old file ID. Retain completed
-      // preparation in the private job state so queued/steered voice can still start.
       media.prepared = { agentId: agent.id, ...prepared };
       saveState(state);
     }
     return prepared;
   }).catch(() => ({})).finally(() => { preparingTelegramVoice--; });
-  byAgent.set(agent.id, preparation);
-  return preparation;
+  telegramVoicePreparation.set(media, { agentId: agent.id, controller, promise, eager });
+  return promise;
 }
 
 function telegramAudioPrompt(audioPath, caption) {
@@ -3026,6 +3059,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     const q = getQueue(jobKey);
     q.push(task);
     persistJob(jobKey, null);
+    if (task.telegramVoice) prepareTelegramVoice(task, { eager: true });
     await tgSend(ctx.chatId, ctx.threadId, DRAIN_NOTICE,
       task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}
     ).catch(() => null);
@@ -3082,7 +3116,7 @@ async function runTaskBody(task) {
   if (!task.workId) task.workId = randomUUID().slice(0, 12);
   if (!task.workType) task.workType = classifyTask(displayTitle || task.prompt || '', projectKey);
   const jobId = jobSeq++;
-  const starting = { task, jobId };
+  const starting = { task, jobId, jobKey, chatId, threadId, projectKey, agentId, parallelInTopic, startedAt: Date.now(), latestAction: t('Thinking...') };
   const ownsStart = () => startingJobs.get(jobKey) === starting;
   startingJobs.set(jobKey, starting);
   persistJob(jobKey, task);
@@ -3116,6 +3150,7 @@ async function runTaskBody(task) {
   const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
   const cwd = registeredWorktree(base, task.workdir) || base;
   if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return skipUnstartedTask(jobKey);
+  starting.cwd = cwd;
   const launchBranch = branchName(cwd);
   const label = getProjectLabel(projectKey);
   const baseTag = `${label} · ${agent.shortName}`;
@@ -3244,6 +3279,8 @@ async function runTaskBody(task) {
         return tg('deleteMessage', { chat_id: chatId, message_id: sent.message_id }).catch(() => {});
       }
       statusMsgId = sent.message_id;
+      starting.statusMsgId = statusMsgId;
+      starting.convId = convId;
       if (current?.task === task) current.statusMsgId = statusMsgId;
       recordMsgRoutes(chatId, [statusMsgId], current?.convId || convId, projectKey, agent.id, cwd, jobKey);
       if (state.jobs[jobKey]?.active?.id === task.id) {
@@ -4887,6 +4924,7 @@ async function handleCallback(cq) {
     const found = findQueuedTaskById(id);
     if (found) {
       found.q.splice(found.idx, 1);
+      cancelTelegramVoice(found.task);
       persistJob(found.jobKey);
       await answer(t('Removed from the queue'));
       await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: t('❌ Message cancelled.') }).catch(() => {});
@@ -6129,6 +6167,7 @@ const tmaApi = {
     if (!found) throw Object.assign(new Error(t('The message was already handled or cancelled')), { status: 409 });
     if (action === 'cancel') {
       found.q.splice(found.idx, 1);
+      cancelTelegramVoice(found.task);
       persistJob(found.jobKey);
       return { ok: true, result: 'cancelled' };
     }

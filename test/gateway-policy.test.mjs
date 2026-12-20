@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { authorizeWorkerRequest, collectFileIds } from '../src/gateway/gateway-policy.mjs';
+import { authorizeWorkerRequest, collectFileIds, recoveredOwnerVoiceIds } from '../src/gateway/gateway-policy.mjs';
 
 const files = new Set(['my-file']);
 const callbacks = new Set(['my-callback']);
@@ -48,4 +48,11 @@ test('requires a delivered callback and file for each worker', () => {
   assert.equal(authorize('downloadFile', { file_path: 'files/other-file' }), false);
   assert.deepEqual(collectFileIds({ photo: [{ file_id: 'a' }], voice: { file_id: 'b' }, document: { file_id: 'c' } }), ['a', 'b', 'c']);
   assert.deepEqual(collectFileIds({ video: { file_id: 'v' }, video_note: { file_id: 'n' }, animation: { file_id: 'g' } }), ['v', 'n', 'g']);
+});
+
+test('only trusted owner voice file IDs are allowed to resume from worker state', () => {
+  const voice = (fileId, voiceSenderId = 123) => ({ voiceSenderId, telegramVoice: { fileId } });
+  const pending = [{ active: voice('active'), steer: voice('interrupt'), queued: [voice('queued'), voice('other', 456), voice('active')] }];
+  assert.deepEqual(recoveredOwnerVoiceIds(pending, 123, false), []);
+  assert.deepEqual(recoveredOwnerVoiceIds(pending, 123, true), ['active', 'interrupt', 'queued']);
 });

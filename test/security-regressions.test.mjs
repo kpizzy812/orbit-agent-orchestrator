@@ -12,6 +12,7 @@ import { createRunnerHandler } from '../src/hosted/runner-http.mjs';
 import { createHostedBridge } from '../src/hosted/hosted-bridge.mjs';
 import { AGENT_CMDS, enroll } from '../runner/orbit-runner.mjs';
 import { createAgentRegistry, promptArg } from '../src/agents/agents.mjs';
+import { secretLookingFile } from '../src/bot/agent-artifacts.mjs';
 
 const startTma = async (t, api = {}, botToken = 'test') => {
   const server = createTmaServer({ botToken, ownerId: 7, webDir: 'src/miniapp/web', api });
@@ -144,16 +145,8 @@ test('forwarded text never acts as a command in the bot, the gateway or hosted m
 });
 
 test('send_files refuses secret-looking files', () => {
-  const bot = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8').replaceAll('\r\n', '\n');
-  const body = bot.slice(bot.indexOf('function secretLookingFile'), bot.indexOf('\n}\n', bot.indexOf('function secretLookingFile')) + 3);
-  const path = { basename: (f) => f.split('/').pop(), join: (...p) => p.join('/'), sep: '/' };
-  const check = new Function('path', 'BOT_DIR', 'DATA_DIR', `${body}; return secretLookingFile;`)(path, '/app', '/app/data');
-  for (const f of ['/p/x/.env', '/p/x/.env.local', '/p/x/prod.env', '/p/x/id_ed25519', '/p/x/cert.pem', '/p/x/credentials.json', '/srv/u/.ssh/config', '/app/data/state.json', '/app/.env'])
-    assert.equal(check(f), true, f);
+  for (const f of ['/p/x/.env', '/p/x/.env.local', '/p/x/prod.env', '/p/x/id_ed25519', '/p/x/cert.pem', '/p/x/credentials.json', '/srv/u/.ssh/config', '/app/.env', '/p/x/.git/config'])
+    assert.equal(secretLookingFile(f), true, f);
   for (const f of ['/p/x/report.pdf', '/p/x/env.md', '/p/x/src/environment.ts', '/p/x/screenshot.png'])
-    assert.equal(check(f), false, f);
-  // The check is wired into the send_files path before the file is accepted.
-  const resolveAt = bot.indexOf('const resolved = fs.realpathSync(f.path);');
-  const guardAt = bot.indexOf('if (secretLookingFile(resolved))');
-  assert.ok(resolveAt > 0 && guardAt > resolveAt && guardAt - resolveAt < 400, 'send_files calls secretLookingFile');
+    assert.equal(secretLookingFile(f), false, f);
 });

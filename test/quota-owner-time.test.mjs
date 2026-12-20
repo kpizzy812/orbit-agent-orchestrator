@@ -102,7 +102,7 @@ test('provider time parsing stays intact and summary/notifications format in own
   assert.equal(clockText(DEC_2140_UTC, 'UTC+3', Date.UTC(2026, 11, 17, 21, 0)), '00:40');
   const svc = createUsageService({
     ledger: { records: () => [] },
-    getUsage: () => ({ fiveHour: { used: 0.5, resetsAt: DEC_2140_UTC }, week: { used: 0.2, resetsAt: DEC_2140_UTC + 86_400_000 } }),
+    getUsage: () => ({ at: now, fiveHour: { used: 0.5, resetsAt: DEC_2140_UTC }, week: { used: 0.2, resetsAt: DEC_2140_UTC + 86_400_000 } }),
     now: () => now,
   });
   const snap = usageSnapshot(svc, { now, deferred: [{ id: 'd1', dest: { project: 'app' }, type: 'bug', wakeAt: DEC_2140_UTC + 60_000 }] });

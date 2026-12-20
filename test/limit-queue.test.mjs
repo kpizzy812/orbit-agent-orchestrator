@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { backoffMs, classifyLimit, detectLimit, dropWaiting, forceNow, holdEntry, LIMIT_DEFAULTS, limitStore, limitSummary,
-  priorityOf, recordUsage, rejectedReset, runLimitTick, summaryText, usageBlocks, usageOf, waitingEntries } from '../src/bot/limit-queue.mjs';
+  priorityOf, recordUsage, rejectedReset, runLimitTick, summaryText, usageBlocks, usageLine, usageOf, waitingEntries } from '../src/bot/limit-queue.mjs';
 import { parseResetAt } from '../src/bot/quota-pause.mjs';
 
 process.env.ORBIT_LANG = 'en';
@@ -76,12 +76,25 @@ test('usage windows: read from the event, block a wave on the last percents only
   assert.equal(usage.fiveHour.used, 0.93);
   assert.equal(usageBlocks(usage, NOW).window, 'five_hour');
   assert.equal(usageBlocks(usage, NOW + 2 * 60 * MIN), null); // the window reset since that reading
-  assert.equal(usageBlocks({ fiveHour: { used: 0.5, resetsAt: NOW + MIN }, week: { used: 0.99, resetsAt: NOW + 9e8 } }, NOW).window, 'week');
+  assert.equal(usageBlocks({ at: NOW, fiveHour: { used: 0.5, resetsAt: NOW + MIN }, week: { used: 0.99, resetsAt: NOW + 9e8 } }, NOW).window, 'week');
   assert.equal(usageBlocks(null, NOW), null);
   assert.equal(usageOf({ status: 'allowed' }, NOW), null);
   const state = {};
   recordUsage(state, info, NOW);
   assert.equal(state.limitQueue.usage.fiveHour.used, 0.93);
+});
+
+test('a partial Claude observation does not erase or refresh the other window', () => {
+  const state = {};
+  const resetsAt = (NOW + 4 * 60 * MIN) / 1000;
+  recordUsage(state, { unifiedWindows: { seven_day: { utilization: 0.98, resetsAt } } }, NOW, 'work');
+  const partial = { unifiedWindows: { five_hour: { utilization: 0.02, resetsAt } } };
+  const usage = recordUsage(state, partial, NOW + 50 * MIN, 'work');
+  assert.equal(usage.week.at, NOW);
+  assert.match(usageLine(usage, NOW + 51 * MIN), /5 hours 2%, week 98%/);
+  assert.match(usageLine(usage, NOW + 61 * MIN), /5 hours 2%, week reading stale/);
+  assert.equal(usageBlocks(usage, NOW + 61 * MIN), null);
+  assert.equal(recordUsage(state, partial, NOW + 51 * MIN, 'personal').week, null);
 });
 
 test('queue survives a restart (plain JSON) and keeps no prompt or secrets', () => {
@@ -218,13 +231,27 @@ test('different accounts are probed separately and one open account does not rel
   assert.deepEqual(out.resumed, ['job1']);
 });
 
+test('Claude usage does not hold Codex, Gemini, Antigravity, or another Claude subscription', async () => {
+  const state = {};
+  const now = NOW + 61 * MIN + LIMIT_DEFAULTS.slackMs;
+  const rateLimit = { unifiedWindows: { seven_day: { utilization: 0.98, resetsAt: (now + 5 * 60 * MIN) / 1000 } } };
+  recordUsage(state, rateLimit, now - MIN, 'work');
+  hold(state, 1, { info: { sub: 'work' } });
+  hold(state, 2, { info: { sub: 'personal' } });
+  for (const [i, agentId] of ['codex', 'gemini', 'agy'].entries()) hold(state, i + 3, { task: { agentId } });
+  const deps = mkDeps({ probe: async () => ({ ok: true }) });
+  assert.deepEqual((await runLimitTick(state, deps, now)).resumed, ['job2', 'job3', 'job4', 'job5']);
+  assert.equal(limitStore(state).deferred.window, 'week');
+  assert.doesNotMatch(summaryText(state, 'UTC', now + 60 * MIN), /window is 98% full/);
+});
+
 test('summary: one compact line with time zone, count, and the usage; force and drop', () => {
   const state = {};
   for (let n = 1; n <= 3; n++) hold(state, n, { info: { until: D(2026, 12, 17, 15, 20), limitKind: 'five_hour' } });
   recordUsage(state, { unifiedWindows: { five_hour: { utilization: 1, resetsAt: 1, status: 'rejected' }, seven_day: { utilization: 0.68, resetsAt: 9e9, status: 'allowed' } } }, NOW);
   const text = summaryText(state, 'Europe/Berlin', NOW);
   assert.match(text, /Claude limit \(5-hour\) until 17\.12 16:20 UTC\+1: 3 tasks on pause/);
-  assert.match(text, /Usage: 5 hours 100%, week 68%/);
+  assert.match(text, /Claude usage \(percent used\): 5 hours reading stale, week 68%/);
   assert.equal(text.split('\n')[0].includes('SECRET'), false);
   assert.equal(limitSummary(state, NOW).waiting, 3);
   assert.equal(forceNow(state, NOW), 3);

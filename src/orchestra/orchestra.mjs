@@ -1,6 +1,6 @@
 import { data, t } from '../i18n.mjs';
 import { createSoul, isSoulMode, normalizeSoulMode } from './soul.mjs';
-import { validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
+import { CODEX_VISUAL_MODEL, validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
 import { sentenceEnd, speechText } from '../miniapp/web/speech.js';
 import { createApprovals } from './orchestra-approvals.mjs';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,8 @@ const REPORT_LIMIT = 3200;
 // One instance per owner. Only trusted, in-process code can create a leader route.
 export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, maxHeavy = defaultMaxHeavy, privacy = openPrivacy, usage = null,
   // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
-  explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model }) {
+  explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model,
+  providerLimited = (id, at) => quotaHeldUntil(state, id, at) > 0 }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
@@ -218,13 +219,29 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     for (const e of [...outbox()]) if ((e.nextAt || 0) <= now() && !s.delivered?.includes(e.id)) await attempt(e);
     s.outbox = outbox().filter(e => !s.delivered?.includes(e.id));
   }
+  function autoWorker(route, project) {
+    const ready = agents();
+    const at = now();
+    const permitted = id => ready.includes(id) &&
+      (!route.fastVoice || (route.voiceWorkers || ['agy', 'codex']).includes(id)) &&
+      privacy.checkDispatch({ leaderAgent: s.agent, project, agent: id }).ok;
+    const codex = permitted('codex');
+    const codexLimited = codex && providerLimited('codex', at);
+    if (codex && !codexLimited) return 'codex';
+    if (codexLimited && permitted('claude') && !providerLimited('claude', at)) return 'claude';
+    if (permitted('agy') && !providerLimited('agy', at)) return 'agy';
+    throw new Error(t('No automatic executor is installed, allowed and within limits for this project. The task was not started.'));
+  }
   async function tool(route, args) {
     const { action, target, text } = args;
+    const auto = action === 'delegate' && (args.agent === undefined || args.agent === 'auto');
     // Check the agent before effort/model: an unknown id must not surface as an effort error.
-    if (action === 'delegate' && route.leader === true) {
+    if (action === 'delegate' && route.leader === true && !auto) {
       requireThat(typeof args.agent === 'string' && agents().includes(args.agent), explainAgent(String(args.agent ?? '')));
       if (typeof args.model === 'string') args = { ...args, model: resolveModel(args.agent, args.model) };
     }
+    requireThat(!auto || (!Object.hasOwn(args, 'model') && !Object.hasOwn(args, 'effort')), t('Choose an explicit agent to set a model or effort.'));
+    if (Object.hasOwn(args, 'visual')) requireThat(action === 'delegate' && typeof args.visual === 'boolean', t('visual is only available in delegate.'));
     if (Object.hasOwn(args,'effort')) {
       requireThat(action === 'delegate', t('effort is only available in delegate.'));
       validateDelegateEffort(args.agent,args.effort);
@@ -294,7 +311,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (action === 'delegate') {
         requireThat(route.leader && projects().includes(args.project), t('Delegation is only possible from the orchestrator into an existing project.'));
         requireThat(privacy.visibleTo({ viewerAgent: s.agent, project: args.project }), t('Project {project} is private: the cloud orchestrator cannot see or delegate to it. The owner can switch to the private orchestrator in /private.', { project: args.project }));
-        dest = { project: args.project, agent: args.agent, id: null };
+        dest = { project: args.project, agent: auto ? autoWorker(route, args.project) : args.agent, id: null };
       } else {
         dest = notice ? leader() : resolve(route, target);
         requireThat(!chain.includes(target), t('Circular delivery is not allowed.'));
@@ -311,13 +328,14 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       // Provenance of this hop, never an authorization supplied by the caller.
       const ownerDirected = route.leader === true && !route.automatic && !route.workerNotice &&
         !route.from && !route.meeting && !route.deliveryId && !route.chain?.length && chain.length === 1;
+      const model = args.model ?? (action === 'delegate' && dest.agent === 'codex' && args.visual === true ? CODEX_VISUAL_MODEL : undefined);
       const meta = { chain, from, replyTo, automatic:true,
         // The worker may run in another project or topic. Pin its one-shot reply
         // to the originating leader route, not the selection at completion.
         ...(replyTo === LEAD && route.projectKey && route.projectKey !== '_root' ? {returnProject:route.projectKey} : {}),
         ...(route.fastVoice ? {voiceWorker:true} : {}),
         ...(args.effort !== undefined ? {effort:args.effort} : {}),
-        ...(args.model !== undefined ? {model:args.model} : {}),
+        ...(model !== undefined ? {model} : {}),
         // send to a session id always reaches that session (queued if busy); only delegate or an explicit newSession forks.
         ...(action === 'send' && args.newSession !== true ? {continueSession:true} : {}),
         ...(ownerDirected ? { ownerDirected:true } : {}),
@@ -327,7 +345,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       };
       // Subscription forecast: advice for the leader, and with USAGE_PLAN=enforce a stored task with a timer at the reset while the window cannot take it.
       let usageNote = null;
-      if (action === 'delegate' && usage && usage.mode !== 'off' && route.leader) {
+      // The forecast is based on the Claude subscription; it cannot tell whether an auto-selected Codex/AGY run fits.
+      if (action === 'delegate' && usage && usage.mode !== 'off' && route.leader && (!auto || dest.agent === 'claude')) {
         const family = /opus|sonnet|haiku/i.exec(String(args.model || ''))?.[0]?.toLowerCase() || null;
         const fc = usage.forecast({ type: usage.classify(text, args.project), family })?.f;
         if (fc?.known) {
@@ -342,6 +361,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
               ...(alt?.decision === 'downgrade' ? { suggest: alt.model } : {}) }, now());
             log('usage_deferred', targetOf(route), args.project);
             return { deferred: true, id: entry.id, wakeAt: entry.wakeAt, long: entry.wakeAt - now() > 86_400_000, ...(entry.suggest ? { suggest: entry.suggest } : {}),
+              ...(auto ? { executor: dest.agent } : {}),
               usage: usageNote, note: t('The task is stored and will start by itself after the window reset ({forecast}). A lighter model may fit now: delegate again with model sonnet or haiku.', { forecast: usageNote.text }) };
           }
         }
@@ -354,7 +374,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         ? await launch(dest, text, meta, typeof args.heavy === 'boolean' ? args.heavy : looksHeavy(text))
         : await dispatch(dest, text, meta);
       log(action, from, target || args.project);
-      if (usageNote && result && typeof result === 'object') return { ...result, usage: usageNote };
+      if (auto || (usageNote && result && typeof result === 'object')) {
+        return { ...result, ...(auto ? { executor: dest.agent } : {}), ...(usageNote ? { usage: usageNote } : {}) };
+      }
       return notice ? { ...result, replyRequested:Boolean(replyTo) } : result;
     }
     requireThat(route.leader, t('Orchestrator only.'));
@@ -389,6 +411,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         if (usageLine) parts.push(usageLine);
         parts.push(t(`Only the server speaks and verifies the voice code. Never request, repeat or accept a code yourself. voicePrompted — wait for the owner's decision.`));
         parts.push(t(`For a push, merge, deploy or release via send/delegate, pass approval: the exact action, project, branch/version and environment, up to 240 characters. Do not include secrets. pending means waiting for the owner's button, not a launch. Do not duplicate a request without approval.`));
+        parts.push(t('For new work, omit agent in delegate unless the owner picked a provider or the task needs a specific model. Set visual:true only if the task requires inspecting or reasoning about actual images, screenshots or video frames; implementing UI or using browser tools alone is not visual analysis. Automatic routing does not grant approval or retry work on another provider.'));
         parts.push(t(`Parallelism: maximize it. Split the work into independent tasks and start them at the same time, each in its own session, so the subscription limits are fully used. A send to a session id always goes to that session: if it is busy, the message waits in its queue or joins it. A new independent task is started with delegate: if the project/agent is busy, it starts in a new parallel session in its own git worktree (the result says newSession). Pass newSession:true in send only in the rare case when you need a new branch forked from that session. Chain only tasks that truly depend on each other. Do not pile independent tasks into one session's queue. Parallel sessions work on separate branches: say in the brief what to deliver and merge only with the owner's approval.`));
         parts.push(t('Heavy tasks (headless browser, render, Blender, long tests) run at most MAX_HEAVY at a time: delegate detects them or takes heavy:true/false; a queued one starts by itself and its result still returns to you. Every delegated result is delivered to you with retries even if the task ends quickly; a long report comes as its beginning and end plus a report id: read the rest with orchestra_report.'));
         parts.push(t('Give the result right here. For details, cite only the address from delivery; do not guess a topic from the project or agent. A route does not confirm delivery.'));
@@ -547,7 +570,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const target = meta.leader ? LEAD : (meta.target || convId);
     // The agent's last message may be a service line ("commit done"): then the earlier substantive text is the report.
     const picked = ok ? pickAnswer(answer, extra.streamed) : answer;
-    const full = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const clean = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const full = extra.fileReceipt && clean !== '[QUIET]' ? `${clean}\n\n${extra.fileReceipt}` : clean;
     const reportId = full.length > 1000 ? reports.save(task.id, full) : null;
     const text = headTail(full, REPORT_LIMIT, omitted => reportId ? t('\n…[{omitted} characters omitted; full report {id}]…\n', { omitted, id: reportId }) : t('\n…[{omitted} characters omitted]…\n', { omitted }));
     const reference = reportId && (full.length > REPORT_LIMIT || picked !== answer) ? reportId : null;

@@ -57,6 +57,22 @@ test('obvious negation or a question keeps harmless tasks running; ambiguous one
   assert.equal(tasks.length, 3);
 });
 
+test('a descriptive brief reaches its worker unchanged but an action still needs the owner card', async () => {
+  const { tasks, cards, bus, leader } = fixture();
+  const text = 'Inspect the deployment pipeline; do not run ./deploy.sh.';
+  await bus.tool(leader(), { action: 'send', target: 'w1', text });
+  assert.equal(tasks.length, 1);
+  assert.ok(tasks[0].prompt.includes(text));
+  assert.equal(cards.length, 0);
+
+  const actual = 'Inspect the deployment pipeline; then run ./deploy.sh.';
+  await assert.rejects(bus.tool(leader(), delegate(actual)), blocked);
+  const result = await bus.tool(leader(), delegate(actual, { approval: 'Run the deploy script for app' }));
+  assert.equal(result.status, 'pending');
+  assert.equal(cards.length, 1);
+  assert.equal(tasks.length, 1);
+});
+
 test('worker routes and worker notices are not affected by the leader precheck', async () => {
   const { state, tasks, bus, leader } = fixture();
   state.orchestra.peers = 'on';

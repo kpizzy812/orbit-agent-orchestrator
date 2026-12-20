@@ -7,6 +7,20 @@ import { fileURLToPath } from 'node:url';
 import { toolkitMcpServers } from '../toolkit/config.mjs';
 import { withVastPrompt } from '../vast/vast-prompt.mjs';
 
+export const CODEX_CODE_MODEL = 'gpt-6.2-sol';
+export const CODEX_VISUAL_MODEL = 'gpt-6.3-astra';
+export const CODEX_CODE_EFFORT = 'high';
+
+// A fresh unconfigured run gets the Orbit defaults. A resume keeps the CLI session's
+// model/effort; null is an explicit request to leave that option to the CLI.
+export function codexLaunchDefaults({ convId, model, effort }) {
+  const selectedModel = model === undefined && !convId ? CODEX_CODE_MODEL : model;
+  return {
+    model: selectedModel,
+    effort: effort === undefined && !convId && selectedModel === CODEX_CODE_MODEL ? CODEX_CODE_EFFORT : effort,
+  };
+}
+
 const commonEfforts = ['low', 'medium', 'high', 'xhigh'];
 const delegateLevels = {
   agy: ['none', ...commonEfforts, 'max'],
@@ -402,11 +416,12 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
       tmuxCmd: 'codex resume --last || codex',
       supportsAudio: false,
       supportsImage: true,
-      supportsEffort: false,
+      supportsEffort: true,
       listModels(resolvedBin) {
         return fetchCodexModels(resolvedBin);
       },
       buildArgs({ prompt, convId, imagePath, model, effort }) {
+        ({ model, effort } = codexLaunchDefaults({ convId, model, effort }));
         const args = ['exec'];
         if (convId) args.push('resume', convId);
         args.push(
@@ -456,8 +471,10 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
               acc.action = t('✍️ Writing the reply...');
             }
           }
-        } else if (evt.type === 'turn.failed') {
-          acc.status = 'ERROR';
+        } else if (evt.type === 'error' || evt.type === 'turn.failed') {
+          const detail = evt.error?.message ?? evt.message;
+          if (typeof detail === 'string') acc.cliError = detail.slice(-4000);
+          if (evt.type === 'turn.failed') acc.status = 'ERROR';
         } else if (evt.type === 'turn.completed') {
           acc.status = 'SUCCESS';
           if (evt.usage) {
@@ -546,6 +563,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
         return fetchCodexModels(findBinary(codexCliBin));
       },
       buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt }) {
+        ({ model, effort } = codexLaunchDefaults({ convId, model, effort }));
         const mergedDisallowed = [...new Set([...(Array.isArray(disallowedTools) ? disallowedTools : []), 'WebSearch'])];
         const mergedSettings = settings && typeof settings === 'object'
           ? { ...settings, env: { ...proxySettings.env, ...(settings.env || {}) } }

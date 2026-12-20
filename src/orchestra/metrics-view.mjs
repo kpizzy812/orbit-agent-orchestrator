@@ -4,6 +4,7 @@ import { conversion, metricDelta, metricsAnomalies } from './core-metrics.mjs';
 const shown = value => value ?? '—';
 const pct = value => value === null ? null : `${Math.round(value * 10_000) / 100}%`;
 const signed = value => value === null ? '—' : Number(value) > 0 ? `+${value}` : String(value);
+const liveDelta = (current, previous) => metricDelta(current, previous, { matureRetention: true });
 const headline = ({ newPlayers, firstDeposits, deposits, depositAmount, payoutAmount }) =>
   ({ newPlayers, firstDeposits, deposits, depositAmount, payoutAmount });
 
@@ -15,8 +16,8 @@ export function metricsView({ status, snapshot }, { project, allowsProject, inac
     const { slug, currency, lastDepositAt, day, week, previousDay, previousWeek } = row;
     return {
       slug, currency, ...(project ? { lastDepositAt, day, previousDay, week, previousWeek } : { day: headline(day), week: headline(week) }),
-      dayDelta: project ? metricDelta(day, previousDay) : headline(metricDelta(day, previousDay)),
-      weekDelta: project ? metricDelta(week, previousWeek) : headline(metricDelta(week, previousWeek)),
+      dayDelta: project ? liveDelta(day, previousDay) : headline(liveDelta(day, previousDay)),
+      weekDelta: project ? liveDelta(week, previousWeek) : headline(liveDelta(week, previousWeek)),
       ...(status === 'fresh' ? { anomalies: metricsAnomalies(row, snapshot.asOf, inactiveHours) } : {}),
     };
   }) };
@@ -32,11 +33,11 @@ export function metricsContext({ status, snapshot }, { allowsProject, query = ''
   const priority = row => Number(row.slug === project) * 2 + Number(query.includes(row.slug));
   rows.sort((a, b) => priority(b) - priority(a) || a.slug.localeCompare(b.slug));
   const lines = rows.slice(0, 4).map(({ slug, currency, day, previousDay, week, previousWeek }) => {
-    const d = metricDelta(day, previousDay), w = metricDelta(week, previousWeek);
+    const d = liveDelta(day, previousDay), w = liveDelta(week, previousWeek);
     return t('{slug}: 24h new {newPlayers}, first deposits {first}, deposits {deposits} ({dayAmount} {currency}, change {dayDelta}), payouts {payout}, mature conversion {conversion}, D1/D7 {d1}/{d7}; 7d deposits {weekDeposits} ({weekAmount} {currency}, change {weekDelta}).', {
       slug, newPlayers: shown(day.newPlayers), first: shown(day.firstDeposits), deposits: shown(day.deposits), dayAmount: shown(day.depositAmount), currency,
-      dayDelta: signed(d.depositAmount), payout: shown(day.payoutAmount), conversion: shown(pct(conversion(day))), d1: day.retention?.d1?.percent == null ? '—' : `${day.retention.d1.percent}%`,
-      d7: day.retention?.d7?.percent == null ? '—' : `${day.retention.d7.percent}%`, weekDeposits: shown(week.deposits), weekAmount: shown(week.depositAmount), weekDelta: signed(w.depositAmount),
+      dayDelta: signed(d.depositAmount), payout: shown(day.payoutAmount), conversion: shown(pct(conversion(day))), d1: day.matureRetention?.d1?.percent == null ? '—' : `${day.matureRetention.d1.percent}%`,
+      d7: day.matureRetention?.d7?.percent == null ? '—' : `${day.matureRetention.d7.percent}%`, weekDeposits: shown(week.deposits), weekAmount: shown(week.depositAmount), weekDelta: signed(w.depositAmount),
     });
   });
   const alerts = status === 'fresh' ? rows.flatMap(row => metricsAnomalies(row, snapshot.asOf, inactiveHours)) : [];

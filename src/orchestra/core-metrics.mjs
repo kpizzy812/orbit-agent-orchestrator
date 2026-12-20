@@ -3,6 +3,7 @@ import { isAbsolute } from 'node:path';
 
 export const HOUR = 60 * 60_000;
 export const DAY = 24 * HOUR;
+export const RETENTION_LAG = Object.freeze({ d1: 2 * DAY, d7: 8 * DAY });
 const MAX_BYTES = 512 * 1024;
 const MAX_PROJECTS = 100;
 export const validMetricSlug = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value);
@@ -24,6 +25,20 @@ function fields(data, keys, valid) {
   }));
 }
 
+function retentionCohorts(raw, window) {
+  return Object.fromEntries(Object.entries(RETENTION_LAG).map(([key, lag]) => {
+    const row = raw?.[key];
+    if (row === null) return [key, null];
+    const sample = fields(row, ['eligible', 'returned'], count);
+    check(sample.eligible !== null && sample.returned !== null && sample.returned <= sample.eligible);
+    const percent = sample.eligible ? Math.round(sample.returned / sample.eligible * 10_000) / 100 : null;
+    if (!window) return [key, { ...sample, percent }];
+    const { from, toExclusive } = row;
+    check(utc(from) && utc(toExclusive) && Date.parse(from) === window.end - window.duration - lag && Date.parse(toExclusive) === window.end - lag);
+    return [key, { from, toExclusive, ...sample, percent }];
+  }));
+}
+
 function period(raw, end, duration) {
   const counts = fields(raw, countFields, count);
   const amounts = fields(raw, amountFields, amount);
@@ -37,14 +52,10 @@ function period(raw, end, duration) {
     check(sample.signups === sample.eligibleSignups && (sample.firstDeposits === null || sample.firstDeposits <= sample.eligibleSignups));
     funnel = { from, toExclusive, ...sample };
   }
-  const retention = raw.retention === null ? null : Object.fromEntries(['d1', 'd7'].map(day => {
-    const row = raw.retention?.[day];
-    if (row === null) return [day, null];
-    const sample = fields(row, ['eligible', 'returned'], count);
-    check(sample.eligible !== null && sample.returned !== null && sample.returned <= sample.eligible);
-    return [day, { ...sample, percent: sample.eligible ? Math.round(sample.returned / sample.eligible * 10_000) / 100 : null }];
-  }));
-  return { from, toExclusive, ...counts, ...amounts, funnel, retention };
+  const retention = raw.retention === null ? null : retentionCohorts(raw.retention);
+  // Older Core releases can still supply financial metrics, but cannot claim matured retention.
+  const matureRetention = raw.matureRetention === undefined ? { d1: null, d7: null } : retentionCohorts(raw.matureRetention, { end, duration });
+  return { from, toExclusive, ...counts, ...amounts, funnel, retention, matureRetention };
 }
 
 function parseSnapshot(raw, asOf, now) {
@@ -158,10 +169,11 @@ const difference = (value, previous) => value === null || previous === null ? nu
 export const conversion = period => rate(period.funnel?.firstDeposits, period.funnel?.eligibleSignups);
 const points = (value, previous) => value === null || previous === null ? null : Math.round((value - previous) * 10_000) / 100;
 
-export function metricDelta(value, previous) {
+export function metricDelta(value, previous, { matureRetention = false } = {}) {
+  const cohorts = matureRetention ? 'matureRetention' : 'retention';
   const diff = (keys, fn) => Object.fromEntries(keys.map(k => [k, fn(value[k], previous[k])]));
-  const d = key => points(rate(value.retention?.[key]?.returned, value.retention?.[key]?.eligible),
-    rate(previous.retention?.[key]?.returned, previous.retention?.[key]?.eligible));
+  const d = key => points(rate(value[cohorts]?.[key]?.returned, value[cohorts]?.[key]?.eligible),
+    rate(previous[cohorts]?.[key]?.returned, previous[cohorts]?.[key]?.eligible));
   return { ...diff(countFields, difference), ...diff(amountFields, deltaAmount), conversionPp: points(conversion(value), conversion(previous)), d1Pp: d('d1'), d7Pp: d('d7') };
 }
 

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createCoreMetrics, metricsAnomalies, metricDelta, DAY, HOUR } from '../src/orchestra/core-metrics.mjs';
+import { createCoreMetrics, metricsAnomalies, metricDelta, DAY, HOUR, RETENTION_LAG } from '../src/orchestra/core-metrics.mjs';
 import { createOrchestra } from '../src/orchestra/orchestra.mjs';
 import { createPrivacy } from '../src/private/privacy.mjs';
 import { createMetricsMonitor, metricsContext, metricsView } from '../src/orchestra/metrics-view.mjs';
@@ -16,6 +16,9 @@ const tickPeriod = (end, width) => ({
   firstDepositAmount: '80', depositAmount: '100.000000000001', repeatDepositAmount: '20.000000000001', payoutAmount: '50', reinvestAmount: null,
   funnel: { from: iso(end - width - DAY), toExclusive: iso(end - DAY), visits: null, signups: 40, eligibleSignups: 40, firstDeposits: 8, session: 'ignored' },
   retention: { d1: { eligible: 20, returned: 8, percent: 99 }, d7: null },
+  matureRetention: Object.fromEntries(Object.entries(RETENTION_LAG).map(([key, lag]) => [key, {
+    from: iso(end - width - lag), toExclusive: iso(end - lag), eligible: 10, returned: 2, percent: 99,
+  }])),
   email: 'ignored@example.org',
 });
 function fixture(end = epoch) {
@@ -44,6 +47,8 @@ test('connector uses a read-only fixed GET path and projects only validated aggr
   const { day } = a.snapshot.projects[0];
   assert.equal(day.retention.d1.percent, 40);
   assert.equal(day.retention.d7, null);
+  assert.equal(day.matureRetention.d7.percent, 20);
+  assert.equal(day.matureRetention.d7.toExclusive, iso(epoch - 8 * DAY));
   assert.equal(day.reinvestAmount, null);
   assert.doesNotMatch(JSON.stringify(a), /ignored|fixture_metrics/);
   const historical = await core.at(iso(epoch - DAY));
@@ -56,10 +61,12 @@ test('connector uses a read-only fixed GET path and projects only validated aggr
 test('connector rejects malformed or secret-echoing responses and never returns upstream errors', async () => {
   const invalidWindow = fixture();
   invalidWindow.projects[0].day.funnel.toExclusive = invalidWindow.asOf;
+  const invalidRetention = fixture();
+  invalidRetention.projects[0].day.matureRetention.d7.from = invalidRetention.asOf;
   const echoed = fixture();
   echoed.projects[0].slug = credential;
   const responses = [new Response(credential, { status: 401 }), new Response(JSON.stringify(invalidWindow)),
-    new Response(JSON.stringify(echoed)), new Response('x'.repeat(600 * 1024))];
+    new Response(JSON.stringify(echoed)), new Response(JSON.stringify(invalidRetention)), new Response('x'.repeat(600 * 1024))];
   for (const response of responses) {
     const core = createCoreMetrics({ ...opts, fetchImpl: async (target, request) => {
       assert.equal(target.origin, 'https://core.example.org');
@@ -102,9 +109,11 @@ test('precise deltas, privacy filtering, and thresholded anomalies use like-for-
   row.previousDay.depositAmount = '9007199254740993';
   row.day.payoutAmount = '20000000000000000';
   row.day.funnel.firstDeposits = 2;
+  row.day.matureRetention.d7.returned = 1;
   assert.equal(metricDelta(row.day, row.previousDay).depositAmount, '0.000000000001');
   assert.equal(metricDelta(row.day, row.previousDay).conversionPp, -15);
   assert.equal(metricDelta(row.day, row.previousDay).reinvestAmount, null);
+  assert.equal(metricDelta(row.day, row.previousDay, { matureRetention: true }).d7Pp, -10);
   assert.deepEqual(metricsAnomalies(row, snapshot.asOf, 12).map(x => x.kind), ['deposit_inactivity', 'conversion_drop', 'net_outflow']);
   assert.deepEqual(metricsAnomalies({ ...row, lastDepositAt: null, day: { ...row.day, payoutAmount: null, funnel: null } }, snapshot.asOf, 12), []);
   const sample = { status: 'fresh', snapshot };
@@ -163,7 +172,7 @@ test('portfolio/tool/wake context are leader-only and respect sealed project pol
   assert.deepEqual(await bus.tool(lead, { action: 'metrics', project: 'sealed-game' }), { status: 'project_unavailable' });
   assert.deepEqual(await bus.tool(lead, { action: 'metrics_journal' }), { launches: ['demo-game'] });
   const prompt = bus.context({ agentId: 'agy', orchestra: { ...lead, automatic: true } }, 'Wake-up');
-  assert.match(prompt, /Core metrics at .*demo-game:/s);
+  assert.match(prompt, /Core metrics at .*demo-game:.*D1\/D7 20%\/20%/s);
   assert.doesNotMatch(prompt, /sealed-game|fixture_metrics/);
   const workerPrompt = bus.context({ projectKey: 'demo-game', agentId: 'agy', orchestra: worker }, 'Wake-up');
   assert.doesNotMatch(workerPrompt, /Core metrics at/);

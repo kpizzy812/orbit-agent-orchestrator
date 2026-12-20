@@ -11,6 +11,7 @@ import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './t
 import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
 import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts } from './agent-artifacts.mjs';
+import { appendDelegationProjectContext } from './project-config.mjs';
 import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
 import { createStateStore } from './state-store.mjs';
 import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
@@ -3167,6 +3168,11 @@ async function runTaskBody(task) {
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
+    if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
+      const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
+      prompt = appendDelegationProjectContext(prompt, { projectDir: base,
+        isRepoVisible: repo => !hidden.has(repo.split('/').at(-1).toLowerCase()) });
+    }
   } catch (error) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));

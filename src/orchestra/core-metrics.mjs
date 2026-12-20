@@ -1,0 +1,178 @@
+import { readFileSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
+
+export const HOUR = 60 * 60_000;
+export const DAY = 24 * HOUR;
+const MAX_BYTES = 512 * 1024;
+const MAX_PROJECTS = 100;
+export const validMetricSlug = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_-]{0,62}$/.test(value);
+const utc = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) &&
+  Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+const count = value => Number.isSafeInteger(value) && value >= 0;
+const amount = value => typeof value === 'string' && /^\d{1,32}(?:\.\d{1,18})?$/.test(value);
+const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const check = ok => { if (!ok) throw new Error('Invalid Core metrics data'); };
+const countFields = ['newPlayers', 'firstDeposits', 'deposits', 'repeatDeposits', 'payouts', 'referrals'];
+const amountFields = ['firstDepositAmount', 'depositAmount', 'repeatDepositAmount', 'payoutAmount', 'reinvestAmount'];
+
+function fields(data, keys, valid) {
+  check(object(data));
+  return Object.fromEntries(keys.map(key => {
+    const value = data[key];
+    check(value === null || valid(value));
+    return [key, value];
+  }));
+}
+
+function period(raw, end, duration) {
+  const counts = fields(raw, countFields, count);
+  const amounts = fields(raw, amountFields, amount);
+  const { from, toExclusive } = raw;
+  check(utc(from) && utc(toExclusive) && Date.parse(from) === end - duration && Date.parse(toExclusive) === end);
+  let funnel = null;
+  if (raw.funnel !== null) {
+    const sample = fields(raw.funnel, ['visits', 'signups', 'eligibleSignups', 'firstDeposits'], count);
+    const { from, toExclusive } = raw.funnel;
+    check(utc(from) && utc(toExclusive) && Date.parse(from) === end - duration - DAY && Date.parse(toExclusive) === end - DAY);
+    check(sample.signups === sample.eligibleSignups && (sample.firstDeposits === null || sample.firstDeposits <= sample.eligibleSignups));
+    funnel = { from, toExclusive, ...sample };
+  }
+  const retention = raw.retention === null ? null : Object.fromEntries(['d1', 'd7'].map(day => {
+    const row = raw.retention?.[day];
+    if (row === null) return [day, null];
+    const sample = fields(row, ['eligible', 'returned'], count);
+    check(sample.eligible !== null && sample.returned !== null && sample.returned <= sample.eligible);
+    return [day, { ...sample, percent: sample.eligible ? Math.round(sample.returned / sample.eligible * 10_000) / 100 : null }];
+  }));
+  return { from, toExclusive, ...counts, ...amounts, funnel, retention };
+}
+
+function parseSnapshot(raw, asOf, now) {
+  check(utc(raw?.asOf) && (!asOf || raw.asOf === asOf) && Date.parse(raw.asOf) <= now + 60_000);
+  check(Array.isArray(raw.projects) && raw.projects.length <= MAX_PROJECTS);
+  const seen = new Set();
+  const projects = raw.projects.map(row => {
+    check(validMetricSlug(row?.slug) && !seen.has(row.slug));
+    check(typeof row.currency === 'string' && /^[A-Z0-9]{2,12}$/.test(row.currency));
+    check(row.lastDepositAt === null || (utc(row.lastDepositAt) && row.lastDepositAt <= raw.asOf));
+    seen.add(row.slug);
+    const { slug, currency, lastDepositAt } = row;
+    const end = Date.parse(raw.asOf);
+    return { slug, currency, lastDepositAt, day: period(row.day, end, DAY), previousDay: period(row.previousDay, end - DAY, DAY),
+      week: period(row.week, end, 7 * DAY), previousWeek: period(row.previousWeek, end - 7 * DAY, 7 * DAY) };
+  });
+  return { asOf: raw.asOf, projects };
+}
+
+async function boundedJSON(response) {
+  if (!response.body || Number(response.headers.get('content-length')) > MAX_BYTES) {
+    void response.body?.cancel().catch(() => {});
+    check(false);
+  }
+  const reader = response.body.getReader(), chunks = [];
+  let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > MAX_BYTES) { void reader.cancel().catch(() => {}); check(false); }
+      chunks.push(value);
+    }
+  } finally { reader.releaseLock(); }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+}
+
+// Only the bot service constructs a client. No tool arguments select the host,
+// headers, or path. Do not propagate upstream bodies, URLs, or exceptions.
+export function createCoreMetrics({ url, tokenFile, fetchImpl = fetch, readToken = readFileSync, now = Date.now,
+  timeoutMs = 3500, cacheMs = 60_000, failureMs = 30_000, staleMs = 10 * 60_000 } = {}) {
+  if (!url && !tokenFile) return null;
+  let endpoint;
+  try {
+    const source = new URL(url);
+    check((source.protocol === 'https:' || (source.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(source.hostname))) &&
+      !source.username && !source.password && !source.search && !source.hash && source.pathname === '/' && typeof tokenFile === 'string' && isAbsolute(tokenFile));
+    endpoint = new URL('/api/metrics/orbit', source);
+  } catch { return { refresh: async () => ({ status: 'misconfigured' }), cached: () => ({ status: 'misconfigured' }), at: async () => null }; }
+  let latest, refreshedAt = -Infinity, nextAttempt = -Infinity, pending;
+
+  async function load(asOf) {
+    try {
+      const token = readToken(tokenFile, 'utf8').trim();
+      check(/^[A-Za-z0-9._~+\/=-]{24,512}$/.test(token));
+      const target = new URL(endpoint);
+      if (asOf) target.searchParams.set('asOf', asOf);
+      const result = await fetchImpl(target, {
+        method: 'GET', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+        headers: { authorization: `Bearer ${token}`, accept: 'application/json' },
+      });
+      if (!result.ok) { void result.body?.cancel().catch(() => {}); return null; }
+      const snapshot = parseSnapshot(await boundedJSON(result), asOf, now());
+      check(!JSON.stringify(snapshot).includes(token));
+      return asOf || now() - Date.parse(snapshot.asOf) <= staleMs ? snapshot : null;
+    } catch { return null; }
+  }
+  function cached() {
+    if (!latest || now() - Date.parse(latest.asOf) > staleMs) return { status: 'unavailable' };
+    return { status: now() - refreshedAt < cacheMs && now() - Date.parse(latest.asOf) <= cacheMs + 60_000 ? 'fresh' : 'stale', snapshot: latest };
+  }
+  async function refresh() {
+    if (pending) return pending;
+    if (now() < nextAttempt) return cached();
+    pending = (async () => {
+      const snapshot = await load();
+      const completed = now();
+      nextAttempt = completed + (snapshot ? cacheMs : failureMs);
+      if (snapshot) { latest = snapshot; refreshedAt = completed; }
+      return cached();
+    })();
+    try { return await pending; }
+    finally { pending = null; }
+  }
+  return { refresh, cached, at: asOf => utc(asOf) && Date.parse(asOf) <= now() ? load(asOf) : Promise.resolve(null) };
+}
+
+// Use exact decimal arithmetic for amounts (including samples past Number.MAX_SAFE_INTEGER).
+function decimal(value) {
+  const [whole, fraction = ''] = value.split('.');
+  return BigInt(whole + fraction.padEnd(18, '0'));
+}
+function displayDecimal(value) {
+  const negative = value < 0n;
+  const digits = (negative ? -value : value).toString().padStart(19, '0');
+  const fraction = digits.slice(-18).replace(/0+$/, '');
+  return `${negative ? '-' : ''}${digits.slice(0, -18)}${fraction ? '.' + fraction : ''}`;
+}
+const deltaAmount = (value, previous) => value === null || previous === null ? null : displayDecimal(decimal(value) - decimal(previous));
+const rate = (hits, total) => hits != null && total > 0 && hits <= total ? hits / total : null;
+const difference = (value, previous) => value === null || previous === null ? null : value - previous;
+export const conversion = period => rate(period.funnel?.firstDeposits, period.funnel?.eligibleSignups);
+const points = (value, previous) => value === null || previous === null ? null : Math.round((value - previous) * 10_000) / 100;
+
+export function metricDelta(value, previous) {
+  const diff = (keys, fn) => Object.fromEntries(keys.map(k => [k, fn(value[k], previous[k])]));
+  const d = key => points(rate(value.retention?.[key]?.returned, value.retention?.[key]?.eligible),
+    rate(previous.retention?.[key]?.returned, previous.retention?.[key]?.eligible));
+  return { ...diff(countFields, difference), ...diff(amountFields, deltaAmount), conversionPp: points(conversion(value), conversion(previous)), d1Pp: d('d1'), d7Pp: d('d7') };
+}
+
+export function metricsAnomalies(row, asOf, inactiveHours) {
+  const { day, previousDay } = row;
+  const signals = [];
+  const elapsed = row.lastDepositAt ? (Date.parse(asOf) - Date.parse(row.lastDepositAt)) / HOUR : null;
+  if (elapsed !== null && elapsed >= inactiveHours) signals.push({ kind: 'deposit_inactivity', hours: Math.floor(elapsed) });
+  const current = conversion(day), prior = conversion(previousDay);
+  if (day.funnel?.eligibleSignups >= 20 && previousDay.funnel?.eligibleSignups >= 20 && current !== null && prior !== null && prior > 0 && current <= prior * 0.6 && prior - current >= 0.05) {
+    signals.push({ kind: 'conversion_drop', percentagePoints: points(current, prior) });
+  }
+  if ([day.payoutAmount, day.depositAmount, previousDay.payoutAmount, previousDay.depositAmount].every(amount)) {
+    const previousIn = decimal(previousDay.depositAmount);
+    const previousOut = decimal(previousDay.payoutAmount) - previousIn;
+    const netOut = decimal(day.payoutAmount) - decimal(day.depositAmount);
+    if (previousIn > 0n && netOut > 0n && (netOut - (previousOut > 0n ? previousOut : 0n)) * 2n >= previousIn) {
+      signals.push({ kind: 'net_outflow', amount: displayDecimal(netOut), currency: row.currency });
+    }
+  }
+  return signals.map(signal => ({ project: row.slug, ...signal }));
+}

@@ -33,9 +33,10 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
   const allowsMetrics = viewerAgent => project => privacy.visibleTo({ viewerAgent, project });
-  const monitorMetrics = metrics && notifyMetrics ? createMetricsMonitor({ metrics, s, now, save, notify: notifyMetrics, inactiveHours }) : null;
+  const firstOwnerLaunch = project => metricsJournal?.firstOwnerLaunch?.(project) ?? null;
+  const monitorMetrics = metrics && notifyMetrics ? createMetricsMonitor({ metrics, s, now, save, notify: notifyMetrics, inactiveHours, firstOwnerLaunch }) : null;
   function metricLine(viewerAgent, query, project, fallback, includeToolHelp = true) {
-    return metrics && metricsContext(metrics.cached(), { allowsProject: allowsMetrics(viewerAgent), query, project, fallback, inactiveHours, includeToolHelp });
+    return metrics && metricsContext(metrics.cached(), { allowsProject: allowsMetrics(viewerAgent), query, project, fallback, inactiveHours, firstOwnerLaunch, includeToolHelp });
   }
   const reports = createReports(dir, { now });
   // Persistent registries (older saved states do not have them): delegated tasks awaiting a result, undelivered results, queued heavy tasks.
@@ -266,7 +267,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (!metrics) return { status: 'disabled' };
       const sample = await metrics.refresh();
       requireThat(allowed(route), t('Orchestration has changed.'));
-      return metricsView(sample, { project: args.project, allowsProject, inactiveHours });
+      return metricsView(sample, { project: args.project, allowsProject, inactiveHours, firstOwnerLaunch });
     }
     const siri = Boolean(route.shortcutId);
     // Never derive voice provenance from tool arguments, a generic voice flag, or model text.

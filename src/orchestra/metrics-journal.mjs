@@ -161,5 +161,5 @@ export function createMetricsJournal({ memory, metrics, now = Date.now, maxReque
     return pending;
   }
 
-  return { record, tick, list };
+  return { record, tick, list, firstOwnerLaunch: project => store.firstOwnerLaunch(project) };
 }

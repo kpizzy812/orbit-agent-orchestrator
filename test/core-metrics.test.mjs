@@ -122,18 +122,59 @@ test('precise deltas, privacy filtering, and thresholded anomalies use like-for-
   assert.equal(metricDelta(row.day, row.previousDay).conversionPp, -15);
   assert.equal(metricDelta(row.day, row.previousDay).reinvestAmount, null);
   assert.equal(metricDelta(row.day, row.previousDay, { matureRetention: true }).d7Pp, -10);
-  assert.deepEqual(metricsAnomalies(row, snapshot.asOf, 12).map(x => x.kind), ['deposit_inactivity', 'conversion_drop', 'net_outflow']);
+  assert.deepEqual(metricsAnomalies(row, snapshot.asOf, 12, epoch - 3 * DAY).map(x => x.kind), ['deposit_inactivity', 'conversion_drop', 'net_outflow']);
   assert.deepEqual(metricsAnomalies({ ...row, lastDepositAt: null, day: { ...row.day, payoutAmount: null, funnel: null } }, snapshot.asOf, 12), []);
   const sample = { status: 'fresh', snapshot };
   assert.equal(metricsView(sample, { allowsProject: () => false, project: slug }).status, 'project_unavailable');
   assert.doesNotMatch(metricsContext(sample, { allowsProject: () => false }), /demo-game|900719/);
-  assert.match(metricsContext(sample, { allowsProject: () => true, inactiveHours: 12 }), /Core anomaly signal:/);
+  assert.match(metricsContext(sample, { allowsProject: () => true, inactiveHours: 12, firstOwnerLaunch: () => epoch - 3 * DAY }), /Core anomaly signal:/);
+});
+
+test('pre-launch anomalies are silent everywhere and only the launched project can alert', async () => {
+  const snapshot = fixture();
+  const row = snapshot.projects[0];
+  row.lastDepositAt = null;
+  row.day.funnel.firstDeposits = 0;
+  row.day.payoutAmount = '200';
+  snapshot.projects.push({ ...row, slug: 'not-live' });
+  let launchAt = null, now = epoch;
+  const messages = [], sample = { status: 'fresh', snapshot };
+  const opts = { inactiveHours: 12, allowsProject: () => true, firstOwnerLaunch: project => project === slug ? launchAt : null };
+  const tick = createMetricsMonitor({ ...opts, now: () => now, metrics: { refresh: async () => sample },
+    s: {}, save() {}, notify: async text => messages.push(text) });
+  await tick();
+  assert.deepEqual(messages, []);
+  assert.deepEqual(metricsView(sample, opts).projects.map(p => p.anomalies), [[], []]);
+  assert.doesNotMatch(metricsContext(sample, opts), /anomaly signal/);
+  launchAt = epoch - 3 * DAY;
+  now += 60_000;
+  await tick();
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /demo-game: no credited deposits for 72 h/);
+  assert.match(messages[0], /conversion changed/);
+  assert.doesNotMatch(messages[0], /not-live/);
+  assert.deepEqual(metricsView(sample, opts).projects.map(p => p.anomalies.length), [3, 0]);
+  assert.match(metricsContext(sample, opts), /Core anomaly signal:/);
+});
+
+test('inactivity starts at launch even without a first deposit; immature baselines cannot trigger drops', () => {
+  const snapshot = fixture();
+  const row = snapshot.projects[0];
+  row.day.funnel.firstDeposits = 0;
+  for (const lastDepositAt of [null, iso(epoch - 8 * DAY)]) {
+    const signals = launched => metricsAnomalies({ ...row, lastDepositAt }, snapshot.asOf, 12, launched);
+    assert.deepEqual(signals(epoch + 1), []);
+    assert.deepEqual(signals(epoch - 12 * HOUR + 1), []);
+    assert.deepEqual(signals(epoch - 12 * HOUR), [{ project: slug, kind: 'deposit_inactivity', hours: 12 }]);
+    assert.deepEqual(signals(epoch - 3 * DAY + 1).map(s => s.kind), ['deposit_inactivity']);
+    assert.deepEqual(signals(epoch - 3 * DAY).map(s => s.kind), ['deposit_inactivity', 'conversion_drop']);
+  }
 });
 
 test('anomaly monitor retries failures, deduplicates across restart and rearms only on a fresh recovery', async () => {
   let now = epoch, attempts = 0, delivered = 0, healthy = false, status = 'fresh';
   const s = {}, snapshot = fixture();
-  const deps = { s, now: () => now, metrics: { refresh: async () => {
+  const deps = { s, firstOwnerLaunch: () => epoch - 3 * DAY, now: () => now, metrics: { refresh: async () => {
     snapshot.projects[0].lastDepositAt = iso(epoch - (healthy ? 1 : 13) * HOUR);
     return { status, snapshot };
   } }, save() {}, notify: async () => { if (!attempts++) throw Error('offline'); delivered++; } };

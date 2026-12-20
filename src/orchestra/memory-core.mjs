@@ -273,6 +273,10 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
         return { ok: true, created: Boolean(inserted.changes) };
       });
     },
+    firstOwnerLaunch(project) {
+      if (!hasJournal()) return null;
+      return db.prepare("SELECT min(launchedAt) AS start FROM decision_launches WHERE project=? AND source='owner'").get(project).start;
+    },
     due(at, limit) {
       if (!hasJournal()) return [];
       return db.prepare(`SELECT s.*, l.project FROM decision_launch_samples s JOIN decision_launches l USING(decisionId,launchId)

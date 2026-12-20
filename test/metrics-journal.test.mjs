@@ -58,6 +58,7 @@ function setup(t, at = request => snapshot(request), options) {
 
 test('only confirmed events for exact project decision cards write durable, immutable launches', async t => {
   const run = setup(t);
+  assert.equal(run.journal.firstOwnerLaunch('orbit'), null);
   const decisionId = run.add(), wrongProject = run.add('other'), nonDecision = run.add('orbit', 'lesson Keep forms simple');
   const global = run.add('orbit', 'global decision Rewrite the landing page');
   const invalidDecision = { ok: false, code: 'invalid-decision' }, invalidLaunch = { ok: false, code: 'invalid-launch' };
@@ -80,6 +81,9 @@ test('only confirmed events for exact project decision cards write durable, immu
   assert.equal(entry.launchedAt, iso(launch));
   assert.equal(entry.feature, 'Guided registration');
   assert.equal(entry.source, 'owner');
+  assert.equal(run.journal.firstOwnerLaunch('orbit'), launch);
+  assert.equal(run.journal.firstOwnerLaunch('other'), null);
+  assert.equal(run.journal.firstOwnerLaunch('missing'), null);
   assert.equal(run.list({ project: 'orbit', decisionId }).length, 2);
 });
 

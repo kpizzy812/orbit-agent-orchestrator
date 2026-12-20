@@ -179,16 +179,21 @@ export function metricDelta(value, previous, { matureRetention = false } = {}) {
   return { ...diff(countFields, difference), ...diff(amountFields, deltaAmount), conversionPp: points(conversion(value), conversion(previous)), d1Pp: d('d1'), d7Pp: d('d7') };
 }
 
-export function metricsAnomalies(row, asOf, inactiveHours) {
+export function metricsAnomalies(row, asOf, inactiveHours, launchAt) {
+  // Only an owner-confirmed launch can open a project's alert channel. A
+  // deployment, another project's launch or a pre-launch snapshot cannot.
+  const end = Date.parse(asOf);
+  if (!Number.isSafeInteger(launchAt) || launchAt < 0 || !(end >= launchAt)) return [];
   const { day, previousDay } = row;
   const signals = [];
-  const elapsed = row.lastDepositAt ? (Date.parse(asOf) - Date.parse(row.lastDepositAt)) / HOUR : null;
-  if (elapsed !== null && elapsed >= inactiveHours) signals.push({ kind: 'deposit_inactivity', hours: Math.floor(elapsed) });
+  const elapsed = (end - Math.max(launchAt, row.lastDepositAt ? Date.parse(row.lastDepositAt) : launchAt)) / HOUR;
+  if (elapsed >= inactiveHours) signals.push({ kind: 'deposit_inactivity', hours: Math.floor(elapsed) });
   const current = conversion(day), prior = conversion(previousDay);
-  if (day.funnel?.eligibleSignups >= 20 && previousDay.funnel?.eligibleSignups >= 20 && current !== null && prior !== null && prior > 0 && current <= prior * 0.6 && prior - current >= 0.05) {
+  // Never compare a live cohort to a pre-launch baseline.
+  if (Date.parse(previousDay.funnel?.from) >= launchAt && day.funnel?.eligibleSignups >= 20 && previousDay.funnel?.eligibleSignups >= 20 && current !== null && prior !== null && prior > 0 && current <= prior * 0.6 && prior - current >= 0.05) {
     signals.push({ kind: 'conversion_drop', percentagePoints: points(current, prior) });
   }
-  if ([day.payoutAmount, day.depositAmount, previousDay.payoutAmount, previousDay.depositAmount].every(amount)) {
+  if (Date.parse(previousDay.from) >= launchAt && [day.payoutAmount, day.depositAmount, previousDay.payoutAmount, previousDay.depositAmount].every(amount)) {
     const previousIn = decimal(previousDay.depositAmount);
     const previousOut = decimal(previousDay.payoutAmount) - previousIn;
     const netOut = decimal(day.payoutAmount) - decimal(day.depositAmount);

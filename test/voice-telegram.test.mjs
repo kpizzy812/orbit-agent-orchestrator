@@ -41,7 +41,7 @@ test('call path still truncates silently-bounded as before', async () => {
   assert.equal(r.text.length, 4000);
 });
 
-// Run the actual handler, topic transfer and transcription blocks without booting the bot.
+// Run the actual handler, topic transfer and voice preparation without booting the bot.
 const source = fs.readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
 function block(start, end) {
   const i = source.indexOf(start), j = source.indexOf(end, i);
@@ -51,15 +51,15 @@ function block(start, end) {
 const worker = new vm.Script(`(async () => {
   ${block('const TRUSTED_OWNER =', ';')};
   ${block('async function downloadTelegramFile', 'function recordUsage')}
+  ${block('async function recognizeTelegramAudio', 'function telegramAudioPrompt')}
   await (async () => { ${block('// Voice / audio', '// Photo')} })();
-  const task = queue.shift();
-  ${block('await enqueueTask(newCtx, {', '});')}});
-  return (async task => {
-    const { audioPath, caption } = task;
-    let prompt = task.prompt;
-    ${block('let transcriptPrefix =', 'if (task.resumeAfterRestart && convId)')}
-    return prompt;
-  })(queue.shift());
+  { const task = queue.shift();
+  ${block('await enqueueTask(newCtx, {', '});')}}); }
+  const moved = queue.shift();
+  const { caption } = moved;
+  let task = moved, prompt = moved.prompt, audioPath = null;
+  ${block('let transcriptPrefix =', '  if (ownsCwd)')}
+  return { prompt, audioPath: (await prepareTelegramVoice(moved, { agent })).audioPath };
 })()`);
 
 for (const [label, admin, sender, key, allowed] of [
@@ -71,16 +71,19 @@ for (const [label, admin, sender, key, allowed] of [
 ]) test(`queued Telegram voice: ${label}`, async () => {
   const queue = [], uploads = [];
   let fallbacks = 0;
-  const prompt = await worker.runInNewContext({
+  const result = await worker.runInNewContext({
     t: translate, queue, fs, path, Buffer, randomBytes, TMP_DIR: dir, cleanupOldTmp() {}, voiceTranscriptPrefix,
     WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42, ENV: { STT_API_KEY: key },
     msg: { voice: { file_id: 'id' }, from: { id: sender }, caption: '  details  ' },
-    ctx: {}, newCtx: {}, isForumChat: false, agent: { supportsAudio: false },
+    ctx: {}, newCtx: {}, isForumChat: false, agent: { id: 'claude', supportsAudio: false },
+    ownsStart: () => true, privacy: { isPrivateAgent: () => false, check: () => ({ ok: true }) },
+    projectKey: 'fixture', state: {}, saveState() {},
     tg: async () => ({ file_path: 'voice/file.bin' }),
     gatewayCall: async () => Buffer.alloc(2400).toString('base64'),
     mediaParallelOpts: cleanCaption => ({ cleanCaption }),
     enqueueTask: (_, task) => {
-      assert.equal(path.extname(task.audioPath), '.ogg');
+      assert.equal(task.audioPath, undefined);
+      assert.equal(task.telegramVoice.ext, '.ogg');
       queue.push(JSON.parse(JSON.stringify(task)));
     },
     transcribeTelegramVoice,
@@ -92,7 +95,8 @@ for (const [label, admin, sender, key, allowed] of [
   });
   assert.deepEqual(uploads, allowed ? ['audio/ogg'] : []);
   assert.equal(fallbacks, allowed ? 0 : 1);
-  assert.equal(prompt, `${allowed ? 'Hello world' : 'fallback'}\n\nAddition: details`);
+  assert.equal(path.extname(result.audioPath), '.ogg');
+  assert.equal(result.prompt, `${allowed ? 'Hello world' : 'fallback'}\n\nAddition: details`);
 });
 
 test('unexpected STT errors stay private', async () => {

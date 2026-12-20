@@ -1423,7 +1423,7 @@ let jobSeq = Date.now();
 let taskSeq = Date.now();
 const activeJobs = new Map(); // jobKey -> job object
 const liveTranscript = createLiveTranscript(); // the running turn of each job, for the Mini App
-const startingJobs = new Set();
+const startingJobs = new Map(); // jobKey -> { task, jobId } until the CLI is spawned
 const queues = new Map();     // jobKey -> task[]
 const loopTimers = new Map();
 let runningJobs = 0;
@@ -1870,12 +1870,12 @@ function recoverJobs() {
     if (!task) continue;
     if (saved.steer) {
       task.explicitConvId ||= saved.active?.explicitConvId || null;
-      if (!task.explicitConvId) {
+      if (!task.explicitConvId && !task.telegramVoice) {
         task.prompt = t('After the restart, resume the unfinished work. Check the state of the files and do not repeat what is already done. Original request: {original}\nNew instruction: {instruction}', { original: saved.active.prompt, instruction: task.prompt });
       }
     }
     if (saved.active) {
-      task.resumeAfterRestart = Boolean(task.explicitConvId);
+      task.resumeAfterRestart = !task.telegramVoice && Boolean(task.explicitConvId);
       task.previousStatusMsgId = saved.statusMsgId;
     }
     recordResume(state.restartLog, saved.active || task, !saved.active ? 'queue' : task.explicitConvId ? 'conversation' : 'restored');
@@ -1888,6 +1888,9 @@ function recoverJobs() {
 function findJobById(jobId) {
   for (const job of activeJobs.values()) {
     if (job.jobId === jobId) return job;
+  }
+  for (const start of startingJobs.values()) {
+    if (start.jobId === jobId) return start.task;
   }
   return null;
 }
@@ -1999,6 +2002,9 @@ function clearQueuedTasksInContext(chatId, threadId) {
 function stopJobsInContext(chatId, threadId) {
   clearQueuedTasksInContext(chatId, threadId);
   let n = 0;
+  for (const { task } of [...startingJobs.values()]) {
+    if (task.chatId === chatId && (task.threadId || 0) === (threadId || 0) && stopJob(task.jobKey, true)) n++;
+  }
   for (const job of getJobsInContext(chatId, threadId)) {
     if (stopJob(job.jobKey, true)) n++;
   }
@@ -2032,13 +2038,20 @@ function stopJob(jobKey, clearQueue = true) {
     scheduleLimitSummary(500);
     return true;
   }
-  if (!job) return false;
+  if (!job) {
+    const start = startingJobs.get(jobKey);
+    if (!start) return false;
+    start.closeStatus?.();
+    skipUnstartedTask(jobKey);
+    return true;
+  }
   job.stopped = true;
   persistJob(jobKey, null);
-  try { job.child.kill('SIGTERM'); } catch {}
-  setTimeout(() => {
-    try { job.child.kill('SIGKILL'); } catch {}
-  }, 3000);
+  if (!job.steerKillTimer && !job.finishing) {
+    signalJob(job, 'SIGTERM');
+    job.stopKillTimer ??= setTimeout(() => signalJob(job, 'SIGKILL'), 3000);
+    job.stopKillTimer.unref();
+  }
   return true;
 }
 
@@ -2046,7 +2059,7 @@ function stopAllJobs() {
   for (const key of Object.keys(state.loops)) stopLoop(key);
   queues.clear();
   let count = 0;
-  for (const k of [...activeJobs.keys()]) {
+  for (const k of [...activeJobs.keys(), ...startingJobs.keys()]) {
     if (stopJob(k, true)) count++;
   }
   state.jobs = {};
@@ -2054,13 +2067,32 @@ function stopAllJobs() {
   return count;
 }
 
+const STEER_GRACE_MS = 250;
+
+function signalJob(job, signal) {
+  try {
+    if (job.processGroup && job.child.pid) process.kill(-job.child.pid, signal);
+    else job.child.kill(signal); // Warm AGY owns its process group and fences by turn.
+  } catch {}
+}
+
 function triggerSteer(jobKey, task) {
+  if (drainingForRestart) return false;
   const job = activeJobs.get(jobKey);
-  if (!job) return false;
+  const start = startingJobs.get(jobKey);
+  if ((!job && !start) || job?.stopped || job?.steered || job?.finishing) return false;
   const q = getQueue(jobKey);
   const idx = q.findIndex((t) => t.id === task.id);
   if (idx !== -1) q.splice(idx, 1);
-  if (job.canInjectLive?.() && job.activeBgTaskIds?.size > 0 && !task.audioPath) {
+  if (start) {
+    start.closeStatus?.();
+    startingJobs.delete(jobKey);
+    task.fastSteer = true;
+    persistJob(jobKey, task);
+    runNextTask(task).catch((err) => console.error('Steered startup failed:', err));
+    return true;
+  }
+  if (job.canInjectLive?.() && job.activeBgTaskIds?.size > 0 && !task.audioPath && !task.telegramVoice) {
     persistJob(jobKey, job.task);
     if (job.injectLiveMessage(task.prompt, task.displayTitle)) return 'injected';
   }
@@ -2069,10 +2101,11 @@ function triggerSteer(jobKey, task) {
   persistJob(jobKey, job.task);
   state.jobs[jobKey].steer = task;
   saveState(state);
-  try { job.child.kill('SIGTERM'); } catch {}
-  setTimeout(() => {
-    try { job.child.kill('SIGKILL'); } catch {}
-  }, 2000);
+  // Revoke tool callbacks immediately; the next turn takes the lane only after CLI teardown.
+  agentFileRoutes.delete(job.fileToken);
+  signalJob(job, 'SIGTERM');
+  job.steerKillTimer = setTimeout(() => signalJob(job, 'SIGKILL'), STEER_GRACE_MS);
+  job.steerKillTimer.unref();
   return true;
 }
 
@@ -2791,6 +2824,54 @@ async function transcribeAudioViaFallback(audioPath) {
   });
 }
 
+async function recognizeTelegramAudio(task, audioPath) {
+  const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
+  const stt = sttAllowed ? await transcribeTelegramVoice(audioPath, transcribeVoice) : { text: null, error: null };
+  const transcript = stt.text || (stt.final ? null : await transcribeAudioViaFallback(audioPath));
+  return { transcript, error: stt.error };
+}
+
+const telegramVoicePreparation = new WeakMap(); // serializable media descriptor -> per-agent promise
+let preparingTelegramVoice = 0;
+
+function prepareTelegramVoice(task, { agent = registry.get(task.agentId), eager = false } = {}) {
+  const media = task.telegramVoice;
+  if (!media || privacy.isPrivateAgent(agent.id) || !privacy.check({ project: task.projectKey, agent: agent.id }).ok) return;
+  const saved = media.prepared;
+  if (saved?.agentId === agent.id && (saved.transcript || (saved.audioPath && fs.existsSync(saved.audioPath)))) return saved;
+  let byAgent = telegramVoicePreparation.get(media);
+  if (!byAgent) telegramVoicePreparation.set(media, byAgent = new Map());
+  if (byAgent.has(agent.id)) return byAgent.get(agent.id);
+  if (eager && preparingTelegramVoice >= 2) return;
+  preparingTelegramVoice++;
+  const preparation = (async () => {
+    const audioPath = await downloadTelegramFile(media.fileId, media.ext, '', media.voice);
+    if (agent.supportsAudio) return { audioPath };
+    // Recheck privacy after the download, before sending audio to any speech service.
+    if (!privacy.check({ project: task.projectKey, agent: agent.id }).ok) return {};
+    return { audioPath, ...await recognizeTelegramAudio(task, audioPath) };
+  })().then(prepared => {
+    if (prepared.transcript || (agent.supportsAudio && prepared.audioPath)) {
+      // A restarted gateway may no longer authorize the old file ID. Retain completed
+      // preparation in the private job state so queued/steered voice can still start.
+      media.prepared = { agentId: agent.id, ...prepared };
+      saveState(state);
+    }
+    return prepared;
+  }).catch(() => ({})).finally(() => { preparingTelegramVoice--; });
+  byAgent.set(agent.id, preparation);
+  return preparation;
+}
+
+function telegramAudioPrompt(audioPath, caption) {
+  return [
+    t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath: audioPath }),
+    t('Be sure to listen to this audio file with the file-reading tool.'),
+    t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.'),
+    caption ? t('Message caption: {caption}', { caption }) : '',
+  ].filter(Boolean).join('\n');
+}
+
 function quotaRouteAvailable({ agentIdOverride, projectKeyOverride, workdirOverride, explicitConvId, orchestra }) {
   const agent = registry.getExact(agentIdOverride);
   const base = getProjectDir(projectKeyOverride);
@@ -2845,13 +2926,17 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     workdir: taskData.workdirOverride || getCtxWorkdir(ctx),
     ...taskData,
   };
+  if (task.telegramVoice && (privacy.isPrivateAgent(task.agentId) || !privacy.check({ project: task.projectKey, agent: task.agentId }).ok)) {
+    await tgSend(ctx.chatId, ctx.threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
+    return { rejected: true, sealed: true };
+  }
   if (task.explicitConvId === undefined) task.explicitConvId = ctx.convId || null;
   orchestra.approvals.bind(task);
 
   if (activeJobs.has(jobKey) || startingJobs.has(jobKey) || limitHeld.has(jobKey)) {
     const activeJob = activeJobs.get(jobKey);
-    if (immediateSteer && activeJob) {
-      const outcome = triggerSteer(jobKey, task);
+    const outcome = immediateSteer && triggerSteer(jobKey, task);
+    if (outcome) {
       await tgSend(
         ctx.chatId,
         ctx.threadId,
@@ -2910,7 +2995,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
       return;
     }
     const canForkTopic = Boolean(ctx.isTopic || task.isForumChat);
-    const canLiveSend = Boolean(activeJob?.canInjectLive?.() && activeJob.activeBgTaskIds?.size > 0 && !task.audioPath);
+    const canLiveSend = Boolean(activeJob?.canInjectLive?.() && activeJob.activeBgTaskIds?.size > 0 && !task.audioPath && !task.telegramVoice);
     if (task.quiet) return { queued: true, taskId: task.id, canLive: canLiveSend }; // Mini App renders its own queue actions
     const topRow = [{ text: t('🔀 In parallel here'), callback_data: `par:${task.id}` }];
     if (canForkTopic) topRow.push({ text: t('⚡ Temporary topic'), callback_data: `fork:${task.id}` });
@@ -2924,15 +3009,17 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
     const promptText = canLiveSend
       ? t('⏳ Agent {state} - message queued (#{length}).\nSend into this same session (background agents will not be interrupted), run in parallel{parallelHint} or wait?', { state: activeJob.waitingForBackground ? t('is waiting for background helpers') : t('is still busy (there are background helpers)'), length: q.length, parallelHint: canForkTopic ? t(', move to a temporary topic') : '' })
       : t('⏳ The agent is still busy - message queued (#{length}).\nRun in parallel right here{topicHint}, interrupt the current step or wait?', { length: q.length, topicHint: canForkTopic ? t(', move to a temporary topic') : '' });
-    await tgSend(
+    const sendMenu = tgSend(
       ctx.chatId,
       ctx.threadId,
-      promptText,
+      task.telegramVoice ? `${t('🎤 Voice received.')} ${t(registry.get(task.agentId).supportsAudio ? 'Preparing the audio…' : 'Transcribing voice message...')}\n\n${promptText}` : promptText,
       {
         ...(task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}),
         reply_markup: { inline_keyboard },
       }
     );
+    if (task.telegramVoice) prepareTelegramVoice(task, { eager: true });
+    await sendMenu;
     return;
   }
   if (drainingForRestart) {
@@ -2968,7 +3055,6 @@ async function runTaskBody(task) {
     displayTitle,
     projectKey,
     agentId,
-    audioPath,
     imagePath,
     caption,
     parallelInTopic,
@@ -2995,9 +3081,12 @@ async function runTaskBody(task) {
   // One task = one workId for the usage ledger: resumes after a limit or a restart keep it, so the cost adds up.
   if (!task.workId) task.workId = randomUUID().slice(0, 12);
   if (!task.workType) task.workType = classifyTask(displayTitle || task.prompt || '', projectKey);
-  startingJobs.add(jobKey);
+  const jobId = jobSeq++;
+  const starting = { task, jobId };
+  const ownsStart = () => startingJobs.get(jobKey) === starting;
+  startingJobs.set(jobKey, starting);
   persistJob(jobKey, task);
-  let { prompt } = task;
+  let { prompt, audioPath } = task;
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return skipUnstartedTask(jobKey);
   const ctx = getCtx(chatId, threadId);
   const agent = registry.get(agentId);
@@ -3011,7 +3100,7 @@ async function runTaskBody(task) {
     return;
   }
   const privateRun = privacy.isPrivateAgent(agent.id) || privacy.sealed(projectKey);
-  if (privateRun && (audioPath || task.orchestra?.voice)) {
+  if (privateRun && (audioPath || task.telegramVoice || task.orchestra?.voice)) {
     skipUnstartedTask(jobKey);
     await tgSend(chatId, threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
     return;
@@ -3034,6 +3123,7 @@ async function runTaskBody(task) {
   if (agent.id === 'vast') {
     const active = TRUSTED_OWNER ? await vastService.activeUnit() : null;
     const snapshot = active ? await vastService.status().catch(() => null) : null;
+    if (!ownsStart()) return;
     if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
       return skipUnstartedTask(jobKey);
     }
@@ -3042,7 +3132,7 @@ async function runTaskBody(task) {
       await tgSend(chatId, threadId, vastDownNotice({ unit: active, session: state.vastSession }), TRUSTED_OWNER && !active ? {
         reply_markup: { inline_keyboard: [VALID_PRESETS.map(preset => ({ text: t('▶️ Start {preset}', { preset }), callback_data: `priv:vs:${preset}` }))] },
       } : {});
-      skipUnstartedTask(jobKey);
+      if (ownsStart()) skipUnstartedTask(jobKey);
       return;
     }
     touchVast();
@@ -3058,22 +3148,18 @@ async function runTaskBody(task) {
         reply_markup: { inline_keyboard: [[{ text: t('🧠 Pick an agent'), callback_data: 'agents' }]] },
       }
     );
-    skipUnstartedTask(jobKey);
+    if (ownsStart()) skipUnstartedTask(jobKey);
     return;
   }
 
   // Parallel same-folder worktree safety guard
   const ownsCwd = ctx.isTopic && ctx.raw.ownedWorktrees?.some((item) => item.dir === cwd);
-  if (ownsCwd) {
-    prompt = t('[SYSTEM NOTE: The current folder {cwd} is already a separate git worktree of this topic. Work in it; do not create a second copy unless the user asks directly.]\n\n{prompt}', { cwd, prompt });
-  }
+
   const sibling = findOtherJobInSameCwd(jobKey, cwd);
   const siblingWarn = sibling
     ? t('\n⚠️ A parallel task is already running in folder {label} - the agent was warned about git worktree.', { label })
     : '';
-  if (sibling) {
-    prompt = t('[SYSTEM NOTE: Another agent session is working in folder {cwd} in parallel right now. Do not overwrite someone else\'s uncommitted edits; if the task requires code changes, work in a separate git worktree.]\n\n{prompt}', { cwd, prompt });
-  }
+
 
   let convId = task.explicitConvId !== undefined ? task.explicitConvId : (ctx.convId || null);
   if (!task.quotaContinuation && agent.id === 'codex' && agent.claudeFramework && convId &&
@@ -3123,8 +3209,14 @@ async function runTaskBody(task) {
     return `🔀 ${baseTag}${short}`;
   };
 
-  const jobId = jobSeq++;
   let statusMsgId = null;
+  let statusClosed = false;
+  function closeStatus() {
+    if (statusClosed) return;
+    statusClosed = true;
+    if (statusMsgId) return tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+  }
+  starting.closeStatus = closeStatus;
   const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx);
   const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
   const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
@@ -3134,43 +3226,85 @@ async function runTaskBody(task) {
     elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
   });
   const quietCheck = task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
-  if (!quietCheck && !task.orchestra?.voice) try {
-    const sent = await tgSend(
+  if (!quietCheck && !task.orchestra?.voice) {
+    const audioPending = (audioPath || task.telegramVoice) && !(task.resumeAfterRestart && convId);
+    const sendStatus = tgSend(
       chatId,
       threadId,
-      renderStatus({ ...statusBase(0), action: audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId) ? t('Transcribing voice message...') : t('Thinking...'), note: siblingNote }),
+      renderStatus({ ...statusBase(0), action: audioPending && !agent.supportsAudio ? t('Transcribing voice message...') : t('Thinking...'), note: siblingNote }),
       {
         parse_mode: 'HTML',
         ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
         reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
       }
-    );
-    statusMsgId = sent.message_id;
-    if (statusMsgId) recordMsgRoutes(chatId, [statusMsgId], convId, projectKey, agent.id, cwd, jobKey);
-    if (statusMsgId && task.resumeAfterRestart && task.previousStatusMsgId) {
-      await tg('deleteMessage', { chat_id: chatId, message_id: task.previousStatusMsgId }).catch(() => {});
-    }
-    if (statusMsgId && state.jobs[jobKey]?.active?.id === task.id) {
-      state.jobs[jobKey].statusMsgId = statusMsgId;
-      saveState(state);
-    }
-  } catch {}
+    ).then((sent) => {
+      if (!sent?.message_id) return;
+      const current = activeJobs.get(jobKey);
+      if (statusClosed || (!ownsStart() && current?.task !== task)) {
+        return tg('deleteMessage', { chat_id: chatId, message_id: sent.message_id }).catch(() => {});
+      }
+      statusMsgId = sent.message_id;
+      if (current?.task === task) current.statusMsgId = statusMsgId;
+      recordMsgRoutes(chatId, [statusMsgId], current?.convId || convId, projectKey, agent.id, cwd, jobKey);
+      if (state.jobs[jobKey]?.active?.id === task.id) {
+        state.jobs[jobKey].statusMsgId = statusMsgId;
+        saveState(state);
+      }
+      if (task.previousStatusMsgId) {
+        tg('deleteMessage', { chat_id: chatId, message_id: task.previousStatusMsgId }).catch(() => {});
+      }
+    }).catch(() => {});
+    if (!task.fastSteer && !task.telegramVoice) await sendStatus;
+  }
+  if (!ownsStart()) return;
 
   let transcriptPrefix = '';
-  const voiceTask = Boolean(audioPath || task.hasVoice);
-  if (audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId)) {
-    // Owner-only Orbit STT first (no agent subscription needed); other agents' transcriber is the fallback.
-    const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
-    const stt = sttAllowed ? await transcribeTelegramVoice(audioPath, transcribeVoice) : { text: null, error: null };
-    const transcript = stt.text || (stt.final ? null : await transcribeAudioViaFallback(audioPath));
-    if (!transcript) {
-      if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
-      await tgSend(chatId, threadId, t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: stt.error ? ` ${stt.error}` : '' }));
+  const voiceTask = Boolean(audioPath || task.telegramVoice || task.hasVoice);
+  if (task.telegramVoice) {
+    const prepared = await prepareTelegramVoice(task, { agent });
+    if (!ownsStart()) { closeStatus(); return; }
+    if (!privacy.check({ project: projectKey, agent: agent.id }).ok) {
+      closeStatus();
       skipUnstartedTask(jobKey);
+      const notice = sealedNotice(projectKey);
+      await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
+      return;
+    }
+    if (!prepared?.audioPath || (!agent.supportsAudio && !prepared.transcript)) {
+      closeStatus();
+      skipUnstartedTask(jobKey);
+      await tgSend(chatId, threadId, !prepared?.audioPath ? t('❌ Could not process the voice message.') :
+        t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: prepared.error ? ` ${prepared.error}` : '' }));
+      return;
+    }
+    if (prepared.transcript) {
+      transcriptPrefix = voiceTranscriptPrefix(prepared.transcript);
+      task.prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript: prepared.transcript, caption }) : prepared.transcript;
+    } else {
+      audioPath = task.audioPath = prepared.audioPath;
+      task.prompt = telegramAudioPrompt(audioPath, caption);
+    }
+    task.hasVoice = true;
+    prompt = task.prompt;
+  } else if (audioPath && !agent.supportsAudio && !(task.resumeAfterRestart && convId)) {
+    // Existing audio jobs (restored or from other media paths).
+    const { transcript, error } = await recognizeTelegramAudio(task, audioPath);
+    if (!ownsStart()) { closeStatus(); return; }
+    if (!transcript) {
+      closeStatus();
+      skipUnstartedTask(jobKey);
+      await tgSend(chatId, threadId, t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: error ? ` ${error}` : '' }));
       return;
     }
     transcriptPrefix = voiceTranscriptPrefix(transcript);
     prompt = caption ? t('{transcript}\n\nAddition: {caption}', { transcript, caption }) : transcript;
+  }
+
+  if (ownsCwd) {
+    prompt = t('[SYSTEM NOTE: The current folder {cwd} is already a separate git worktree of this topic. Work in it; do not create a second copy unless the user asks directly.]\n\n{prompt}', { cwd, prompt });
+  }
+  if (sibling) {
+    prompt = t('[SYSTEM NOTE: Another agent session is working in folder {cwd} in parallel right now. Do not overwrite someone else\'s uncommitted edits; if the task requires code changes, work in a separate git worktree.]\n\n{prompt}', { cwd, prompt });
   }
 
   if (task.resumeAfterRestart && convId) {
@@ -3226,16 +3360,16 @@ async function runTaskBody(task) {
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
-    if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+    closeStatus();
     return skipUnstartedTask(jobKey);
   }
   if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
-    if (statusMsgId) await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
+    closeStatus();
     return skipUnstartedTask(jobKey);
   }
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
-  if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
+  if (clientNeedsProject(projectKey)) { closeStatus(); return skipUnstartedTask(jobKey); }
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
   const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
   const launchOptions = token => ({
@@ -3252,7 +3386,13 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
-  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], launchOptions(secret));
+  // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
+  const processGroup = !warm && !CLIENT && process.platform !== 'win32';
+  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], { ...launchOptions(secret), detached: processGroup });
+  if (task.telegramVoice) {
+    delete task.telegramVoice; // Persist the materialized prompt, not a pending media download.
+    persistJob(jobKey, task);
+  }
   child.stdin?.on('error', () => {});
   if (subLease) { child.once('close', subLease.release); child.once('error', subLease.release); }
 
@@ -3286,6 +3426,8 @@ async function runTaskBody(task) {
     resetConvOnExit: false,
     steered: false,
     steerTask: null,
+    processGroup,
+    fileToken,
     statusMsgId,
     chatId,
     threadId,
@@ -3298,7 +3440,7 @@ async function runTaskBody(task) {
     waitingForBackground: false,
     receivedFirstResult: false,
     canInjectLive() {
-      return useLiveStdin && !jobObj.stdinClosed && !jobObj.stopped && Boolean(child.stdin?.writable);
+      return useLiveStdin && !jobObj.stdinClosed && !jobObj.stopped && !jobObj.steered && !jobObj.finishing && Boolean(child.stdin?.writable);
     },
     injectLiveMessage(text, title = null) {
       if (!jobObj.canInjectLive()) return false;
@@ -3426,6 +3568,7 @@ async function runTaskBody(task) {
   let liveSendQueue = Promise.resolve();
   const queueLiveReply = (text) => {
     liveSendQueue = liveSendQueue.then(async () => {
+      if (jobObj.steered || jobObj.stopped) return;
       const body = text.replace(/^MEMORY \{.*\}$/gm, '').trim();
       if (!body || (task.orchestra?.automatic && body === '[QUIET]')) return;
       const first = liveTexts.length === 0;
@@ -3507,7 +3650,12 @@ async function runTaskBody(task) {
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
   pendingLive.clear();
-  await liveSendQueue; // don't let the footer overtake the last live response
+  jobObj.finishing = true;
+  // Even if the CLI exited gracefully, don't leave its subprocesses writing into the same session.
+  if (jobObj.processGroup && (jobObj.steered || jobObj.stopped)) signalJob(jobObj, 'SIGKILL');
+  clearTimeout(jobObj.steerKillTimer);
+  clearTimeout(jobObj.stopKillTimer);
+  if (!jobObj.steered) await liveSendQueue; // normal footer must not overtake the live response
   const wasStopped = jobObj.stopped;
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
@@ -3583,9 +3731,8 @@ async function runTaskBody(task) {
     recordUsage(acc.convId, acc.usage);
   }
 
-  if (statusMsgId) {
-    await tg('deleteMessage', { chat_id: chatId, message_id: statusMsgId }).catch(() => {});
-  }
+  const statusDeletion = closeStatus();
+  if (!wasSteered) await statusDeletion;
 
   const totalSec = acc.durationSec != null
     ? acc.durationSec.toFixed(1)
@@ -3605,6 +3752,7 @@ async function runTaskBody(task) {
       persistJob(jobKey, null);
       return;
     }
+    nextSteerTask.fastSteer = true;
     await runNextTask(nextSteerTask);
     return;
   } else if (task.orchestra?.superseded || task.orchestra?.shortcutId) {
@@ -4632,13 +4780,14 @@ async function handleCallback(cq) {
   }
 
   if (data.startsWith('par:')) {
+    if (drainingForRestart) return answer(DRAIN_NOTICE);
     const id = Number(data.slice('par:'.length));
     const found = findQueuedTaskById(id);
     if (!found) { await answer(t('The task is already running or cancelled')); return; }
     const task = found.q.splice(found.idx, 1)[0];
     persistJob(found.jobKey);
-    await answer(t('Starting in parallel here...'));
-    await tg('editMessageText', {
+    answer(t('Starting in parallel here...'));
+    tg('editMessageText', {
       chat_id: chatId,
       message_id: msgId,
       text: t('🔀 Started in parallel in this chat (separate session).\nTo continue it later, just Reply to its answer.'),
@@ -4656,6 +4805,7 @@ async function handleCallback(cq) {
   }
 
   if (data.startsWith('fork:')) {
+    if (drainingForRestart) return answer(DRAIN_NOTICE);
     const id = Number(data.slice('fork:'.length));
     const found = findQueuedTaskById(id);
     if (!found) { await answer(t('The task is already running or cancelled')); return; }
@@ -4695,6 +4845,7 @@ async function handleCallback(cq) {
         prompt: task.prompt,
         displayTitle: task.displayTitle,
         audioPath: task.audioPath,
+        telegramVoice: task.telegramVoice,
         voiceSenderId: task.voiceSenderId,
         imagePath: task.imagePath,
         caption: task.caption,
@@ -4709,12 +4860,17 @@ async function handleCallback(cq) {
   }
 
   if (data.startsWith('steer:')) {
+    if (drainingForRestart) return answer(DRAIN_NOTICE);
     const id = Number(data.slice('steer:'.length));
     const found = findQueuedTaskById(id);
     if (!found) { await answer(t('The task is already running or cancelled')); return; }
+    const active = activeJobs.get(found.jobKey);
+    if ((!active && !startingJobs.has(found.jobKey)) || active?.stopped || active?.steered || active?.finishing) {
+      return answer(t('The message stays queued.'));
+    }
+    answer(); // Start acknowledgement before persistence, preflight or signalling the agent.
     const outcome = triggerSteer(found.jobKey, found.task);
     if (outcome) {
-      await answer(outcome === 'injected' ? t('Passed to the active session...') : t('Interrupting the current step...'));
       await tg('editMessageText', {
         chat_id: chatId,
         message_id: msgId,
@@ -4722,8 +4878,6 @@ async function handleCallback(cq) {
           ? t('💬 Passed this instruction to the active session - background agents keep working.')
           : t('⚡ Interrupting the current step and sending this instruction to the same chat...'),
       }).catch(() => {});
-    } else {
-      await answer(t('The agent has already become free'));
     }
     return;
   }
@@ -5524,32 +5678,17 @@ async function handleMessage(msg) {
     }
   }
 
-  // Voice / audio
+  // Voice / audio: admit the task (and offer busy actions) before touching the file.
   if (msg.voice || msg.audio) {
     const media = msg.voice || msg.audio;
     const ext = msg.voice ? '.ogg' : (path.extname(msg.audio.file_name || '') || '.mp3');
-    try {
-      const filePath = await downloadTelegramFile(media.file_id, ext, '', Boolean(msg.voice));
-      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
-      const prompt = [
-        t('The user sent a voice message from Telegram (audio file: {filePath}).', { filePath }),
-        t('Be sure to listen to this audio file with the file-reading tool.'),
-        t('In the first line of your reply, briefly write in the format "🎤 <gist of what you heard>", then immediately carry out the user\'s request.'),
-        caption ? t('Message caption: {caption}', { caption }) : '',
-      ].filter(Boolean).join('\n');
-      await enqueueTask(ctx, {
-        prompt,
-        audioPath: filePath,
-        voiceSenderId: msg.from?.id,
-        caption,
-        displayTitle: t('🎤 Voice{caption}', { caption: caption ? `: ${caption}` : '' }),
-        isForumChat,
-        userMsgId: msg.message_id,
-        ...extra,
-      });
-    } catch {
-      await tgSend(chatId, threadId, t('❌ Could not process the voice message.'));
-    }
+    const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
+    const displayTitle = t('🎤 Voice{caption}', { caption: caption ? `: ${caption}` : '' });
+    await enqueueTask(ctx, {
+      prompt: displayTitle, displayTitle, caption, voiceSenderId: msg.from?.id,
+      telegramVoice: { fileId: media.file_id, ext, voice: Boolean(msg.voice) },
+      isForumChat, userMsgId: msg.message_id, ...extra,
+    });
     return;
   }
 
@@ -5705,7 +5844,7 @@ function tmaRunInfo(project, agent, conv) {
   const queue = (queues.get(j.jobKey) || []).map((t) => ({
     id: t.id,
     text: String(t.displayTitle || t.prompt || '').replace(/\s+/g, ' ').slice(0, 300),
-    canLive: j.canLive && !t.audioPath,
+    canLive: j.canLive && !t.audioPath && !t.telegramVoice,
   }));
   return { running: true, runningSince: j.startedAt, action: j.action, queue };
 }
@@ -5752,7 +5891,7 @@ function tmaSessions() {
 }
 
 const voiceStream = createVoiceStream();
-const transcribeVoice = createStt(ENV.STT_API_KEY, fetch, ENV.STT_MODEL);
+const transcribeVoice = createStt(ENV.STT_API_KEY, fetch, ENV.STT_MODEL, { concurrency: 2 });
 transcribeAudioFile = createAudioTranscriber({ stt: ENV.STT_API_KEY ? transcribeVoice : null, fallback: transcribeAudioViaFallback });
 const fish = TMA_URL && ENV.FISH_API_KEY ? createFishTts({key:ENV.FISH_API_KEY,model:ENV.FISH_MODEL,voiceId:ENV.FISH_VOICE_ID,streetVoiceId:ENV.FISH_STREET_VOICE_ID,temperature:ENV.FISH_TEMPERATURE,topP:ENV.FISH_TOP_P}) : null;
 const rtc = TMA_URL && ENV.STT_API_KEY && ENV.RTC_PYTHON ? createRtc({
@@ -6211,7 +6350,7 @@ function suspendForRestart() {
   stopOnboardingLogin();
   stopGitLogin();
   secretInput.close();
-  for (const job of activeJobs.values()) job.child.kill('SIGTERM');
+  for (const job of activeJobs.values()) signalJob(job, 'SIGTERM');
   process.exit(0);
 }
 process.on('SIGTERM', suspendForRestart);

@@ -7,6 +7,7 @@
 import { calibrate, capacityFor } from './usage-calibrate.mjs';
 import { buildProfiles, profileFor } from './usage-profiles.mjs';
 import { FAMILIES } from './usage-ledger.mjs';
+import { isCurrentUsage } from './limit-queue.mjs';
 
 const MIN = 60_000, HOUR = 3_600_000, DAY = 24 * HOUR;
 
@@ -26,15 +27,15 @@ const HAIKU_OK = new Set(['other', 'docs', 'test']);
 
 // ---- the windows as they are now ----------------------------------------------------------------------------------
 
-// A window whose reset has passed is fresh again; `left` is what may still be spent before the ceiling.
+// `left` is what may still be spent before the ceiling, if we have a current reading.
 export function windowsNow(usage, now = Date.now(), opts = PLAN_DEFAULTS) {
   const out = {};
   for (const [key, field, ceiling] of WINDOWS) {
     const w = usage?.[field];
-    if (!w || !Number.isFinite(w.used)) continue;
-    const fresh = Number.isFinite(w.resetsAt) && w.resetsAt <= now;
-    const used = fresh ? 0 : w.used;
-    out[key] = { used, resetsAt: fresh ? null : (w.resetsAt ?? null), ceiling: opts[ceiling], left: Math.max(0, opts[ceiling] - used), stale: fresh };
+    if (!Number.isFinite(w?.used)) continue;
+    const current = isCurrentUsage(w, now, w.at ?? usage.at);
+    out[key] = { used: current ? w.used : null, resetsAt: current ? (w.resetsAt ?? null) : null, ceiling: opts[ceiling],
+      left: current ? Math.max(0, opts[ceiling] - w.used) : null, stale: !current };
   }
   return out;
 }
@@ -86,7 +87,7 @@ function altProfile(profiles, type, from, to) {
 export function planWave(tasks, ctx) {
   const { usage = null, cal = null, profiles = null, sub = 'main', now = Date.now(), opts = PLAN_DEFAULTS } = ctx;
   const wins = windowsNow(usage, now, opts);
-  const left = Object.fromEntries(Object.entries(wins).map(([k, w]) => [k, w.left]));
+  const left = Object.fromEntries(Object.entries(wins).filter(([, w]) => w.left != null).map(([k, w]) => [k, w.left]));
   const order = tasks.map((task, i) => ({ task, i })).sort((a, b) => (a.task.priority ?? 1) - (b.task.priority ?? 1) || a.i - b.i);
   const decisions = new Array(tasks.length);
   const spend = (f, p) => { for (const [k, w] of Object.entries(f.windows)) if (k in left) left[k] = Math.max(0, left[k] - w[p]); };
@@ -147,7 +148,7 @@ export function heavyTasksLeft({ usage, cal, profiles, sub = 'main', now = Date.
   for (const [key] of WINDOWS) {
     const cap = capacityFor(cal?.[sub]?.[key], fam);
     const w = wins[key];
-    if (!cap || !w) continue;
+    if (!cap || w?.left == null) continue;
     const each = g.p80 / cap.usd;                 // a heavy task: the p80 of all tasks
     const count = each > 0 ? Math.floor(w.left / each) : null;
     if (count != null && (!best || count < best.count)) best = { count, window: key, heavyUsd: g.p80, frac: each, draft: Boolean(cap.draft || g.n < 8) };
@@ -171,12 +172,15 @@ export function createUsageService({ ledger, getUsage, now = Date.now, cfg = {},
     if (!profCache || t - profCache.at > 2 * MIN) profCache = { at: t, value: buildProfiles(ledger.records(), { since: t - opts.profileDays * DAY }) };
     return profCache.value;
   };
-  const ctx = (extra = {}) => ({ usage: getUsage(), cal: calibration(), profiles: profiles(), now: now(), opts, ...extra });
+  const ctx = (extra = {}) => {
+    const usage = getUsage();
+    return { usage, sub: usage?.sub || 'main', cal: calibration(), profiles: profiles(), now: now(), opts, ...extra };
+  };
   return {
     opts, ledger,
-    calibration, profiles,
+    calibration, profiles, getUsage,
     invalidate() { calCache = null; profCache = null; },
-    windows: () => windowsNow(getUsage(), now(), opts),
+    windows: (at = now(), usage = getUsage()) => windowsNow(usage, at, opts),
     forecast: (task, extra) => forecastTask(task, ctx(extra)),
     plan: (tasks, extra) => planWave(tasks, ctx(extra)),
     heavy: (extra) => heavyTasksLeft(ctx(extra)),

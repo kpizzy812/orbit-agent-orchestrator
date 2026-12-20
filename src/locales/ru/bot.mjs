@@ -131,7 +131,7 @@ export default {
   'fresh': 'новый',
   '📅 <b>Today ({today}):</b>': '📅 <b>Сегодня ({today}):</b>',
   '\n📈 <b>Recent days:</b>\n{list}': '\n📈 <b>Последние дни:</b>\n{list}',
-  '<i>Note: the remaining % of the account quota is shown by the CLI only in the interactive tmux (/usage).</i>': '<i>Примечание: остаток % квоты аккаунта CLI показывает только в интерактивном tmux (/usage).</i>',
+  '<i>For subscription quota readings and freshness, open /usage. Chat token totals are not the subscription quota.</i>': '<i>Расход квоты подписок и актуальность данных смотри в /usage. Токены чата не равны квоте подписки.</i>',
   '📝 <b>Diff · {label}</b>\n\nThe folder <code>{cwd}</code> is not a git repository.': '📝 <b>Diff · {label}</b>\n\nПапка <code>{cwd}</code> не является git-репозиторием.',
   '✨ The working tree is clean.': '✨ Рабочее дерево чистое.',
   '📄 Full .diff as a file': '📄 Полный .diff файлом',

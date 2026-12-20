@@ -3112,7 +3112,7 @@ async function runTaskBody(task) {
 
   const jobId = jobSeq++;
   let statusMsgId = null;
-  const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx);
+  const { model: statusModel, effort: statusEffort } = orchestra.launch(task, agent, ctx, convId);
   const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
   const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
   const statusBase = (elapsedSec, accNow = null) => ({
@@ -3187,7 +3187,7 @@ async function runTaskBody(task) {
   // The Vast agent gets the same bridge (orchestra_*, ask_agent, generate_image, send_files, youtube_*) as the Claude orchestrator; VAST_BRIDGE=0 returns the old CLI-only mode.
   const usesClaudeBridge = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0');
   if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
-  const { model, effort } = orchestra.launch(task, agent, ctx);
+  const { model, effort } = orchestra.launch(task, agent, ctx, convId);
   const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());
   // Agents must not spawn their own worktrees: Claude's native EnterWorktree is disabled and `git worktree add`
   // outside the managed directory is rejected by a PreToolUse hook (see scripts/worktree-guard.mjs).
@@ -3522,9 +3522,10 @@ async function runTaskBody(task) {
   if (!staleRetry && !wasSteered && !wasStopped && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
-    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, stderrBuf, shortText) : null;
+    const quotaStderr = `${stderrBuf}\n${acc.cliError || ''}`;
+    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, quotaStderr, shortText) : null;
     // Any of the limit wordings ("5-hour", weekly, Opus ...): the exact reset from the CLI event, else the text, else +5 h.
-    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: stderrBuf, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
+    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: quotaStderr, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
     if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task) &&
         (limitStore(state).entries[jobKey]?.attempts || 0) < 6) limitHold = limit; // a session that keeps hitting it is an ordinary failure
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
@@ -3534,7 +3535,8 @@ async function runTaskBody(task) {
     } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
     // Automatic ticks of the agent pause only when no other account can take them.
     const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.exhaustedUntil);
-    if ((limitHold?.until || quota?.until) && agentHeld && recordQuotaHold(state, agent.id, limitHold?.until ?? quota.until)) saveState(state);
+    const providerUntil = limitHold?.until ?? quota?.until ?? (agent.id === 'codex' ? limit?.until : null);
+    if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
   if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {

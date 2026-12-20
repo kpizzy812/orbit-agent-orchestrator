@@ -125,7 +125,18 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const ready = store.read().items.filter(x => x.status === 'ready' && visible(x.project) &&
       !records.some(a => a.items.some(y => y.runId === x.run.id))).sort((a, b) => a.updatedAt - b.updatedAt);
     if (!ready.length || now() - ready[0].updatedAt < BATCH_AGE) return;
-    await requestBatch(ready.slice(0, BATCH_LIMIT).map(manifestItem));
+    const generation = s.generation;
+    const inUse = x => flight().some(task => task.workdir === x.result.workspace);
+    const candidates = ready.filter(x => !inUse(x)).slice(0, BATCH_LIMIT);
+    const branches = await Promise.all(candidates.map(x => readyBranch(x.result.workspace, x.result.baseline, x.result.commit)));
+    if (!on() || generation !== s.generation) return;
+    const items = [];
+    for (const [i, x] of candidates.entries()) {
+      if (inUse(x) || !visible(x.project)) continue;
+      if (branches[i] === x.result.branch) items.push(manifestItem(x));
+      else store.review(x.id, x.run.id, { status: 'blocked', result: { status: 'mismatch', issues: ['Branch changed before review.'] } });
+    }
+    if (items.length) await requestBatch(items);
   }
   async function alertCritical() {
     if (!alert || now() < (store.read().alertAt || 0)) return;

@@ -273,9 +273,10 @@ test('filters and caps: ads, digests and short posts never become cards; the dai
   await started(h);
   const stats = await h.channel.poll();
   assert.equal(stats.filtered, 3);
-  assert.equal(stats.sent, 3, 'at most three cards per delivery');
-  for (let i = 0; i < 6; i++) await h.channel.tick();
-  assert.equal(h.channel.state.cardsAt.length, 8, 'daily cap of 8 cards');
+  assert.equal(stats.sent, 1, 'one card per delivery, no bursts');
+  h.channel.state.dailyCards = 8;
+  for (let i = 0; i < 12; i++) { h.tick(100 * 60_000); await h.channel.poll(); }
+  assert.equal(h.channel.state.cardsAt.length, 8, 'the configured daily cap');
   assert.equal(Object.values(h.channel.state.candidates).filter((c) => c.status === 'queued').length, 4);
   assert.equal(cards(h).length, 8);
   const shownViews = cards(h).map((m) => h.channel.state.candidates[cidOf(m)].views);
@@ -717,6 +718,7 @@ test('cards fall back to the private chat with an explanation and retry the topi
   assert.equal(lastCard(h).chatId, OWNER);
   h.channel.state.sources['11'].enabled = true;
   h.setTopicFailure(false);
+  h.tick(30 * 60_000);
   feedWith(h, [post({ id: 501, date: fresh(h), text: STORIES[3], links: [] })]);
   await h.channel.poll();
   assert.equal(h.channel.state.delivery.threadId, 555, 'the topic is created as soon as it works');
@@ -804,4 +806,21 @@ test('an example the owner attaches to one post shapes that edit only, never the
   const next = rewritePrompt({ persona: 'x', source: { ...src, url: 'https://t.me/a/2' } });
   assert.doesNotMatch(next, /Model post about some other news|owner_note|quality_reference/);
   assert.doesNotMatch(editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: 'shorter', source: src, links: [], required: src.url }), /Model post about some other news/);
+});
+
+test('cards are paced evenly and strong candidates survive the queue while the post is fresh', async () => {
+  const h = harness({ feed: STORIES.map((story, i) => post({ id: 10 + i, views: 100 * (i + 1), text: story, links: [] })) });
+  await started(h);
+  assert.equal(h.channel.state.dailyCards, 30);
+  await h.channel.poll();
+  assert.equal(h.channel.state.cardsAt.length, 1);
+  await h.channel.tick();
+  assert.equal(h.channel.state.cardsAt.length, 1, 'too early for the next card');
+  const cs = Object.values(h.channel.state.candidates).filter((c) => c.status === 'queued');
+  cs[0].score = 15; cs[0].at -= 30 * 3_600_000; cs[0].date = new Date(Date.parse(fresh(h)) - 10 * 3_600_000).toISOString();
+  cs[1].score = 0; cs[1].at -= 30 * 3_600_000;
+  h.tick(60_000);
+  await h.channel.tick();
+  assert.equal(cs[1].status, 'expired', 'a weak candidate waits at most a day');
+  assert.notEqual(cs[0].status, 'expired', 'a strong one with a fresh post stays');
 });

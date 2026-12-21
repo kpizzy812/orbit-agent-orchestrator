@@ -19,7 +19,8 @@ const PENDING_MS = 30 * 60_000;
 const CHUNK = 8;                   // channels per userbot call (its own limiter allows 20 calls a minute)
 const PAGE = 8;
 const TOPIC_HOURS = 30 * 24;
-const MAX_CANDIDATE_AGE = DAY;     // a card nobody saw for a day is stale news
+const MAX_CANDIDATE_AGE = DAY;     // a weak candidate nobody picked for a day is stale news
+const STRONG_SCORE = 9;            // strong candidates keep their place in the queue while the source post itself is still fresh
 const FRESH_MS = 24 * 3_600_000;   // a source post older than this is never turned into a card
 const STALE_CARD_MS = 36 * 3_600_000;
 
@@ -44,7 +45,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 
 export function createChannel({
   dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
-  chunkGapMs = 30_000, perDeliver = 3, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null,
+  chunkGapMs = 30_000, perDeliver = 1, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -361,10 +362,15 @@ export function createChannel({
     store.prune();
     const t0 = now();
     for (const c of Object.values(S.candidates)) {
-      const aged = c.status === 'queued' && (t0 - c.at > MAX_CANDIDATE_AGE || (c.date && t0 - Date.parse(c.date) > STALE_CARD_MS));
+      const old = c.date && t0 - Date.parse(c.date) > STALE_CARD_MS;                 // the news itself is old: expires whatever its score
+      const waited = t0 - c.at > MAX_CANDIDATE_AGE && !((c.score || 0) >= STRONG_SCORE);   // strong ones only age with the post
+      const aged = c.status === 'queued' && (old || waited);
       if (aged) { c.status = 'expired'; c.updatedAt = t0; }
     }
-    const room = Math.max(0, Math.min(perDeliver, S.dailyCards - S.cardsAt.length));
+    // Even pace: the daily limit is spread over the day, so a card is due only after half the average gap since the last one.
+    const gap = DAY / Math.max(1, S.dailyCards) / 2;
+    const last = S.cardsAt.length ? Math.max(...S.cardsAt) : 0;
+    const room = t0 - last < gap ? 0 : Math.max(0, Math.min(perDeliver, S.dailyCards - S.cardsAt.length));
     const pool = Object.values(S.candidates).filter((c) => c.status === 'queued').sort((a, b) => b.score - a.score);
     if (!pool.length || !room) return 0;
     await ensureDelivery();

@@ -13,6 +13,22 @@ const run = (code) => {
   return JSON.parse(r.stdout);
 };
 
+test('Russian summary distinguishes prelaunch real deposits from unavailable data', { skip }, () => {
+  const { stand, offline } = run(`
+    import { metricsContext } from './src/orchestra/metrics-view.mjs';
+    const options = { allowsProject: () => true, includeToolHelp: false };
+    const snapshot = { asOf: '2026-01-21T12:00:00.000Z', projects: [
+      { slug: 'example', phase: 'prelaunch', currency: 'USDT', deposits: 0, depositAmount: '0.000000000000' },
+    ] };
+    console.log(JSON.stringify({
+      stand: metricsContext({ status: 'fresh', snapshot }, options),
+      offline: metricsContext({ status: 'unavailable' }, options),
+    }));`);
+  assert.match(stand, /проект не запущен, реальных депозитов: 0/);
+  assert.match(offline, /недоступны/);
+  assert.doesNotMatch(offline, /реальных депозитов: 0/);
+});
+
 test('Russian voice approval grammar and replies', { skip }, () => {
   const out = run(`
     import { parseVote } from './src/voice/voice-approval.mjs';

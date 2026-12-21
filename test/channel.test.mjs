@@ -31,7 +31,7 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '' } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
   const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
@@ -39,7 +39,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
   let topicFails = failTopic;
   const queue = [...feed];
   const userbot = {
-    configured: true,
+    configured: !userbotOff,
     async call(tool, args, extraEnv) {
       calls.push({ tool, args, extraEnv });
       if (tool === 'tg_folders') return folders || { folders: [
@@ -55,13 +55,14 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
         for (const i of items) heads[i.key] = Math.max(heads[i.key] || 0, i.id);
         return { items, errors: [], heads, resolved: {} };
       }
+      if (tool === 'tg_post') { if (typeof posts === 'function') return posts(args); throw new Error('unexpected tg_post'); }
       if (tool === 'tg_photo') return { data: Buffer.from('jpeg-bytes').toString('base64'), bytes: 10 };
       if (tool === 'tg_publish') return { id: 7, url: 'https://t.me/demo_channel/7', scheduled: Boolean(args.schedule_ts) };
       throw new Error(`unexpected ${tool}`);
     },
   };
   const channel = createChannel({
-    dir, owner: OWNER, userbot, now: () => clock, chunkGapMs: 0, spacingMs: 0,
+    dir, owner: OWNER, userbot, now: () => clock, chunkGapMs: 0, spacingMs: 0, batchMs, ...(fetchImpl ? { fetchImpl } : {}), ...(downloadPhoto ? { downloadPhoto } : {}),
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
@@ -951,4 +952,172 @@ test('threshold and digest commands', async () => {
   assert.match(tail(h).body, /Threshold: 5\/10/);
   await h.channel.command({ chatId: OWNER, threadId: 0 }, 'threshold 99');
   assert.match(tail(h).body, /from 1 to 10/);
+});
+
+// ---- the owner's own material: forwards, comments, links ----------------------------------------------------------
+const TOPIC = { chat: { id: -100 }, message_thread_id: 555 };
+const T_URL = 'https://t.me/one_channel/77';
+const toTopic = (id, extra) => ({ ...TOPIC, message_id: id, ...extra });
+const origin = (extra = {}) => ({ type: 'channel', chat: { id: -1001234567, title: 'News One', username: 'one_channel', type: 'channel' }, message_id: 77, date: 1797000000, ...extra });
+const fwdMsg = (id, text, extra = {}) => toTopic(id, { text, forward_origin: origin(), ...extra });
+const GOOD = () => `<h1>Morpho <a href="${T_URL}">raised</a> money</h1><p>why it matters</p>`;
+const drafts = (h) => h.rich.filter((m) => m.reply_markup?.inline_keyboard?.some((r) => r.some((b) => b.callback_data?.startsWith('ch:pub:'))));
+const usable = (h) => h.channel.command({ chatId: -100, threadId: 0, isForum: true }, 'on');
+const candidates = (h) => Object.values(h.channel.state.candidates);
+const RU_COMMENT = '\u0441\u0434\u0435\u043b\u0430\u0439 \u043a\u043e\u0440\u043e\u0442\u043a\u043e';
+
+test('a forwarded post becomes a candidate and goes straight to a draft with the usual buttons, no relevance filter', async () => {
+  const h = harness({ draft: GOOD });
+  await usable(h);
+  assert.equal(await h.channel.onMessage(fwdMsg(1, 'Short forward'), 555), true);
+  const c = candidates(h)[0];
+  assert.equal(candidates(h).length, 1);
+  assert.equal(c.url, T_URL);
+  assert.equal(c.srcTitle, 'News One');
+  assert.equal(c.status, 'draft');
+  assert.equal(h.ratings.length, 0, 'the owner chose it, so it is never rated');
+  assert.equal(drafts(h).length, 1);
+  assert.match(h.prompts.at(-1), /<required_link>\nhttps:\/\/t\.me\/one_channel\/77/);
+  assert.match(h.prompts.at(-1), /Short forward/);
+  const data = drafts(h)[0].reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
+  assert.ok(data.some((d) => d.startsWith('ch:alt:')) && data.some((d) => d.startsWith('ch:ed:')) && data.some((d) => d.startsWith('ch:cx:')));
+  assert.equal(h.gw.length + h.calls.filter((x) => x.tool === 'tg_publish').length, 0, 'nothing is published without the button');
+});
+
+test('a comment next to a forward (before or after) is the rewrite instruction; a lone text is still just a hint', async () => {
+  for (const order of ['before', 'after']) {
+    const h = harness({ draft: GOOD, batchMs: 40 });
+    await usable(h);
+    const parts = [toTopic(10, { text: RU_COMMENT }), fwdMsg(11, 'Forwarded body')];
+    if (order === 'after') parts.reverse();
+    for (const m of parts) assert.equal(await h.channel.onMessage(m, 555), true);
+    assert.equal(candidates(h).length, 0, 'still waiting for the rest of the burst');
+    await h.channel.flushIntake();
+    assert.equal(candidates(h).length, 1, order);
+    assert.match(h.prompts.at(-1), new RegExp(`<owner_note>\\n${RU_COMMENT}`));
+    assert.equal(candidates(h)[0].note, RU_COMMENT);
+  }
+  const h = harness({ batchMs: 40 });
+  await usable(h);
+  await h.channel.onMessage(toTopic(5, { text: 'hello' }), 555);
+  await h.channel.flushIntake();
+  assert.match(h.sent.at(-1).body, /Use the buttons/);
+  assert.equal(candidates(h).length, 0);
+});
+
+test('an album is one candidate and its first photo is the cover', async () => {
+  const downloads = [];
+  const h = harness({ draft: GOOD, batchMs: 40, downloadPhoto: async (id) => { downloads.push(id); return Buffer.from('jpeg'); } });
+  await usable(h);
+  const album = { media_group_id: 'A1', photo: [{ file_id: 'small' }, { file_id: 'big1' }] };
+  await h.channel.onMessage(fwdMsg(20, undefined, { ...album, caption: 'Album caption text' }), 555);
+  await h.channel.onMessage(fwdMsg(21, undefined, { media_group_id: 'A1', photo: [{ file_id: 'big2' }] }), 555);
+  await h.channel.flushIntake();
+  assert.equal(candidates(h).length, 1);
+  assert.deepEqual(downloads, ['big1']);
+  assert.match(h.prompts.at(-1), /Album caption text/);
+  assert.ok(drafts(h)[0].cover, 'the cover travels with the draft');
+});
+
+test('the same post forwarded twice reuses its candidate instead of making a second one', async () => {
+  const h = harness({ draft: GOOD });
+  await usable(h);
+  await h.channel.onMessage(fwdMsg(1, NEWS()), 555);
+  await h.channel.onMessage(fwdMsg(2, NEWS()), 555);
+  assert.equal(candidates(h).length, 1);
+  assert.match(h.sent.map((m) => m.body).join('\n'), /already a candidate/);
+  assert.equal(drafts(h).length, 2, 'the draft is shown again');
+});
+
+test('a forward from a person has no source link and the draft needs none', async () => {
+  const h = harness({ draft: () => '<h1>Plain post</h1><p>text</p>' });
+  await usable(h);
+  await h.channel.onMessage(toTopic(3, { text: NEWS(), forward_origin: { type: 'user', sender_user: { first_name: 'Ann' }, date: 1797000000 } }), 555);
+  assert.equal(candidates(h)[0].status, 'draft');
+  assert.equal(candidates(h)[0].url, '');
+  assert.doesNotMatch(h.prompts.at(-1), /^<required_link>$/m);
+});
+
+const EMBED = (text) => `<html><div class="tgme_widget_message_author"><a class="tgme_widget_message_owner_name" href="x"><span dir="auto">News One</span></a></div><div class="tgme_widget_message_text js-message_text" dir="auto">${text}</div><div class="tgme_widget_message_footer"><time datetime="2026-12-19T09:50:00+00:00">x</time></div></html>`;
+const pageFetch = (map) => async (url) => {
+  const hit = Object.entries(map).find(([k]) => url.includes(k));
+  if (!hit) return { ok: false, status: 404, text: async () => '' };
+  return { ok: true, status: 200, text: async () => hit[1] };
+};
+
+test('a public t.me link is read through the public page; text with the link is the instruction', async () => {
+  const h = harness({ draft: () => '<h1>Morpho <a href="https://example.org/blog/x">raised</a> money</h1>', fetchImpl: pageFetch({ 'one_channel/77?embed=1': EMBED(`${NEWS()}<br/>Details <a href="https://example.org/blog/x">here</a>`) }) });
+  await usable(h);
+  assert.equal(await h.channel.onMessage(toTopic(1, { text: `${T_URL} ${RU_COMMENT}` }), 555), true);
+  const c = candidates(h)[0];
+  assert.equal(c.url, T_URL);
+  assert.equal(c.status, 'draft');
+  assert.equal(c.note, RU_COMMENT);
+  assert.match(h.prompts.at(-1), /Morpho raised/);
+  assert.deepEqual(c.links, ['https://example.org/blog/x']);
+  for (const variant of ['https://t.me/s/one_channel/77', 'https://t.me/one_channel/77?single']) {
+    assert.deepEqual({ ...(await import('../src/channel/intake.mjs')).parseTelegramLink(variant) }, { kind: 'public', username: 'one_channel', msg: 77 });
+  }
+});
+
+test('a private t.me/c link goes through the userbot; without access or userbot the owner is told why and asked to forward', async () => {
+  const seen = [];
+  const h = harness({ draft: () => '<h1>Private</h1>', posts: (args) => { seen.push(args); return { found: true, text: NEWS(), links: [], chat_title: 'Closed', chat_username: '', date: '2026-12-19T09:50:00+00:00', photo: false }; } });
+  await usable(h);
+  await h.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
+  assert.deepEqual(seen[0], { chat: { id: 1234567, hash: '' }, msg: 88 });
+  assert.equal(candidates(h)[0].status, 'draft');
+  assert.equal(candidates(h)[0].url, '', 'a link only members can open is not put into the post');
+
+  const denied = harness({ posts: () => { throw new Error('This account has no access to that channel (not a member).'); } });
+  await usable(denied);
+  await denied.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
+  assert.match(denied.sent.at(-1).body, /Could not use .*no access.*Forward the post itself/s);
+  assert.equal(candidates(denied).length, 0);
+
+  const off = harness({ userbotOff: true });
+  off.channel.state.delivery = { chatId: -100, threadId: 555 };
+  await off.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
+  assert.match(off.sent.at(-1).body, /userbot is not connected.*Forward the post itself/s);
+});
+
+test('an invalid or missing t.me post says so and offers to forward', async () => {
+  const h = harness({ fetchImpl: pageFetch({}), posts: () => ({ found: false }) });
+  await usable(h);
+  await h.channel.onMessage(toTopic(1, { text: 'https://t.me/one_channel' }), 555);
+  assert.match(h.sent.at(-1).body, /not a link to a post.*Forward the post itself/s);
+  await h.channel.onMessage(toTopic(2, { text: 'https://t.me/one_channel/999' }), 555);
+  assert.match(h.sent.at(-1).body, /not found.*Forward the post itself/s);
+  assert.equal(candidates(h).length, 0);
+});
+
+test('another http link: title and text of the page make a draft; a failure is reported', async () => {
+  const page = `<html><head><title>Big launch</title></head><body><article><p>${NEWS('The page explains the credit network in detail and what it means for lenders.')}</p></article></body></html>`;
+  const h = harness({ draft: () => '<h1>Launch <a href="https://example.org/news/1">happened</a></h1>', fetchImpl: pageFetch({ 'example.org/news/1': page }) });
+  await usable(h);
+  await h.channel.onMessage(toTopic(1, { text: 'https://example.org/news/1' }), 555);
+  assert.equal(candidates(h)[0].status, 'draft');
+  assert.match(h.prompts.at(-1), /Big launch/);
+  assert.match(h.prompts.at(-1), /Morpho raised/);
+  await h.channel.onMessage(toTopic(2, { text: 'https://example.org/missing' }), 555);
+  assert.match(h.sent.at(-1).body, /Could not use https:\/\/example.org\/missing: the page was not found/);
+  await h.channel.onMessage(toTopic(3, { text: 'http://127.0.0.1/admin' }), 555);
+  assert.match(h.sent.at(-1).body, /not a public site/);
+  assert.equal(candidates(h).length, 1);
+});
+
+test('examples mode still collects forwards as examples, and replies to a draft still edit it', async () => {
+  const h = harness({ draft: GOOD });
+  await usable(h);
+  await h.channel.command({ chatId: -100, threadId: 555 }, 'examples');
+  await h.channel.callback(cbq('ch:exadd', { chat: { id: -100 }, message_id: 5, message_thread_id: 555 }));
+  assert.equal(await h.channel.onMessage(fwdMsg(30, 'My own post about yields. It is long enough to be a useful example of how I write.'), 555), true);
+  assert.match(h.sent.at(-1).body, /Added to your examples/);
+  assert.equal(candidates(h).length, 0);
+  await h.channel.callback(cbq('ch:exdone', { chat: { id: -100 }, message_id: 5, message_thread_id: 555 }));
+  await h.channel.onMessage(fwdMsg(31, NEWS()), 555);
+  const d = drafts(h).at(-1);
+  assert.equal(await h.channel.onMessage(toTopic(40, { text: 'make it shorter', reply_to_message: { message_id: d.message_id } }), 555), true);
+  assert.match(h.prompts.at(-1), /<owner_note>\nmake it shorter/);
+  assert.equal(candidates(h).length, 1);
 });

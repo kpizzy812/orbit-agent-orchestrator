@@ -3,8 +3,10 @@
 // Nothing here posts on its own. Telegram access (sending, the userbot, the model) is injected, so the whole flow is testable.
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
-import { findDuplicate, fingerprint } from './dedupe.mjs';
+import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
+import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
+import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
 import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
 import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
@@ -53,6 +55,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -541,19 +544,19 @@ export function createChannel({
     const p = persona();
     const facts = loadFacts(dir);
     const recent = S.published.slice(-3).map((x) => x.preview);
-    const source = { title: c.srcTitle, url: publicUrl(c), date: c.date, text: c.text.slice(0, 3500) };
+    const source = { title: c.srcTitle, url: publicUrl(c) || '', date: c.date, text: c.text.slice(0, 3500) };
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
     const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
     const links = [...c.links, ...urlsInNote].slice(0, 12);
     const required = requiredLink(source, c.links || []);
-    const sourcePage = await fetchSourcePage(required, { fetchImpl }).catch(() => '');
-    const prompt = instruction
+    const sourcePage = required ? await fetchSourcePage(required, { fetchImpl }).catch(() => '') : '';
+    const prompt = instruction && c.draft
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
-      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, sourcePage, previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
     const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
     // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
-    const sourced = (b) => hasLink(b, instruction ? allowed : new Set([canonicalUrl(required)]));
+    const sourced = (b) => !required || hasLink(b, instruction && c.draft ? allowed : new Set([canonicalUrl(required)]));
     let body = clean(await run(prompt));
     if (body && !sourced(body)) body = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact.`));
     if (!body) throw new Error(t('The model returned an empty post.'));
@@ -581,12 +584,13 @@ export function createChannel({
   const coverFile = (c) => join(dir, 'covers', `${c.id}.jpg`);
   const mediaFrom = (c) => {
     const src = S.sources[c.key];
+    if (c.mediaRef) return c.hasPhoto ? c.mediaRef : null;
     return c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
   };
   async function coverOf(c) {                    // base64 of the source photo, fetched once per candidate
+    try { if (existsSync(coverFile(c))) return readFileSync(coverFile(c)).toString('base64'); } catch { /* fetch again */ }
     const media = mediaFrom(c);
     if (!media) return '';
-    try { if (existsSync(coverFile(c))) return readFileSync(coverFile(c)).toString('base64'); } catch { /* fetch again */ }
     try {
       const res = await userbot.call('tg_photo', { media_from: media });
       if (!res?.data) return '';
@@ -914,20 +918,224 @@ export function createChannel({
     }
   }
 
+  // ---- owner's own material: forwarded posts and links ----------------------------------------------------------
+  // In the delivery topic the owner hands over a post himself: forwarded, or as a t.me / web link. Telegram has no caption on a
+  // forward, so a comment arrives as a separate text message next to it. Everything that lands within the batch window (the
+  // same idle gap the agent's forward batching uses) is one request: forwarded posts and links are the material, text without
+  // a link is the instruction for the rewrite, and an album is one post. The relevance filter is never applied here.
+  const INTAKE_MAX = 5;
+  const NOTE_MAX = 1500;
+  const intake = { pieces: [], timer: null, at: null, chain: Promise.resolve() };
+  const unique = (list) => [...new Set(list)];
+  const ownText = (m) => String(m.text || m.caption || '');
+  const ownEntities = (m) => m.entities || m.caption_entities || [];
+
+  async function collect(piece, at) {
+    intake.at = at;
+    intake.pieces.push(piece);
+    clearTimeout(intake.timer);
+    if (batchMs <= 0 || intake.pieces.length >= BATCH_MAX_MESSAGES) { await flushIntake(); return true; }
+    intake.timer = setTimeout(() => { flushIntake().catch((error) => log({ event: 'channel_intake_failed', error: String(error.message || error).slice(0, 200) })); }, batchMs);
+    intake.timer.unref?.();
+    return true;
+  }
+
+  function flushIntake() {
+    clearTimeout(intake.timer);
+    const pieces = intake.pieces, at = intake.at;
+    intake.pieces = [];
+    if (!pieces.length) return intake.chain;
+    intake.chain = intake.chain.then(() => handleIntake(pieces, at)).catch((error) => {
+      log({ event: 'channel_intake_failed', error: String(error.message || error).slice(0, 200) });
+      return post(`⚠️ ${escapeHtml(t('Something went wrong: {reason}', { reason: String(error.message || error).slice(0, 120) }))}`, null, at).catch(() => {});
+    });
+    return intake.chain;
+  }
+
+  // Where a forwarded post came from: a public channel gives a link to the original, anything else gives none.
+  function originOf(m) {
+    const o = m.forward_origin;
+    const chat = o?.type === 'channel' ? o.chat : m.forward_from_chat;
+    const id = o?.type === 'channel' ? o.message_id : m.forward_from_message_id;
+    const dateSec = o?.date || m.forward_date || 0;
+    const date = dateSec ? new Date(dateSec * 1000).toISOString() : '';
+    if (chat && id && chat.type !== 'private') {
+      if (chat.username) return { url: `https://t.me/${chat.username}/${id}`, ref: `https://t.me/${chat.username}/${id}`, date };
+      const bare = String(chat.id).replace(/^-100/, '');
+      if (/^\d+$/.test(bare)) return { url: '', ref: `https://t.me/c/${bare}/${id}`, date };
+    }
+    return { url: '', ref: '', date };
+  }
+
+  function findExisting(ref, fp) {
+    for (const c of Object.values(S.candidates)) {
+      if (ref && (c.ref === ref || c.url === ref)) return c;
+      if (compare(fp, fingerprint(c.text, c.links)).dup) return c;
+    }
+    return null;
+  }
+
+  async function saveCover(c, fileId) {
+    if (!fileId || !downloadPhoto) return;
+    try {
+      const buf = await downloadPhoto(fileId);
+      if (!buf?.length || buf.length > 10 * 1024 * 1024) return;
+      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
+      writeFileSync(coverFile(c), buf, { mode: 0o600 });
+      c.hasPhoto = true;
+    } catch (error) { log({ event: 'channel_cover_failed', error: String(error.message || error).slice(0, 160) }); }
+  }
+
+  const failure = (at, what, reason, hint) => post(`⚠️ ${escapeHtml(t('Could not use {what}: {reason}', { what, reason }))}${hint ? `\n${escapeHtml(hint)}` : ''}`, null, at);
+  const FORWARD_HINT = () => t('Forward the post itself here and I will use it.');
+  const TEXT_HINT = () => t('Send the text of the post here instead.');
+
+  // Turns material into a candidate (or finds the existing one) and starts the usual draft pipeline.
+  async function startOwn(m, at) {
+    const text = String(m.text || '').trim();
+    const fp = fingerprint(text, m.links);
+    const old = findExisting(m.ref, fp);
+    if (old) {
+      if (['published', 'scheduled', 'publishing'].includes(old.status)) {
+        return post(escapeHtml(t('This post is already published or scheduled.')), null, at);
+      }
+      if (old.status === 'drafting' || busy.has(old.id)) return post(escapeHtml(t('Already working on it')), null, at);
+      await post(escapeHtml(t('♻️ This post was already a candidate, using it again.')), null, at);
+      if (old.draft && old.status === 'draft') {
+        if (m.note) return runDraft(old, { instruction: m.note, note: t('✏️ Applying your edit…') }, async () => {}, at);
+        return showDraft(old, at);
+      }
+      old.status = 'carded'; if (m.note) old.note = m.note; old.updatedAt = now(); store.save();
+      return runDraft(old, {}, async () => {}, at);
+    }
+    const id = store.newId();
+    const c = S.candidates[id] = {
+      id, key: `own:${id}`, manual: true, kind: m.kind, srcTitle: m.title || t('Owner'), url: m.url || '', ref: m.ref || m.url || '', msgId: 0, text: text.slice(0, 6000),
+      links: m.links || [], date: m.date || '', views: 0, hasMedia: Boolean(m.hasPhoto), hasPhoto: false, ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
+      ...(m.note ? { note: m.note } : {}), status: 'carded', at: now(), updatedAt: now(),
+    };
+    S.seen.push({ at: now(), fp, ref: c.ref });
+    if (m.coverFileId) await saveCover(c, m.coverFileId);
+    else if (m.mediaRef) c.hasPhoto = Boolean(m.hasPhoto);
+    store.save();
+    await post(escapeHtml(t('✍️ Got it: {title}. Writing the draft…', { title: clip(c.srcTitle, 60) })), null, at).catch(() => {});
+    return runDraft(c, {}, async () => {}, at);
+  }
+
+  async function readTelegramPost(link, ref, at) {
+    if (link.kind === 'invalid') return failure(at, ref, t('this is not a link to a post (expected t.me/<channel>/<number> or t.me/c/<id>/<number>)'), FORWARD_HINT());
+    let got = null;
+    if (link.kind === 'public') {
+      const page = await fetchPublicPost(link, { fetchImpl });
+      if (page.ok) got = { text: page.text, links: page.links, title: page.title, date: page.date, hasPhoto: page.hasPhoto, url: `https://t.me/${link.username}/${link.msg}`, mediaRef: page.hasPhoto && userbot?.configured ? { id: '0', hash: '', username: link.username, msg: link.msg } : null };
+      else if (!userbot?.configured) {
+        const why = { not_found: t('the post was not found (deleted, or the link is wrong)'), empty: t('the post has no text to rewrite (media only)') }[page.reason] || t('the page could not be loaded');
+        return failure(at, ref, why, FORWARD_HINT());
+      }
+    } else if (!userbot?.configured) {
+      return failure(at, ref, t('this is a post of a private channel and the userbot is not connected, so I cannot read it'), FORWARD_HINT());
+    }
+    if (!got) {
+      try {
+        const chat = link.kind === 'public' ? { username: link.username } : { id: link.chat, hash: S.sources[String(link.chat)]?.hash || S.ownChannels.find((o) => o.id === link.chat)?.hash || '' };
+        const r = await userbot.call('tg_post', { chat, msg: link.msg });
+        if (!r?.found) return failure(at, ref, t('the post was not found (deleted, or the link is wrong)'), FORWARD_HINT());
+        if (!String(r.text || '').trim()) return failure(at, ref, t('the post has no text to rewrite (media only)'), FORWARD_HINT());
+        const publicUser = link.kind === 'public' ? link.username : r.chat_username;
+        got = {
+          text: r.text, links: r.links || [], title: r.chat_title || publicUser || '', date: r.date || '', hasPhoto: Boolean(r.photo),
+          url: publicUser ? `https://t.me/${publicUser}/${link.msg}` : '',
+          mediaRef: r.photo ? { id: String(chat.id || r.chat_id || 0), hash: chat.hash || '', username: publicUser || '', msg: link.msg } : null,
+        };
+      } catch (error) {
+        return failure(at, ref, t('the userbot could not read it: {reason}', { reason: String(error.message || error).slice(0, 160) }), FORWARD_HINT());
+      }
+    }
+    return got;
+  }
+
+  async function readWebPage(url, at) {
+    const r = await fetchWebPage(url, { fetchImpl });
+    if (!r.ok) {
+      const why = { private_host: t('this address is not a public site'), blocked: t('the site refuses automated access'), not_found: t('the page was not found'), empty: t('no readable text on the page') }[r.reason] || t('the page could not be loaded (network error or timeout)');
+      await failure(at, url, why, TEXT_HINT());
+      return null;
+    }
+    const host = (() => { try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return url; } })();
+    return { text: r.title ? `${r.title}\n\n${r.text}` : r.text, links: [], title: r.title || host, srcTitle: host, date: '', hasPhoto: false, url, mediaRef: null };
+  }
+
+  async function handleIntake(pieces, at) {
+    const byId = (a, b) => (a.message_id || 0) - (b.message_id || 0);
+    const fwds = pieces.filter((p) => p.type === 'fwd').map((p) => p.msg).sort(byId);
+    const texts = pieces.filter((p) => p.type === 'text').map((p) => p.msg).sort(byId);
+    const withLinks = texts.map((m) => ({ m, urls: extractUrls(ownText(m), ownEntities(m)) })).filter((x) => x.urls.length);
+    const notes = texts.filter((m) => !extractUrls(ownText(m), ownEntities(m)).length).map((m) => ownText(m).trim()).filter(Boolean);
+    if (!fwds.length && !withLinks.length) {              // plain words in the topic: not material
+      return post(escapeHtml(t('Use the buttons under a card, or reply to a draft with what to change. Settings: /channel')), null, at);
+    }
+    const global = notes.join('\n');
+    const noteOf = (own = '') => [global, own].filter(Boolean).join('\n').slice(0, NOTE_MAX);
+    const jobs = [];
+    const groups = new Map();                              // an album is one post
+    for (const m of fwds) {
+      const key = m.media_group_id ? `g:${m.media_group_id}` : `m:${m.message_id}`;
+      if (!groups.has(key)) { groups.set(key, []); jobs.push({ fwd: groups.get(key) }); }
+      groups.get(key).push(m);
+    }
+    const seenUrls = new Set();
+    for (const { m, urls } of withLinks) {
+      const own = withoutUrls(ownText(m));
+      for (const url of urls) if (!seenUrls.has(url)) { seenUrls.add(url); jobs.push({ url, note: noteOf(own) }); }
+    }
+    if (jobs.length > INTAKE_MAX) {
+      await post(escapeHtml(t('That is more than {n} posts at once: taking the first {n}, send the rest again.', { n: INTAKE_MAX })), null, at);
+      jobs.length = INTAKE_MAX;
+    }
+    for (const job of jobs) {
+      if (job.fwd) await startForwarded(job.fwd, noteOf(), at);
+      else await startLink(job.url, job.note, at);
+    }
+  }
+
+  async function startForwarded(msgs, note, at) {
+    const first = msgs[0];
+    const text = unique(msgs.map((m) => ownText(m).trim()).filter(Boolean)).join('\n\n');
+    if (!text) return failure(at, t('the forwarded post'), t('it has no text to rewrite (media only)'), t('Send the text of the post here, or forward a post with a caption.'));
+    const photoMsg = msgs.find((m) => Array.isArray(m.photo) && m.photo.length);
+    const o = originOf(first);
+    const links = unique(msgs.flatMap((m) => extractUrls(ownText(m), ownEntities(m)))).slice(0, 12);
+    return startOwn({ kind: 'forward', text, links, title: forwardSender(first), url: o.url, ref: o.ref, date: o.date, note, hasPhoto: Boolean(photoMsg), coverFileId: photoMsg?.photo?.at(-1)?.file_id || '' }, at);
+  }
+
+  async function startLink(url, note, at) {
+    const tgLink = parseTelegramLink(url);
+    if (tgLink) {
+      const got = await readTelegramPost(tgLink, url, at);
+      if (!got || !got.text) return undefined;           // the reason was already told to the owner
+      return startOwn({ kind: 'telegram', text: got.text, links: got.links, title: got.title, url: got.url, ref: got.url || url, date: got.date, note, hasPhoto: Boolean(got.mediaRef), mediaRef: got.mediaRef }, at);
+    }
+    const got = await readWebPage(url, at);
+    if (!got) return undefined;
+    return startOwn({ kind: 'web', text: got.text, links: got.links, title: got.srcTitle, url, ref: url, date: got.date, note }, at);
+  }
+
   // ---- owner text: edit notes, footer text, hints ---------------------------------------------------------------
   async function onMessage(msg, threadId) {
     const text = msg.text || msg.caption || '';
-    if (!text || text.startsWith('/')) return false;
     const at = { chatId: msg.chat.id, threadId: threadId ?? (msg.message_thread_id || 0) };
     const pending = S.pending && now() - S.pending.at < PENDING_MS ? S.pending : null;
     if (S.pending && !pending) { S.pending = null; store.save(); }
     const here = pending && pending.chatId === at.chatId && (pending.threadId || 0) === at.threadId;
     if (here && pending.kind === 'examples') {            // stays open until "Done": forwarded posts are collected, not sent to an agent
+      if (!text) return false;
       S.pending.at = now(); store.save();
       await post(escapeHtml(takeExample(text, msg.entities || msg.caption_entities)), null, at);
       return true;
     }
-    if (msg.forward_origin || msg.forward_date || msg.forward_from) return false;   // otherwise forwards stay content for the agent
+    const inDelivery = Boolean(S.delivery?.threadId) && sameLocation(S.delivery, at);
+    if (isForwarded(msg)) return inDelivery ? collect({ type: 'fwd', msg }, at) : false;   // elsewhere forwards stay content for the agent
+    if (!text || text.startsWith('/')) return false;
     if (here) {
       S.pending = null; store.save();
       if (pending.kind === 'footer') return setFooter(text, msg.entities || msg.caption_entities, at), true;
@@ -938,10 +1146,7 @@ export function createChannel({
       const c = Object.values(S.candidates).find((x) => x.status === 'draft' && x.draftMsg?.chatId === at.chatId && x.draftMsg.messageId === replied);
       if (c) { await runDraft(c, { instruction: plainText(text), note: t('✏️ Applying your edit…') }, async () => {}, at); return true; }
     }
-    if (S.delivery && S.delivery.threadId && sameLocation(S.delivery, at)) {
-      await post(escapeHtml(t('Use the buttons under a card, or reply to a draft with what to change. Settings: /channel')), null, at);
-      return true;
-    }
+    if (inDelivery) return collect({ type: 'text', msg }, at);
     return false;
   }
 
@@ -1038,5 +1243,5 @@ export function createChannel({
     return deliver();
   }
 
-  return { command, callback, onMessage, tick, poll, discover, store, state: S, panel, renderCard, renderDraft, compose };
+  return { command, callback, onMessage, flushIntake, tick, poll, discover, store, state: S, panel, renderCard, renderDraft, compose };
 }

@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execFile } from 'node:child_process';
 import { t } from '../i18n.mjs';
+import { claudeModelList } from './claude-models.mjs';
 import { fileURLToPath } from 'node:url';
 import { toolkitMcpServers } from '../toolkit/config.mjs';
 import { withVastPrompt } from '../vast/vast-prompt.mjs';
@@ -302,11 +303,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
       // Disable the 10-minute print-mode background wait ceiling so async subagents are not killed mid-run.
       env: { IS_SANDBOX: '1', CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS: '0' },
       listModels() {
-        return [
-          { id: 'sonnet', label: 'Claude Sonnet' },
-          { id: 'opus', label: 'Claude Opus' },
-          { id: 'haiku', label: 'Claude Haiku' },
-        ];
+        return claudeModelList();
       },
       buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, extraMcpServers }) {
         const args = liveStdin

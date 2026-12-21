@@ -5,6 +5,7 @@ import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
 import { findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
+import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
 import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
   canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
@@ -19,15 +20,21 @@ const PENDING_MS = 30 * 60_000;
 const CHUNK = 8;                   // channels per userbot call (its own limiter allows 20 calls a minute)
 const PAGE = 8;
 const TOPIC_HOURS = 30 * 24;
-const MAX_CANDIDATE_AGE = DAY;     // a weak candidate nobody picked for a day is stale news
-const STRONG_SCORE = 9;            // strong candidates keep their place in the queue while the source post itself is still fresh
+const MAX_CANDIDATE_AGE = DAY;     // an unrated candidate (the model was unavailable) older than a day is stale news
+const RATE_PER_PASS = 60;          // candidates rated in one pass: bounds the model work of a single tick
+const RATE_TRIES = 3;              // after this many failed ratings a candidate falls back to the reach-and-keywords score instead of being lost
+const FALLBACK_STRONG = 9;         // heuristic score (reach vs the channel's average + topic words) that still earns a card when the model is down
+const FALLBACK_MID = 3;
+const GROUP_MAX = 5;               // strong candidates merged into one card
+const DIGEST_MAX = 10;
+const NOISE_SHOWN = 15;
 const FRESH_MS = 24 * 3_600_000;   // a source post older than this is never turned into a card
 const STALE_CARD_MS = 36 * 3_600_000;
 
 const adWords = () => data('channel.ad_words', ['#ad', '#promo', '#sponsored', 'sponsored', 'advertisement', 'promo code']);
 const digestWords = () => data('channel.digest_words', ['today in crypto', 'weekly recap', 'monthly recap', 'news roundup', 'daily digest', 'this week in']);
 const boostWords = () => data('channel.boost_words', ['claude', 'anthropic', 'openai', 'gemini', 'chatgpt', 'agent', 'bitcoin', 'btc', 'ethereum', 'solana',
-  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin']);
+  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin', 'defi', 'bridge', 'vulnerability', 'drained', 'mainnet', 'launchpad']);
 const folderHints = () => data('channel.folders', ['crypto', 'ai news']);
 
 const btn = (text, cb) => ({ text, callback_data: cb });
@@ -45,7 +52,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 
 export function createChannel({
   dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
-  chunkGapMs = 30_000, perDeliver = 1, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null,
+  chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -321,11 +328,63 @@ export function createChannel({
     return stats;
   }
 
+  // ---- rating -------------------------------------------------------------------------------------------------
+  const tierOf = (rel) => (rel >= S.threshold ? 'strong' : rel >= S.digestMin ? 'mid' : 'noise');
+  const toItem = (c) => ({ source: clip(c.srcTitle || '?', 40), age: c.date ? ago(now() - Date.parse(c.date)) : '?', text: c.text });
+  const unrated = () => Object.values(S.candidates).filter((c) => c.status === 'queued' && c.rel == null);
+
+  // Candidates are rated by meaning in batches. A failed or incomplete batch is retried on the next tick; after RATE_TRIES the
+  // candidate goes to the digest without a score, so a broken model never silently eats news.
+  async function rate() {
+    const runner = runScore || run;
+    const list = unrated().sort((a, b) => b.at - a.at).slice(0, RATE_PER_PASS);
+    if (!list.length || !runner) return 0;
+    const ctx = { persona: persona().text, facts: loadFacts(dir), feedback: S.feedback, threshold: S.threshold };
+    const day = new Date(now()).toISOString().slice(0, 10);
+    if (S.rateStats?.day !== day) S.rateStats = { day, calls: 0, items: 0, failed: 0, ms: 0 };
+    let done = 0;
+    for (let i = 0; i < list.length; i += BATCH) {
+      const chunk = list.slice(i, i + BATCH);
+      let rows = new Map();
+      const started = now();
+      S.rateStats.calls++; S.rateStats.items += chunk.length;
+      try { rows = await rateBatch(runner, chunk.map(toItem), ctx); } catch (error) { S.rateStats.failed++; log({ event: 'channel_rate_failed', error: String(error.message || error).slice(0, 120) }); }
+      S.rateStats.ms += Math.max(0, now() - started);
+      chunk.forEach((c, k) => {
+        const r = rows.get(k);
+        if (!r) {
+          c.rateTries = (c.rateTries || 0) + 1;
+          if (c.rateTries >= RATE_TRIES) {                      // the model keeps failing: the old reach-and-keywords score decides the tier
+            c.rel = null; c.why = ''; c.fallback = true; c.updatedAt = now();
+            c.status = (c.score || 0) >= FALLBACK_STRONG ? 'strong' : (c.score || 0) >= FALLBACK_MID ? 'mid' : 'noise';
+          }
+          return;
+        }
+        c.rel = r.score; c.why = r.why; c.status = tierOf(r.score); c.ratedAt = now(); c.updatedAt = now(); done++;
+      });
+      store.save();
+    }
+    return done;
+  }
+
+  // The owner's choice teaches the next ratings: what he took and what he skipped become few-shot examples.
+  function learn(c, v) {
+    if (c.learned) return;
+    c.learned = v;
+    S.feedback.push({ at: now(), v, text: c.text.slice(0, 260), rel: c.rel ?? null });
+    S.feedback = S.feedback.slice(-FEEDBACK_KEEP);
+  }
+
+  const noiseOf = (since = 24 * 3_600_000) => Object.values(S.candidates).filter((c) => c.status === 'noise' && now() - c.at < since).sort((a, b) => b.at - a.at);
+  const relLabel = (c) => (c.rel == null ? '·' : `⭐${Number.isInteger(c.rel) ? c.rel : c.rel.toFixed(1)}`);
+
   // ---- cards --------------------------------------------------------------------------------------------------
+  const ratingLine = (c) => (c.rel == null ? '' : `${relLabel(c)}/10${c.why ? ` — ${escapeHtml(c.why)}` : ''}`);
   function renderCard(c, note = '') {
     const age = c.date ? ago(now() - Date.parse(c.date)) : '';
     const lines = [
       `📣 <b>${escapeHtml(clip(c.srcTitle, 80))}</b>${age ? ` · ${escapeHtml(t('{age} ago', { age }))}` : ''}`,
+      ...(c.rel == null ? [] : [ratingLine(c)]),
       '',
       escapeHtml(summarize(stripUrls(c.text), 340)),
       '',
@@ -338,6 +397,40 @@ export function createChannel({
     [btn(t('✍️ Rewrite'), `ch:tr:${c.id}`), btn(t('Skip'), `ch:sk:${c.id}`)],
     [btn(t('📄 Full text'), `ch:full:${c.id}`)],
   ] });
+
+  // Several strong items that arrive within minutes are one card: the owner is interrupted once, each item keeps its own buttons.
+  const members = (gid) => Object.values(S.candidates).filter((c) => c.group === gid).sort((a, b) => a.gi - b.gi);
+  const marker = (c) => {
+    if (['drafting'].includes(c.status)) return escapeHtml(t('✍️ Writing…'));
+    if (c.status === 'draft') return escapeHtml(t('✍️ Draft below ↓'));
+    if (c.status === 'skipped') return escapeHtml(t('⏭ Skipped'));
+    if (['published', 'scheduled', 'publishing'].includes(c.status)) return escapeHtml(t('✅ Published'));
+    return '';
+  };
+  function renderGroup(gid) {
+    const list = members(gid);
+    const lines = [`📣 <b>${escapeHtml(t('{n} important items', { n: list.length }))}</b>`];
+    for (const c of list) {
+      const age = c.date ? ago(now() - Date.parse(c.date)) : '';
+      lines.push('', `<b>${c.gi + 1}.</b> ${ratingLine(c)}`, `<b>${escapeHtml(clip(c.srcTitle, 60))}</b>${age ? ` · ${escapeHtml(t('{age} ago', { age }))}` : ''}`,
+        escapeHtml(summarize(stripUrls(c.text), 190)), `🔗 <a href="${escapeHtml(c.url)}">${escapeHtml(urlText(c.url))}</a>`);
+      const m = marker(c);
+      if (m) lines.push(m);
+    }
+    return lines.join('\n');
+  }
+  function groupKeyboard(gid) {
+    const open = members(gid).filter((c) => ['carded', 'strong'].includes(c.status));
+    const rows = open.map((c) => [btn(`${t('✍️ Rewrite')} ${c.gi + 1}`, `ch:tr:${c.id}`), btn(`${t('Skip')} ${c.gi + 1}`, `ch:sk:${c.id}`), btn(`📄 ${c.gi + 1}`, `ch:full:${c.id}`)]);
+    if (open.length > 1) rows.push([btn(t('Skip all'), `ch:skg:${gid}`)]);
+    return { inline_keyboard: rows };
+  }
+  // One place that redraws a card, single or grouped, after any state change.
+  const refresh = async (c, note = '') => {
+    if (!c.card) return;
+    if (c.group) await edit(c.card.chatId, c.card.messageId, renderGroup(c.group), groupKeyboard(c.group));
+    else await edit(c.card.chatId, c.card.messageId, renderCard(c, note));
+  };
 
   // Meaning-level repeat check against what the channel posted in the last 30 days (a model call per card that is about to
   // be shown, never per fetched post). Any failure means "not a repeat": a missed repeat costs one card, a wrong skip hides news.
@@ -357,50 +450,89 @@ export function createChannel({
     } catch (error) { log({ event: 'channel_topic_check_failed', error: String(error.message).slice(0, 120) }); return false; }
   }
 
+  async function postTo(text, markup) {
+    let to = where();
+    try { return { to, msg: await post(text, markup, to) }; } catch (error) {
+      if (!to.threadId || !isGone(error)) throw error;       // the topic was deleted: make a new one once
+      S.delivery = null; to = await ensureDelivery();
+      return { to, msg: await post(text, markup, to) };
+    }
+  }
+
+  async function sendStrong(list) {
+    const gid = list.length > 1 ? list[0].id : '';
+    list.forEach((c, i) => { if (gid) { c.group = gid; c.gi = i; } });
+    const { to, msg } = await postTo(gid ? renderGroup(gid) : renderCard(list[0]), gid ? groupKeyboard(gid) : cardKeyboard(list[0]));
+    for (const c of list) {
+      c.status = 'carded'; c.card = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id }; c.updatedAt = now();
+      S.cardsAt.push(now());
+    }
+    S.lastAlertAt = now();
+    store.save();
+  }
+
+  // ---- digest and noise ---------------------------------------------------------------------------------------
+  async function sendDigest(force = false) {
+    const list = Object.values(S.candidates).filter((c) => c.status === 'mid').sort((a, b) => (b.rel ?? -1) - (a.rel ?? -1) || b.at - a.at).slice(0, DIGEST_MAX);
+    if (!list.length) return 0;
+    if (!force && now() - S.lastDigestAt < S.digestHours * 3_600_000) return 0;
+    await ensureDelivery();
+    const lines = [`🗞 <b>${escapeHtml(t('Also maybe interesting'))}</b> · ${list.length}`, ''];
+    list.forEach((c, i) => {
+      lines.push(`<b>${i + 1}.</b> ${relLabel(c)} ${escapeHtml(summarize(stripUrls(c.text), 110))}${c.why ? `\n💡 ${escapeHtml(c.why)}` : ''}\n🔗 <a href="${escapeHtml(c.url)}">${escapeHtml(clip(c.srcTitle || urlText(c.url), 40))}</a>`);
+    });
+    const rows = [];
+    for (let i = 0; i < list.length; i += 5) rows.push(list.slice(i, i + 5).map((c, k) => btn(`✍️ ${i + k + 1}`, `ch:tr:${c.id}`)));
+    const noise = noiseOf().length;
+    if (noise) rows.push([btn(t('🔎 Noise: {n}', { n: noise }), 'ch:noise')]);
+    await postTo(lines.join('\n'), { inline_keyboard: rows });
+    for (const c of list) { c.status = 'digested'; c.updatedAt = now(); }
+    S.lastDigestAt = now();
+    store.save();
+    return 1;
+  }
+
+  async function showNoise(to) {
+    const list = noiseOf().slice(0, NOISE_SHOWN);
+    const text = list.length
+      ? [`🔎 <b>${escapeHtml(t('Below the threshold in the last 24 h: {n}', { n: noiseOf().length }))}</b>`, '',
+        ...list.map((c) => `${relLabel(c)} ${escapeHtml(summarize(stripUrls(c.text), 100))}${c.why ? ` — ${escapeHtml(c.why)}` : ''} · <a href="${escapeHtml(c.url)}">${escapeHtml(clip(c.srcTitle || '?', 30))}</a>`)].join('\n')
+      : escapeHtml(t('Nothing was filtered out in the last 24 h.'));
+    return post(text, null, to);
+  }
+
   async function deliver() {
     if (!S.enabled) return 0;
     store.prune();
     const t0 = now();
     for (const c of Object.values(S.candidates)) {
       const old = c.date && t0 - Date.parse(c.date) > STALE_CARD_MS;                 // the news itself is old: expires whatever its score
-      const waited = t0 - c.at > MAX_CANDIDATE_AGE && !((c.score || 0) >= STRONG_SCORE);   // strong ones only age with the post
-      const aged = c.status === 'queued' && (old || waited);
-      if (aged) { c.status = 'expired'; c.updatedAt = t0; }
+      const waited = c.status === 'queued' && t0 - c.at > MAX_CANDIDATE_AGE;         // never rated for a day: the model was unavailable
+      if (['queued', 'strong', 'mid'].includes(c.status) && (old || waited)) { c.status = 'expired'; c.updatedAt = t0; }
     }
-    // Even pace: the daily limit is spread over the day, so a card is due only after half the average gap since the last one.
-    const gap = DAY / Math.max(1, S.dailyCards) / 2;
-    const last = S.cardsAt.length ? Math.max(...S.cardsAt) : 0;
-    const room = t0 - last < gap ? 0 : Math.max(0, Math.min(perDeliver, S.dailyCards - S.cardsAt.length));
-    const pool = Object.values(S.candidates).filter((c) => c.status === 'queued').sort((a, b) => b.score - a.score);
-    if (!pool.length || !room) return 0;
-    await ensureDelivery();
-    const next = [];
-    for (const c of pool) {                      // the same story as something the channel posted lately is dropped before it costs a card
-      if (next.length >= room) break;
-      if (await sameTopicAsPosted(c)) { c.status = 'skipped'; c.skipReason = 'topic'; c.updatedAt = now(); store.save(); continue; }
-      next.push(c);
-    }
+    await rate();
+    store.save();
     let sent = 0;
-    for (const c of next) {
-      try {
-        let to = where();
-        let msg;
-        try { msg = await post(renderCard(c), cardKeyboard(c), to); } catch (error) {
-          if (!to.threadId || !isGone(error)) throw error;       // the topic was deleted: make a new one once
-          S.delivery = null; to = await ensureDelivery();
-          msg = await post(renderCard(c), cardKeyboard(c), to);
-        }
-        c.status = 'carded'; c.card = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id }; c.updatedAt = now();
-        S.cardsAt.push(now()); sent++;
-        store.save();
-      } catch (error) {
-        S.lastError = `card: ${String(error.message).slice(0, 160)}`;
-        log({ event: 'channel_card_failed', error: S.lastError });
-        break;
+    const pool = Object.values(S.candidates).filter((c) => c.status === 'strong').sort((a, b) => b.rel - a.rel || (b.score || 0) - (a.score || 0));
+    // Strong news is never held back by a quota. Only a short gap lets items arriving within minutes join one card.
+    if (pool.length && !(S.lastAlertAt && t0 - S.lastAlertAt < alertGapMs)) {
+      await ensureDelivery();
+      const next = [];
+      for (const c of pool) {                    // the same story as something the channel posted lately is dropped before it costs a card
+        if (await sameTopicAsPosted(c)) { c.status = 'skipped'; c.skipReason = 'topic'; c.updatedAt = now(); store.save(); continue; }
+        next.push(c);
       }
-      await sleep(spacingMs);
+      for (let i = 0; i < next.length; i += GROUP_MAX) {
+        try { await sendStrong(next.slice(i, i + GROUP_MAX)); sent++; } catch (error) {
+          S.lastError = `card: ${String(error.message).slice(0, 160)}`;
+          log({ event: 'channel_card_failed', error: S.lastError });
+          break;
+        }
+        await sleep(spacingMs);
+      }
     }
-    if (sent) store.save();
+    try { await sendDigest(); } catch (error) { log({ event: 'channel_digest_failed', error: String(error.message).slice(0, 160) }); }
+    store.save();
     return sent;
   }
 
@@ -497,19 +629,20 @@ export function createChannel({
     c.status = 'drafting'; store.save();
     await ack(t('✍️ Writing…'));
     try {
-      if (c.card && !c.draft) await edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('✍️ Writing the draft…')))).catch(() => {});
+      if (c.card && !c.draft) await refresh(c, escapeHtml(t('✍️ Writing the draft…'))).catch(() => {});
       else if (c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: { inline_keyboard: [[btn(note || t('✍️ Writing…'), `ch:nop:${c.id}`)]] } }).catch(() => {});
       const body = await generate(c, { instruction });
       const history = [...(c.draft?.history || []), ...(c.draft ? [c.draft.body] : [])].slice(-6);
       c.draft = { body, n: (c.draft?.n || 0) + 1, history };
       c.status = 'draft'; c.updatedAt = now(); delete c.publishUncertain;
-      if (c.card) await edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('✍️ Draft below ↓')))).catch(() => {});
+      await refresh(c, escapeHtml(t('✍️ Draft below ↓'))).catch(() => {});
       await showDraft(c, here);
     } catch (error) {
       c.status = previous === 'drafting' ? 'carded' : previous;
+      if (c.group) await refresh(c).catch(() => {});
       const reason = String(error.message || error).slice(0, 300);
       if (c.draft && c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: draftKeyboard(c) }).catch(() => {});
-      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft ? null : cardKeyboard(c), here || where()).catch(() => {});
+      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft || c.group ? null : cardKeyboard(c), here || where()).catch(() => {});
     } finally { busy.delete(c.id); store.save(); }
   }
 
@@ -594,7 +727,9 @@ export function createChannel({
       `📚 ${escapeHtml(t('Sources: {on} on of {total}', { on: enabledSources().length, total }))}`,
       `🦶 ${escapeHtml(S.footer ? t('Footer: set ({n} characters)', { n: visibleLength(S.footer) }) : t('Footer: empty'))}`,
       `🎭 ${escapeHtml(t('Voice: {origin}', { origin: persona().origin }))}`,
-      `🕒 ${escapeHtml(S.lastPollAt ? t('Last check {age} ago', { age: ago(now() - S.lastPollAt) }) : t('Not checked yet'))} · ${escapeHtml(t('cards in 24 h: {n} of {max}', { n: S.cardsAt.length, max: S.dailyCards }))}`,
+      `🕒 ${escapeHtml(S.lastPollAt ? t('Last check {age} ago', { age: ago(now() - S.lastPollAt) }) : t('Not checked yet'))} · ${escapeHtml(t('cards in 24 h: {n}, noise hidden: {m}', { n: S.cardsAt.length, m: noiseOf().length }))}`,
+      ...(S.rateStats?.calls ? [`🤖 ${escapeHtml(t('Model today: {c} calls, {i} items, {f} failed', { c: S.rateStats.calls, i: S.rateStats.items, f: S.rateStats.failed }))}`] : []),
+      `🎚 ${escapeHtml(t('Threshold: {n}/10, digest every {h} h', { n: S.threshold, h: S.digestHours }))} · ${escapeHtml(t('waiting: {s} strong, {d} for the digest', { s: Object.values(S.candidates).filter((c) => c.status === 'strong').length, d: Object.values(S.candidates).filter((c) => c.status === 'mid').length }))}`,
     ];
     if (S.lastError) lines.push(`⚠️ ${escapeHtml(clip(S.lastError, 160))}`);
     if (!userbot.configured) lines.push('', `⚠️ ${escapeHtml(t('The Telegram userbot is not configured on this server (see docs/channel.md).'))}`);
@@ -728,6 +863,7 @@ export function createChannel({
           delete S.sources[String(o.id)]; store.save(); await ack(t('Channel chosen'));
           return show(cq, targetScreen());
         }
+        case 'noise': await ack(); return showNoise(here);
         case 'voice': await ack(); return show(cq, voiceScreen());
         case 'exadd': S.pending = { kind: 'examples', ...here, at: now() }; store.save(); await ack(); await show(cq, voiceScreen()).catch(() => {});
           return post(escapeHtml(t('Send your posts now: forward them or paste the text, one message per post. Press "Done" when finished.')), null, here);
@@ -739,13 +875,20 @@ export function createChannel({
       if (!c) return ack(t('This card is outdated'));
       switch (act) {
         case 'tr':
-          if (!['carded', 'queued'].includes(c.status)) return ack(t('Already handled'));
+          if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise'].includes(c.status)) return ack(t('Already handled'));
+          learn(c, 'pick'); store.save();
           return runDraft(c, {}, ack, c.card || here);
         case 'nop': return ack();
         case 'sk':
           if (['published', 'scheduled', 'publishing'].includes(c.status)) return ack(t('Already handled'));
-          c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Skipped'));
-          return c.card && edit(c.card.chatId, c.card.messageId, renderCard(c, escapeHtml(t('⏭ Skipped')))).catch(() => {});
+          c.status = 'skipped'; c.updatedAt = now(); learn(c, 'skip'); store.save(); await ack(t('Skipped'));
+          return refresh(c, escapeHtml(t('⏭ Skipped'))).catch(() => {});
+        case 'skg': {
+          const open = members(arg).filter((x) => x.status === 'carded');
+          for (const x of open) { x.status = 'skipped'; x.updatedAt = now(); learn(x, 'skip'); }
+          store.save(); await ack(t('Skipped'));
+          return open[0] && refresh(open[0]).catch(() => {});
+        }
         case 'full':
           await ack();
           return post(escapeHtml(clip(c.text, 3800)), null, c.card || here);
@@ -861,12 +1004,24 @@ export function createChannel({
         const r = await poll();
         return reply(escapeHtml(r.skipped ? t('A check is already running.') : t('Checked: {fetched} new posts, {queued} candidates, {dups} duplicates, {filtered} filtered out, {sent} cards sent.', r)));
       }
+      case 'threshold': {
+        const n = Number(rest);
+        if (!rest) return reply(escapeHtml(t('Threshold: {n}/10, digest every {h} h', { n: S.threshold, h: S.digestHours })));
+        if (!Number.isFinite(n) || n < 1 || n > 10) return reply(escapeHtml(t('Give a number from 1 to 10.')));
+        S.threshold = n; S.digestMin = Math.min(S.digestMin, n); store.save();
+        return reply(escapeHtml(t('Threshold: {n}/10, digest every {h} h', { n: S.threshold, h: S.digestHours })));
+      }
+      case 'noise': return showNoise(here);
+      case 'digest': {
+        const sentNow = await sendDigest(true);
+        return sentNow ? undefined : reply(escapeHtml(t('Nothing for the digest yet.')));
+      }
       case 'example': case 'examples': {
         if (rest) return reply(escapeHtml(takeExample(rest, null)));
         const v = voiceScreen(); return reply(v.text, v.reply_markup);
       }
       case 'voice': case 'persona': { const v = voiceScreen(); return reply(v.text, v.reply_markup); }
-      default: return reply(escapeHtml(t('Commands: /channel, on, off, sources, add @username, remove @username, footer <text>, target [@username], poll, voice, examples')));
+      default: return reply(escapeHtml(t('Commands: /channel, on, off, sources, add @username, remove @username, footer <text>, target [@username], poll, threshold [1-10], noise, digest, voice, examples')));
     }
   }
 

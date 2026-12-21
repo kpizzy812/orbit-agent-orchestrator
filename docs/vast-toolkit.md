@@ -51,6 +51,11 @@ Accounts are not the owner's main one and run on a separate VM. Setup on that VM
    the login goes through that account's proxy). Sessions are Fernet-encrypted, mode 0600.
    A single account without a file still works via `TG_API_ID`/`TG_API_HASH` (+ shared `TOOLKIT_PROXIES`).
 
+**QR login (owner's own account).** `set -a; . ~/.config/agy-toolkit/tg.env; set +a; python3 src/toolkit/userbot/tg_login_qr.py --qr-dir DIR`
+writes `DIR/qr.png` (refreshed every ~30 s) and `DIR/status`; scan in Telegram → Settings → Devices. Login and every later
+connection use the same Android fingerprint (`tg_core.DEVICE_PROFILE`) and the pinned proxy. If a cloud password (2FA) is set, status becomes
+`PASSWORD`: write it to `DIR/2fa` (one-shot, deleted after reading) - never into chat.
+
 **Accounts and proxies.** Every account has its own pinned proxy and its own rate limiter. An account without a proxy is refused
 (no silent direct connection; `TG_REQUIRE_PROXY=0` relaxes this). Tools take an optional `account`; otherwise the account is chosen per
 task (stable hash of `AGY_TASK_ID`/cwd, so tasks spread across accounts). On FloodWait the account is cooled down for the

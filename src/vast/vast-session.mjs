@@ -43,6 +43,20 @@ export function vastAgentEnv(source, endpoint = DEFAULT_ENDPOINT, { scrub = fals
   env.IS_SANDBOX = '1';
   return env;
 }
+// Passed through --settings (higher priority than ~/.claude/settings.json), so a user-level env block can never
+// redirect Vast agent requests away from the local gateway.
+export function vastSettingsEnv(endpoint = DEFAULT_ENDPOINT) {
+  return {
+    ANTHROPIC_BASE_URL: endpoint,
+    ANTHROPIC_AUTH_TOKEN: 'local-vast-proxy',
+    ANTHROPIC_MODEL: 'workbench-model',
+    ANTHROPIC_DEFAULT_OPUS_MODEL: 'workbench-model',
+    ANTHROPIC_DEFAULT_SONNET_MODEL: 'workbench-model',
+    ANTHROPIC_DEFAULT_HAIKU_MODEL: 'workbench-model',
+    ANTHROPIC_SMALL_FAST_MODEL: 'workbench-model',
+    CLAUDE_CODE_SUBAGENT_MODEL: 'workbench-model',
+  };
+}
 export const VALID_PRESETS = ['coder', 'eco', 'max'];
 const execFileAsync = promisify(execFile);
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));

@@ -25,7 +25,14 @@ source channels ──► card (summary + link to the original post) ──► [
 ## How it works
 
 - **Collecting**: every 20 minutes (setting `pollMinutes` in `<data>/channel/state.json`) the enabled sources are read through the userbot, 8 channels per call, paced under the userbot's own rate limit; FloodWait is never slept through. A newly enabled source yields only its latest few posts.
-- **Filtering**: posts shorter than 60 characters, ads (`#ad`, promo words), recaps and digests are dropped. At most 8 cards per rolling 24 hours (`dailyCards`), best first (views and topic words); the rest wait up to a day.
+- **Filtering**: posts shorter than 60 characters, ads (`#ad`, promo words), recaps and digests are dropped. Every remaining candidate is rated by a cheap model (`CHANNEL_SCORE_MODEL`, default `claude-haiku-5-5`, batches of 10) against the owner's interests: a 0-10 score plus a one-line reason. Reach is not an input, novelty and exclusivity are. There is no daily quota:
+  - score ≥ `threshold` (default 7, `/channel threshold N`): a card at once, showing the score and the reason; strong items arriving within a few minutes are merged into one card (up to 5, each with its own buttons, plus "Skip all"). A strong item never expires because of a limit.
+  - `digestMin` (4) up to the threshold: one digest message every `digestHours` (6) with lines and links; `/channel digest` sends it now.
+  - below that: noise, not shown; the panel counts it and `/channel noise` (or the button under the digest) lists the last 24 hours.
+  - the owner's choices (Rewrite = picked, Skip = skipped) are kept (last 60) and the latest six of each go into the rating prompt as examples.
+  - cost: one model call per polling cycle (up to 15 candidates, each text cut to 600 characters), never one per news item; the CLI runs with no tools, settings or MCP and a short stable `--system-prompt` (personal text travels over stdin). The panel shows the day's calls, items and failures.
+  - if the model is unavailable a candidate is retried three times and then the old reach-and-keywords score decides its tier, so nothing is lost.
+  State from the quota era (version 1) is migrated on load: `dailyCards` is dropped and queued or recently expired candidates with a fresh source post are rated again.
 - **Duplicates**: the same story from several channels is shown once. Posts match by the same link, by overlapping words, or by shared names, numbers and tickers (so a translation is caught too). A topic is not offered again for 30 days, and published topics count as well.
 - **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, and a draft over the Telegram limit is shortened once.
 - **Edit**: press *Edit* and send a message, or just reply to the draft with what to change (a few words, or a full replacement text that is polished into the voice).

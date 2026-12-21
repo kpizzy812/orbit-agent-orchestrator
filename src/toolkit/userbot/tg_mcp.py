@@ -103,6 +103,7 @@ async def client(name):
         if not key or not os.path.exists(acc["session_file"]):
             raise RuntimeError(f"Session for account {name} is not set up: run tg_login.py --account {name} (see docs/vast-toolkit.md).")
         c = TelegramClient(StringSession(tg_core.load_session(acc["session_file"], key)), acc["api_id"], acc["api_hash"],
+                           **tg_core.device_params(),  # same mobile fingerprint as at login
                            proxy=acc["proxy"],  # pinned per account; None only when TG_REQUIRE_PROXY=0
                            flood_sleep_threshold=0)  # never sleep silently inside Telethon: surface FloodWait
         await c.connect()

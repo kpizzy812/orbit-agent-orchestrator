@@ -1,4 +1,5 @@
 export default {
+  'Vast is not running: the task was not started. Start a Vast session and delegate again.': 'Vast не запущен: задача не стартовала. Запусти сессию Vast и делегируй снова.',
   'Answer in one word: ready?': 'Ответь одним словом: готов?',
   'Model response check: HTTP {status}': 'Проверка ответа модели: HTTP {status}',
   'The model returned no text': 'Модель не вернула текст',

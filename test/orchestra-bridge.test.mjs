@@ -55,6 +55,9 @@ test('lists all actions and sends exactly the task token and orchestra payload',
     delegate:{project:'repo', agent:'agy', text:'Review', effort:'high', approval:'Push branch'}, recall:{text:'Goals'}, suggest:{text:'Lesson'},
     schedule:{reason:'Check', minutes:1.5, repeatMinutes:10, event:'stalled', target:'s1'},
     timers:{}, report:{id:'r-1', page:2}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},
+    backlog_add:{project:'repo',title:'Improve signup',brief:'Add a local test',depositImpact:2,dependsOn:['item-1']},
+    backlog_update:{id:'item-1',status:'blocked'}, backlog_next:{}, backlog_list:{project:'repo',page:2},
+    decision:{id:'d-1',actual:4,evidence:'Internal report',lesson:'Below baseline'}, journal:{due:true},
   };
   const requests = [];
   const env = await route(t, request => {

@@ -4,7 +4,8 @@ import { createMemory } from './memory-core.mjs';
 import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
-import { createTopicWorktree } from '../agents/git-workspaces.mjs';
+import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
+import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
@@ -65,7 +66,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   const callPrefix = 'orchestra:call:';
   const callSessions = new Map(), endedCalls = new Set();
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
-    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at),
+    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy,
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
@@ -225,7 +226,24 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     // operations bound to their session keep the queue.
     const parallel = meta.automatic && !meta.leader && !meta.continueSession && !meta.ownerApproval && jobBusy(key);
     let target = dest.id, parallelSession = false;
-    if (meta.automatic && !meta.leader && (parallel || workspaceBusy(key, workdir))) {
+    if (meta.backlogRun) {
+      if (!current({orchestra:meta}) || !bus.autonomy.on()) throw Error('Background work was paused or reconfigured.');
+      const base = getProjectDir(dest.project);
+      if (dest.id) {
+        if (jobBusy(key) || workspaceBusy(key, workdir) || !registeredWorktree(base, workdir) || workdir === registeredWorktree(base, base)) {
+          throw Error('Backlog continuation needs an idle session in its own worktree.');
+        }
+      } else {
+        workdir = isolate(base, dest.project);
+        if (!workdir) throw Error('Backlog execution requires an isolated Git worktree.');
+        key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
+      }
+      const initial = await cleanBranch(workdir);
+      if (!initial || !current({orchestra:meta}) || !bus.autonomy.on() || bus.approvals.holder(dest) || (dest.id && (jobBusy(key) || workspaceBusy(key, workdir)))) {
+        throw Error('The backlog workspace is not available or its branch is not clean.');
+      }
+      meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
+    } else if (meta.automatic && !meta.leader && (parallel || workspaceBusy(key, workdir))) {
       // The new task may run beside the busy one in its own git worktree.
       let isolated = null;
       if (parallel || (!conv && !dest.jobKey && !dest.ctx && !dest.workdir)) {
@@ -391,6 +409,14 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     const c = topicAt(s.chatId, s.threadId);
     if (!open(c)) return `${c?.closed ? t('topic closed') : t('topic deleted')} — /orchestrator on`;
     return topicDeepLink(s.chatId, s.threadId) || t('topic #{id}', { id: s.threadId });
+  }
+
+  async function notifyAutonomy(rows) {
+    if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
+    const labels = { mismatch: t('evidence mismatch'), missing_run: t('session not found'), dispatch_unconfirmed: t('queue did not confirm') };
+    const lines = rows.map(x => `${x.project} · ${x.title.replace(/\s+/g, ' ')} — ${x.status === 'running' ? t('possibly stalled') : labels[x.result?.status] || t('blocked')}`);
+    const sent = await tgSend(s.chatId, s.threadId, [t('Backlog items to check:'), ...lines, '/orchestrator autonomy status'].join('\n')).catch(() => null);
+    return Boolean(sent?.message_id);
   }
 
   function status() {
@@ -665,7 +691,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
 
   function approvalCard(a, page = null) {
     const labels = {pending:t('Awaiting a decision'), approved:t('Confirmed'), queued:t('Confirmed, queued - it will start by itself when the folder is free'), rejected:t('Rejected'), failed:t('Not sent. Create a new request.'), expired:t('Expired'),cancelled:t('Cancelled')};
-    const lines = [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
+    const batch = a.kind === 'review_batch';
+    const problem = a.error || (a.status === 'failed' ? t('Unknown error') : '');
+    const lines = batch ? [] : [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
       t('Project: <code>{project}</code> · {agent}', { project: html(a.project), agent: html(a.agent) }),
       t('Session: <code>{session}</code>', { session: html(a.target || t('new')) }),
       t('<b>Action:</b> {summary}', { summary: html(a.summary) }), t(`Full task:
@@ -680,13 +708,21 @@ Applies to the leader's next text run (including /o and timers); a reply already
         lines.push(`https://t.me/${target}/${a.publishedId}`);
       }
     }
-    const problem = a.error || (a.status === 'failed' ? t('Unknown error') : '');
-    if (problem) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
+    if (batch) {
+      const result = { reviewing:t('Recording the review decision'), approved:t('Review approved'), rejected:t('Review rejected'), failed:t('Review not recorded') };
+      // The paged view can carry only this first line forward to the next card.
+      const failure = a.status === 'failed' ? ` · ${html(problem)}` : '';
+      lines.push(`🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`,
+        t('Ready branches: record a review decision only. No push, merge, or deployment.'),
+        ...a.items.map(item => '\n' + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
+          Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`])))));
+    }
+    if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
     const rows = [];
     if (a.status === 'pending') {
       lines.push(t('Until {date}', { date: new Date(a.expiresAt).toISOString() }));
       const suffix = page == null ? '' : `:${page}`;
-      rows.push([{text:t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
+      rows.push([{text:batch ? t('✅ Approve review') : t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
         {text:t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
     }
     return payload(lines.join('\n'),rows);
@@ -731,7 +767,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
   }
   async function notifyApproval(a) {
     const view = approvalCard(a);
-    notifyVoice?.(a.kind === 'post' ? t('The publication is waiting for your confirmation.') : t('There is a new approval. Check the card in Telegram.'));
+    if (a.kind !== 'review_batch') {
+      notifyVoice?.(a.kind === 'post' ? t('The publication is waiting for your confirmation.') : t('There is a new approval. Check the card in Telegram.'));
+    }
     return tgSend(a.chatId,a.threadId,view.text,{parse_mode:'HTML',reply_markup:view.reply_markup});
   }
   async function callback(ctx, data, editOrSend, actor, messageId) {
@@ -960,6 +998,14 @@ Applies to the leader's next text run (including /o and timers); a reply already
         }
         return send(status());
       }
+      if (action === 'autonomy') {
+        if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
+        if (extra || (value && !['on', 'off', 'status'].includes(value))) return send('/orchestrator autonomy on|off|status');
+        if (value === 'on' || value === 'off') bus.autonomy.toggle(value === 'on');
+        const info = bus.autonomy.summary();
+        const lines = info.backlog.map(x => `${x.project} · ${x.status}${x.stalled ? ' · ' + t('possibly stalled') : ''} · +${x.depositImpact} · ${x.title}${x.result ? ` (${x.result})` : ''}`);
+        return send([info.enabled ? t('Autonomy is on.') : t('Autonomy is off.'), t('Pending decisions: {waiting} · forecasts due: {due}', { waiting: info.waiting.length, due: info.due.length }), ...lines].join('\n'));
+      }
       if (arg === 'timers') return send(scheduler.list().map(r => `${r.id} · ${r.event || new Date(r.nextAt).toISOString()} · ${r.reason}`).join('\n') || t('No timers.'));
       if (arg.startsWith('cancel ')) return send(scheduler.cancel(arg.slice(7)) ? t('Cancelled.') : t('Not found.'));
       if (arg === 'audit') return send(s.audit.slice(-20).map(e => `${new Date(e.at).toISOString()} ${e.action} ${e.from} → ${e.to}`).join('\n') || t('No deliveries.'));
@@ -974,7 +1020,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator status | topics | on | off
 /orchestrator agent {agents}
 /orchestrator peers off|project|all
-/orchestrator timers | cancel ID | audit | memory list`, { status: status(), agents: agents().join('|') }));
+/orchestrator timers | cancel ID | audit | memory list
+/orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
   return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null };

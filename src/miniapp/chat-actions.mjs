@@ -31,7 +31,7 @@ export function createChatActions({ providers }) {
   };
 }
 
-// Approvals (task requests and channel posts): the same records and the same decide() as the Telegram buttons.
+// Approvals (tasks, channel posts and branch reviews): the same records and decide() as Telegram.
 export function approvalProvider({ approvals, decide, enabled = () => true }) {
   const label = {
     pending: t('Awaiting a decision'), approved: t('Confirmed'), queued: t('Confirmed, queued - it will start by itself when the folder is free'),
@@ -40,12 +40,13 @@ export function approvalProvider({ approvals, decide, enabled = () => true }) {
   };
   function card(a) {
     const post = a.kind === 'post';
+    const batch = a.kind === 'review_batch';
     const buttons = [];
     if (a.status === 'pending') {
-      buttons.push({ id: 'yes', kind: 'decide', approve: true, style: 'primary', label: t('✅ Confirm') },
+      buttons.push({ id: 'yes', kind: 'decide', approve: true, style: 'primary', label: batch ? t('✅ Approve review') : t('✅ Confirm') },
         { id: 'no', kind: 'decide', approve: false, style: 'danger', label: t('❌ Reject') });
     }
-    if (!post && a.project) {
+    if (!post && !batch && a.project) {
       buttons.push(a.target
         ? { id: 'session', kind: 'nav', style: 'plain', label: t('Open session'), nav: { type: 'session', project: a.project, agent: a.agent, conv: a.target } }
         : { id: 'project', kind: 'nav', style: 'plain', label: t('Open project'), nav: { type: 'project', project: a.project } });
@@ -54,14 +55,18 @@ export function approvalProvider({ approvals, decide, enabled = () => true }) {
       const channel = String(a.channel).startsWith('-100') ? `c/${String(a.channel).slice(4)}` : String(a.channel).slice(1);
       buttons.push({ id: 'result', kind: 'nav', style: 'plain', label: t('Open result'), nav: { type: 'url', url: `https://t.me/${channel}/${a.publishedId}` } });
     }
+    const reviewLabel = batch && { reviewing:t('Recording the review decision'), approved:t('Review approved'), rejected:t('Review rejected'), failed:t('Review not recorded') };
     const body = {
-      kind: post ? 'post' : 'approval', status: a.status, title: label[a.status] || a.status,
-      fields: post ? [] : [{ label: t('Project'), value: clip(a.project, 80) }, { label: t('Agent'), value: clip(a.agent, 40) }],
-      summary: clip(a.summary, 240), detail: clip(a.text, 2400), error: a.error ? clip(a.error, 200) : '',
-      expiresAt: a.status === 'pending' ? a.expiresAt : null,
+      kind: batch ? 'review_batch' : post ? 'post' : 'approval', status: a.status, title: reviewLabel?.[a.status] || label[a.status] || a.status,
+      fields: post || batch ? [] : [{ label: t('Project'), value: clip(a.project, 80) }, { label: t('Agent'), value: clip(a.agent, 40) }],
+      summary: batch ? t('Ready branches: record a review decision only. No push, merge, or deployment.') : clip(a.summary, 240),
+      detail: batch ? a.items.map(item => t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}', item)).join('\n\n') : clip(a.text, 2400),
+      ...(batch ? { items: a.items } : {}),
+      error: a.error ? clip(a.error, 200) : '', expiresAt: a.status === 'pending' ? a.expiresAt : null,
     };
-    // Any change to what is displayed (text, status, target) invalidates a decision made on the old view.
-    return { id: `approval:${a.id}`, ...body, revision: sha([body.summary, body.detail, a.status, a.project, a.agent, a.target ?? null, a.channel ?? null]), buttons };
+    // Bind decisions to the exact text, target and, for review batches, manifest.
+    const revision = sha([body.summary, body.detail, a.status, a.project, a.agent, a.target ?? null, a.channel ?? null, ...(batch ? [body.items] : [])]);
+    return { id: `approval:${a.id}`, ...body, revision, buttons };
   }
   const find = id => approvals.list().find(a => `approval:${a.id}` === id);
   return {

@@ -10,7 +10,9 @@ export const CLAUDE_ALIASES = {
 // Explicit versions (the CLI has no "list models" command, so this list is curated).
 export const CLAUDE_VERSIONS = [
   { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+  { id: 'claude-opus-5-6', label: 'Claude Opus 5.6' },
   { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-sonnet-5-6', label: 'Claude Sonnet 5.6' },
   { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
   { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
 ];

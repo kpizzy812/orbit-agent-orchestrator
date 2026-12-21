@@ -3,6 +3,7 @@
 import { spawn } from 'node:child_process';
 
 export const CHANNEL_MODEL = 'claude-sonnet-5-5';
+export const CHANNEL_SCORE_MODEL = 'claude-haiku-5-5';   // relevance rating runs on every candidate: the cheap model is enough
 
 export function claudeTextRunner({ bin, env = () => ({}), model = CHANNEL_MODEL, timeoutMs = 180_000, launch = spawn, cwd = '/tmp', maxChars = 20_000 }) {
   return (prompt) => new Promise((resolve, reject) => {

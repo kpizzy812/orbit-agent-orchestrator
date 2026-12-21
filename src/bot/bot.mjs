@@ -45,7 +45,7 @@ import { stripEvidence } from '../orchestra/result-critic.mjs';
 import { createCoreMetrics } from '../orchestra/core-metrics.mjs';
 import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
-import { claudeTextRunner, CHANNEL_MODEL } from '../channel/rewriter.mjs';
+import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -1510,6 +1510,10 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   run: (prompt) => {
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
     return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
+  },
+  runScore: (prompt) => {
+    if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
+    return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir() })(prompt);
   },
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,

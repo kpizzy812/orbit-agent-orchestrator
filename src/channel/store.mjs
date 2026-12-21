@@ -9,13 +9,18 @@ const MAX_SEEN = 2500;
 const MAX_CANDIDATES = 400;
 
 export const defaults = () => ({
-  version: 1,
+  version: 2,
   enabled: false,
   delivery: null,        // { chatId, threadId }: where cards and drafts go
   target: null,          // { id, hash, username, title }: the channel posts are published to (never guessed)
   footer: '',            // Telegram HTML appended to every post
   pollMinutes: 20,
-  dailyCards: 30,        // cards the owner gets per rolling 24 hours
+  threshold: 7,          // relevance (0-10) at which a candidate becomes a card at once
+  digestMin: 4,          // below the threshold but from here: goes into the periodic digest; lower is noise
+  digestHours: 6,        // gap between digests
+  lastDigestAt: 0,
+  lastAlertAt: 0,        // when the last strong card went out (strong ones arriving within minutes are merged into one card)
+  feedback: [],          // [{ at, v: 'pick' | 'skip', text, rel }] owner's verdicts: few-shot examples for the rating prompt
   sources: {},           // key -> { key, id, hash, username, title, folder, enabled, origin }
   folders: [],           // [{ title, keys: [] }] as last discovered
   ownChannels: [],       // channels in the folders where the account is an admin: candidates for the publishing target
@@ -23,10 +28,24 @@ export const defaults = () => ({
   seen: [],              // [{ at, fp, ref }] every post looked at: duplicates are measured against it
   candidates: {},        // cid -> candidate
   published: [],         // [{ at, fp, url, preview }] topics already posted
-  cardsAt: [],           // timestamps of recent cards (daily cap)
+  cardsAt: [],           // timestamps of recent cards (statistics only: there is no daily cap)
   pending: null,         // { kind: 'edit' | 'footer', cid?, chatId, threadId, at } next text from the owner
   lastPollAt: 0, lastError: '', discoveredAt: 0,
 });
+
+// v1 -> v2: the daily quota is gone. Candidates the quota let expire while their source post is still fresh get another chance
+// (they are rated like new ones); everything still queued is rated on the next check.
+export function migrate(state, now = Date.now) {
+  if ((state.version || 1) >= 2) return state;
+  delete state.dailyCards;
+  const t = now();
+  for (const c of Object.values(state.candidates || {})) {
+    const posted = Date.parse(c.date);
+    if (['expired', 'queued'].includes(c.status) && !c.skipReason && posted && t - posted < 24 * 3_600_000) { c.status = 'queued'; c.at = t; c.updatedAt = t; }
+  }
+  state.version = 2;
+  return state;
+}
 
 export function createChannelStore(dir, { now = Date.now } = {}) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -36,6 +55,7 @@ export function createChannelStore(dir, { now = Date.now } = {}) {
     try { state = { ...defaults(), ...JSON.parse(readFileSync(file, 'utf8')) }; }
     catch { renameSync(file, `${file}.corrupt-${now()}`); }
   }
+  state = migrate(state, now);
 
   function save() {
     const tmp = `${file}.${randomBytes(4).toString('hex')}.tmp`;
@@ -49,10 +69,11 @@ export function createChannelStore(dir, { now = Date.now } = {}) {
     state.seen = state.seen.filter((s) => t - s.at < TOPIC_DAYS * DAY).slice(-MAX_SEEN);
     state.published = state.published.filter((p) => t - p.at < TOPIC_DAYS * DAY);
     state.cardsAt = state.cardsAt.filter((x) => t - x < DAY);
+    state.feedback = (state.feedback || []).slice(-60);
     const ids = Object.keys(state.candidates);
     for (const id of ids) {
       const c = state.candidates[id];
-      const finished = ['published', 'scheduled', 'skipped', 'expired'].includes(c.status);
+      const finished = ['published', 'scheduled', 'skipped', 'expired', 'noise', 'digested'].includes(c.status);
       if (t - (c.updatedAt || c.at) > (finished ? 3 : 14) * DAY) delete state.candidates[id];
     }
     const left = Object.entries(state.candidates).sort((a, b) => b[1].at - a[1].at).slice(MAX_CANDIDATES);

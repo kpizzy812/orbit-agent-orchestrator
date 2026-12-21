@@ -15,7 +15,7 @@ export const defaults = () => ({
   target: null,          // { id, hash, username, title }: the channel posts are published to (never guessed)
   footer: '',            // Telegram HTML appended to every post
   pollMinutes: 20,
-  dailyCards: 8,         // cards the owner gets per rolling 24 hours
+  dailyCards: 30,        // cards the owner gets per rolling 24 hours
   sources: {},           // key -> { key, id, hash, username, title, folder, enabled, origin }
   folders: [],           // [{ title, keys: [] }] as last discovered
   ownChannels: [],       // channels in the folders where the account is an admin: candidates for the publishing target

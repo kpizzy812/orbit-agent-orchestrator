@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
+import { prettyModel, aliasTarget } from '../bot/status-view.mjs';
 import { createMemory } from './memory-core.mjs';
 import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
@@ -552,7 +553,7 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
     const cur = leaderPick();
     // The menu can be opened from another topic or DM; show the context the leader actually runs in.
     const leaderCtx = getCtx(s.chatId, s.threadId);
-    const describe = (pick, inherited) => `${html(resolvePick(pick, inherited) || t('CLI default'))}${pick === undefined ? ' ' + t('(inherited)') : ''}`;
+    const describe = (pick, inherited, shown = x => x) => `${html(shown(resolvePick(pick, inherited)) || t('CLI default'))}${pick === undefined ? ' ' + t('(inherited)') : ''}`;
     const rows = [[button((cur.model === null ? '✅ ' : '') + t('Model: CLI default'), 'lmodel', null)],
       ...models.map(m => [button(`${cur.model === m.id ? '✅ ' : ''}${m.label || m.id}`, 'lmodel', m.id)])];
     if (levels.length) rows.push([null, ...levels].map(l => button(`${cur.effort === l ? '✅ ' : ''}${l ?? 'Auto (CLI)'}`, 'leffort', l)));
@@ -561,7 +562,7 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
 Model: {model}
 Effort: {effort}
 
-Applies to the leader's next text run (including /o and timers); a reply already in progress does not change. The leader dialog, voice runs and executors are not affected.`, { agent: html(agent?.name || s.agent), model: describe(cur.model, leaderCtx.models?.[s.agent]), effort: levels.length ? describe(cur.effort, leaderCtx.efforts?.[s.agent]) : t('not supported') }), rows);
+Applies to the leader's next text run (including /o and timers); a reply already in progress does not change. The leader dialog, voice runs and executors are not affected.`, { agent: html(agent?.name || s.agent), model: describe(cur.model, leaderCtx.models?.[s.agent], id => id && s.agent === 'claude' ? `${prettyModel(aliasTarget(id))} · ${aliasTarget(id)}` : id), effort: levels.length ? describe(cur.effort, leaderCtx.efforts?.[s.agent]) : t('not supported') }), rows);
   }
 
   function setPeers(value) {

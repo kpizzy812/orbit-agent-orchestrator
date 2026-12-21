@@ -72,7 +72,7 @@ import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
-import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort } from './status-view.mjs';
+import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
 import {
   listExternalAgyChats,
@@ -2601,7 +2601,7 @@ function modelsMenuPayload(ctx) {
     text: [
       t('🎛 <b>Model and Effort · {name}</b>', { name: escapeHtml(agent.name) }),
       '',
-      t('Model: <code>{model}</code>', { model: escapeHtml(curModel || t('default')) }),
+      t('Model: <code>{model}</code>', { model: escapeHtml(curModel ? (agent.id === 'claude' ? `${prettyModel(aliasTarget(curModel))} · ${aliasTarget(curModel)}` : curModel) : t('default')) }),
       agent.supportsEffort ? `Effort: <code>${escapeHtml(curEffort || t('default'))}</code>` : '',
     ].filter(Boolean).join('\n'),
     reply_markup: { inline_keyboard: rows },

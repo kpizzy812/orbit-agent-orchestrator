@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { t } from '../i18n.mjs';
+import { CLAUDE_ALIASES } from '../agents/claude-models.mjs';
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const oneLine = (s, max) => {
@@ -44,8 +45,11 @@ export function codexDefaults(home = os.homedir()) {
   return value;
 }
 
+// Alias ("opus") -> concrete id from the models config; any other id stays as is.
+export const aliasTarget = id => CLAUDE_ALIASES[String(id || '').toLowerCase()] || id;
+
 export function resolveModel({ agent, model, acc }) {
-  const id = model || acc?.model || (agent?.id === 'codex' ? codexDefaults().model : '') || '';
+  const id = aliasTarget(model) || acc?.model || (agent?.id === 'codex' ? codexDefaults().model : '') || '';
   return id ? prettyModel(id) : t('default model');
 }
 

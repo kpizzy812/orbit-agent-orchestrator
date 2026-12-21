@@ -923,7 +923,7 @@ test('the rating call carries a stable system part and only the changing part as
   const run = async (prompt, opts) => { seen.push({ prompt, opts }); return '[{"n":1,"score":6,"why":"x"}]'; };
   const rows = await rateBatch(run, [{ source: 'S', age: '1 h', text: 'x'.repeat(2000) }], { feedback: [], threshold: 7 });
   assert.equal(rows.get(0).score, 6);
-  assert.match(seen[0].opts.system, /usefulness for earning/);
+  assert.match(seen[0].opts.system, /usefulness for investing, DeFi and AI/);
   assert.doesNotMatch(seen[0].prompt, /usefulness for earning/);
   const withFacts = await (async () => { let got; await rateBatch(async (p, o) => { got = { p, o }; return '[]'; }, [{ source: 'S', age: '1 h', text: 'y' }], { facts: 'holds SECRETCOIN', persona: 'voice', feedback: [] }); return got; })();
   assert.match(withFacts.p, /SECRETCOIN/);
@@ -934,8 +934,9 @@ test('the rating call carries a stable system part and only the changing part as
 test('rating prompt and parser: owner interests, reach is not an input, tolerant JSON parsing', async () => {
   const { ratingPrompt, parseRatings } = await import('../src/channel/relevance.mjs');
   const p = ratingPrompt({ items: [{ n: 1, source: 'S', age: '1 h', text: 'hello world news' }], feedback: [], threshold: 7 });
-  assert.match(p, /usefulness for earning and the portfolio, not reach/);
-  assert.match(p, /earn/);
+  assert.match(p, /usefulness for investing, DeFi and AI work and the portfolio, not reach/);
+  assert.match(p, /not an airdrop hunter/);
+  assert.match(p, /airdrops, points, retrodrops, token claims and points farming score 0-3/);
   const m = parseRatings('sure!\n```json\n[{"n":1,"score":"8.46","why":" a  b "},{"n":9,"score":5},{"n":2,"score":99,"why":"x"},{"score":3}]\n```', 2);
   assert.deepEqual([...m], [[1, { score: 8.5, why: 'a b' }], [2, { score: 10, why: 'x' }]]);
   assert.equal(parseRatings('no json', 3).size, 0);

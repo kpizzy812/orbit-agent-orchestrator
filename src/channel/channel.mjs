@@ -34,7 +34,7 @@ const STALE_CARD_MS = 36 * 3_600_000;
 const adWords = () => data('channel.ad_words', ['#ad', '#promo', '#sponsored', 'sponsored', 'advertisement', 'promo code']);
 const digestWords = () => data('channel.digest_words', ['today in crypto', 'weekly recap', 'monthly recap', 'news roundup', 'daily digest', 'this week in']);
 const boostWords = () => data('channel.boost_words', ['claude', 'anthropic', 'openai', 'gemini', 'chatgpt', 'agent', 'bitcoin', 'btc', 'ethereum', 'solana',
-  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin', 'defi', 'bridge', 'vulnerability', 'drained', 'mainnet', 'launchpad']);
+  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'yield', 'stablecoin', 'defi', 'bridge', 'vulnerability', 'drained', 'mainnet', 'launchpad']);
 const folderHints = () => data('channel.folders', ['crypto', 'ai news']);
 
 const btn = (text, cb) => ({ text, callback_data: cb });

@@ -1,5 +1,5 @@
 // Meaning-level relevance of candidate news: a cheap model reads batches of posts against the owner's interests and answers a
-// 0-10 score with a one-line reason. Reach (views) is deliberately not an input: what matters is usefulness for earning and the portfolio.
+// 0-10 score with a one-line reason. Reach (views) is deliberately not an input: what matters is usefulness for investing, DeFi, AI and the portfolio.
 // The owner's own choices (picked or skipped cards) come back as few-shot examples, so the profile follows his taste.
 import { data } from '../i18n.mjs';
 import { plainText } from './text.mjs';
@@ -10,7 +10,7 @@ const ITEM_CHARS = 600;
 const SHOTS = 6;                       // examples of each verdict shown to the model
 
 const interests = () => data('channel.interests',
-  'ways to earn and use money in crypto: new yield, staking, farming, airdrops, points, retrodrops, new pools and vaults; changes of yield or terms in protocols where money can be held (Aave, safety module, LST/LRT, stablecoins); practical strategies, tools and real earning cases; risks that directly hit positions of the kind the author holds. The channel is the author\'s own: his portfolio, his projects, how he earns');
+  'crypto investing, DeFi and AI. Crypto/DeFi: yield and its changes (lending, staking, LST/LRT, stablecoins, vaults, pools), new protocols and strategies worth a position, risks that directly hit positions of the kind the author holds. AI: significant launches and tools, AI projects in crypto. Plus the author\'s own moves in these areas. The author is NOT an airdrop hunter: airdrops, points, retrodrops, token claims and points farming are of low interest, except a rare case of a major protocol with real value. The channel is the author\'s own: his portfolio, his projects, what he invests in');
 const language = () => data('channel.reason_language', 'English');
 
 const clean = (s, n) => plainText(String(s || '')).replace(/\s+/g, ' ').trim().slice(0, n);
@@ -30,10 +30,11 @@ export function ratingParts({ items, persona = '', facts = '', feedback = [], th
     'You are the news filter of a Telegram channel author. For each numbered item decide how much it deserves his attention.',
     fenced('author_interests', interests()),
     'The channel is personal, not a news feed: the author shows his portfolio, his projects and ways to earn. Score by what a reader or the author can DO with the item, not by how big the event is.',
-    `Scale: 9-10 = a fresh earning opportunity or a clear change of yield or terms where the author could hold money, with something to act on now. ${threshold}-8 = practical and useful: a strategy, a tool, a real earning case, a new pool or vault, or a risk that directly hits a position the author may hold. ` +
+    `Scale: 9-10 = a clear change of yield or terms in a DeFi protocol where the author could hold money, a strong new investment idea, or a significant AI launch or tool, with something to act on now. ${threshold}-8 = practical and useful: a DeFi strategy or tool, a new pool or vault worth a position, an AI product or AI-in-crypto project worth trying or writing about, or a risk that directly hits a position the author may hold. ` +
       '4-6 = on topic but nothing to do with it, known, or a roundup. 0-3 = noise. ' +
-      'Always 0-3 unless the item gives the reader a concrete action: hacks and exploits with no action for the reader, whale moves and wallet transfers, regulation, appointments and lawsuits, macro and market summaries, price and rate news, opinions, memes, promotion, repeats.',
-    'Judge usefulness for earning and the portfolio, not reach or novelty alone. Most items should score below ' + threshold + '. ' +
+      'The author is not an airdrop hunter: airdrops, points, retrodrops, token claims and points farming score 0-3, except a rare major protocol with real value (then at most 7). ' +
+      'Always 0-3 unless the item gives the reader a concrete action or insight: hacks and exploits with no action for the reader, wallet-drainer kits, regulation, appointments and lawsuits, macro and market summaries, price and rate news, whale moves and wallet transfers, opinions, memes, promotion, repeats.',
+    'Judge usefulness for investing, DeFi and AI work and the portfolio, not reach or novelty alone. Most items should score below ' + threshold + '. ' +
       'If several items cover the same event, even in different languages or from different sources, give the earliest or most informative one the score and every other one 0 with the reason "дубль"/"duplicate". ' +
       'Items the owner picked show what he wants more of, items he skipped show what to score lower.',
     `Instead of a retelling, write in "why" one line (under 110 characters) in ${language()}: what to do with it or the angle for the author\'s own post (e.g. check the pool, move the position, a post about the risk). For low scores say in a few words why it is of no use. No hashtags.`,

@@ -66,7 +66,15 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   // Each live call gets its own lane and CLI session: voice never waits behind
   // the leader's text or background queue and never writes to the leader convId.
   const callPrefix = 'orchestra:call:';
-  const callSessions = new Map(), endedCalls = new Set();
+  const endedCalls = new Set();
+  // Call -> CLI session. Persisted: a restart must not turn the next phrase of a live call into a first one.
+  const callMap = () => s.callSessions ||= {};
+  const callSessions = {
+    get: id => callMap()[id],
+    set(id, conv) { const m = callMap(); delete m[id]; m[id] = conv; for (const k of Object.keys(m).slice(0, -64)) delete m[k]; },
+    delete(id) { delete callMap()[id]; },
+    clear() { s.callSessions = {}; },
+  };
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy,
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
@@ -281,9 +289,8 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     if (!bus.enabled() || !meta?.leader || !id || meta.generation !== s.generation) return;
     if (meta.callLane) {
       if (!endedCalls.has(meta.callId)) {
-        callSessions.delete(meta.callId);
         callSessions.set(meta.callId, id);
-        if (callSessions.size > 64) callSessions.delete(callSessions.keys().next().value);
+        save();
       }
       return;
     }
@@ -301,7 +308,8 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       if (convId) next.explicitConvId = convId;
       else next.orchestra.generation = null; // skip instead of silently starting an unrelated session
     }
-    if (task.orchestra?.leader && convId && !s.leaderIds?.includes(convId)) initLeader(task.orchestra, convId);
+    // A call lane keeps its session every turn, also when the CLI reuses the leader's id.
+    if (task.orchestra?.leader && convId && (task.orchestra.callLane || !s.leaderIds?.includes(convId))) initLeader(task.orchestra, convId);
     return bus.finish(task, convId, answer, ok, outcome, extra);
   }
 
@@ -321,6 +329,33 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
       preserveMainConv:true, parallelInTopic:false };
   }
 
+  // The CLI session this leader turn resumes. Voice and text are one dialog, so a call joins the leader's
+  // session (also after a restart or on the call's first phrase). The only exception: the leader session is
+  // mid-turn (or another call is writing it). Two writers would fork its history, so the call gets a fresh
+  // session of its own, seeded with the recent dialog by context(), and never takes over the leader id.
+  function resumeId(task) {
+    const meta = task.orchestra;
+    if (!meta?.leader) return null;
+    if (!meta.callLane) return s.convId || null;
+    const shared = s.convId || null;
+    const own = callSessions.get(meta.callId) || null;
+    const writer = () => jobBusy(leadKey) || Object.entries(state.jobs).some(([key, job]) => key !== callPrefix + meta.callId &&
+      key.startsWith(callPrefix) && job.active?.orchestra?.sharesLeader);
+    const id = own || shared;
+    if (id && id === shared && writer()) { meta.forkedLane = true; meta.sharesLeader = false; return null; }
+    meta.forkedLane = Boolean(own && own !== shared);
+    meta.sharesLeader = Boolean(id && id === shared);
+    return id;
+  }
+
+  // The CLI no longer has this session: forget it everywhere, so the next turn starts a new one with the dialog tail.
+  function forgetSession(dead) {
+    if (!dead) return;
+    if (s.convId === dead) s.convId = null;
+    for (const [id, conv] of Object.entries(callMap())) if (conv === dead) delete callMap()[id];
+    save();
+  }
+
   function disable() {
     screens.clear();
     limitNotice = null;
@@ -337,6 +372,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     endedCalls.add(id);
     if (endedCalls.size > 128) endedCalls.delete(endedCalls.values().next().value);
     callSessions.delete(id);
+    save();
     const job = state.jobs[callPrefix + id];
     if (!job) return;
     for (const task of [job.active, ...(job.queued || [])]) if (task?.orchestra) task.orchestra.superseded = true;
@@ -1039,5 +1075,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null };
+  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
 }

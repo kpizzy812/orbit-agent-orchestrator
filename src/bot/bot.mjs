@@ -42,6 +42,7 @@ import { createStt } from '../voice/voice-stt.mjs';
 import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
 import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
 import { stripEvidence } from '../orchestra/result-critic.mjs';
+import { createCoreMetrics } from '../orchestra/core-metrics.mjs';
 import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
 import { claudeTextRunner, CHANNEL_MODEL } from '../channel/rewriter.mjs';
@@ -102,6 +103,8 @@ fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
 const personalEnv = ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
   WORKER_MODE ? {} : loadEnv(path.join(BOT_DIR, '.env'));
 const ENV = { ...personalEnv, ...process.env };
+// Pass neither the credential path nor the Core origin to spawned processes.
+for (const key of ['ORBIT_CORE_METRICS_URL', 'ORBIT_CORE_METRICS_TOKEN_FILE']) delete process.env[key];
 // The default SOUL locale is read from process.env when the orchestrator starts.
 if (ENV.ORBIT_LANG) process.env.ORBIT_LANG = ENV.ORBIT_LANG;
 const QUOTA_TZ = resolveOwnerTz({ env: ENV });
@@ -1477,7 +1480,10 @@ function handoffLeader(opts) {
     startTask: (task) => { runNextTask(task).catch((err) => console.error('Leader switch start failed:', err)); },
   });
 }
+const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
+const inactiveHours = Number(ENV.ORBIT_CORE_INACTIVITY_HOURS);
 const orchestra = connectOrchestra({
+  metrics: coreMetrics, inactiveHours: Number.isInteger(inactiveHours) && inactiveHours >= 1 && inactiveHours <= 168 ? inactiveHours : 12,
   usage: usageHooks,
   client: clientMode(),
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
@@ -1487,6 +1493,7 @@ const orchestra = connectOrchestra({
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+if (coreMetrics && orchestra.enabled()) void coreMetrics.refresh().catch(() => {});
 // Channel assistant (/channel): candidate news from chosen source channels -> card -> rewrite in the author's voice -> publish on a button.
 // Owner-only and never automatic. Off until /channel on; CHANNEL_ASSISTANT=0 removes it entirely.
 const channelBin = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? findBinary(ENV.CLAUDE_BIN || 'claude') : null;
@@ -3414,6 +3421,7 @@ async function runTaskBody(task) {
   const turnNonce = warmCall ? randomBytes(16).toString('hex') : '';
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
+    if (meta?.leader && coreMetrics && !meta.voice) await coreMetrics.refresh();
     prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
     if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
     if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
@@ -5261,7 +5269,7 @@ async function handleMessage(msg) {
   if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
   if (channel && cmd === '/channel') return channel.command({ chatId, threadId, isForum: isForumChat }, cmdArg);
   if (channel && await channel.onMessage(msg, threadId)) return;
-  if (['/orchestrator', '/o', '/memory'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
+  if (['/orchestrator', '/o', '/memory', '/feature_launch'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
 
   if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
     const p = await githubPayload();
@@ -6332,6 +6340,7 @@ async function setupCommands() {
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },
         { command: 'memory', description: t('Goals, tasks and experience') },
+        ...(coreMetrics ? [{ command: 'feature_launch', description: t('Record a feature launch (private chat only)') }] : []),
         ...(channel ? [{ command: 'channel', description: t('Channel assistant: news cards, rewrite, publish') }] : []),
         { command: 'bg', description: t('Start a parallel chat right in this topic') },
         { command: 'parallel', description: t('Create a temporary topic for a separate branch') },

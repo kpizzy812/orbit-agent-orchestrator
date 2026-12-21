@@ -3,6 +3,7 @@ import { t } from '../i18n.mjs';
 import { createMemory } from './memory-core.mjs';
 import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
+import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
 import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
@@ -30,10 +31,11 @@ async function defaultFormatOwnerReset(epochMs) {
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
-  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, editLimitNotice = null, now, voiceButton = () => null, usage = null,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
+  const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
   const scheduler = createScheduler(dir);
   const agents = () => registry.list().filter(a => a.resolvedBin && (trusted || a.id !== 'vast')).map(a => a.id);
   // Models a CLI reports for this host/account (cached; empty until the first fetch finishes).
@@ -67,6 +69,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   const callSessions = new Map(), endedCalls = new Set();
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy,
+    metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
@@ -934,10 +937,22 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const privateChat = chatId === owner;
     arg = arg.trim();
     try {
+      if (cmd === '/feature_launch') {
+        if (!privateChat) return send(t('Feature launches can only be recorded in the owner’s private chat.'));
+        if (!metricsJournal) return send(t('Core metrics are not configured.'));
+        const [project, decisionId, launchId, launchedAt, extra] = arg.split(/\s+/);
+        const usage = t('Usage: /feature_launch <core-slug> <decision-id> <launch-reference> [UTC timestamp]. Record only after the feature reached users.');
+        if (!project || !decisionId || !launchId || extra) return send(usage);
+        const result = metricsJournal.record({ project, decisionId: decisionId.replace(/^#/, ''), launchId, launchedAt: launchedAt ?? (now ?? Date.now)(), source: 'owner' });
+        if (result.code === 'invalid-decision') return send(t('Create or select a decision in the exact project scope first.'));
+        if (!result.ok) return send(usage);
+        if (result.created) void metricsJournal.tick().catch(() => {});
+        return send(result.created ? t('Launch recorded. The 24h and 7d comparisons will fill in as data becomes available.') : t('This launch is already recorded.'));
+      }
       if (cmd === '/memory') {
         if (!privateChat && (!bus.enabled() || chatId !== s.chatId)) return send(t('Memory is available in a private chat or the connected forum.'));
         const project = bus.enabled() && here(ctx) && ctx.isTopic ? privacy.leaderScope(s.agent) : ctx.projectKey;
-        return send(memory.command(project, arg));
+        return send(memory.command(project, arg, { visible: privateChat ? { owner: true } : undefined }));
       }
       if (cmd === '/orchestrator' && arg === 'on') {
         if (!privateChat && !forum) return send(t('A private chat or a forum is required.'));

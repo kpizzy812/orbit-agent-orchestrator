@@ -511,6 +511,11 @@ test('model runner sends the prompt over stdin with no tools and no session', as
   };
   const run = claudeTextRunner({ bin: '/bin/claude', env: () => ({ A: '1' }), launch });
   assert.equal(await run('PROMPT TEXT'), 'the post');
+  assert.equal(call.args.includes('--system-prompt'), false);
+  await claudeTextRunner({ bin: '/bin/claude', launch, system: 'STABLE RULES' })('P2');
+  assert.equal(call.args[call.args.indexOf('--system-prompt') + 1], 'STABLE RULES');
+  assert.equal(call.input, 'P2');
+  await run('PROMPT TEXT');
   assert.equal(call.input, 'PROMPT TEXT');
   assert.ok(call.args.includes('--no-session-persistence') && call.args.includes('--strict-mcp-config'));
   assert.equal(call.args[call.args.indexOf('--tools') + 1], '');
@@ -874,14 +879,18 @@ test('group card: each item rewrites and skips on its own, Skip all closes the r
   assert.match(prompt, /<owner_skipped_these>[\s\S]*Alphabet[\s\S]*Nvidia/);
 });
 
-test('rating failures retry, then the candidate goes to the digest unrated instead of vanishing', async () => {
+test('rating failures retry, then the reach-and-keywords score decides the tier instead of losing the news', async () => {
   const h2 = harness({ feed: [post()], rate: () => { throw new Error('model down'); } });
   await started(h2);
   for (let i = 0; i < 3; i++) { await h2.channel.poll(); h2.tick(21 * 60_000); }
   const c = Object.values(h2.channel.state.candidates)[0];
   assert.equal(c.rateTries, 3);
-  assert.equal(['mid', 'digested'].includes(c.status), true);
+  assert.equal(c.fallback, true);
   assert.equal(c.rel, null);
+  assert.ok(['strong', 'carded', 'mid', 'digested', 'noise'].includes(c.status), c.status);
+  assert.notEqual(c.status, 'expired');
+  assert.equal(h2.channel.state.rateStats.failed, 3);
+  assert.match(h2.channel.panel().text, /Model today: 3 calls, 3 items, 3 failed/);
 });
 
 test('v1 state migrates: the quota is dropped, queued and recently expired candidates with a fresh post are rated again', async () => {
@@ -906,6 +915,20 @@ test('an old state file on disk loads with the new defaults and keeps its candid
   const { createChannelStore } = await import('../src/channel/store.mjs');
   const st = createChannelStore(dir).state;
   assert.equal(st.version, 2); assert.equal(st.threshold, 7); assert.equal(st.enabled, true); assert.equal('dailyCards' in st, false);
+});
+
+test('the rating call carries a stable system part and only the changing part as the prompt', async () => {
+  const { rateBatch } = await import('../src/channel/relevance.mjs');
+  const seen = [];
+  const run = async (prompt, opts) => { seen.push({ prompt, opts }); return '[{"n":1,"score":6,"why":"x"}]'; };
+  const rows = await rateBatch(run, [{ source: 'S', age: '1 h', text: 'x'.repeat(2000) }], { feedback: [], threshold: 7 });
+  assert.equal(rows.get(0).score, 6);
+  assert.match(seen[0].opts.system, /novelty and exclusivity/);
+  assert.doesNotMatch(seen[0].prompt, /novelty and exclusivity/);
+  const withFacts = await (async () => { let got; await rateBatch(async (p, o) => { got = { p, o }; return '[]'; }, [{ source: 'S', age: '1 h', text: 'y' }], { facts: 'holds SECRETCOIN', persona: 'voice', feedback: [] }); return got; })();
+  assert.match(withFacts.p, /SECRETCOIN/);
+  assert.doesNotMatch(withFacts.o.system, /SECRETCOIN/, 'personal facts never go into argv');
+  assert.ok(seen[0].prompt.length < 800, 'item text is cut to 600 characters');
 });
 
 test('rating prompt and parser: owner interests, reach is not an input, tolerant JSON parsing', async () => {

@@ -60,6 +60,7 @@ export default {
   "cards in 24 h: {n}, noise hidden: {m}": "карточек за сутки: {n}, шума скрыто: {m}",
   "Threshold: {n}/10, digest every {h} h": "Порог: {n}/10, сводка раз в {h} ч",
   "waiting: {s} strong, {d} for the digest": "ждут: {s} сильных, {d} для сводки",
+  "Model today: {c} calls, {i} items, {f} failed": "Модель сегодня: вызовов {c}, новостей {i}, сбоев {f}",
   "Give a number from 1 to 10.": "Укажите число от 1 до 10.",
   "Nothing for the digest yet.": "Для сводки пока ничего нет.",
   "{n} important items": "Важных новостей: {n}",

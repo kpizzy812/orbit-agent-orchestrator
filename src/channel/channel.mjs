@@ -22,7 +22,9 @@ const PAGE = 8;
 const TOPIC_HOURS = 30 * 24;
 const MAX_CANDIDATE_AGE = DAY;     // an unrated candidate (the model was unavailable) older than a day is stale news
 const RATE_PER_PASS = 60;          // candidates rated in one pass: bounds the model work of a single tick
-const RATE_TRIES = 3;              // after this many failed ratings a candidate goes to the digest unrated instead of being lost
+const RATE_TRIES = 3;              // after this many failed ratings a candidate falls back to the reach-and-keywords score instead of being lost
+const FALLBACK_STRONG = 9;         // heuristic score (reach vs the channel's average + topic words) that still earns a card when the model is down
+const FALLBACK_MID = 3;
 const GROUP_MAX = 5;               // strong candidates merged into one card
 const DIGEST_MAX = 10;
 const NOISE_SHOWN = 15;
@@ -32,7 +34,7 @@ const STALE_CARD_MS = 36 * 3_600_000;
 const adWords = () => data('channel.ad_words', ['#ad', '#promo', '#sponsored', 'sponsored', 'advertisement', 'promo code']);
 const digestWords = () => data('channel.digest_words', ['today in crypto', 'weekly recap', 'monthly recap', 'news roundup', 'daily digest', 'this week in']);
 const boostWords = () => data('channel.boost_words', ['claude', 'anthropic', 'openai', 'gemini', 'chatgpt', 'agent', 'bitcoin', 'btc', 'ethereum', 'solana',
-  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin']);
+  'binance', 'coinbase', 'hack', 'exploit', 'etf', 'sec ', 'trump', 'airdrop', 'stablecoin', 'defi', 'bridge', 'vulnerability', 'drained', 'mainnet', 'launchpad']);
 const folderHints = () => data('channel.folders', ['crypto', 'ai news']);
 
 const btn = (text, cb) => ({ text, callback_data: cb });
@@ -338,16 +340,24 @@ export function createChannel({
     const list = unrated().sort((a, b) => b.at - a.at).slice(0, RATE_PER_PASS);
     if (!list.length || !runner) return 0;
     const ctx = { persona: persona().text, facts: loadFacts(dir), feedback: S.feedback, threshold: S.threshold };
+    const day = new Date(now()).toISOString().slice(0, 10);
+    if (S.rateStats?.day !== day) S.rateStats = { day, calls: 0, items: 0, failed: 0, ms: 0 };
     let done = 0;
     for (let i = 0; i < list.length; i += BATCH) {
       const chunk = list.slice(i, i + BATCH);
       let rows = new Map();
-      try { rows = await rateBatch(runner, chunk.map(toItem), ctx); } catch (error) { log({ event: 'channel_rate_failed', error: String(error.message || error).slice(0, 120) }); }
+      const started = now();
+      S.rateStats.calls++; S.rateStats.items += chunk.length;
+      try { rows = await rateBatch(runner, chunk.map(toItem), ctx); } catch (error) { S.rateStats.failed++; log({ event: 'channel_rate_failed', error: String(error.message || error).slice(0, 120) }); }
+      S.rateStats.ms += Math.max(0, now() - started);
       chunk.forEach((c, k) => {
         const r = rows.get(k);
         if (!r) {
           c.rateTries = (c.rateTries || 0) + 1;
-          if (c.rateTries >= RATE_TRIES) { c.status = 'mid'; c.rel = null; c.why = ''; c.updatedAt = now(); }
+          if (c.rateTries >= RATE_TRIES) {                      // the model keeps failing: the old reach-and-keywords score decides the tier
+            c.rel = null; c.why = ''; c.fallback = true; c.updatedAt = now();
+            c.status = (c.score || 0) >= FALLBACK_STRONG ? 'strong' : (c.score || 0) >= FALLBACK_MID ? 'mid' : 'noise';
+          }
           return;
         }
         c.rel = r.score; c.why = r.why; c.status = tierOf(r.score); c.ratedAt = now(); c.updatedAt = now(); done++;
@@ -718,6 +728,7 @@ export function createChannel({
       `🦶 ${escapeHtml(S.footer ? t('Footer: set ({n} characters)', { n: visibleLength(S.footer) }) : t('Footer: empty'))}`,
       `🎭 ${escapeHtml(t('Voice: {origin}', { origin: persona().origin }))}`,
       `🕒 ${escapeHtml(S.lastPollAt ? t('Last check {age} ago', { age: ago(now() - S.lastPollAt) }) : t('Not checked yet'))} · ${escapeHtml(t('cards in 24 h: {n}, noise hidden: {m}', { n: S.cardsAt.length, m: noiseOf().length }))}`,
+      ...(S.rateStats?.calls ? [`🤖 ${escapeHtml(t('Model today: {c} calls, {i} items, {f} failed', { c: S.rateStats.calls, i: S.rateStats.items, f: S.rateStats.failed }))}`] : []),
       `🎚 ${escapeHtml(t('Threshold: {n}/10, digest every {h} h', { n: S.threshold, h: S.digestHours }))} · ${escapeHtml(t('waiting: {s} strong, {d} for the digest', { s: Object.values(S.candidates).filter((c) => c.status === 'strong').length, d: Object.values(S.candidates).filter((c) => c.status === 'mid').length }))}`,
     ];
     if (S.lastError) lines.push(`⚠️ ${escapeHtml(clip(S.lastError, 160))}`);

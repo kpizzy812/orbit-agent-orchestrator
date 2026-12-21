@@ -20,6 +20,7 @@ export const defaults = () => ({
   digestHours: 6,        // gap between digests
   lastDigestAt: 0,
   lastAlertAt: 0,        // when the last strong card went out (strong ones arriving within minutes are merged into one card)
+  rateStats: null,       // { day, calls, items, failed, ms }: model usage of the current UTC day
   feedback: [],          // [{ at, v: 'pick' | 'skip', text, rel }] owner's verdicts: few-shot examples for the rating prompt
   sources: {},           // key -> { key, id, hash, username, title, folder, enabled, origin }
   folders: [],           // [{ title, keys: [] }] as last discovered

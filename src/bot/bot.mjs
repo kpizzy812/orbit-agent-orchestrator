@@ -45,7 +45,7 @@ import { stripEvidence } from '../orchestra/result-critic.mjs';
 import { createCoreMetrics } from '../orchestra/core-metrics.mjs';
 import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
-import { claudeTextRunner, CHANNEL_MODEL } from '../channel/rewriter.mjs';
+import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -55,7 +55,7 @@ import { applySubscription, createClaudePool, parseSubscriptions } from '../agen
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
 import { sandboxPlan } from '../toolkit/jail.mjs';
-import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint } from '../vast/vast-session.mjs';
+import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint, vastSettingsEnv } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
 import { createCloudContract } from '../private/cloud-contract.mjs';
 import { createPrivateUi, sealedNotice, vastDownNotice } from '../private/private-ui.mjs';
@@ -1510,6 +1510,10 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   run: (prompt) => {
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
     return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
+  },
+  runScore: (prompt, opts = {}) => {
+    if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
+    return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
   },
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
@@ -3210,6 +3214,11 @@ async function runTaskBody(task) {
         reply_markup: { inline_keyboard: [VALID_PRESETS.map(preset => ({ text: t('▶️ Start {preset}', { preset }), callback_data: `priv:vs:${preset}` }))] },
       } : {});
       if (ownsStart()) skipUnstartedTask(jobKey);
+      // The orchestrator must get a result, not silence: report the failure as the task outcome.
+      if (task.orchestra && !task.orchestra.superseded) {
+        await orchestra.finish(task, task.explicitConvId || null, t('Vast is not running: the task was not started. Start a Vast session and delegate again.'), false)
+          .catch(error => console.error('Orchestra completion:', error.message));
+      }
       return;
     }
     touchVast();
@@ -3451,6 +3460,7 @@ async function runTaskBody(task) {
   if (agent.id === 'vast' && ENV.VAST_JAIL === '1') guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
     command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'vast-jail.mjs'))}` }] });
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks } } : null;
+  if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
   const workspaceRules = worktreeRules();
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {

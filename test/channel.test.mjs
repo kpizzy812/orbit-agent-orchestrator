@@ -31,9 +31,9 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '' } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [];
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
   let topicFails = failTopic;
@@ -65,21 +65,28 @@ function harness({ feed = [], draft, folders, postChannel = '', failTopic = fals
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    run: async (prompt) => { prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
+    alertGapMs,
+    run: async (prompt) => {
+      if (prompt.startsWith('RELEVANCE_RATING')) {
+        ratings.push(prompt);
+        const rows = [...prompt.matchAll(/^\[(\d+)\] \([^)]*\) (.*)$/gm)].map((m) => ({ n: Number(m[1]), ...rate(m[2], Number(m[1])) }));
+        return `\`\`\`json\n${JSON.stringify(rows)}\n\`\`\``;
+      }
+      prompts.push(prompt); return typeof draft === 'function' ? draft(prompt) : (draft ?? '<h1>Morpho raised <a href="https://example.org/blog/x">$175m</a></h1>\n<p>why it matters</p>\n<p>p.s. watch the lenders</p>'); },
     ...(viaGateway ? { publishRich: async (id, body) => { gw.push({ id, body }); if (gatewayError) throw new Error(gatewayError); return { message_id: 321 }; },
       sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, gw, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, ratings, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
 const fresh = (h) => new Date(h.clock - 3_600_000).toISOString();
 const cbq = (data, message) => ({ data, message });
-const cards = (h) => h.sent.filter((m) => m.extra?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('ch:tr:'));
+const cards = (h) => h.sent.filter((m) => m.extra?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('ch:tr:') && !/maybe interesting/.test(m.body));
 // Replace what the fake userbot answers to tg_feed, keep everything else.
 const feedWith = (h, items) => { const orig = h.userbot.call; h.userbot.call = async (tool, args, env) => (tool === 'tg_feed' ? { items: items.filter((i) => args.chats.some((c) => c.key === i.key)), errors: [], heads: {}, resolved: {} } : orig(tool, args, env)); };
-const lastCard = (h) => h.sent.filter((m) => m.extra?.reply_markup?.inline_keyboard?.[0]?.[0]?.callback_data?.startsWith('ch:tr:')).at(-1);
+const lastCard = (h) => cards(h).at(-1);
 const cidOf = (card) => card.extra.reply_markup.inline_keyboard[0][0].callback_data.split(':')[2];
 
 async function started(h) {
@@ -266,21 +273,16 @@ test('published topics are remembered: the same news in another channel is not o
   assert.equal((await h.channel.poll()).dups, 1);
 });
 
-test('filters and caps: ads, digests and short posts never become cards; the daily cap queues the rest', async () => {
+test('filters: ads, digests and short posts never become candidates; there is no daily cap, strong news is merged by fives', async () => {
   const feed = [post({ id: 1, text: 'short' }), post({ id: 2, text: `${NEWS()} #ad partner` }), post({ id: 3, text: `Weekly recap of everything that happened in crypto and AI during these seven days of the market ${'x'.repeat(30)}` }),
     ...STORIES.map((story, i) => post({ id: 10 + i, views: 100 * (i + 1), text: story, links: [] }))];
   const h = harness({ feed });
   await started(h);
   const stats = await h.channel.poll();
   assert.equal(stats.filtered, 3);
-  assert.equal(stats.sent, 1, 'one card per delivery, no bursts');
-  h.channel.state.dailyCards = 8;
-  for (let i = 0; i < 12; i++) { h.tick(100 * 60_000); await h.channel.poll(); }
-  assert.equal(h.channel.state.cardsAt.length, 8, 'the configured daily cap');
-  assert.equal(Object.values(h.channel.state.candidates).filter((c) => c.status === 'queued').length, 4);
-  assert.equal(cards(h).length, 8);
-  const shownViews = cards(h).map((m) => h.channel.state.candidates[cidOf(m)].views);
-  assert.ok(shownViews.includes(1200), 'the strongest candidate is among the cards that were shown');
+  assert.equal(stats.sent, 3, '12 strong items: 5 + 5 + 2, nothing waits for a quota');
+  assert.equal(Object.values(h.channel.state.candidates).filter((c) => c.status === 'carded').length, 12);
+  assert.equal(h.channel.state.dailyCards, undefined);
 });
 
 test('skip, cancel and stale callbacks are harmless', async () => {
@@ -509,6 +511,11 @@ test('model runner sends the prompt over stdin with no tools and no session', as
   };
   const run = claudeTextRunner({ bin: '/bin/claude', env: () => ({ A: '1' }), launch });
   assert.equal(await run('PROMPT TEXT'), 'the post');
+  assert.equal(call.args.includes('--system-prompt'), false);
+  await claudeTextRunner({ bin: '/bin/claude', launch, system: 'STABLE RULES' })('P2');
+  assert.equal(call.args[call.args.indexOf('--system-prompt') + 1], 'STABLE RULES');
+  assert.equal(call.input, 'P2');
+  await run('PROMPT TEXT');
   assert.equal(call.input, 'PROMPT TEXT');
   assert.ok(call.args.includes('--no-session-persistence') && call.args.includes('--strict-mcp-config'));
   assert.equal(call.args[call.args.indexOf('--tools') + 1], '');
@@ -808,19 +815,139 @@ test('an example the owner attaches to one post shapes that edit only, never the
   assert.doesNotMatch(editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: 'shorter', source: src, links: [], required: src.url }), /Model post about some other news/);
 });
 
-test('cards are paced evenly and strong candidates survive the queue while the post is fresh', async () => {
-  const h = harness({ feed: STORIES.map((story, i) => post({ id: 10 + i, views: 100 * (i + 1), text: story, links: [] })) });
+const tail = (h) => h.sent.at(-1);
+const byWord = (map) => (text) => { for (const [w, r] of Object.entries(map)) if (text.includes(w)) return r; return { score: 1, why: 'noise' }; };
+
+test('rating by meaning: strong becomes a card with score and reason, middle waits for the digest, noise is hidden but countable', async () => {
+  const rate = byWord({ Morpho: { score: 9, why: 'new funding round' }, Tether: { score: 5, why: 'known trend' }, Samsung: { score: 1, why: 'off topic' } });
+  const h = harness({ rate, feed: [post({ id: 1 }), post({ id: 2, text: STORIES[1], links: [], url: 'https://t.me/one_channel/2' }), post({ id: 3, text: STORIES[10], links: [], url: 'https://t.me/one_channel/3' })] });
   await started(h);
-  assert.equal(h.channel.state.dailyCards, 30);
+  const stats = await h.channel.poll();
+  assert.equal(stats.sent, 1);
+  assert.match(cards(h)[0].body, /⭐9\/10 — new funding round/);
+  const by = (st) => Object.values(h.channel.state.candidates).filter((c) => c.status === st);
+  assert.equal(by('carded').length, 1); assert.equal(by('mid').length, 0, 'the digest went out right away: nothing was sent before');
+  assert.equal(by('digested').length, 1);
+  assert.match(h.sent.find((m) => /maybe interesting/.test(m.body)).body, /⭐5 .*Tether[\s\S]*known trend/);
+  assert.equal(by('noise').length, 1, 'noise is not shown');
+  assert.equal(h.sent.some((m) => /Samsung/.test(m.body) && !/Below the threshold/.test(m.body)), false);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'noise');
+  assert.match(tail(h).body, /Below the threshold in the last 24 h: 1[\s\S]*Samsung[\s\S]*off topic/);
+  assert.match(h.channel.panel().text, /noise hidden: 1/);
+});
+
+test('strong news is not limited by a quota and does not expire from waiting; strong items arriving within minutes become one card', async () => {
+  const h = harness({ alertGapMs: 5 * 60_000, feed: STORIES.slice(0, 3).map((story, i) => post({ id: 10 + i, text: story, links: [] })) });
+  await started(h);
   await h.channel.poll();
-  assert.equal(h.channel.state.cardsAt.length, 1);
-  await h.channel.tick();
-  assert.equal(h.channel.state.cardsAt.length, 1, 'too early for the next card');
-  const cs = Object.values(h.channel.state.candidates).filter((c) => c.status === 'queued');
-  cs[0].score = 15; cs[0].at -= 30 * 3_600_000; cs[0].date = new Date(Date.parse(fresh(h)) - 10 * 3_600_000).toISOString();
-  cs[1].score = 0; cs[1].at -= 30 * 3_600_000;
-  h.tick(60_000);
-  await h.channel.tick();
-  assert.equal(cs[1].status, 'expired', 'a weak candidate waits at most a day');
-  assert.notEqual(cs[0].status, 'expired', 'a strong one with a fresh post stays');
+  assert.equal(cards(h).length, 1, 'one merged card');
+  const body = cards(h)[0].body;
+  assert.match(body, /3 important items/);
+  assert.equal((body.match(/⭐8\/10/g) || []).length, 3);
+  const kb = cards(h)[0].extra.reply_markup.inline_keyboard;
+  assert.equal(kb.length, 4, 'three items with their own buttons and Skip all');
+  // a later strong item inside the gap waits minutes, not a day
+  feedWith(h, [post({ id: 50, text: STORIES[5], links: [], date: fresh(h) })]);
+  h.tick(21 * 60_000);
+  await h.channel.poll();
+  assert.equal(cards(h).length, 2);
+  for (const c of Object.values(h.channel.state.candidates)) assert.notEqual(c.status, 'expired');
+});
+
+test('group card: each item rewrites and skips on its own, Skip all closes the rest, choices teach the profile', async () => {
+  const h = harness({ draft: '<p>Alphabet <a href="https://t.me/one_channel/500">unveiled</a> a chip</p>', feed: STORIES.slice(0, 3).map((story, i) => post({ id: 10 + i, text: story, links: [] })) });
+  await started(h);
+  await h.channel.poll();
+  const card = cards(h)[0];
+  const ids = Object.values(h.channel.state.candidates).sort((a, b) => a.gi - b.gi).map((c) => c.id);
+  const at = { chat: { id: -100 }, message_id: card.message_id };
+  await h.channel.callback(cbq(`ch:tr:${ids[0]}`, at), async () => {});
+  assert.equal(h.channel.state.candidates[ids[0]].status, 'draft');
+  assert.match(h.edits.at(-1).text, /Draft below/);
+  assert.doesNotMatch(JSON.stringify(h.edits.at(-1).reply_markup), new RegExp(`ch:tr:${ids[0]}`));
+  await h.channel.callback(cbq(`ch:sk:${ids[1]}`, at), async () => {});
+  await h.channel.callback(cbq(`ch:skg:${ids[0]}`, at), async () => {});
+  assert.equal(h.channel.state.candidates[ids[2]].status, 'skipped');
+  assert.equal(h.channel.state.candidates[ids[0]].status, 'draft', 'a draft is not touched by Skip all');
+  assert.deepEqual(h.channel.state.feedback.map((f) => f.v), ['pick', 'skip', 'skip']);
+  h.tick(1000);
+  feedWith(h, [post({ id: 99, text: STORIES[7], links: [], date: fresh(h) })]);
+  h.tick(21 * 60_000);
+  await h.channel.poll();
+  const prompt = h.ratings.at(-1);
+  assert.match(prompt, /<owner_picked_these>\n- Tether/);
+  assert.match(prompt, /<owner_skipped_these>[\s\S]*Alphabet[\s\S]*Nvidia/);
+});
+
+test('rating failures retry, then the reach-and-keywords score decides the tier instead of losing the news', async () => {
+  const h2 = harness({ feed: [post()], rate: () => { throw new Error('model down'); } });
+  await started(h2);
+  for (let i = 0; i < 3; i++) { await h2.channel.poll(); h2.tick(21 * 60_000); }
+  const c = Object.values(h2.channel.state.candidates)[0];
+  assert.equal(c.rateTries, 3);
+  assert.equal(c.fallback, true);
+  assert.equal(c.rel, null);
+  assert.ok(['strong', 'carded', 'mid', 'digested', 'noise'].includes(c.status), c.status);
+  assert.notEqual(c.status, 'expired');
+  assert.equal(h2.channel.state.rateStats.failed, 3);
+  assert.match(h2.channel.panel().text, /Model today: 3 calls, 3 items, 3 failed/);
+});
+
+test('v1 state migrates: the quota is dropped, queued and recently expired candidates with a fresh post are rated again', async () => {
+  const { migrate } = await import('../src/channel/store.mjs');
+  const t = Date.parse('2026-12-19T10:00:00Z');
+  const hours = (n) => new Date(t - n * 3_600_000).toISOString();
+  const state = migrate({ version: 1, dailyCards: 30, candidates: {
+    a: { id: 'a', status: 'expired', date: hours(3), at: t - 30 * 3_600_000 },
+    b: { id: 'b', status: 'queued', date: hours(5), at: t - 30 * 3_600_000 },
+    c: { id: 'c', status: 'expired', date: hours(40), at: t - 50 * 3_600_000 },
+    d: { id: 'd', status: 'expired', skipReason: 'topic', date: hours(1), at: t },
+  } }, () => t);
+  assert.equal(state.version, 2);
+  assert.equal(state.dailyCards, undefined);
+  assert.deepEqual(['a', 'b', 'c', 'd'].map((k) => state.candidates[k].status), ['queued', 'queued', 'expired', 'expired']);
+  assert.equal(state.candidates.b.at, t, 'waiting time restarts, so the old rule cannot expire it before it is rated');
+});
+
+test('an old state file on disk loads with the new defaults and keeps its candidates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'channel-'));
+  writeFileSync(join(dir, 'state.json'), JSON.stringify({ version: 1, dailyCards: 30, enabled: true, candidates: {} }));
+  const { createChannelStore } = await import('../src/channel/store.mjs');
+  const st = createChannelStore(dir).state;
+  assert.equal(st.version, 2); assert.equal(st.threshold, 7); assert.equal(st.enabled, true); assert.equal('dailyCards' in st, false);
+});
+
+test('the rating call carries a stable system part and only the changing part as the prompt', async () => {
+  const { rateBatch } = await import('../src/channel/relevance.mjs');
+  const seen = [];
+  const run = async (prompt, opts) => { seen.push({ prompt, opts }); return '[{"n":1,"score":6,"why":"x"}]'; };
+  const rows = await rateBatch(run, [{ source: 'S', age: '1 h', text: 'x'.repeat(2000) }], { feedback: [], threshold: 7 });
+  assert.equal(rows.get(0).score, 6);
+  assert.match(seen[0].opts.system, /novelty and exclusivity/);
+  assert.doesNotMatch(seen[0].prompt, /novelty and exclusivity/);
+  const withFacts = await (async () => { let got; await rateBatch(async (p, o) => { got = { p, o }; return '[]'; }, [{ source: 'S', age: '1 h', text: 'y' }], { facts: 'holds SECRETCOIN', persona: 'voice', feedback: [] }); return got; })();
+  assert.match(withFacts.p, /SECRETCOIN/);
+  assert.doesNotMatch(withFacts.o.system, /SECRETCOIN/, 'personal facts never go into argv');
+  assert.ok(seen[0].prompt.length < 800, 'item text is cut to 600 characters');
+});
+
+test('rating prompt and parser: owner interests, reach is not an input, tolerant JSON parsing', async () => {
+  const { ratingPrompt, parseRatings } = await import('../src/channel/relevance.mjs');
+  const p = ratingPrompt({ items: [{ n: 1, source: 'S', age: '1 h', text: 'hello world news' }], feedback: [], threshold: 7 });
+  assert.match(p, /novelty and exclusivity, not reach/);
+  assert.match(p, /exploits/);
+  const m = parseRatings('sure!\n```json\n[{"n":1,"score":"8.46","why":" a  b "},{"n":9,"score":5},{"n":2,"score":99,"why":"x"},{"score":3}]\n```', 2);
+  assert.deepEqual([...m], [[1, { score: 8.5, why: 'a b' }], [2, { score: 10, why: 'x' }]]);
+  assert.equal(parseRatings('no json', 3).size, 0);
+});
+
+test('threshold and digest commands', async () => {
+  const h = harness({ rate: () => ({ score: 5, why: 'meh' }), feed: [post()] });
+  await started(h);
+  await h.channel.poll();
+  assert.equal(cards(h).length, 0);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'threshold 5');
+  assert.match(tail(h).body, /Threshold: 5\/10/);
+  await h.channel.command({ chatId: OWNER, threadId: 0 }, 'threshold 99');
+  assert.match(tail(h).body, /from 1 to 10/);
 });

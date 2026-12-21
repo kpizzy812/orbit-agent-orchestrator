@@ -30,7 +30,8 @@ source channels ──► card (summary + link to the original post) ──► [
   - `digestMin` (4) up to the threshold: one digest message every `digestHours` (6) with lines and links; `/channel digest` sends it now.
   - below that: noise, not shown; the panel counts it and `/channel noise` (or the button under the digest) lists the last 24 hours.
   - the owner's choices (Rewrite = picked, Skip = skipped) are kept (last 60) and the latest six of each go into the rating prompt as examples.
-  - if the model is unavailable a candidate is retried three times and then goes to the digest unrated.
+  - cost: one model call per polling cycle (up to 15 candidates, each text cut to 600 characters), never one per news item; the CLI runs with no tools, settings or MCP and a short stable `--system-prompt` (personal text travels over stdin). The panel shows the day's calls, items and failures.
+  - if the model is unavailable a candidate is retried three times and then the old reach-and-keywords score decides its tier, so nothing is lost.
   State from the quota era (version 1) is migrated on load: `dailyCards` is dropped and queued or recently expired candidates with a fresh source post are rated again.
 - **Duplicates**: the same story from several channels is shown once. Posts match by the same link, by overlapping words, or by shared names, numbers and tickers (so a translation is caught too). A topic is not offered again for 30 days, and published topics count as well.
 - **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, and a draft over the Telegram limit is shortened once.

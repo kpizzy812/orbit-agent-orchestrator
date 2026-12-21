@@ -3153,7 +3153,7 @@ async function runTaskBody(task) {
     await tgSend(chatId, threadId, t('Continuation cancelled: the original dialog, agent or directory is unavailable.'));
     return;
   }
-  if (task.orchestra?.leader) task.explicitConvId = task.orchestra.callLane ? orchestra.callSession(task.orchestra.callId) : state.orchestra.convId;
+  if (task.orchestra?.leader) task.explicitConvId = orchestra.resumeId(task);
   // One task = one workId for the usage ledger: resumes after a limit or a restart keep it, so the cost adds up.
   if (!task.workId) task.workId = randomUUID().slice(0, 12);
   if (!task.workType) task.workType = classifyTask(displayTitle || task.prompt || '', projectKey);
@@ -3422,7 +3422,7 @@ async function runTaskBody(task) {
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     if (meta?.leader && coreMetrics && !meta.voice) await coreMetrics.refresh();
-    prompt = `${orchestra.context(task, prompt, fallback)}\n\n${prompt}`;
+    prompt = `${orchestra.context(task, prompt, fallback, convId)}\n\n${prompt}`;
     if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
     if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
       const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
@@ -3924,6 +3924,7 @@ async function runTaskBody(task) {
     console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'retry' }));
     // Forget the dead id everywhere it is stored, so neither this task nor the queue behind it resumes it again.
     const dead = convId;
+    orchestra.forgetSession(dead);
     for (const [key, id] of Object.entries(state.conversations)) if (id === dead) delete state.conversations[key];
     for (const c of Object.values(state.contexts || {})) if (c?.convId === dead) c.convId = null;
     for (const list of Object.values(state.history || {})) {

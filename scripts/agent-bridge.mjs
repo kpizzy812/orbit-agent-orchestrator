@@ -24,7 +24,15 @@ function orchestraTool(action, description, properties = {}, required = Object.k
 }
 const approval = {...string, maxLength:240, description:'Leader only. Exact operation to confirm in Telegram before dispatch.'};
 const postChannel = configuredPostChannel();
+const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000}, depositImpact:{...number,minimum:0},
+  agent:string, session:target, dependsOn:{type:'array',items:string,maxItems:12} };
 const orchestraTools = [
+  orchestraTool('backlog_add', 'Leader only: add a local project objective. depositImpact is estimated additional deposits, not a measured result.', {project:string,...backlogFields}, ['project','title','brief','depositImpact']),
+  orchestraTool('backlog_update', 'Leader only: change an unstarted or blocked objective. To retry a blocked task, set status to todo explicitly.', {id:string,...backlogFields,status:{type:'string',enum:['todo','blocked','cancelled']}}, ['id']),
+  orchestraTool('backlog_next', 'Leader only: claim and queue the highest-priority runnable objective, if autonomy is on.'),
+  orchestraTool('backlog_list', 'Leader only: list project objectives and observed status.', {project:string,status:{type:'string',enum:['todo','running','ready','done','blocked','cancelled']},page:number}, []),
+  orchestraTool('decision', 'Leader only: record a numeric forecast (project, decision, why, metric, expected, checkAt in Unix ms, optional itemId) or record an observation (id, actual, evidence, lesson). Do not invent actuals.', {id:string,project:string,itemId:string,decision:string,why:string,metric:string,expected:number,checkAt:number,actual:number,evidence:string,lesson:string}, []),
+  orchestraTool('journal', 'Leader only: list decisions, forecasts, observed results and lessons. due:true shows checks awaiting evidence.', {project:string,due:{type:'boolean'},page:number}, []),
   orchestraTool('publish_post', 'Leader only: sendRichMessage, up to 32768 chars including markup and auto-inserted cover. Rich HTML by default: h1–h3, p, ul/li, table, blockquote, details/summary, hr, footer. Clean preview in the current orchestrator topic. ' +
     (postChannel ? 'Channel publication requires the configured channel and owner approval.' : 'Preview only. Set TELEGRAM_POST_CHANNEL to enable publication.'), {
     text:{...string,maxLength:32768}, format:{type:'string',enum:['html','markdown']}, mode:{type:'string',enum:['preview','channel']},

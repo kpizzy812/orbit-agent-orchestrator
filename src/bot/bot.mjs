@@ -1501,6 +1501,11 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   dir: path.join(DATA_DIR, 'channel'), owner: OWNER_ID, userbot: createUserbot({ env: ENV }),
   tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
   sendRich: (body) => sendRichPost('sendRichMessage', body), postChannel: ENV.TELEGRAM_POST_CHANNEL,
+  // A forwarded post's photo becomes the cover of its draft.
+  downloadPhoto: async (fileId) => {
+    const file = await downloadTelegramFile(fileId, '.jpg');
+    try { return await fs.promises.readFile(file); } finally { fs.promises.unlink(file).catch(() => {}); }
+  },
   // Under the gateway the worker may not address a channel itself: the gateway posts to TELEGRAM_POST_CHANNEL after the owner's button press.
   ...(WORKER_MODE ? { publishRich: async (id, body) => {
     const response = await gatewayCall('publishChannelPost', { id, rich_message: body.rich_message, ...(body.cover ? { cover: body.cover } : {}) });

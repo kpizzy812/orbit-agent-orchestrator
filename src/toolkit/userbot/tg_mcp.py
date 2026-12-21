@@ -22,7 +22,7 @@ STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/ex
 MAX_OUT = 12000
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
 PUBLISH_ALLOW = tg_core.publish_allow()   # channels the account may post to (TG_PUBLISH_CHATS); independent of TG_ALLOW_WRITE
-JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish", "tg_photo"}  # machine-readable replies: never truncated (they cap themselves)
+JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish", "tg_photo", "tg_post"}  # machine-readable replies: never truncated (they cap themselves)
 _pool = None
 _clients: dict = {}
 
@@ -84,6 +84,8 @@ TOOLS += [
 ]
 MEDIA_FROM = {"type": "object", "description": "a source post whose photo is used: {id, hash, username, msg}"}
 TOOLS.append(("tg_photo", "JSON: the photo of one post as base64 (jpeg, up to 10 MB), or none. Read-only.", {"media_from": MEDIA_FROM}, ["media_from"]))
+TOOLS.append(("tg_post", "JSON: ONE post by id (text, links, photo flag, date) from a channel the account can read: a public @username, or a numeric channel id (t.me/c/<id>/<msg>) when the account is a member. Read-only.",
+              {"chat": {"type": "object", "description": "{username} or {id, hash?}"}, "msg": I("post id")}, ["chat", "msg"]))
 if PUBLISH_ALLOW:
     TOOLS.append(("tg_publish", "WRITE: post a Rich Message (Rich HTML: h1-h3, p, ul/ol, table, blockquote, details, hr, footer) to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
                   {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("Rich HTML of the post"),
@@ -193,6 +195,29 @@ async def feed(c, acct, a):
     return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
 
 
+async def post_tool(c, acct, a):
+    from telethon.tl.types import InputPeerChannel, PeerChannel
+    chat = a.get("chat") or {}
+    cid = int(chat.get("id") or 0)
+    if chat.get("hash") and cid:
+        peer = InputPeerChannel(cid, int(chat["hash"]))
+    elif chat.get("username"):
+        peer = await call(acct, lambda: c.get_input_entity(chat["username"]))
+    elif cid:
+        try:
+            peer = await call(acct, lambda: c.get_input_entity(PeerChannel(cid)))
+        except ValueError:
+            raise RuntimeError("This account has no access to that channel (not a member).")
+    else:
+        raise RuntimeError("Which channel?")
+    msg = await call(acct, lambda: c.get_messages(peer, ids=int(a["msg"])))
+    if not msg:
+        return json.dumps({"found": False})
+    ent = await call(acct, lambda: c.get_entity(peer))
+    info = {"id": getattr(ent, "id", cid), "username": getattr(ent, "username", None) or chat.get("username") or "", "title": getattr(ent, "title", "") or ""}
+    return json.dumps({"found": True, **tg_core.feed_item(msg, info)}, ensure_ascii=False)
+
+
 async def _source_photo(c, acct, src):
     """Bytes of the photo of a source post (an ordinary photo or the first photo of a rich message), or None."""
     if not src:
@@ -272,6 +297,8 @@ async def run_tool(name, a, acct):
         return await feed(c, acct, a)
     if name == "tg_photo":
         return await photo_tool(c, acct, a)
+    if name == "tg_post":
+        return await post_tool(c, acct, a)
     if name == "tg_publish" and PUBLISH_ALLOW:
         return await publish(c, acct, a)
     if name == "tg_dialogs":

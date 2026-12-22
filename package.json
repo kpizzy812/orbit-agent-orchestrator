@@ -37,7 +37,7 @@
     "start": "node src/bot/bot.mjs",
     "start:gateway": "node src/gateway/gateway.mjs",
     "check": "node scripts/check.mjs",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --test \"test/**/*.test.mjs\"",
     "setup": "node scripts/setup.mjs",
     "doctor": "node scripts/setup.mjs doctor",
     "privacy": "node scripts/privacy-lint.mjs",

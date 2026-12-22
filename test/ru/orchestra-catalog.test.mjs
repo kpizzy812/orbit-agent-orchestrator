@@ -6,7 +6,7 @@ import path from 'node:path';
 
 const dir = new URL('../../src/locales/ru/', import.meta.url);
 const skip = !fs.existsSync(dir);
-const root = new URL('../../', import.meta.url).pathname;
+const root = path.resolve(import.meta.dirname, '../..');
 const list = (d) => fs.readdirSync(path.join(root, d)).filter((f) => f.endsWith('.mjs')).map((f) => `${d}/${f}`);
 const files = [...list('src/orchestra'), ...list('src/hosted'), ...list('src/voice'), 'runner/orbit-runner.mjs'];
 const CALL = /(?<![\w.$])(t|data|langData)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.)*`)/g;

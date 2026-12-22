@@ -19,7 +19,7 @@ test('Russian forms are blocked and Russian negations pass (ru catalog)', { skip
       try { await bus.tool(route, { action: 'delegate', project: 'app', agent: 'agy', text }); out[text] = 'ok'; } catch (e) { out[text] = e.status; }
     }
     console.log(JSON.stringify(out));`],
-  { cwd: new URL('../../', import.meta.url).pathname, env: { ...process.env, ORBIT_LANG: 'ru' }, encoding: 'utf8' });
+  { cwd: new URL('../../', import.meta.url), env: { ...process.env, ORBIT_LANG: 'ru' }, encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   const out = JSON.parse(r.stdout);
   for (const text of ['задеплой на прод', 'выкати релиз', 'смёржи PR', 'запушь в main', 'опубликуй пост', 'миграция на прод, пожалуйста', 'force push', 'сделай rollback']) assert.equal(out[text], 400, text);

@@ -21,7 +21,6 @@
     <header class="bar" id="list-bar">
       <div class="bar-title"><span id="brand"></span>Orbit</div>
       <button class="icon-btn" id="theme" aria-label="Change theme" data-i18n-attrs="aria-label"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path fill="currentColor" d="M12 4a8 8 0 0 0 0 16Z"/></svg></button>
-      <button class="icon-btn" id="open-channel" hidden aria-label="Channel" title="Channel" data-i18n-attrs="aria-label title"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
       <button class="icon-btn" id="voice-compose" aria-label="Voice call and meeting" title="Voice call and meeting" data-i18n-attrs="aria-label title">
         <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3"/></svg>
       </button>
@@ -30,6 +29,7 @@
       </button>
     </header>
     <button id="hub"><span class="hub-copy"><small data-i18n>Main console</small><strong data-i18n>Orchestrator</strong><span id="hub-detail" data-i18n>Voice and text</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+    <button id="channel-card" hidden><span class="hub-copy"><small data-i18n>Channel</small><strong data-i18n>Post feed</strong><span id="channel-detail" data-i18n>Candidates for the channel</span></span><b id="channel-count" hidden></b><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     <div id="list-scroll">
       <a id="update-banner" hidden target="_blank" rel="noopener noreferrer"></a>
       <details hidden id="setup-panel">

@@ -814,8 +814,12 @@ else {
   const voiceLaunch = voiceEntry();
   const channelLaunch = !voiceLaunch && channelEntry();
   const feed = mountChannel({ root: $('channel-view'), api, tg, toast, haptic });
-  $('open-channel').onclick = () => feed.open();
-  api('/api/channel/list?limit=1').then(() => { $('open-channel').hidden = false; }).catch(() => {});   // 404: the assistant is off in this build
+  $('channel-card').onclick = () => feed.open();
+  api('/api/channel/list?limit=1').then((r) => {
+    const n = Number(r?.counts?.important) || 0;
+    $('channel-count').hidden = !n; $('channel-count').textContent = n > 99 ? '99+' : String(n);
+    $('channel-card').hidden = false;
+  }).catch(() => {});   // 404: the assistant is off in this build
   if (channelLaunch) feed.open();
   if (voiceLaunch) openVoice('orchestrator');
   loadCards();

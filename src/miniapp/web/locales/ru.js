@@ -309,6 +309,8 @@ export default {
   'The request text was not captured. Ask the owner to repeat it.': 'Текст запроса не удалось записать. Попроси владельца повторить.',
   // channel feed
   'Channel': 'Канал',
+  'Post feed': 'Лента постов',
+  'Candidates for the channel': 'Кандидаты для канала',
   'Search posts': 'Поиск по постам',
   'Back to the list': 'К списку',
   'Previous post': 'Предыдущий пост',

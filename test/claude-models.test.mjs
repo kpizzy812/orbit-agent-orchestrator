@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { claudeModelList } from '../src/agents/claude-models.mjs';
-import { resolveModel } from '../src/bot/status-view.mjs';
-test('claude list has aliases with versions and explicit ids', () => {
+import { resolveModel, aliasTarget } from '../src/bot/status-view.mjs';
+test('claude list has only explicit versions, newest first', () => {
   const l = claudeModelList();
-  assert.ok(l.some(m => m.id === 'opus' && m.label === 'Claude Opus (5.5)'));
-  assert.ok(l.some(m => m.id === 'claude-fable-5-2' && m.label === 'Claude Fable 5.2'));
-  assert.ok(l.some(m => m.id === 'claude-opus-5-6' && m.label === 'Claude Opus 5.6'));
-  assert.ok(l.some(m => m.id === 'claude-sonnet-5-6'));
+  assert.deepEqual(l.map(m => m.id), ['claude-opus-5-6', 'claude-sonnet-5-6', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-fable-5-2']);
+  assert.ok(!l.some(m => !m.id.startsWith('claude-')));
+  assert.equal(aliasTarget('opus'), 'claude-opus-5-5');
   assert.equal(resolveModel({ agent: { id: 'claude' }, model: 'sonnet' }), 'Claude Sonnet 5.5');
 });

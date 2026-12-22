@@ -958,7 +958,7 @@ test('threshold and digest commands', async () => {
 const TOPIC = { chat: { id: -100 }, message_thread_id: 555 };
 const T_URL = 'https://t.me/one_channel/77';
 const toTopic = (id, extra) => ({ ...TOPIC, message_id: id, ...extra });
-const origin = (extra = {}) => ({ type: 'channel', chat: { id: -1001234567, title: 'News One', username: 'one_channel', type: 'channel' }, message_id: 77, date: 1797000000, ...extra });
+const origin = (extra = {}) => ({ type: 'channel', chat: { id: -1001234567890, title: 'News One', username: 'one_channel', type: 'channel' }, message_id: 77, date: 1_797_000_000, ...extra });
 const fwdMsg = (id, text, extra = {}) => toTopic(id, { text, forward_origin: origin(), ...extra });
 const GOOD = () => `<h1>Morpho <a href="${T_URL}">raised</a> money</h1><p>why it matters</p>`;
 const drafts = (h) => h.rich.filter((m) => m.reply_markup?.inline_keyboard?.some((r) => r.some((b) => b.callback_data?.startsWith('ch:pub:'))));
@@ -1032,7 +1032,7 @@ test('the same post forwarded twice reuses its candidate instead of making a sec
 test('a forward from a person has no source link and the draft needs none', async () => {
   const h = harness({ draft: () => '<h1>Plain post</h1><p>text</p>' });
   await usable(h);
-  await h.channel.onMessage(toTopic(3, { text: NEWS(), forward_origin: { type: 'user', sender_user: { first_name: 'Ann' }, date: 1797000000 } }), 555);
+  await h.channel.onMessage(toTopic(3, { text: NEWS(), forward_origin: { type: 'user', sender_user: { first_name: 'Ann' }, date: 1_797_000_000 } }), 555);
   assert.equal(candidates(h)[0].status, 'draft');
   assert.equal(candidates(h)[0].url, '');
   assert.doesNotMatch(h.prompts.at(-1), /^<required_link>$/m);
@@ -1064,20 +1064,20 @@ test('a private t.me/c link goes through the userbot; without access or userbot 
   const seen = [];
   const h = harness({ draft: () => '<h1>Private</h1>', posts: (args) => { seen.push(args); return { found: true, text: NEWS(), links: [], chat_title: 'Closed', chat_username: '', date: '2026-12-19T09:50:00+00:00', photo: false }; } });
   await usable(h);
-  await h.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
-  assert.deepEqual(seen[0], { chat: { id: 1234567, hash: '' }, msg: 88 });
+  await h.channel.onMessage(toTopic(1, { text: 'https://t.me/c/12345678/88' }), 555);
+  assert.deepEqual(seen[0], { chat: { id: 12345678, hash: '' }, msg: 88 });
   assert.equal(candidates(h)[0].status, 'draft');
   assert.equal(candidates(h)[0].url, '', 'a link only members can open is not put into the post');
 
   const denied = harness({ posts: () => { throw new Error('This account has no access to that channel (not a member).'); } });
   await usable(denied);
-  await denied.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
+  await denied.channel.onMessage(toTopic(1, { text: 'https://t.me/c/12345678/88' }), 555);
   assert.match(denied.sent.at(-1).body, /Could not use .*no access.*Forward the post itself/s);
   assert.equal(candidates(denied).length, 0);
 
   const off = harness({ userbotOff: true });
   off.channel.state.delivery = { chatId: -100, threadId: 555 };
-  await off.channel.onMessage(toTopic(1, { text: 'https://t.me/c/1234567/88' }), 555);
+  await off.channel.onMessage(toTopic(1, { text: 'https://t.me/c/12345678/88' }), 555);
   assert.match(off.sent.at(-1).body, /userbot is not connected.*Forward the post itself/s);
 });
 

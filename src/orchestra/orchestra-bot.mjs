@@ -235,8 +235,9 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     // Parallel by default: a new task for a busy session starts its own session in its own git
     // worktree instead of waiting in that session's queue. Only an explicit continuation
     // (send sets continueSession: same context), the replies that return to a session and owner-approved
-    // operations bound to their session keep the queue.
-    const parallel = meta.automatic && !meta.leader && !meta.continueSession && !meta.ownerApproval && jobBusy(key);
+    // operations bound to a concrete session id keep the queue; an approved delegate (no id) goes parallel.
+    const boundApproval = meta.ownerApproval && dest.id && !dest.id.startsWith('new:');
+    const parallel = meta.automatic && !meta.leader && !meta.continueSession && !boundApproval && jobBusy(key);
     let target = dest.id, parallelSession = false;
     if (meta.backlogRun) {
       if (!current({orchestra:meta}) || !bus.autonomy.on()) throw Error('Background work was paused or reconfigured.');

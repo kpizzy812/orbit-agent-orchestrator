@@ -699,6 +699,36 @@ test('send to a session id always reaches that session; delegate and newSession:
   assert.notEqual(tasks.at(-1).jobKey,delegated.jobKey);
 });
 
+test('owner-approved delegate to a busy project goes to its own worktree; approved send stays in the session queue',async t=>{
+  const made=[];
+  const {cmd,tool,tasks,state,activeJobs,dm,api,s}=setup(t,undefined,undefined,undefined,{
+    isolate:(base,project)=>{ made.push([base,project]); return `/wt/${project}-${made.length}`; }, log(){}});
+  await cmd('on',dm);
+  state.history['app:a']=[{id:'sess-1',workdir:'/projects/app'}];
+  await tool({action:'send',target:'sess-1',text:'first'});
+  const key=tasks[0].jobKey;
+  state.jobs[key]={active:{...tasks[0],id:900,chatId:owner,threadId:0},queued:[]};
+  activeJobs.set(key,{cwd:'/projects/app',task:{},convId:'sess-1'});
+  // Approved delegate for the busy project/agent: new worktree, approval still verifies.
+  const d=await tool({action:'delegate',project:'app',agent:'a',text:'Deploy it',approval:'Deploy app'});
+  assert.equal(d.status,'pending');
+  await api.approvals.decide(d.id,true,owner);
+  const dt=tasks.at(-1);
+  assert.equal(dt.orchestra.ownerApproval.id,d.id);
+  assert.equal(dt.workdir,'/wt/app-1');
+  assert.notEqual(dt.jobKey,key);
+  assert.ok(api.approvals.verify({...dt,id:dt.id??1}) !== undefined);
+  // Approved send to the busy session id keeps the queue of that session.
+  const n=tasks.length;
+  const sd=await tool({action:'send',target:'sess-1',text:'Deploy again',approval:'Deploy again'});
+  assert.equal(sd.status,'pending');
+  await api.approvals.decide(sd.id,true,owner);
+  assert.equal(tasks.length,n+1);
+  assert.equal(tasks.at(-1).jobKey,key);
+  assert.equal(tasks.at(-1).workdir,'/projects/app');
+  assert.equal(made.length,1);
+});
+
 test('newSession is accepted only for send as a boolean; plain send marks the hop as a continuation',async t=>{
   const {cmd,tool,tasks,state,activeJobs,dm}=setup(t,undefined,undefined,undefined,{isolate:()=>{throw Error('must not isolate');},log(){}});
   await cmd('on',dm);

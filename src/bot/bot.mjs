@@ -2564,7 +2564,9 @@ function mainMenuPayload(ctx, isForumChat = false) {
   return { text, reply_markup: { inline_keyboard: keyboard } };
 }
 
-function modelsMenuPayload(ctx) {
+const MODELS_PER_PAGE = 5;
+
+function modelsMenuPayload(ctx, reqPage) {
   const agent = registry.get(ctx.agentId);
   const curModel = ctx.models[agent.id] || '';
   const curEffort = ctx.efforts[agent.id] || '';
@@ -2579,8 +2581,19 @@ function modelsMenuPayload(ctx) {
     : list;
   const shown = preferred.length > 0 ? preferred : list.slice(0, 12);
 
-  for (const m of shown) {
-    rows.push([{ text: `${curModel === m.id ? '✅ ' : ''}${m.label}`, callback_data: `setmodel:${m.id}` }]);
+  const curId = agent.id === 'claude' ? aliasTarget(curModel) : curModel;
+  const pages = Math.max(1, Math.ceil(shown.length / MODELS_PER_PAGE));
+  const curIdx = shown.findIndex((m) => m.id === curId);
+  const page = Math.min(pages - 1, Math.max(0, Number.isInteger(reqPage) ? reqPage : (curIdx >= 0 ? Math.floor(curIdx / MODELS_PER_PAGE) : 0)));
+  for (const m of shown.slice(page * MODELS_PER_PAGE, (page + 1) * MODELS_PER_PAGE)) {
+    rows.push([{ text: `${curId === m.id ? '✅ ' : ''}${m.label}`, callback_data: `setmodel:${m.id}` }]);
+  }
+  if (pages > 1) {
+    rows.push([
+      { text: '◀', callback_data: `models:${(page + pages - 1) % pages}` },
+      { text: `${page + 1}/${pages}`, callback_data: `models:${page}` },
+      { text: '▶', callback_data: `models:${(page + 1) % pages}` },
+    ]);
   }
 
   if (agent.supportsEffort) {
@@ -4382,9 +4395,9 @@ async function handleCallback(cq) {
     return;
   }
 
-  if (data === 'models') {
+  if (data === 'models' || /^models:\d+$/.test(data)) {
     await answer();
-    await editOrSend(modelsMenuPayload(ctx));
+    await editOrSend(modelsMenuPayload(ctx, data === 'models' ? undefined : Number(data.slice(7))));
     return;
   }
 

@@ -8,7 +8,7 @@ import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
 const owner = 42, forum = -100123;
 const agents = [
   { id:'a', name:'Agent A', resolvedBin:'a', supportsEffort:true, effortLevels:['low','medium','high'],
-    listModels:() => [{ id:'m1', label:'Model 1' }, { id:'m2', label:'Model 2' }] },
+    listModels:() => [{ id:'m1', label:'Model 1' }, { id:'m2', label:'Model 2' }, ...[3, 4, 5, 6, 7].map(n => ({ id:`m${n}`, label:`Model ${n}` }))] },
   { id:'b', name:'Agent B', resolvedBin:'b', supportsEffort:false, listModels:() => [{ id:'bm', label:'B model' }] },
 ];
 
@@ -153,4 +153,19 @@ test('leader model: per agent, unsupported effort ignored, stale buttons rejecte
   // a task still addressed to the previous agent does not pick up b's choice
   assert.equal(api.launch({ agentId:'a', orchestra:{ leader:true, generation:s.generation } }, agents[0], { models:{}, efforts:{} }).model, null);
   assert.ok(state.orchestra);
+});
+
+test('leader model: pages of 5, opens on current model page, effort and reset on every page', async t => {
+  const { api, s, leaderCtx } = setup(t);
+  await api.command({ chatId:forum, threadId:1, projectKey:'app', agentId:'a' }, '/orchestrator', 'on', true);
+  const ctx = leaderCtx();
+  let view = await click(api, ctx, api.menu(ctx), 'Model');
+  assert.ok(find(view, 'Model 5') && !find(view, 'Model 6') && find(view, '1/2') && find(view, 'high') && find(view, 'Reset both'));
+  view = await click(api, ctx, view, '\u25b6');
+  assert.ok(find(view, 'Model 7') && !find(view, 'Model 1') && find(view, '2/2') && find(view, 'high') && find(view, 'Reset both'));
+  view = await click(api, ctx, view, 'Model 7');
+  assert.equal(s.leaderModels.a, 'm7');
+  assert.ok(find(view, '\u2705 Model 7'));
+  view = await click(api, ctx, api.menu(ctx), 'Model');
+  assert.ok(find(view, '2/2') && find(view, 'Model 6'));
 });

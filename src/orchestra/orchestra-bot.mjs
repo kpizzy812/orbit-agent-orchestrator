@@ -547,15 +547,20 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
     if (agent.id !== 'codex' || meta?.voice) return { model, effort };
     return codexLaunchDefaults({ convId, model: model ?? lead.model, effort: effort ?? lead.effort });
   }
-  function modelPage(ctx) {
+  function modelPage(ctx, reqPage) {
     const button = keyboard(ctx);
     const { agent, models, levels } = leaderChoices();
     const cur = leaderPick();
     // The menu can be opened from another topic or DM; show the context the leader actually runs in.
     const leaderCtx = getCtx(s.chatId, s.threadId);
     const describe = (pick, inherited, shown = x => x) => `${html(shown(resolvePick(pick, inherited)) || t('CLI default'))}${pick === undefined ? ' ' + t('(inherited)') : ''}`;
+    const curId = s.agent === 'claude' && cur.model ? aliasTarget(cur.model) : cur.model;
+    const perPage = 5, pages = Math.max(1, Math.ceil(models.length / perPage));
+    const curIdx = models.findIndex(m => m.id === curId);
+    const page = Math.min(pages - 1, Math.max(0, Number.isInteger(reqPage) ? reqPage : curIdx >= 0 ? Math.floor(curIdx / perPage) : 0));
     const rows = [[button((cur.model === null ? '✅ ' : '') + t('Model: CLI default'), 'lmodel', null)],
-      ...models.map(m => [button(`${cur.model === m.id ? '✅ ' : ''}${m.label || m.id}`, 'lmodel', m.id)])];
+      ...models.slice(page * perPage, (page + 1) * perPage).map(m => [button(`${curId === m.id ? '✅ ' : ''}${m.label || m.id}`, 'lmodel', m.id)])];
+    if (pages > 1) rows.push([button('◀', 'lpage', (page + pages - 1) % pages), button(`${page + 1}/${pages}`, 'lpage', page), button('▶', 'lpage', (page + 1) % pages)]);
     if (levels.length) rows.push([null, ...levels].map(l => button(`${cur.effort === l ? '✅ ' : ''}${l ?? 'Auto (CLI)'}`, 'leffort', l)));
     rows.push([button(t('♻️ Reset both to CLI defaults'), 'lreset')], [button(t('‹ Back'), 'menu')]);
     return payload(t(`🎛 Leader model · {agent}
@@ -893,6 +898,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       return home();
     }
     if (action === 'model') return editOrSend(modelPage(ctx));
+    if (action === 'lpage') return editOrSend(modelPage(ctx, Number.isInteger(value) ? value : undefined));
     if (action === 'lmodel' || action === 'leffort' || action === 'lreset') {
       setLeader(action === 'lreset' ? { model:null, effort:null } : { [action === 'lmodel' ? 'model' : 'effort']:value });
       return editOrSend(modelPage(ctx));

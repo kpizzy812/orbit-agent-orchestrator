@@ -266,6 +266,19 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         }
         case 'POST /api/attach/discard':
           return json(res, 200, await api.discardAttachments((await readBody(req)).ids));
+        case 'GET /api/channel/list':
+          if (!api.channel) return json(res, 404, { error: 'not found' });
+          return json(res, 200, api.channel.feed({ tab: q.get('tab') || undefined, q: q.get('q') || '', offset: q.get('offset'), limit: q.get('limit') }));
+        case 'GET /api/channel/post': {
+          const post = api.channel?.feedItem(q.get('id'));
+          return post ? json(res, 200, post) : json(res, 404, { error: 'not found' });
+        }
+        case 'POST /api/channel/act': {
+          if (!api.channel) return json(res, 404, { error: 'not found' });
+          const body = await readBody(req);
+          if (typeof body?.id !== 'string' || typeof body?.act !== 'string') return json(res, 400, { error: 'bad request' });
+          return json(res, 200, await api.channel.webAction(body.id, body.act, { instruction: typeof body.instruction === 'string' ? body.instruction : '' }));
+        }
         case 'GET /api/actions':
           return json(res, 200, api.actions.cards());
         case 'POST /api/actions/run':

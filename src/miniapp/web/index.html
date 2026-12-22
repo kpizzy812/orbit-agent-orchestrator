@@ -7,6 +7,7 @@
 <title>Orbit · Sessions</title>
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/setup.css">
+<link rel="stylesheet" href="/channel.css">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -20,6 +21,7 @@
     <header class="bar" id="list-bar">
       <div class="bar-title"><span id="brand"></span>Orbit</div>
       <button class="icon-btn" id="theme" aria-label="Change theme" data-i18n-attrs="aria-label"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path fill="currentColor" d="M12 4a8 8 0 0 0 0 16Z"/></svg></button>
+      <button class="icon-btn" id="open-channel" hidden aria-label="Channel" title="Channel" data-i18n-attrs="aria-label title"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg></button>
       <button class="icon-btn" id="voice-compose" aria-label="Voice call and meeting" title="Voice call and meeting" data-i18n-attrs="aria-label title">
         <svg viewBox="0 0 24 24"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3"/></svg>
       </button>
@@ -83,6 +85,7 @@
   </section>
 </div>
 
+<section id="channel-view" hidden></section>
 <div id="scrim" hidden></div>
 <section id="sheet" role="dialog" aria-modal="true" hidden>
   <div id="grabber"></div>

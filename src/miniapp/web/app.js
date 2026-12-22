@@ -3,7 +3,8 @@ import { t, data as i18nData } from './i18n.js';
 import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcVoice } from './rtc.js';
-import { voiceEntry } from './launch.js';
+import { channelEntry, voiceEntry } from './launch.js';
+import { mountChannel } from './channel.js';
 import { mountVoice } from './voice.js';
 import { renderMarkdown } from './markdown.js';
 import { createCards } from './cards.js';
@@ -811,6 +812,11 @@ else {
   // Telegram may pass the launch hint via signed initData, the fragment or the URL.
   // These hints select a screen only. API authorization still requires signed initData.
   const voiceLaunch = voiceEntry();
+  const channelLaunch = !voiceLaunch && channelEntry();
+  const feed = mountChannel({ root: $('channel-view'), api, tg, toast, haptic });
+  $('open-channel').onclick = () => feed.open();
+  api('/api/channel/list?limit=1').then(() => { $('open-channel').hidden = false; }).catch(() => {});   // 404: the assistant is off in this build
+  if (channelLaunch) feed.open();
   if (voiceLaunch) openVoice('orchestrator');
   loadCards();
   loadSessions().then(async () => {

@@ -23,6 +23,7 @@ import { createShortcutTts } from '../voice/jarvis-tts.mjs';
 import { createReplay } from '../voice/voice-replay.mjs';
 import { createRtc } from '../voice/voice-rtc.mjs';
 import { voiceLink } from '../voice/voice-link.mjs';
+import { channelLink } from '../channel/channel-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
@@ -1501,6 +1502,7 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   dir: path.join(DATA_DIR, 'channel'), owner: OWNER_ID, userbot: createUserbot({ env: ENV }),
   tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
   sendRich: (body) => sendRichPost('sendRichMessage', body), postChannel: ENV.TELEGRAM_POST_CHANNEL,
+  feedLink: (chatId) => channelLink({ url: TMA_URL, owner: OWNER_ID, chatId, bot: botProfile, shortName: ENV.TMA_SHORT_NAME }),
   // A forwarded post's photo becomes the cover of its draft.
   downloadPhoto: async (fileId) => {
     const file = await downloadTelegramFile(fileId, '.jpg');
@@ -6110,6 +6112,7 @@ const chatActions = createChatActions({ providers: [approvalProvider({
   approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() })] });
 const tmaApi = {
   actions: chatActions,
+  channel,
   jarvis,
   replay: createReplay({ fish, piper:shortcutTts }),
   interruptVoice:voiceQueue.interrupt,

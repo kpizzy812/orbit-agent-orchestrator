@@ -164,6 +164,7 @@ export default {
   "the forwarded post": "пересланный пост",
   "it has no text to rewrite (media only)": "в нём нет текста для рерайта (только медиа)",
   "Send the text of the post here, or forward a post with a caption.": "Пришли текст поста сюда или перешли пост с подписью.",
+  "📋 Feed": "📋 Лента",
   "channel.ad_words": ["#ad", "#promo", "#sponsored", "sponsored", "advertisement", "promo code", "реклама", "#реклама", "промокод", "партнёрский материал", "на правах рекламы"],
   "channel.digest_words": ["today in crypto", "weekly recap", "monthly recap", "news roundup", "daily digest", "this week in", "итоги дня", "итоги недели", "дайджест", "главное за неделю", "главное за день", "утренний обзор", "вечерний обзор"],
   "channel.boost_words": ["claude", "anthropic", "openai", "gemini", "chatgpt", "agent", "агент", "bitcoin", "btc", "биткоин", "ethereum", "эфир", "solana", "binance", "coinbase", "hack", "exploit", "взлом", "хакер", "etf", "sec ", "trump", "трамп", "airdrop", "аирдроп", "стейбл", "stablecoin"],

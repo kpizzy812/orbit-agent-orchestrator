@@ -3,6 +3,7 @@
 // Nothing here posts on its own. Telegram access (sending, the userbot, the model) is injected, so the whole flow is testable.
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
+import { actionsFor, feedList, feedPost } from './feed.mjs';
 import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
@@ -55,7 +56,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
-  batchMs = BATCH_IDLE_MS, downloadPhoto = null,
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -719,7 +720,7 @@ export function createChannel({
   }
 
   // ---- settings screens -----------------------------------------------------------------------------------------
-  function panel() {
+  function panel(chatId) {
     const total = sources().length;
     const lines = [
       `📣 <b>${escapeHtml(t('Channel assistant'))}</b>`,
@@ -737,7 +738,9 @@ export function createChannel({
     ];
     if (S.lastError) lines.push(`⚠️ ${escapeHtml(clip(S.lastError, 160))}`);
     if (!userbot.configured) lines.push('', `⚠️ ${escapeHtml(t('The Telegram userbot is not configured on this server (see docs/channel.md).'))}`);
+    const feed = feedLink(chatId ?? where().chatId);
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: [
+      ...(feed ? [[feed]] : []),
       [btn(S.enabled ? t('⏸ Turn off') : t('▶️ Turn on'), S.enabled ? 'ch:off' : 'ch:on'), btn(t('🔄 Check now'), 'ch:poll')],
       [btn(t('📚 Sources'), 'ch:src'), btn(t('🎯 Channel'), 'ch:tgt')],
       [btn(t('🦶 Footer'), 'ch:foot'), btn(t('🎭 Voice'), 'ch:voice')],
@@ -815,22 +818,22 @@ export function createChannel({
     const here = locationOf(cq, threadId);
     try {
       switch (act) {
-        case 'menu': await ack(); return show(cq, panel());
+        case 'menu': await ack(); return show(cq, panel(cq.message.chat.id));
         case 'on': {
           if (!userbot.configured) return ack(t('The userbot is not configured on this server'));
           await ack();
           await ensureDelivery({ chatId: here.chatId, isForum: here.chatId < 0 }); S.enabled = true; store.save();
           if (!S.folders.length) await discover().catch((e) => { S.lastError = String(e.message).slice(0, 200); });
-          return show(cq, panel());
+          return show(cq, panel(cq.message.chat.id));
         }
-        case 'off': S.enabled = false; store.save(); await ack(t('Paused')); return show(cq, panel());
+        case 'off': S.enabled = false; store.save(); await ack(t('Paused')); return show(cq, panel(cq.message.chat.id));
         case 'poll': {
           if (!userbot.configured) return ack(t('The userbot is not configured on this server'));
           if (!S.enabled) return ack(t('Turn it on first'));
           if (!enabledSources().length) return ack(t('Pick some sources first'));
           await ack(t('Checking…'));
           const r = await poll();
-          await show(cq, panel()).catch(() => {});
+          await show(cq, panel(cq.message.chat.id)).catch(() => {});
           if (r.skipped) return undefined;
           return post(escapeHtml(t('Checked: {fetched} new posts, {queued} candidates, {dups} duplicates, {filtered} filtered out, {sent} cards sent.', r)), null, here);
         }
@@ -916,6 +919,33 @@ export function createChannel({
       log({ event: 'channel_callback_failed', act, error: String(error.message).slice(0, 200) });
       return ack(t('Something went wrong: {reason}', { reason: String(error.message).slice(0, 120) }));
     }
+  }
+
+
+  // ---- Mini App feed ------------------------------------------------------------------------------------------------
+  // The list and post screens read the same candidates; every action runs through the callback / draft / publish code above.
+  const apiError = (message, status) => Object.assign(new Error(message), { status });
+  const feed = (query) => feedList(S, publicUrl, query);
+  const feedItem = (id) => feedPost(S, publicUrl, String(id));
+  async function webAction(id, act, { instruction = '' } = {}) {
+    const c = candidateOf(String(id));
+    if (!c) throw apiError(t('This card is outdated'), 404);
+    if (!actionsFor(c).includes(act)) throw apiError(t('Already handled'), 409);
+    let message = '';
+    const ack = async (m = '') => { message = String(m || ''); };
+    const to = where();
+    const fail = (error) => log({ event: 'channel_web_action_failed', act, error: String(error.message || error).slice(0, 200) });
+    if (act === 'rw') {
+      const note = plainText(String(instruction)).trim().slice(0, NOTE_MAX);
+      if (!note) throw apiError(t('What should I change? Reply to the draft or just send a message (a few words, or a full replacement text).'), 400);
+      if (c.status !== 'draft') { learn(c, 'pick'); store.save(); }
+      runDraft(c, { instruction: note, note: t('✏️ Applying your edit…') }, ack, c.draftMsg || c.card || to).catch(fail);
+    } else {
+      const cq = { data: `ch:${act}:${c.id}`, message: { chat: { id: to.chatId }, message_thread_id: to.threadId || 0, message_id: 0 } };
+      const run = callback(cq, ack, to.threadId || 0);
+      if (act === 'pub') await run; else run.catch(fail);   // writing takes a while: the screen polls the status; publishing reports its result
+    }
+    return { message, post: feedItem(c.id) };
   }
 
   // ---- owner's own material: forwarded posts and links ----------------------------------------------------------
@@ -1165,12 +1195,12 @@ export function createChannel({
     const rest = arg.slice(sub.length).trim();
     const reply = (text, markup) => post(text, markup, here);
     switch (sub.toLowerCase()) {
-      case '': case 'status': case 'menu': { const v = panel(); return reply(v.text, v.reply_markup); }
+      case '': case 'status': case 'menu': { const v = panel(here.chatId); return reply(v.text, v.reply_markup); }
       case 'on': {
         if (!userbot.configured) return reply(`⚠️ ${escapeHtml(t('The Telegram userbot is not configured on this server (see docs/channel.md).'))}`);
         await ensureDelivery(here); S.enabled = true; store.save();
         if (!S.folders.length) await discover().catch((e) => { S.lastError = String(e.message).slice(0, 200); });
-        const v = panel(); return reply(v.text, v.reply_markup);
+        const v = panel(here.chatId); return reply(v.text, v.reply_markup);
       }
       case 'off': S.enabled = false; store.save(); return reply(escapeHtml(t('Paused. Nothing will be collected or posted.')));
       case 'here': {
@@ -1243,5 +1273,5 @@ export function createChannel({
     return deliver();
   }
 
-  return { command, callback, onMessage, flushIntake, tick, poll, discover, store, state: S, panel, renderCard, renderDraft, compose };
+  return { command, callback, feed, feedItem, webAction, onMessage, flushIntake, tick, poll, discover, store, state: S, panel, renderCard, renderDraft, compose };
 }

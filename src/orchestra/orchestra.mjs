@@ -107,6 +107,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (s.agent && s.agent !== agent && privacy.leaderPrivate(s.agent) && !privacy.leaderPrivate(agent)) s.events = (s.events || []).filter(e => !e.priv);
       if (!s.enabled || s.agent !== agent || s.chatId !== chatId || s.threadId !== threadId) s.generation = randomUUID();
       Object.assign(s, { enabled: true, chatId, threadId, agent });
+      delete s.explicitOff;
       approvals.expire({ deferSave: true });
       if (!opts?.deferSave) save();
     } catch (error) {
@@ -115,7 +116,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       throw error;
     }
   }
-  function disable() {
+  function disable({ explicit = false } = {}) {
+    if (explicit) s.explicitOff = true;
     s.enabled = false;
     s.generation = null;
     approvals.expire();

@@ -5286,6 +5286,10 @@ async function handleMessage(msg) {
     }
   }
 
+  if (msg.chat.type === 'private' && chatId === OWNER_ID && !threadId && (!cmd || cmd === '/start') && state.onboarding.step === 'done') {
+    await orchestra.autoEnable(ctx, DEFAULT_AGENT).catch(() => {});
+  }
+
   if (cmd === '/setup' && CLIENT && msg.chat.type === 'private' && chatId === OWNER_ID) return clientChecklist();
   if (cmd === '/onboarding' && WORKER_MODE && !ADMIN_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
     const agentId = [state.currentAgent, state.onboarding.agentId].find(id => ONBOARD_AGENTS.includes(id));

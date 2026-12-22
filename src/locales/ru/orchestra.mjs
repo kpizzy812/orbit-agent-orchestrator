@@ -87,6 +87,7 @@ export default {
   "The session is unavailable or not allowed.": "Сессия недоступна или не разрешена.",
   "The automatic launch limit (40/hour) is used up.": "Исчерпан лимит автоматических запусков (40/час).",
   "Enable /orchestrator on first.": "Сначала включи /orchestrator on.",
+  "Orchestrator is on. Turn off: /orchestrator off": "Оркестратор включён, выключить: /orchestrator off",
   "Expected text of up to 8000 characters.": "Ожидается текст до 8000 символов.",
   "The agent is unavailable.": "Агент недоступен.",
   "The folder is waiting for the owner's approval (/orchestrator approvals). The automatic task was not started: confirm or reject the request.": "Папка ждёт согласования владельца (/orchestrator approvals). Автоматическая задача не запущена: подтверди или отклони заявку.",

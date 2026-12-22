@@ -24,6 +24,8 @@ Two ways to use Orbit: **A) Hosted** (our bot, your VPS runs the agents) and **B
 
 ## 2a. Each user has their own full orchestrator
 
+The orchestrator is on by default for every tenant too: once onboarding is done, the tenant's first message in the private chat connects it with the default agent, unless the tenant explicitly ran `/orchestrator off` (that sets `explicitOff` in the orchestrator state and disables auto-connect; `/orchestrator on` clears it).
+
 Every external user (hosted or self-hosted) gets a complete orchestrator, same code as the owner's: delegation to agents, sessions, timers, memory, SOUL/style, approvals and voice where available. The owner's orchestrator is just one instance with owner config; nothing in the code is owner-specific (SOUL, topics, channels, projects, voices come from env and `data/`).
 
 **Where a tenant's orchestrator runs in hosted mode**

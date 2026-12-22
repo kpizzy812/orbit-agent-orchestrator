@@ -357,10 +357,10 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     save();
   }
 
-  function disable() {
+  function disable(opts) {
     screens.clear();
     limitNotice = null;
-    bus.disable();
+    bus.disable(opts);
     stopJob(leadKey, true);
     for (const key of Object.keys(state.jobs)) if (key.startsWith(callPrefix)) stopJob(key, true);
     callSessions.clear();
@@ -875,7 +875,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const home = () => editOrSend(menu(ctx));
     if (action === 'menu') return home();
     if (action === 'disable') {
-      disable();
+      disable({ explicit: true });
       return editOrSend(payload(t('The orchestrator and timers are off. Executors that are already running were not stopped.')));
     }
     if (connected() && (action === 'memory' || action === 'curate')) return editOrSend(memoryPage(ctx, action, value));
@@ -974,6 +974,20 @@ Applies to the leader's next text run (including /o and timers); a reply already
     }
   }
 
+  // On by default: the owner's first message in the private chat connects the orchestrator
+  // unless the owner has explicitly turned it off with /orchestrator off.
+  async function autoEnable(ctx, defaultAgent) {
+    if (ctx.chatId !== owner || ctx.threadId || bus.enabled() || s.explicitOff || starting) return false;
+    const agent = agents().includes(defaultAgent) ? defaultAgent : agents().find(id => id === ctx.agentId) || agents()[0];
+    if (!agent) return false;
+    try {
+      configure({ chatId: ctx.chatId, threadId: 0, agent });
+    } catch { return false; }
+    // Not awaited: the owner's own message (e.g. a photo album) must not wait for the notice.
+    tgSend(ctx.chatId, 0, t('Orchestrator is on. Turn off: /orchestrator off')).catch(() => {});
+    return true;
+  }
+
   async function command(ctx, cmd, arg = '', forum = false) {
     const { chatId, threadId } = ctx;
     const send = text => tgSend(chatId, threadId, String(text).slice(0,4000));
@@ -1009,7 +1023,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (!privateChat && chatId !== s.chatId && !(arg === 'off' && starting?.chatId === chatId)) return send(t(`Closed forums only: /orchestrator on will open access to the owner's projects here.`));
       if (cmd === '/orchestrator' && arg === 'off') {
         starting = null;
-        disable();
+        disable({ explicit: true });
         return send(t('The orchestrator and timers are off. Executors that are already running were not stopped.'));
       }
       if (cmd === '/orchestrator' && (!arg || arg === 'status')) return sendMenu(ctx);
@@ -1082,5 +1096,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
+  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
 }

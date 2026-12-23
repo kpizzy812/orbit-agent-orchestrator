@@ -58,6 +58,7 @@ test('lists all actions and sends exactly the task token and orchestra payload',
     backlog_add:{project:'repo',title:'Improve signup',brief:'Add a local test',depositImpact:2,dependsOn:['item-1']},
     backlog_update:{id:'item-1',status:'blocked'}, backlog_next:{}, backlog_list:{project:'repo',page:2},
     decision:{id:'d-1',actual:4,evidence:'Internal report',lesson:'Below baseline'}, journal:{due:true},
+    goal:{project:'repo',type:'stability',target:2,weight:3},
   };
   const requests = [];
   const env = await route(t, request => {

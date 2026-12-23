@@ -14,6 +14,7 @@ import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { migrateLeaderQueue } from './leader-switch.mjs';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
+import { digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
 
 let ownerResetLoader = null;
 async function defaultFormatOwnerReset(epochMs) {
@@ -77,7 +78,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     clear() { s.callSessions = {}; },
   };
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
-    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy,
+    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyDigest,
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
@@ -460,6 +461,14 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     return Boolean(sent?.message_id);
   }
 
+  // A morning digest without ready branches (with branches it rides on the review card, see approvalCard).
+  async function notifyDigest(digest) {
+    if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
+    const sent = await tgSend(s.chatId, s.threadId, digestLines(digest).join('\n').slice(0, 3900),
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]] } }).catch(() => null);
+    return Boolean(sent?.message_id);
+  }
+
   function status() {
     if (!bus.enabled()) return t('The orchestrator is off. To start it: /orchestrator on.');
     const job = state.jobs[leadKey];
@@ -758,9 +767,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const result = { reviewing:t('Recording the review decision'), approved:t('Review approved'), rejected:t('Review rejected'), failed:t('Review not recorded') };
       // The paged view can carry only this first line forward to the next card.
       const failure = a.status === 'failed' ? ` · ${html(problem)}` : '';
-      lines.push(`🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`,
-        t('Ready branches: record a review decision only. No push, merge, or deployment.'),
-        ...a.items.map(item => '\n' + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
+      const rowLabel = { accepted:t('accepted'), rejected:t('rejected'), failed:t('not accepted') };
+      lines.push(`🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`);
+      if (a.digest) lines.push(...digestLines(a.digest).map(line => line.slice(0, 400)), '');
+      lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'),
+        ...a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
           Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`])))));
     }
     if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
@@ -768,8 +779,16 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (a.status === 'pending') {
       lines.push(t('Until {date}', { date: new Date(a.expiresAt).toISOString() }));
       const suffix = page == null ? '' : `:${page}`;
-      rows.push([{text:batch ? t('✅ Approve review') : t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
-        {text:t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
+      const undecided = batch ? a.items.map((_, i) => i).filter(i => !a.rows?.[i]) : [];
+      rows.push([{text:batch ? (a.digest ? t('✅ Accept all ready ({count})', { count: undecided.length }) : t('✅ Approve review')) : t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
+        {text:batch && a.digest ? t('❌ Reject all') : t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
+      // Per-row decisions go through the same engine; only shown when there is a choice to make.
+      if (batch && a.items.length > 1) {
+        for (let i = 0; i < undecided.length; i += 2) {
+          rows.push(undecided.slice(i, i + 2).flatMap(k => [{text:`✅ ${k + 1}`,callback_data:`orch:ry:${a.id}:${k}`},{text:`❌ ${k + 1}`,callback_data:`orch:rn:${a.id}:${k}`}]));
+        }
+      }
+      if (batch && a.digest) rows.push([{text:t('⏸ Pause nights'),callback_data:'orch:np'}]);
     }
     return payload(lines.join('\n'),rows);
   }
@@ -828,6 +847,27 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (data === 'orch:agents') {
       if (actor !== owner || !isLeader(ctx) || !connected()) return false;
       return sendView(ctx, agentsPage(ctx, availableProviders(ctx)));
+    }
+    // Morning digest: pause night runs (owner only); work already running is not interrupted.
+    if (data === 'orch:np') {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      bus.autonomy.setSchedule('manual');
+      return tgSend(ctx.chatId, ctx.threadId, t('Night runs are paused (schedule: manual). Resume: /orchestrator autonomy night'));
+    }
+    const rowVote = /^orch:r(y|n):([a-f0-9]{20}):(\d)$/.exec(data);
+    if (rowVote) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      let decided;
+      try { decided = await bus.approvals.decideRow(rowVote[2], Number(rowVote[3]), rowVote[1] === 'y', actor); }
+      catch (error) { return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) }))); }
+      const {record:a,changed} = decided;
+      if (!a) return editOrSend(payload(t('The request is unavailable.')));
+      const card = approvalCard(a);
+      if (changed && editApproval) {
+        const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
+        await Promise.allSettled(copies.filter(v=>v.id && !(v.chatId===ctx.chatId && v.id===messageId)).map(v=>editApproval(v.chatId,v.id,card)));
+      }
+      return editOrSend(card);
     }
     const requests = /^orch:requests:(back|\d{1,2})$/.exec(data);
     const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
@@ -1073,11 +1113,44 @@ Applies to the leader's next text run (including /o and timers); a reply already
       }
       if (action === 'autonomy') {
         if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
-        if (extra || (value && !['on', 'off', 'status'].includes(value))) return send('/orchestrator autonomy on|off|status');
-        if (value === 'on' || value === 'off') bus.autonomy.toggle(value === 'on');
-        const info = bus.autonomy.summary();
-        const lines = info.backlog.map(x => `${x.project} · ${x.status}${x.stalled ? ' · ' + t('possibly stalled') : ''} · +${x.depositImpact} · ${x.title}${x.result ? ` (${x.result})` : ''}`);
-        return send([info.enabled ? t('Autonomy is on.') : t('Autonomy is off.'), t('Pending decisions: {waiting} · forecasts due: {due}', { waiting: info.waiting.length, due: info.due.length }), ...lines].join('\n'));
+        const [, sub = 'status', ...rest] = arg.split(/\s+/);
+        const a = bus.autonomy;
+        const usage = '/orchestrator autonomy on|off|status|log [project]|goals|goal <project|*> <type> [target] [weight]|night [HH:MM-HH:MM] [Area/City]|always|manual|proposals|accept <id>|dismiss <id>|reload';
+        const byPrefix = prefix => {
+          const hits = a.list({ status: 'todo' }).items.concat(a.list({ status: 'blocked' }).items).filter(x => prefix && x.id.startsWith(prefix));
+          return hits.length === 1 ? hits[0] : null;
+        };
+        if (sub === 'on' || sub === 'off') {
+          if (rest.length) return send(usage);
+          a.toggle(sub === 'on');
+        } else if (sub === 'log') {
+          return send(logLines(a.log({ project: rest[0], limit: 15 })).join('\n'));
+        } else if (sub === 'goals') {
+          return send(goalLines(a.goals(), a.configIssues()).join('\n'));
+        } else if (sub === 'goal') {
+          const [project, type, target, weight, extra2] = rest;
+          if (!project || !type || extra2) return send(usage);
+          const input = { type, ...(target !== undefined ? { target: Number(target) } : {}), ...(weight !== undefined ? { weight: Number(weight) } : {}) };
+          const goal = a.setGoal(project, input);
+          return send(t('Goal for {project}: {type} · {metric} · target {target} in {days} days · weight {weight}', { project, type: goal.type, metric: goal.metric, target: goal.target, days: goal.horizonDays, weight: goal.weight }));
+        } else if (sub === 'night' || sub === 'always' || sub === 'manual') {
+          const range = sub === 'night' && rest[0] ? /^(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$/.exec(rest[0]) : null;
+          if (sub !== 'night' ? rest.length : rest.length > 2 || (rest[0] && !range)) return send(usage);
+          a.setSchedule(sub, range ? { from: range[1], to: range[2], ...(rest[1] ? { tz: rest[1] } : {}) } : {});
+          a.toggle(true);
+        } else if (sub === 'proposals') {
+          const rows = [...a.list({ triage: 'owner', status: 'todo' }).items, ...a.list({ triage: 'proposed', status: 'todo' }).items].slice(0, 10);
+          return send(proposalLines(rows).join('\n'));
+        } else if (sub === 'accept' || sub === 'dismiss') {
+          const row = rest.length === 1 && byPrefix(rest[0]);
+          if (!row) return send(t('Item not found: give the first characters of its ID from /orchestrator autonomy proposals.'));
+          const updated = sub === 'accept' ? a.accept(row.id) : a.dismiss(row.id);
+          return send(sub === 'accept' ? t('Accepted: {title}. It is now runnable; set its impact with the orchestrator if needed.', { title: updated.title }) : t('Dismissed: {title}', { title: updated.title }));
+        } else if (sub === 'reload') {
+          const issues = bus.reloadAutonomyConfig();
+          return send(issues.length ? t('Config issues: {issues}', { issues: issues.slice(0, 5).join('; ') }) : t('Autonomy config reloaded.'));
+        } else if (sub !== 'status' || rest.length) return send(usage);
+        return send(statusLines(a.summary()).join('\n'));
       }
       if (arg === 'timers') return send(scheduler.list().map(r => `${r.id} · ${r.event || new Date(r.nextAt).toISOString()} · ${r.reason}`).join('\n') || t('No timers.'));
       if (arg.startsWith('cancel ')) return send(scheduler.cancel(arg.slice(7)) ? t('Cancelled.') : t('Not found.'));
@@ -1094,7 +1167,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator agent {agents}
 /orchestrator peers off|project|all
 /orchestrator timers | cancel ID | audit | memory list
-/orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
+/orchestrator autonomy on|off|status|night|log|goals|proposals`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
   return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };

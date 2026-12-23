@@ -1,5 +1,5 @@
 [Unit]
-Description=Telegram Coding Agent Gateway (isolated private users)
+Description=ORBIT Telegram gateway (isolated private users)
 After=network-online.target
 Wants=network-online.target
 

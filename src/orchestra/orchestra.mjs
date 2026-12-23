@@ -406,7 +406,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         requireThat(verdict.ok, verdict.text);
       }
       if (route.fastVoice) {
-        requireThat((route.voiceWorkers || ['agy','codex']).includes(dest.agent) && !/claude|sonnet|haiku|opus|fable/i.test(args.model || dest.model || ''), t('For voice, pick AGY or Codex.'));
+        requireThat((route.voiceWorkers || ['agy','codex']).includes(dest.agent) && !/claude|sonnet|haiku|opus|fable/i.test(args.model || dest.model || ''), t('For voice, pick Antigravity or Codex.'));
       }
       const replyTo = action === 'delegate' || (args.reply === true && (!notice || s.peers !== 'off')) ? from : null;
       // Provenance of this hop, never an authorization supplied by the caller.
@@ -429,7 +429,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       };
       // Subscription forecast: advice for the leader, and with USAGE_PLAN=enforce a stored task with a timer at the reset while the window cannot take it.
       let usageNote = null;
-      // The forecast is based on the Claude subscription; it cannot tell whether an auto-selected Codex/AGY run fits.
+      // The forecast is based on the Claude subscription; it cannot tell whether an auto-selected Codex/Antigravity run fits.
       if (action === 'delegate' && usage && usage.mode !== 'off' && route.leader && (!auto || dest.agent === 'claude')) {
         const family = /opus|sonnet|haiku/i.exec(String(args.model || ''))?.[0]?.toLowerCase() || null;
         const fc = usage.forecast({ type: usage.classify(text, args.project), family })?.f;

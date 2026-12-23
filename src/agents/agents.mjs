@@ -233,8 +233,8 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     {
       id: 'agy',
       streamsDeltas: true,
-      name: 'Antigravity (agy)',
-      shortName: 'agy',
+      name: 'Antigravity',
+      shortName: 'Antigravity',
       bin: env.AGY_BIN || 'agy',
       installHint: t('Install the Antigravity CLI and run agy'),
       tmuxCmd: 'agy -c || agy',

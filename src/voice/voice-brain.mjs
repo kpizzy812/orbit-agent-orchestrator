@@ -73,7 +73,7 @@ function runModel(bin, config, prompt, env, cwd, timeoutMs, launch) {
       if (e?.type==='turn.completed') return done();
       if (e?.event==='result') {
         text=e.result?.response || '';
-        return done(e.result?.status==='SUCCESS'?null:t('AGY error'));
+        return done(e.result?.status==='SUCCESS'?null:t('Antigravity error'));
       }
       if (e?.type==='result') {
         text=e.result || '';

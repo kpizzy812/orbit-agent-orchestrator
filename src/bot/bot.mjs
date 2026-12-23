@@ -3208,7 +3208,7 @@ async function runTaskBody(task) {
   if (task.orchestra?.voiceWorker && (agent.id==='claude' || agent.claudeFramework ||
       /claude|sonnet|haiku|opus|fable/i.test(task.orchestra.model || ctx.models[agent.id] || ''))) {
     skipUnstartedTask(jobKey);
-    await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick AGY.'));
+    await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick Antigravity.'));
     return;
   }
   // Queued and restored tasks must not inherit getProjectDir's root fallback.

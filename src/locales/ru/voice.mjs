@@ -64,7 +64,7 @@ export default {
   "Could not start the voice model": "Не удалось запустить голосовую модель",
   "Voice model error": "Ошибка голосовой модели",
   "Built-in tools are disabled": "Встроенные инструменты отключены",
-  "AGY error": "Ошибка AGY",
+  "Antigravity error": "Ошибка Antigravity",
   "Model error": "Ошибка модели",
   "The voice model finished without an answer": "Голосовая модель завершилась без ответа",
   "Invalid reply format": "Неверный формат ответа",

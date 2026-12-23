@@ -205,6 +205,8 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
       return true;
     },
     exhaustedUntil,
+    // A free account in priority order (accounts outside the list come last), or null. Takes no lease.
+    freeSub: (except = null) => [...priorityOrder(), ...list.map(x => x.id)].find(id => id !== except && !exhaustedUntil(id)) || null,
 
     // Order in which new sessions spend the accounts; [] = balance by load. Existing sessions keep their account.
     priority: priorityOrder,

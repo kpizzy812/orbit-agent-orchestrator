@@ -126,6 +126,8 @@ If the reset time cannot be read (no time zone in the text), the bot assumes 5 h
 
 With several `CLAUDE_SUBSCRIPTIONS` new sessions go to the least busy account. `CLAUDE_SUB_PRIORITY=second,default` spends them in order instead: a new session goes to the first account of the list that has not hit its limit, and to the next one only while the previous ones are exhausted; accounts not listed come last. The buttons under `/usage` do the same without a restart; the choice is saved in `state.json` and overrides the variable. Sessions that already run keep their account.
 
+The orchestrator leader is the exception: when its account hits the limit and another one is free, it starts a new session on that account with the recent lines of the dialog. `🔑 Claude account` in the orchestrator menu moves it by hand. When every account is limited, its messages are queued until the reset. Chat titles, the channel assistant and the cloud contractor use the first free account of the same order.
+
 ### Usage accounting and forecast
 
 Every Claude run appends one line to `<data>/usage/ledger.jsonl` (kept 45 days, mode 600): input, output, cache-read and cache-write tokens and the cost per model family, effort, project, session, task id, task type (from the title and project by simple rules, the title itself is not stored), time, and the 5-hour / weekly window readings the CLI reported. The limit probe is recorded as well (type `probe`).

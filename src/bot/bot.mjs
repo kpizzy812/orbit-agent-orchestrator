@@ -55,6 +55,7 @@ import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
 import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
+import { createLeaderAccount, reseatTask, sameSeat, seatable } from '../orchestra/leader-account.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFileSync, execFile } from 'node:child_process';
@@ -463,7 +464,7 @@ const privacy = createPrivacy({ state, env: ENV, save: () => { saveStateNow(); s
 const cloudContract = createCloudContract({
   privacy, env: ENV, projectsDir: PROJECTS_DIR, tmpRoot: os.tmpdir(),
   resolveBin: id => registry.getExact(id)?.resolvedBin || id,
-  envFor: id => agentEnv({}, id),
+  envFor: id => (id === 'claude' ? helperClaudeEnv() : agentEnv({}, id)),
   codexModels: () => registry.getExact('codex')?.listModels?.(registry.getExact('codex').resolvedBin) || [],
   guardCommand: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'contract-guard.mjs'))}`,
   audit: entry => { console.log(`Vast called ${entry.agent} as a cloud contractor (${entry.ok ? 'ok' : entry.error})`); try { fs.appendFileSync(path.join(DATA_DIR, 'cloud-contracts.jsonl'), JSON.stringify(entry) + '\n', { mode: 0o600 }); } catch {} },
@@ -479,6 +480,8 @@ const claudePool = createClaudePool({
   subs: claudeSubs.subs, priority: claudePriority.priority, getState: () => state, save: () => saveState(), homeDir: HOME,
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
+// Helper calls (chat titles, channel assistant, cloud contractor) follow CLAUDE_SUB_PRIORITY too and skip a limited account.
+const helperClaudeEnv = () => agentEnv({}, 'claude', claudePool.get(claudePool.freeSub() || claudePool.limitFor({}).subId));
 // Other machines for Claude sessions (docs/specs/multi-host.md). Never for client workers.
 const hostRegistry = CLIENT ? parseHosts({}) : parseHosts(ENV);
 for (const error of hostRegistry.errors) console.error(`Hosts: ${error}`);
@@ -1667,6 +1670,48 @@ function handoffLeader(opts) {
     startTask: (task) => { runNextTask(task).catch((err) => console.error('Leader switch start failed:', err)); },
   });
 }
+// ---- The Claude account of the leader (src/orchestra/leader-account.mjs) ----
+const LEADER_KEY = 'orchestra:leader';
+const leaderAccount = createLeaderAccount({ pool: claudePool, getOrchestra: () => state.orchestra, save: () => saveStateNow() });
+const limitAccount = (agentId, sub) => (claudePool.multi && agentId === 'claude' ? sub || null : null);
+
+// The held leader turn, if it can start right now (nothing else is running in its queue).
+function heldLeaderTurn() {
+  const task = limitHeld.get(LEADER_KEY);
+  return task && task.agentId === 'claude' && seatable(task) && task.orchestra.generation === state.orchestra.generation &&
+    !activeJobs.has(LEADER_KEY) && !startingJobs.has(LEADER_KEY) ? task : null;
+}
+
+// Move the leader to another account. A running reply finishes where it is; a paused turn starts again right away
+// in a new session, ahead of whatever waits behind it.
+function moveLeader(id) {
+  const held = heldLeaderTurn();
+  if (!leaderAccount.seat(id)) return false;
+  if (held && !drainingForRestart) {
+    releaseLimitHold(LEADER_KEY);
+    scheduleLimitSummary(500);
+    const next = reseatTask(held);
+    persistJob(LEADER_KEY, next);
+    runNextTask(next).catch((err) => console.error('Leader move start failed:', err));
+  }
+  return true;
+}
+
+function announceLeaderMove(from, to) {
+  const s = state.orchestra;
+  tgSend(s.chatId, s.threadId, t('🔑 The leader moved to the free Claude account {to}: {from} is at its limit. The recent dialog goes into the new session.', { to, from }))
+    .catch(() => null);
+}
+
+// A paused leader does not wait for its account while another one is free.
+function reseatHeldLeader() {
+  const held = heldLeaderTurn();
+  if (!held || drainingForRestart) return;
+  const from = claudePool.limitFor({ convId: state.orchestra.convId }).subId || limitStore(state).entries[LEADER_KEY]?.sub;
+  const to = from && claudePool.exhaustedUntil(from) ? claudePool.freeSub(from) : null;
+  if (to && moveLeader(to)) announceLeaderMove(from, to);
+}
+
 const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
 const inactiveHours = Number(ENV.ORBIT_CORE_INACTIVITY_HOURS);
 const orchestra = connectOrchestra({
@@ -1677,7 +1722,7 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, handoffLeader, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -1706,11 +1751,11 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   } } : {}),
   run: (prompt) => {
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
-    return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
+    return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
   },
   runScore: (prompt, opts = {}) => {
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
-    return claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
+    return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
   },
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
@@ -1885,6 +1930,7 @@ async function limitTick() {
     for (const e of waitingEntries(state)) {
       if (!limitHeld.has(e.jobKey) && !startingJobs.has(e.jobKey) && state.jobs[e.jobKey]?.active?.id !== e.taskId) delete limitStore(state).entries[e.jobKey];
     }
+    reseatHeldLeader();
     const out = await runLimitTick(state, {
       cfg: LIMIT_CFG, save: () => saveStateNow(), probe: probeLimit, resume: resumeLimited,
       probeOk: (e) => { if (e.sub) claudePool.clearExhausted(e.sub); clearQuotaHold(state, e.agentId); },
@@ -3410,6 +3456,8 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
   // The owner answered this session: its earlier question or result no longer waits in the inbox.
   if (!task.quotaContinuation && (!task.orchestra || ownerTurn(task))) inbox.handled({ jobKey, convId: task.explicitConvId });
 
+  if (jobKey === LEADER_KEY && task.agentId === 'claude' && seatable(task)) reseatHeldLeader();
+
   if (activeJobs.has(jobKey) || startingJobs.has(jobKey) || limitHeld.has(jobKey)) {
     const activeJob = activeJobs.get(jobKey);
     const outcome = immediateSteer && triggerSteer(jobKey, task);
@@ -3439,6 +3487,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
           limitKind: entry?.limitKind || 'usage',
           until,
           episodeAt: entry?.at ?? null,
+          account: limitAccount(entry?.agentId || task.agentId, entry?.sub || claudePool.limitFor({ convId: task.explicitConvId }).subId),
           replyToMsgId: task.userMsgId || task.replyToMsgId || null,
           actor: OWNER_ID,
         });
@@ -3675,6 +3724,18 @@ async function runTaskBody(task) {
     prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
     convId = null;
   }
+  // The leader's account is at its limit and another one is free: a new leader session there instead of a queue.
+  if (agent.id === 'claude' && seatable(task) && convId) {
+    const lim = claudePool.limitFor({ convId });
+    const to = lim.until > Date.now() ? claudePool.freeSub(lim.subId) : null;
+    if (to && leaderAccount.seat(to)) {
+      Object.assign(task, reseatTask(task));
+      ({ prompt } = task);
+      convId = null;
+      announceLeaderMove(lim.subId, to);
+    }
+  }
+  if (task.orchestra?.leader) task.orchestra.seat = state.orchestra.seat || 0;
   // The subscription is known to be limited: the task waits for the reset in its own queue instead of failing.
   if (LIMIT_ON && agent.id === 'claude' && limitParkable(task)) {
     const lim = claudePool.limitFor({ convId });
@@ -3689,6 +3750,7 @@ async function runTaskBody(task) {
             limitKind: entry?.limitKind || 'usage',
             until: lim.until,
             episodeAt: entry?.at ?? null,
+            account: limitAccount(agent.id, lim.subId),
             replyToMsgId: waitingOwner.userMsgId || waitingOwner.replyToMsgId || null,
             actor: OWNER_ID,
           });
@@ -3942,7 +4004,8 @@ async function runTaskBody(task) {
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) return abandon();
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
-  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts }) : null;
+  const seatOnly = seatable(task) && !convId ? leaderAccount.only() : undefined; // a new leader session
+  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly }) : null;
   const launchOptions = token => ({
     cwd,
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
@@ -3971,7 +4034,7 @@ async function runTaskBody(task) {
     else placement.release();
     if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
       subLease.release();
-      subLease = claudePool.acquire({ convId });
+      subLease = claudePool.acquire({ convId, only: seatOnly });
     }
     if (!ownsStart()) { // stopped while the host was answering
       const abandoned = placement;
@@ -4456,6 +4519,15 @@ async function runTaskBody(task) {
     await runNextTask(retry);
     return;
   }
+  const freeSeat = limitHold && subLease && seatable(task) ? claudePool.freeSub(subLease.sub.id) : null;
+  if (freeSeat) {
+    // The owner may have moved the leader while this reply was running: then it is already where it should be.
+    if (sameSeat(state.orchestra, task.orchestra) && leaderAccount.seat(freeSeat)) announceLeaderMove(subLease.sub.id, freeSeat);
+    const retry = reseatTask({ ...task, id: taskSeq++, quotaContinuation: true });
+    persistJob(jobKey, retry);
+    await runNextTask(retry);
+    return;
+  }
   if (limitHold) {
     // The paused session becomes the head of its queue; whatever waits behind it stays behind it.
     const { ownerApproval, ...route } = task.orchestra || {};
@@ -4467,6 +4539,7 @@ async function runTaskBody(task) {
       explicitConvId: resumeConv, quotaContinuation: true, quiet: true, preserveMainConv: true, isForumChat: task.isForumChat,
       parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
       ...(task.orchestra ? { orchestra: route } : {}),
+      ...(task.orchestra?.leader ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
     holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
       sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
@@ -4480,6 +4553,7 @@ async function runTaskBody(task) {
           limitKind: limitHold.kind,
           until: limitHold.until,
           episodeAt: entry?.at ?? null,
+          account: limitAccount(agent.id, subLease?.sub.id),
           replyToMsgId: waitingOwner.userMsgId || waitingOwner.replyToMsgId || null,
           actor: OWNER_ID,
         });
@@ -6717,7 +6791,7 @@ const voiceBrain = fastBin ? createVoiceBrain({
 const titleBin = TMA_URL && ENV.AUTO_TITLES !== '0' ? findBinary(ENV.CLAUDE_BIN || 'claude') : null;
 autoTitler = titleBin ? createAutoTitler({
   store: (state.titleStore ||= {}),
-  run: claudeTitleRunner({ bin: titleBin, env: agentEnv({}, 'claude'), cwd: os.tmpdir() }),
+  run: claudeTitleRunner({ bin: titleBin, env: helperClaudeEnv, cwd: os.tmpdir() }),
   apply: (convId, title) => {
     for (const list of Object.values(state.history || {})) for (const c of list) if (c.id === convId) c.title = title;
     saveState(state);

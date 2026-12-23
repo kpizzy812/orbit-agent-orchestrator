@@ -1,4 +1,5 @@
 import { data, t } from '../i18n.mjs';
+import { sameSeat } from './leader-account.mjs';
 import { createSoul, isSoulMode, normalizeSoulMode } from './soul.mjs';
 import { CODEX_VISUAL_MODEL, validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
 import { sentenceEnd, speechText } from '../miniapp/web/speech.js';
@@ -912,7 +913,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const text = headTail(full, REPORT_LIMIT, omitted => reportId ? t('\n…[{omitted} characters omitted; full report {id}]…\n', { omitted, id: reportId }) : t('\n…[{omitted} characters omitted]…\n', { omitted }));
     const reference = reportId && (full.length > REPORT_LIMIT || picked !== answer) ? reportId : null;
     // A call forked beside a busy leader keeps its own session: it must not take the leader's id.
-    if (meta.leader && convId && !meta.forkedLane && !meta.forkTurn) s.convId = convId;
+    if (meta.leader && convId && !meta.forkedLane && !meta.forkTurn && sameSeat(s, meta)) s.convId = convId;
     if (ok) recordDialog(task, convId, clean, now());
     if (target && !meta.shortcutId && text !== '[QUIET]') {
       const proactive = meta.leader && meta.automatic && !meta.voice && (meta.workerNotice || meta.from || meta.deliveryId);

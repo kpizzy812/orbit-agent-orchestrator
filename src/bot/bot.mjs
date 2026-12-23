@@ -50,7 +50,7 @@ import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
+import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
@@ -699,9 +699,10 @@ async function tg(method, body = {}, opts = {}) {
     const delay = (telegramBackoffUntil.get(key) || 0) - Date.now();
     if (method !== 'answerCallbackQuery' && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
     const out = await tgScheduler.run(method, body, runOpts, raw);
-    if (out && !out.ok && out.error_code === 429 && body.chat_id != null) tgScheduler.limited(body.chat_id, Number(out.parameters?.retry_after) || 5);
+    // A chat action is best effort: its 429 must not hold back the chat's real messages.
+    if (out && !out.ok && out.error_code === 429 && body.chat_id != null && method !== 'sendChatAction') tgScheduler.limited(body.chat_id, Number(out.parameters?.retry_after) || 5);
     return out;
-  }, { attempts: 5, onWait: (ms) => {
+  }, { attempts: method === 'sendChatAction' ? 1 : 5, onWait: (ms) => {
     if (method === 'answerCallbackQuery') return;
     telegramBackoffUntil.set(key, Math.max(telegramBackoffUntil.get(key) || 0, Date.now() + ms));
     if (telegramBackoffUntil.size > 500) for (const [k, until] of telegramBackoffUntil) if (until < Date.now()) telegramBackoffUntil.delete(k);
@@ -2749,13 +2750,26 @@ function claudeSubscriptionLines(ctx) {
     ...(current ? [t('  Current chat is on <code>{id}</code>', { id: escapeHtml(current) })] : [])];
 }
 
-function statusPayload(ctx) {
+// Human size like `free -h` / `df -h`: 3.1Gi, 512Mi.
+function humanBytes(n) {
+  const units = ['B', 'Ki', 'Mi', 'Gi', 'Ti'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)}${units[i]}`;
+}
+
+// Off the event loop: tmux runs as an async child, RAM and disk come from the kernel directly (no fork).
+async function statusPayload(ctx) {
   let tmuxOut = t('(none)');
-  try { tmuxOut = execSync('tmux ls 2>/dev/null || true', { encoding: 'utf8' }).trim() || t('(none)'); } catch {}
+  try { tmuxOut = (await execFileAsync('tmux', ['ls'], { encoding: 'utf8', timeout: 3000 })).stdout.trim() || t('(none)'); } catch {}
   let memOut = '';
-  try { memOut = execSync("free -h | awk '/Mem:/ {print $3 \"/\" $2}'", { encoding: 'utf8' }).trim(); } catch {}
+  try { const total = os.totalmem(); memOut = `${humanBytes(total - os.freemem())}/${humanBytes(total)}`; } catch {}
   let diskOut = '';
-  try { diskOut = execSync("df -h / | awk 'NR==2 {print $3 \"/\" $2 \" (\" $5 \")\"}'", { encoding: 'utf8' }).trim(); } catch {}
+  try {
+    const fsStat = fs.statfsSync('/');
+    const size = fsStat.blocks * fsStat.bsize, avail = fsStat.bavail * fsStat.bsize, used = size - fsStat.bfree * fsStat.bsize;
+    diskOut = `${humanBytes(used)}/${humanBytes(size)} (${Math.ceil((used / (used + avail)) * 100)}%)`;
+  } catch {}
 
   const agentsSummary = registry.list()
     .map((a) => `${a.resolvedBin ? '🟢' : '⚪'} ${a.shortName}`)
@@ -4940,7 +4954,7 @@ async function handleCallback(cq) {
 
   if (data === 'status') {
     await answer();
-    await editOrSend(statusPayload(ctx));
+    await editOrSend(await statusPayload(ctx));
     return;
   }
 
@@ -5709,7 +5723,7 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/status') {
-    const p = statusPayload(ctx);
+    const p = await statusPayload(ctx);
     await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
   }

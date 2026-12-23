@@ -11,20 +11,79 @@ function git(cwd, args, timeout = 10000) {
   }).trim();
 }
 
+// These run on the bot's event loop (status screens, every task start), so the common answers come from the
+// filesystem instead of a synchronous `git` child process (a fork of a large Node process takes tens of ms on a busy host).
+function commonGitDir(base) {
+  const dotgit = path.join(base, '.git');
+  const st = fs.statSync(dotgit, { throwIfNoEntry: false });
+  if (!st) return null;
+  if (st.isDirectory()) return dotgit;
+  const gitdir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, 'utf8'))?.[1]?.trim();
+  if (!gitdir) return null;
+  const abs = path.resolve(base, gitdir);
+  return path.resolve(abs, fs.readFileSync(path.join(abs, 'commondir'), 'utf8').trim());
+}
+
+// Changes whenever git adds/removes a worktree or moves any worktree's HEAD (HEAD is rewritten by rename).
+function worktreeFingerprint(common) {
+  const parts = [];
+  const add = (p) => { const s = fs.statSync(p, { throwIfNoEntry: false }); parts.push(s ? `${s.ino}:${s.mtimeMs}:${s.size}` : '-'); };
+  add(path.join(common, 'HEAD'));
+  const dir = path.join(common, 'worktrees');
+  add(dir);
+  let names = [];
+  try { names = fs.readdirSync(dir).sort(); } catch {}
+  for (const name of names) { parts.push(name); add(path.join(dir, name, 'HEAD')); add(path.join(dir, name, 'gitdir')); }
+  return parts.join('|');
+}
+
+const worktreeCache = new Map();   // base -> { fingerprint, list }
+
+function worktreeListUncached(base) {
+  const blocks = git(base, ['worktree', 'list', '--porcelain']).split(/\n\s*\n/);
+  return blocks.map((block) => {
+    const lines = block.split('\n');
+    const dir = lines.find((line) => line.startsWith('worktree '))?.slice(9);
+    const ref = lines.find((line) => line.startsWith('branch refs/heads/'));
+    if (!dir || !fs.existsSync(dir)) return null;
+    return { dir: fs.realpathSync(dir), branch: ref ? ref.slice(18) : '(detached)' };
+  }).filter(Boolean);
+}
+
 export function worktreeList(base) {
   try {
-    const blocks = git(base, ['worktree', 'list', '--porcelain']).split(/\n\s*\n/);
-    return blocks.map((block) => {
-      const lines = block.split('\n');
-      const dir = lines.find((line) => line.startsWith('worktree '))?.slice(9);
-      const ref = lines.find((line) => line.startsWith('branch refs/heads/'));
-      if (!dir || !fs.existsSync(dir)) return null;
-      return { dir: fs.realpathSync(dir), branch: ref ? ref.slice(18) : '(detached)' };
-    }).filter(Boolean);
+    let fingerprint = null;
+    try { const common = commonGitDir(base); if (common) fingerprint = worktreeFingerprint(common); } catch {}
+    const hit = fingerprint && worktreeCache.get(base);
+    // A folder removed by hand (without `git worktree prune`) leaves git's record in place: re-check existence.
+    if (hit && hit.fingerprint === fingerprint) return hit.list.filter((item) => fs.existsSync(item.dir)).map((item) => ({ ...item }));
+    const list = worktreeListUncached(base);
+    if (fingerprint) {
+      worktreeCache.set(base, { fingerprint, list });
+      if (worktreeCache.size > 200) worktreeCache.delete(worktreeCache.keys().next().value);
+    }
+    return list.map((item) => ({ ...item }));
   } catch { return []; }
 }
 
+function headBranch(dir) {
+  const dotgit = path.join(dir, '.git');
+  const st = fs.statSync(dotgit, { throwIfNoEntry: false });
+  if (!st) return null; // a subfolder of a repository: let git find the repository
+  let gitdir = dotgit;
+  if (!st.isDirectory()) {
+    const ref = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotgit, 'utf8'))?.[1]?.trim();
+    if (!ref) return null;
+    gitdir = path.resolve(dir, ref);
+  }
+  const head = fs.readFileSync(path.join(gitdir, 'HEAD'), 'utf8').trim();
+  const branch = /^ref: refs\/heads\/(.+)$/.exec(head)?.[1];
+  if (branch) return branch;
+  return /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(head) ? `detached ${head.slice(0, 7)}` : null;
+}
+
 export function branchName(dir) {
+  try { const fast = headBranch(dir); if (fast) return fast; } catch {}
   try { return git(dir, ['symbolic-ref', '--quiet', '--short', 'HEAD']); }
   catch {
     try { return `detached ${git(dir, ['rev-parse', '--short', 'HEAD'])}`; }

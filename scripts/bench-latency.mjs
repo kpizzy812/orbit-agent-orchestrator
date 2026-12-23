@@ -34,8 +34,8 @@ const LIMIT = process.argv.includes('--limit');
 const GROUP_PER_MIN = Number(arg('group-per-min', 20));
 if (process.getuid?.() !== 0) { console.error('Run as root: the admin worker topology requires it.'); process.exit(1); }
 
-const OWNER = 7000001;
-const GROUP = -1007000001;
+const OWNER = 424242; // fake ids, short on purpose (privacy lint)
+const GROUP = -424243;
 const owner = { id: OWNER, language_code: 'en', is_bot: false, first_name: 'Owner' };
 const privateChat = { id: OWNER, type: 'private' };
 const group = { id: GROUP, type: 'supergroup', is_forum: true, title: 'Bench' };
@@ -168,7 +168,7 @@ child.on('message', (m) => {
   else if (m.method === 'editMessageText') result = { message_id: m.payload.message_id };
   else if (m.method === 'getFile') result = { file_id: m.payload.file_id, file_path: `${m.payload.file_id}.ogg` };
   else if (m.method === 'createForumTopic') result = { message_thread_id: 900 + msgId++, name: m.payload.name };
-  else if (m.method === 'getMe') result = { id: 1, is_bot: true, username: 'bench_bot' };
+  else if (m.method === 'getMe') result = { id: 1, is_bot: true, first_name: 'Bench' };
   else if (m.method === 'getChat') result = { id: m.payload.chat_id, type: 'supergroup', is_forum: true };
   const reply = m.method === 'downloadFile' ? Buffer.alloc(2000, 1).toString('base64') : { ok: true, result };
   setTimeout(() => { if (child.connected) child.send({ type: 'response', id: m.id, result: reply }, () => {}); }, RTT);

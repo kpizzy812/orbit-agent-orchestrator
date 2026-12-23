@@ -74,6 +74,12 @@ export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTi
       if (t - c.typingAt < L.typingGapMs || waitFor(c, prio, t) > 0) { c.stats.dropped++; return { ok: true, result: true }; }
       c.typingAt = t; take(c, t); return exec();
     }
+    // The owner's own fresh request: "typing" is the instant visible answer. A chat action is not a message, so it does
+    // not spend the group's message budget; it only respects a 429 block for the chat.
+    if (method === 'sendChatAction' && prio === HIGH) {
+      if (c.blockedUntil > t) { c.stats.dropped++; return { ok: true, result: true }; }
+      c.typingAt = t; return exec();
+    }
     if (prio === STATUS) {
       const key = opts.key || `${method}:${body.message_id}`;
       c.active.set(key, t);

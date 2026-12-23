@@ -289,7 +289,7 @@ export function createTickets({ s, owner, now = Date.now, save, dispatch, scopes
       await dispatch({ id: null, project: source.project, agent }, triageBrief({ source, ticket: item.ticket, scoped: Boolean(grant), playbook: playbookOf(source), bugs: item.bugs || [] }), meta);
     } catch (error) {
       delete st().runs[runId];
-      st().tries[k] = (st().tries[k] || 0) + 1;
+      if (error?.code !== 'DISK_LOW') st().tries[k] = (st().tries[k] || 0) + 1; // no disk space is not the ticket's fault: it waits
       if (st().tries[k] >= MAX_TRIES) { st().seen[k] = item.at; delete st().tries[k]; }
       save();
       throw error;

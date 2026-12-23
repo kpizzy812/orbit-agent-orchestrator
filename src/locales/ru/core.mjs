@@ -123,6 +123,15 @@ export default {
   'Branch not found. For a new branch choose "New branch + worktree".': 'Ветка не найдена. Для новой ветки выбери «Новая ветка + worktree».',
   'Could not create the worktree: {error}': 'Не удалось создать worktree: {error}',
   'there are commits that are not on the remote': 'есть коммиты, которых нет на удалённом сервере',
+  'Low disk space: {free} free, new working copies need at least {min}.': 'Мало места на диске: свободно {free}, для новых рабочих копий нужно не меньше {min}.',
+  // worktree-gc
+  'an unfinished merge or rebase': 'незавершённый merge или rebase',
+  'there are commits outside any branch': 'есть коммиты вне веток',
+  'the task is still running': 'задача ещё работает',
+  'This folder is a temporary worktree: after the session it is removed if there are no uncommitted changes (the branch stays). Commit everything that must survive.': 'Эта папка — временный worktree: после завершения сессии она удаляется, если нет незакоммиченных изменений (ветка остаётся). Закоммить всё, что должно сохраниться.',
+  'Put builds, profiles, recordings, downloads and other bulky output in {tmp}/ inside this folder: git ignores it and it is deleted with the worktree. Do not write them to /tmp or next to the project.': 'Сборки, профили, записи, загрузки и другие объёмные файлы клади в {tmp}/ внутри этой папки: git её не видит, и она удаляется вместе с worktree. Не пиши их в /tmp и рядом с проектом.',
+  'Dependencies are ready: {dirs} is hard-linked to the main copy. Do not edit files inside it by hand; change dependencies only with the package manager. Never replace it with a symlink.': 'Зависимости готовы: {dirs} — жёсткие ссылки на файлы основной копии. Не правь файлы внутри вручную; меняй зависимости только пакетным менеджером. Не заменяй папку симлинком.',
+  'Dependencies in {dir} are not linked (the lock file differs or the main copy has none). If you need them: {command}': 'Зависимости в {dir} не подключены (lock-файл отличается или в основной копии их нет). Если они нужны: {command}',
   // gateway
   'No owner confirmation.': 'Нет подтверждения владельца.',
   "Usage: /invite <another person's Telegram ID>. They get their ID via /start or /id in a private chat with the bot.": 'Использование: /invite <Telegram ID другого человека>. Он получит ID через /start или /id в личке бота.',
@@ -131,6 +140,7 @@ export default {
   'Could not connect {id}. Check the gateway log; access was not opened.': 'Не удалось подключить {id}. Проверь журнал шлюза; доступ не открыт.',
   'Your Telegram ID: {id}. Give it to the administrator to get connected.': 'Ваш Telegram ID: {id}. Передайте его администратору для подключения.',
   // scripts
+  '{reason} Do not create a worktree now: work in the current folder, or finish and report that the task waits for disk space.': '{reason} Не создавай worktree сейчас: работай в текущей папке или заверши ход и сообщи, что задача ждёт места на диске.',
   'Do not create a git worktree outside {root}. Work in the current folder: the bot has already chosen the branch and folder. ': 'Не создавай git worktree вне {root}. Работай в текущей папке: ветку и папку уже выбрал бот. ',
   'If isolation is really needed, use the path {root}/<project>/<name> and remove the worktree right after the commit and push ': 'Если изоляция действительно нужна — используй путь {root}/<проект>/<имя> и удали worktree сразу после коммита и пуша ',
   '(git worktree remove --force <path>). Do not leave a worktree in the projects folder or in .claude/worktrees.': '(git worktree remove --force <путь>). Не оставляй worktree в папке проектов и .claude/worktrees.',

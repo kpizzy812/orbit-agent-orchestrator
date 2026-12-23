@@ -10,7 +10,7 @@ import { deliverCard } from './approval-card.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
 import { join } from 'node:path';
-import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
+import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
@@ -39,7 +39,7 @@ async function defaultFormatOwnerReset(epochMs) {
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
-  isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  isolate = (base, project) => createTopicWorktree(base, null, project), restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
   const scheduler = createScheduler(dir);
@@ -82,6 +82,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     clear() { s.callSessions = {}; },
   };
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
+    diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
     morningSection: { open: () => digest.openSection(), bind: (id, host) => digest.bindSection(id, host), drop: id => digest.dropSection(id) },
@@ -192,7 +193,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     }
     // runTaskBody persists starting jobs before registering the child process.
     return Object.entries(state.jobs).some(([other, { active }]) =>
-      other !== key && !activeJobs.has(other) && active && !active.orchestra?.leader && active.workdir === workdir);
+      other !== key && !activeJobs.has(other) && active && !active.orchestra?.leader && !active.needsWorktree && active.workdir === workdir);
   }
 
   // A live or waiting task on this queue address: a new task would stand in line behind it.
@@ -273,11 +274,12 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     // operations bound to a concrete session id keep the queue; an approved delegate (no id) goes parallel.
     const boundApproval = meta.ownerApproval && dest.id && !dest.id.startsWith('new:');
     const parallel = meta.automatic && !meta.leader && !meta.continueSession && !boundApproval && jobBusy(key);
-    let target = dest.id, parallelSession = false;
+    let target = dest.id, parallelSession = false, diskWait = null;
     if (meta.backlogRun) {
       if (!current({orchestra:meta}) || !bus.autonomy.on()) throw Error('Background work was paused or reconfigured.');
       const base = getProjectDir(dest.project);
       if (dest.id) {
+        await restoreWorkdir(base, workdir);
         if (jobBusy(key) || workspaceBusy(key, workdir) || !registeredWorktree(base, workdir) || workdir === registeredWorktree(base, base)) {
           throw Error('Backlog continuation needs an idle session in its own worktree.');
         }
@@ -306,10 +308,14 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       let isolated = null;
       if (parallel || (!conv && !dest.jobKey && !dest.ctx && !dest.workdir)) {
         try { isolated = isolate(parallel ? getProjectDir(dest.project) : workdir, dest.project); }
-        catch (error) { log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)}); }
+        catch (error) {
+          log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)});
+          // No room for a new worktree: the task is accepted and creates its worktree itself once space is freed.
+          if (error?.code === 'DISK_LOW') diskWait = error.message;
+        }
       }
-      if (isolated) {
-        workdir = isolated;
+      if (isolated || diskWait) {
+        workdir = isolated || (parallel ? getProjectDir(dest.project) : workdir);
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
         // A fresh session in its own folder, not a continuation of the busy one.
         conv = null;
@@ -324,11 +330,13 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
-      workdirOverride:workdir, preserveMainConv:true, quiet:true,
+      workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait ? { needsWorktree:true } : {}),
       orchestra:{ ...meta, target, delivery },
     });
     // Tell the leader the task went to a new parallel session, not the busy one it addressed.
-    const out = parallelSession ? { ...result, newSession:true, parallel:true } : result;
+    const waits = diskWait && result && !result.rejected;
+    const out = !parallelSession && !waits ? result : { ...result, ...(parallelSession ? { newSession:true, parallel:true } : {}),
+      ...(waits ? { queued:true, reason:'disk_space', note:t('{reason} The task is queued and will start by itself when space is freed.', { reason:diskWait }) } : {}) };
     return meta.from === 'orchestrator' ? { ...out, delivery } : out;
   }
 
@@ -1395,5 +1403,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
         t('/orchestrator tickets [poll] | ticket <id> <new reply text>'));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, tick, digest, tickets, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
+  return { ...bus, tick, digest, workspaces: () => bus.autonomy.workspaces(), tickets, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
 }

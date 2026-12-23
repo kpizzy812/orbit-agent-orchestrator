@@ -35,7 +35,7 @@ import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
 import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
-import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
@@ -82,7 +82,8 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
+import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import {
   listExternalAgyChats,
   loadTranscript,
@@ -146,9 +147,10 @@ function hasClaudeSessionFile(convId, cwd = null) {
 
 // Env passed to spawned agent CLIs. Forwards the Claude Code subscription token from .env;
 // when it is set, ANTHROPIC_API_KEY is dropped so the subscription (not API billing) is used.
-function worktreeRules() {
+function worktreeRules(brief = '') {
   const root = worktreesRoot();
-  return t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
+  const rules = t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
+  return brief ? `${rules} ${brief}` : rules;
 }
 
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
@@ -1581,7 +1583,7 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, handoffLeader, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -2044,51 +2046,185 @@ setImmediate(() => {
 });
 
 
-// Background janitor: managed worktrees (outside PROJECTS_DIR) are removed once idle, clean and unreferenced.
-// Worktrees still selected by a chat are released too when their branch is merged into origin's default branch.
+// ---- Worktree lifecycle (src/agents/worktree-gc.mjs has the mechanics) ----
+// A worktree nobody selected in a chat is removed soon after its session ends, if everything in it is committed; the branch
+// stays and the folder is put back when the session continues. Other idle managed worktrees go after 6 h. Worktrees a chat has
+// selected are released only when their branch is merged. Whatever holds unsaved work is never removed, only reported.
+const positive = (value, fallback) => (String(value ?? '').trim() && Number(value) >= 0 ? Number(value) : fallback);
+if (ENV.ORBIT_DISK_MIN_FREE_GB !== undefined) process.env.ORBIT_DISK_MIN_FREE_GB = ENV.ORBIT_DISK_MIN_FREE_GB; // agents' hooks read it too
+const WORKTREE_GRACE_MS = positive(ENV.ORBIT_WORKTREE_GRACE_MIN, 15) * 60e3;
+const WORKTREE_REPORT_MS = positive(ENV.ORBIT_WORKTREE_REPORT_HOURS, 24) * 3600e3;
+const WORKTREE_REPORT_AGAIN_MS = 7 * 24 * 3600e3;
 const WORKTREE_IDLE_MS = 6 * 3600e3;
 const WORKTREE_MERGED_IDLE_MS = 24 * 3600e3;
 const WORKTREE_FOREIGN_IDLE_MS = 48 * 3600e3;
-function sweepManagedWorktrees() {
-  let root;
-  try { root = fs.realpathSync(worktreesRoot()); } catch { return; }
-  const inUse = new Set([...activeJobs.values()].map((job) => job.cwd));
-  for (const q of queues.values()) for (const task of q) if (task.workdir) inUse.add(task.workdir);
-  const referenced = new Map(); // dir -> clear()
-  for (const [key, ctx] of Object.entries(state.contexts)) {
-    if (ctx.workdir) referenced.set(ctx.workdir, [...(referenced.get(ctx.workdir) || []), () => { ctx.workdir = null; }]);
-  }
-  for (const [key, dir] of Object.entries(state.workspaceDirs)) {
-    referenced.set(dir, [...(referenced.get(dir) || []), () => { delete state.workspaceDirs[key]; }]);
-  }
-  let freed = 0;
-  for (const projectKey of ['_root', ...listProjects()]) {
-    const base = getProjectDir(projectKey);
-    const keep = new Set(inUse);
-    for (const tree of worktreeList(base)) {
-      if (!tree.dir.startsWith(root + path.sep) || !referenced.has(tree.dir) || inUse.has(tree.dir)) continue;
-      const stale = isMergedIntoDefault(base, tree.branch) && worktreeIdleMs(tree.dir) > WORKTREE_MERGED_IDLE_MS;
-      if (stale && !removeTopicWorktree(base, tree.dir)) {
-        for (const clear of referenced.get(tree.dir)) clear();
-        saveState(state);
-        console.log(`Worktree released (merged): ${tree.dir}`);
-        freed++;
-      } else keep.add(tree.dir);
-    }
-    const { removed, skipped } = sweepWorktrees(base, { keep, idleMs: WORKTREE_IDLE_MS });
-    for (const r of removed) { console.log(`Worktree removed (idle): ${r.dir}`); freed++; }
-    for (const sk of skipped) console.log(`Worktree kept: ${sk.dir}: ${sk.reason}`);
-    if (ENV.AGY_FOREIGN_WORKTREE_SWEEP !== '0') {
-      // Safety net for worktrees agents create on their own (e.g. PROJECTS_DIR/<name>-x, .claude/worktrees).
-      const foreign = sweepWorktrees(base, { keep, idleMs: WORKTREE_FOREIGN_IDLE_MS, scope: 'foreign' });
-      for (const r of foreign.removed) { console.log(`Foreign worktree removed (clean, pushed, idle): ${r.dir}`); freed++; }
-      for (const sk of foreign.skipped) console.log(`Foreign worktree kept: ${sk.dir}: ${sk.reason}`);
-    }
-  }
-  return freed;
+const DISK_POLL_MS = 5000;
+
+const managedWorktree = (dir) => { try { return dir.startsWith(fs.realpathSync(worktreesRoot()) + path.sep); } catch { return false; } };
+
+// Folders some running, waiting or paused work will come back to.
+function worktreesInUse() {
+  const inUse = new Set(orchestra.workspaces?.() || []);
+  for (const job of activeJobs.values()) inUse.add(job.cwd);
+  for (const start of startingJobs.values()) { inUse.add(start.cwd); inUse.add(start.task.workdir); }
+  for (const q of queues.values()) for (const task of q) inUse.add(task.workdir);
+  for (const job of Object.values(state.jobs)) for (const task of [job.active, job.steer, ...(job.queued || [])]) inUse.add(task?.workdir);
+  for (const pause of Object.values(quotaPauses(state))) if (['waiting', 'pending'].includes(pause.status)) inUse.add(pause.workdir);
+  return inUse;
 }
-setTimeout(() => { try { sweepManagedWorktrees(); } catch (err) { console.error('Worktree sweep failed:', err.message); } }, 15000).unref();
-setInterval(() => { try { sweepManagedWorktrees(); } catch (err) { console.error('Worktree sweep failed:', err.message); } }, 30 * 60e3).unref();
+const worktreeSelected = (dir) => Object.values(state.contexts).some((ctx) => ctx.workdir === dir) || Object.values(state.workspaceDirs).includes(dir);
+
+function noteFinishedWorktree(projectKey, dir) {
+  if (!managedWorktree(dir)) return;
+  (state.finishedWorktrees ||= {})[dir] = { projectKey, at: Date.now() };
+  saveState(state);
+  setTimeout(collectWorktrees, WORKTREE_GRACE_MS + 1000).unref();
+}
+function rememberReclaimed(dir, { branch, head }) {
+  const all = (state.reclaimedWorktrees ||= {});
+  all[dir] = { branch, head, at: Date.now() };
+  for (const old of Object.keys(all).sort((x, y) => all[x].at - all[y].at).slice(0, -500)) delete all[old];
+  if (state.finishedWorktrees) delete state.finishedWorktrees[dir];
+  saveState(state);
+}
+
+// Worktrees of finished sessions. With little disk space left the grace period is skipped.
+let collecting = null;
+function collectWorktrees() {
+  collecting ||= (async () => {
+    for (const [dir, { projectKey, at }] of Object.entries(state.finishedWorktrees || {})) {
+      if (!fs.existsSync(dir) || worktreeSelected(dir)) { delete state.finishedWorktrees[dir]; continue; }
+      if (worktreesInUse().has(dir) || (Date.now() - at < WORKTREE_GRACE_MS && diskRoom().ok)) continue;
+      const result = await reclaimWorktree(getProjectDir(projectKey), dir, { kept: () => worktreesInUse().has(dir) || worktreeSelected(dir) });
+      if (result.removed) { rememberReclaimed(dir, result); console.log(`Worktree removed (session finished): ${dir}`); }
+      else if (result.state !== 'busy' || Date.now() - at > WORKTREE_IDLE_MS) { // the slow sweep and the report take over
+        delete state.finishedWorktrees[dir];
+        console.log(`Worktree kept: ${dir}: ${result.reason}`);
+      }
+    }
+    saveState(state);
+  })().catch((err) => console.error('Worktree cleanup failed:', err.message)).finally(() => { collecting = null; });
+  return collecting;
+}
+
+let sweeping = false;
+async function sweepManagedWorktrees() {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const stale = [];
+    for (const projectKey of ['_root', ...listProjects()]) {
+      const base = getProjectDir(projectKey);
+      for (const tree of worktreeList(base)) {
+        if (!managedWorktree(tree.dir) || !worktreeSelected(tree.dir) || worktreesInUse().has(tree.dir)) continue;
+        if (!isMergedIntoDefault(base, tree.branch) || worktreeIdleMs(tree.dir) <= WORKTREE_MERGED_IDLE_MS) continue;
+        const result = await reclaimWorktree(base, tree.dir, { kept: () => worktreesInUse().has(tree.dir) });
+        if (!result.removed) continue;
+        for (const ctx of Object.values(state.contexts)) if (ctx.workdir === tree.dir) ctx.workdir = null;
+        for (const [key, dir] of Object.entries(state.workspaceDirs)) if (dir === tree.dir) delete state.workspaceDirs[key];
+        rememberReclaimed(tree.dir, result);
+        console.log(`Worktree released (merged): ${tree.dir}`);
+      }
+      const keep = (dir) => worktreesInUse().has(dir) || worktreeSelected(dir);
+      const { removed, skipped } = await sweepWorktrees(base, { keep, idleMs: WORKTREE_IDLE_MS });
+      for (const r of removed) { rememberReclaimed(r.dir, r); console.log(`Worktree removed (idle): ${r.dir}`); }
+      for (const sk of skipped) console.log(`Worktree kept: ${sk.dir}: ${sk.reason}`);
+      if (ENV.AGY_FOREIGN_WORKTREE_SWEEP !== '0') {
+        // Safety net for worktrees agents create on their own (e.g. PROJECTS_DIR/<name>-x, .claude/worktrees).
+        const foreign = await sweepWorktrees(base, { keep, idleMs: WORKTREE_FOREIGN_IDLE_MS, scope: 'foreign' });
+        for (const r of foreign.removed) console.log(`Foreign worktree removed (clean, pushed, idle): ${r.dir}`);
+        for (const sk of foreign.skipped) console.log(`Foreign worktree kept: ${sk.dir}: ${sk.reason}`);
+      }
+      for (const tree of worktreeList(base)) {
+        if (managedWorktree(tree.dir) && !worktreesInUse().has(tree.dir) && worktreeIdleMs(tree.dir) > WORKTREE_REPORT_MS) stale.push({ ...tree, projectKey, base });
+      }
+    }
+    await reportStaleWorktrees(stale);
+  } finally { sweeping = false; }
+}
+
+// Old worktrees that cannot be removed: one message to the owner, the same folder again only after a week.
+async function reportStaleWorktrees(trees) {
+  const seen = (state.worktreeReports ||= {});
+  for (const dir of Object.keys(seen)) if (!fs.existsSync(dir)) delete seen[dir];
+  const rows = [];
+  for (const tree of trees) {
+    if (Date.now() - (seen[tree.dir] || 0) < WORKTREE_REPORT_AGAIN_MS) continue;
+    const { state: kind, reason } = await inspectWorktree(tree.base, tree.dir);
+    if (['dirty', 'local', 'detached', 'busy'].includes(kind)) // busy: a forgotten background process outlived its session
+      rows.push({ ...tree, reason, size: await folderSize(tree.dir) || 0, hours: Math.floor(worktreeIdleMs(tree.dir) / 3600e3) });
+  }
+  if (!rows.length) return;
+  rows.sort((a, b) => b.size - a.size);
+  const shown = rows.slice(0, 12); // the rest is reported by the next sweep
+  const lines = shown.map((r) => t('• <b>{project}</b> · <code>{branch}</code> · {size} · idle {hours} h\n{reason}\n<code>{dir}</code>', {
+    project: escapeHtml(getProjectLabel(r.projectKey)), branch: escapeHtml(r.branch), size: r.size ? formatGb(r.size) : '?', hours: r.hours, reason: escapeHtml(r.reason), dir: escapeHtml(r.dir) }));
+  const sent = await tgSend(OWNER_ID, 0, `${t('🧹 Old working copies I did not remove. Commit what is needed, stop forgotten processes, or delete them yourself.')}\n\n${lines.join('\n\n')}`, { parse_mode: 'HTML' }).catch(() => null);
+  if (!sent?.message_id) return;
+  for (const r of shown) seen[r.dir] = Date.now();
+  saveState(state);
+}
+
+// Wait until a new working copy fits on the disk. The task stays saved as the head of its queue, so /stop and a restart work as usual.
+const diskTold = new Set();
+async function waitForDiskRoom(task, starting, ownsStart) {
+  const chat = makeCtxKey(task.chatId, task.threadId);
+  for (let round = 0; ; round++) {
+    let room = diskRoom();
+    if (!room.ok && round % 12 === 0) { await collectWorktrees(); room = diskRoom(); }
+    if (drainingForRestart || !ownsStart()) return false;
+    if (room.ok) { diskTold.clear(); return true; }
+    starting.latestAction = diskLowText(room);
+    if (!diskTold.has(chat)) {
+      diskTold.add(chat);
+      console.log(JSON.stringify({ event: 'worktree.disk_low', free: room.free, min: room.min, project: task.projectKey }));
+      await tgSend(task.chatId, task.threadId, t('💾 {reason} The task is queued and will start by itself when space is freed.', { reason: diskLowText(room) })).catch(() => {});
+    }
+    await new Promise((resolve) => setTimeout(resolve, DISK_POLL_MS));
+  }
+}
+
+// A backlog continuation checks its branch before it is queued, so the folder must be back by then.
+async function restoreWorkdir(base, dir) {
+  const saved = !fs.existsSync(dir) && state.reclaimedWorktrees?.[dir];
+  if (!saved) return;
+  await restoreWorktree(base, dir, saved);
+  delete state.reclaimedWorktrees[dir];
+  noteFinishedWorktree(path.basename(path.dirname(dir)), dir); // removed again if the task never starts
+}
+
+// The folder a task runs in: creates the worktree a queued task was promised, puts back one removed after the session ended.
+// Returns null when the start was cancelled meanwhile.
+async function taskWorkspace(task, base, starting, ownsStart) {
+  if (task.workdir) await worktreeSettled(task.workdir);
+  const saved = !task.needsWorktree && task.workdir && !fs.existsSync(task.workdir) ? state.reclaimedWorktrees?.[task.workdir] : null;
+  while (task.needsWorktree || saved) {
+    if (!await waitForDiskRoom(task, starting, ownsStart)) {
+      if (ownsStart()) startingJobs.delete(task.jobKey); // restart: state.jobs keeps the task
+      return null;
+    }
+    try {
+      if (saved) {
+        const dir = await restoreWorktree(base, task.workdir, saved);
+        delete state.reclaimedWorktrees[task.workdir];
+        console.log(`Worktree restored: ${dir}`);
+      } else {
+        task.workdir = createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey) || task.workdir;
+        delete task.needsWorktree;
+      }
+    } catch (err) { if (err.code === 'DISK_LOW') continue; throw err; }
+    if (!ownsStart()) return null;
+    persistJob(task.jobKey, task);
+    break;
+  }
+  if (!ownsStart()) return null;
+  return registeredWorktree(base, task.workdir) || base;
+}
+
+const sweepSafely = () => sweepManagedWorktrees().catch((err) => console.error('Worktree sweep failed:', err.message));
+setTimeout(sweepSafely, 15000).unref();
+setInterval(sweepSafely, 30 * 60e3).unref();
+setInterval(collectWorktrees, 2 * 60e3).unref();
 
 function clearQueuedTasksInContext(chatId, threadId) {
   for (const [key, loop] of Object.entries(state.loops)) {
@@ -2238,6 +2374,11 @@ function nextParallelTopicTitle(chatId, projectKey, hint = '') {
 }
 
 async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {}) {
+  // Checked before the Telegram topic exists: a temporary topic without its own worktree would edit the shared folder.
+  if (opts.isTemp && worktreeList(getProjectDir(projectKey)).length) {
+    const room = diskRoom();
+    if (!room.ok) { void collectWorktrees(); throw new Error(diskLowText(room)); }
+  }
   const label = getProjectLabel(projectKey);
   const name = (customTitle || (projectKey === '_root' ? t('📁 General (projects)') : `📂 ${label}`)).slice(0, 128);
   const topic = await tg('createForumTopic', { chat_id: chatId, name });
@@ -3324,9 +3465,26 @@ async function runTaskBody(task) {
   // Queued and restored tasks must not inherit getProjectDir's root fallback.
   if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
   const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
-  const cwd = registeredWorktree(base, task.workdir) || base;
+  let cwd;
+  try { cwd = await taskWorkspace(task, base, starting, ownsStart); }
+  catch (err) {
+    if (!ownsStart()) return;
+    skipUnstartedTask(jobKey);
+    const text = t('The task was not started, its working copy is unavailable: {reason}', { reason: err.message });
+    await tgSend(chatId, threadId, `⚠️ ${text}`).catch(() => {});
+    if (task.orchestra && !task.orchestra.superseded) {
+      await orchestra.finish(task, task.explicitConvId || null, text, false).catch(error => console.error('Orchestra completion:', error.message));
+    }
+    return;
+  }
+  if (!cwd) return; // stopped while waiting, or the bot restarts and resumes the saved task
   if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return skipUnstartedTask(jobKey);
   starting.cwd = cwd;
+  let worktreeInfo = '';
+  if (cwd !== base) {
+    try { worktreeInfo = worktreeBrief(await prepareWorktree(base, cwd)); } catch (err) { console.error('Worktree preparation:', err.message); }
+    if (!ownsStart()) return;
+  }
   const launchBranch = branchName(cwd);
   const label = getProjectLabel(projectKey);
   const baseTag = `${label} · ${agent.shortName}`;
@@ -3597,7 +3755,7 @@ async function runTaskBody(task) {
   // Incoming Telegram files live in TMP_DIR, outside the working folder: without the rule a non-bypass run cannot open them.
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks }, permissions: { allow: readAllowRules(TMP_DIR) } } : null;
   if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
-  const workspaceRules = worktreeRules();
+  const workspaceRules = worktreeRules(worktreeInfo);
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {
     prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
@@ -3972,6 +4130,7 @@ async function runTaskBody(task) {
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
+  if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   liveTranscript.finish(jobId);
   if (agent.id === 'vast') touchVast();
   const topicKey = makeCtxKey(chatId, threadId);
@@ -5120,6 +5279,12 @@ async function handleCallback(cq) {
     const id = Number(data.slice('fork:'.length));
     const found = findQueuedTaskById(id);
     if (!found) { await answer(t('The task is already running or cancelled')); return; }
+    const room = diskRoom();
+    if (!room.ok && worktreeList(getProjectDir(found.task.projectKey)).length) {
+      void collectWorktrees();
+      await answer(t('{reason} The task stays in the queue of this chat.', { reason: diskLowText(room) }));
+      return;
+    }
     const task = found.q.splice(found.idx, 1)[0];
     persistJob(found.jobKey);
     await answer(t('Creating a temporary topic and starting...'));

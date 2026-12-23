@@ -40,7 +40,9 @@ export function describe(a) {
 }
 
 export function createApprovalDigest({ s, owner, approvals, now, save, send, edit, updateCard, enabled = () => true,
-  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => [] }) {
+  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => ({ lines: [], rows: [], count: 0 }) }) {
+  // Other owner cards (ticket replies, the weekly bug payout): listed with their own buttons, never part of "accept all".
+  const side = () => { try { const x = extra() || {}; return { lines: x.lines || [], rows: x.rows || [], count: x.count || 0 }; } catch { return { lines: [], rows: [], count: 0 }; } };
   const state = () => (s.approvalDigest ||= { digests: [], remindersDay: '', reminders: 0, morningDay: '', lastSentAt: 0, snoozeUntil: 0 });
   // A restart during a batch decision: never replay it, show it as interrupted.
   for (const d of state().digests) if (d.status === 'deciding') { d.status = 'failed'; d.error = 'interrupted'; }
@@ -58,7 +60,8 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     const at = now();
     const rows = view();
     const byId = new Map(rows.map(r => [r.id, r]));
-    const lines = [t('🔐 <b>Waiting for you: {count}</b>', { count: rows.length })];
+    const more = side();
+    const lines = [t('🔐 <b>Waiting for you: {count}</b>', { count: rows.length + more.count })];
     const manifest = [];
     for (const [index, r] of rows.entries()) {
       const a = approvals.get(r.id);
@@ -73,11 +76,11 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
       if (r.ready && manifest.length < MAX_READY && a) manifest.push({ id: a.id, hash: recordHash(a) });
     }
     if (record) record.items = manifest;
-    // Other owner cards (ticket replies) are listed for context only: never accepted from here.
-    try { for (const line of extra() || []) lines.push(html(line)); } catch {}
+    for (const line of more.lines) lines.push(html(line));
     const buttons = [];
     if (record && manifest.length) buttons.push([{ text: t('✅ Accept all ready ({count})', { count: manifest.length }), callback_data: `orch:dg:all:${record.id}` }]);
     buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, ...(record ? [{ text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }] : [])]);
+    buttons.push(...more.rows);
     lines.push(manifest.length ? t('"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.', { count: manifest.length })
       : t('Nothing can be accepted in a batch: open the cards one by one.'));
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: buttons }, byId };
@@ -104,7 +107,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason, items: [],
       chatId: where?.chatId ?? s.chatId, threadId: where?.threadId ?? s.threadId };
     const card = render(d);
-    if (!view().length) return null;
+    if (!view().length && !side().count) return null;
     state().digests = [...state().digests.filter(x => x.status === 'open' || at - x.createdAt < 2 * 86_400_000).slice(-9), d];
     state().lastSentAt = at;
     save();
@@ -163,7 +166,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
   async function tick() {
     if (!enabled()) return null;
     const open = view();
-    if (!open.length) return null;
+    if (!open.length && !side().count) return null;
     const at = now();
     const st = state();
     const clock = localClock(at, tz);
@@ -173,6 +176,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     }
     const quiet = clock.hour >= 23 || clock.hour < 8;
     if (st.remindersDay !== clock.day) { st.remindersDay = clock.day; st.reminders = 0; }
+    if (!open.length) return null; // side cards are announced once, in the morning list
     const oldest = Math.min(...open.map(r => r.createdAt));
     if (!quiet && at - oldest >= 4 * HOUR && at - st.lastSentAt >= 6 * HOUR && st.reminders < 3 && at >= (st.snoozeUntil || 0)) {
       st.reminders++;

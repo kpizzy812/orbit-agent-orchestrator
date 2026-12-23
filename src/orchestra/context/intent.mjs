@@ -9,7 +9,7 @@ const EN = {
   ticket: /\b(?:tickets?|players?|support|complain\w*|bug ?reports?|users? (?:says?|writes?|reports?)|customer)\b/i,
   infra: /\b(?:servers?|deploy\w*|restart\w*|systemd|disk|cpu|ram|nginx|docker|ssh|backups?|logs?|quota|limits?|subscription|uptime|outage|crash\w*|vps|host)\b/i,
   strategy: /\b(?:strateg\w*|plans?|planning|roadmap|priorit\w*|ideas?|marketing|launch\w*|goals?|forecast\w*|growth|vision|proposals?|brainstorm\w*|think about)\b/i,
-  action: /\b(?:fix\w*|implement\w*|add|build|check|look at|make|create|update|refactor\w*|test|debug|investigate|find|write|run|merge|ship|review)\b/i,
+  action: /\b(?:fix\w*|implement\w*|add|build|check|look at|make|create|update|refactor\w*|test|debug|investigate|find|write|run|merge|ship|review|status|progress|where is|what about|why|when)\b/i,
   // Only explicit greetings and thanks: "ok", "go", "yes, start it" are continuations of work, not small talk.
   chatter: /^(?:hi|hey|hello|thanks?|thank you|thx|good (?:night|morning|evening)|gn|gm|how are you|how's it going|lol|haha)\b(?:[\s,!.?)]+\p{L}{1,12}){0,3}[\s!.?)]*$/iu,
   posts: /\b(?:posts?|channel|publish\w*|announce\w*)\b/i,

@@ -1,7 +1,7 @@
 // Token estimate without a tokenizer. Calibrated on the production leader transcript against the API's
 // cache_creation_input_tokens of turns after a [QUIET] answer: ~1.8 chars/token for Cyrillic and ~3.5 for the rest
 // (2.3 on the observed mixed text). Good to a few percent for comparing before/after, not for billing.
-const CYRILLIC = /[Ѐ-ӿ]/g;
+const CYRILLIC = /[\u0400-\u04ff]/g;
 export function estimateTokens(text) {
   const s = String(text ?? '');
   if (!s) return 0;

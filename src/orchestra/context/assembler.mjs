@@ -49,8 +49,9 @@ export function selectRoster(sessions, projects, now, limit = BUDGET.rosterEntri
   const recent = x => !Number.isFinite(x.updatedAt) || x.updatedAt >= now - RECENT_MS;
   const chosen = sessions.filter(x => live(x) || wanted.has(x.project) || recent(x))
     .sort((a, b) => rank(a) - rank(b) || (b.updatedAt ?? Infinity) - (a.updatedAt ?? Infinity) || 0);
-  // Running and queued sessions are never cut by the cap.
-  const keep = chosen.filter((x, i) => live(x) || i < limit);
+  // Running and queued sessions are never cut; the cap applies to the idle ones (named projects first).
+  let idle = 0;
+  const keep = chosen.filter(x => live(x) || idle++ < limit);
   const ids = new Set(keep.map(x => x.id));
   const entries = keep.map(({ id, project, agent, title, running, queued, action, model, effort }) => ({
     id, project, agent,

@@ -54,7 +54,7 @@ const ago = (ms) => {
 const hasAny = (text, words) => { const low = text.toLowerCase(); return words.some((w) => low.includes(w.toLowerCase())); };
 
 export function createChannel({
-  dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
+  dir, owner, tg, send, fetchImpl, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
   batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null,
 }) {

@@ -30,7 +30,7 @@ export function createProxyPool(env = process.env, now = Date.now) {
         const p = list[i++ % list.length];
         if ((badUntil.get(p) || 0) <= now()) return p;
       }
-      return null; // none, or all in cooldown: go direct only if allowed by caller
+      return null; // none, or all in cooldown
     },
     markBad(p, ms = 120000) { if (p) badUntil.set(p, now() + ms); },
   };
@@ -46,6 +46,8 @@ export async function httpGet(url, { headers = {}, timeoutMs = 25000, pool = def
   let lastErr;
   for (let attempt = 0; attempt <= retries; attempt++) {
     const proxy = pool.next();
+    // Every proxy is cooling down: a direct request would show the server's own address to the site.
+    if (pool.size && !proxy) throw lastErr || new Error('No working proxy right now; try again in a couple of minutes.');
     try {
       return await curl(url, { headers, timeoutMs, proxy, maxBytes, method, data });
     } catch (e) {

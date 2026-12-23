@@ -1,6 +1,7 @@
 // Material the owner hands over himself (a forwarded post, a link): turning it into plain candidate fields.
 // Pure helpers plus best-effort page fetching; every failure comes back as a short reason code, never as a throw.
-import { htmlToText, fetchSourcePage } from './sourcepage.mjs';
+import { isPublicHost, publicFetch, readPublicPage } from '../public-fetch.mjs';
+import { firstElement, htmlToText, fetchSourcePage } from './sourcepage.mjs';
 import { unescapeHtml } from './text.mjs';
 
 const TIMEOUT_MS = 8000;
@@ -43,27 +44,12 @@ export function parseTelegramLink(raw) {
 
 const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase().replace(/^www\./, ''); } catch { return ''; } };
 
-// The server must never be pointed at its own network by a pasted link.
-export function isPublicHost(url) {
-  const h = hostOf(url);
-  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal') || !h.includes('.') && !h.includes(':')) return false;
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) {
-    const [a, b] = h.split('.').map(Number);
-    return !(a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168));
-  }
-  return !h.includes(':') && !h.startsWith('[');
-}
-
-async function getHtml(fetchImpl, url, timeoutMs) {
-  const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'follow', headers: { 'user-agent': 'Mozilla/5.0 (compatible; channel-bot)', accept: 'text/html,*/*;q=0.5' } });
-  if (!res.ok) throw new Error(`http ${res.status}`);
-  return (await res.text()).slice(0, MAX_BYTES);
-}
+const getHtml = (fetchImpl, url, timeoutMs) => readPublicPage(url, { fetchImpl, signal: AbortSignal.timeout(timeoutMs), accept: 'text/html,*/*;q=0.5', maxBytes: MAX_BYTES });
 
 const attr = (html, re) => { const m = re.exec(html); return m ? unescapeHtml(m[1]).trim() : ''; };
 
 /** Public Telegram post through its embed page. -> { ok, text, links, title, date, hasPhoto } or { ok: false, reason } */
-export async function fetchPublicPost(link, { fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS } = {}) {
+export async function fetchPublicPost(link, { fetchImpl = publicFetch, timeoutMs = TIMEOUT_MS } = {}) {
   if (typeof fetchImpl !== 'function') return { ok: false, reason: 'network' };
   let html;
   try { html = await getHtml(fetchImpl, `https://t.me/${link.username}/${link.msg}?embed=1&mode=tme`, timeoutMs); } catch (error) { return { ok: false, reason: /http 404/.test(error.message) ? 'not_found' : 'network' }; }
@@ -82,8 +68,16 @@ export async function fetchPublicPost(link, { fetchImpl = globalThis.fetch, time
   };
 }
 
+// Tags are matched up to the next "<", so a page full of unfinished tags is still read in one pass.
+function metaContent(html, name) {
+  for (const [tag] of html.matchAll(/<meta\s[^<>]*>/gi)) {
+    if (name.test(tag)) { const value = attr(tag, /\scontent=["']([^"']+)/i); if (value) return value; }
+  }
+  return '';
+}
+
 /** Any other page: title and readable text. x.com goes through the mirrors of fetchSourcePage. */
-export async function fetchWebPage(url, { fetchImpl = globalThis.fetch, timeoutMs = TIMEOUT_MS } = {}) {
+export async function fetchWebPage(url, { fetchImpl = publicFetch, timeoutMs = TIMEOUT_MS } = {}) {
   if (!isPublicHost(url)) return { ok: false, reason: 'private_host' };
   if (typeof fetchImpl !== 'function') return { ok: false, reason: 'network' };
   if (/^(x|twitter|mobile\.twitter)\.com$/.test(hostOf(url))) {
@@ -91,10 +85,10 @@ export async function fetchWebPage(url, { fetchImpl = globalThis.fetch, timeoutM
     return text ? { ok: true, title: '', text, links: [] } : { ok: false, reason: 'empty' };
   }
   let html;
-  try { html = await getHtml(fetchImpl, url, timeoutMs); } catch (error) { return { ok: false, reason: /http (401|403|451)/.test(error.message) ? 'blocked' : /http 404|http 410/.test(error.message) ? 'not_found' : 'network' }; }
-  const title = attr(html, /<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)/i) || attr(html, /<title[^>]*>([\s\S]*?)<\/title>/i);
-  const desc = attr(html, /<meta[^>]+(?:property=["']og:description["']|name=["']description["'])[^>]+content=["']([^"']+)/i);
-  const main = /<(article|main)[\s>][\s\S]*?<\/\1>/i.exec(html)?.[0] || html;
+  try { html = await getHtml(fetchImpl, url, timeoutMs); } catch (error) { return { ok: false, reason: error.code === 'EPRIVATE' ? 'private_host' : /http (401|403|451)/.test(error.message) ? 'blocked' : /http 404|http 410/.test(error.message) ? 'not_found' : 'network' }; }
+  const title = metaContent(html, /\sproperty=["']og:title["']/i) || attr(html, /<title[^<>]*>([^<]*)/i);
+  const desc = metaContent(html, /\s(?:property=["']og:description["']|name=["']description["'])/i);
+  const main = firstElement(html, ['article', 'main']) || html;
   let text = htmlToText(main);
   if (text.length < 120 && desc) text = `${desc}\n\n${text}`.trim();
   text = text.slice(0, TEXT_MAX);

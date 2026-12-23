@@ -1,7 +1,9 @@
 import { data } from '../i18n.mjs';
 
-// Server-side warning filter for leader send/delegate: does the task text ask to push, deploy, merge, release or
-// publish something? It is a warning, not a security boundary (the real boundary is the owner's approval card).
+// Server-side router for leader send/delegate: does the task text ask to push, deploy, merge, release, publish,
+// restart a service or write to production? It routes to the owner's approval card; it is not the only boundary
+// (workers verify approvals with orchestra_approval). The decision is structural, see intent.mjs and
+// docs/specs/frictionless-approvals.md; this file keeps the shared masking and negation rules.
 // Language data (words) lives in locale catalogs under `orchestra.sensitive*`; the English defaults are here.
 const SENSITIVE_OP = /\b(?:push|merge|deploy(?:ment)?|release|publish|production|prod|rollback|roll back)\b/iu;
 // Nouns and compounds that are not an action: release notes, "production-ready", "publish-docs", "release branch".
@@ -15,9 +17,9 @@ const SENSITIVE_FORGET = /forget|miss|^\s*(?:only|just)\b/iu;
 // Operation words that may form an enumeration under one negation: "do not commit, push and deploy".
 const SENSITIVE_OPS = /(?:commit|push|pull|merge|deploy|release|publish|rebase|tag|build|test|upload|ship|rollback|restart|delete|migrat|fetch|clone)\p{L}*/iu;
 const SENSITIVE_CONJ = /^(?:and|or|nor|either|neither|and\/or)$/iu;
-const flat = text => String(text).normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/[‘’]/gu, "'");
+export const flat = text => String(text).normalize('NFKC').replace(/\p{Cf}/gu, '').replace(/[‘’]/gu, "'");
 const global = re => new RegExp(re.source, re.flags.includes('g') ? re.flags : re.flags + 'g');
-const SENTENCE_END = /[.!?;\n…]|&&|\|\|/u;
+export const SENTENCE_END = /[.!?;\n…]|&&|\|\|/u;
 const NO_MATCH = /(?!)/gu;
 // Words before a script/path that make it a command to run, not a mention.
 const RUN_BEFORE = /(?<![\p{L}\p{N}])(?:run|exec|execute|bash|sh|node|start|launch|call)\s+(?:(?:the|this|that)\s+)?(?:(?:script|file)\s+)?$/iu;
@@ -35,7 +37,7 @@ export function sensitiveOperation(text) {
   return data('orchestra.sensitiveOp', SENSITIVE_OP).test(flat(text));
 }
 
-function withoutMentions(body, source) {
+export function withoutMentions(body, source) {
   // Keep the operation names in an executed path, not its punctuation or directory depth.
   // Dots in ./ops/deploy.sh are not sentence boundaries for the preceding negation.
   const commandFile = file => (file.replace(/[-_.]/gu, '/').match(source) || []).join(' / ') || ' script ';
@@ -43,7 +45,8 @@ function withoutMentions(body, source) {
   const example = data('orchestra.sensitiveExample', EXAMPLE_BEFORE);
   const reference = data('orchestra.sensitiveReference', REFERENCE_BEFORE);
   const runAfter = data('orchestra.sensitiveRunAfter', RUN_AFTER);
-  const keepIfRun = (m, offset, full) => runAfter.test(full.slice(offset + m.length)) ? m : ' ';
+  // A described plan that is then executed ("inspect the pipeline; then trigger it") becomes a run of it.
+  const keepIfRun = (m, offset, full) => runAfter.test(full.slice(offset + m.length)) ? ` run ${m} ` : ' ';
   const mentionedFile = (file, before) => run.test(before) || (/\.sh$/iu.test(file) && COMMAND_BEFORE.test(before))
     ? commandFile(file) : ' ';
   return body
@@ -67,7 +70,7 @@ function fillers(words, ops, conj) {
 }
 
 // Is the text between a negator and the sensitive word still inside the negation's scope?
-function inScope(gap, negator, ops, conj, forget) {
+export function inScope(gap, negator, ops, conj, forget) {
   if (forget.test(gap)) return false;
   const segments = gap.split(',');
   const wordsOf = segment => segment.split(/[^\p{L}\p{N}'_-]+/u).filter(Boolean);
@@ -82,23 +85,23 @@ function inScope(gap, negator, ops, conj, forget) {
   return true;
 }
 
-// True when the task text would push, deploy, merge or release something and no negating/questioning context covers it.
-export function needsApproval(text) {
-  const source = global(data('orchestra.sensitiveOp', SENSITIVE_OP));
-  const neutral = global(data('orchestra.sensitiveNeutral', SENSITIVE_NEUTRAL));
+// The negation rules of the old filter, bound to one position: is the word at `index` of `body` negated?
+export function negatedAt(body, index) {
   const negation = global(data('orchestra.sensitiveNegation', SENSITIVE_NEGATION));
   const boundary = global(data('orchestra.sensitiveBoundary', SENSITIVE_BOUNDARY));
   const ops = data('orchestra.sensitiveOps', SENSITIVE_OPS);
   const conj = data('orchestra.sensitiveConj', SENSITIVE_CONJ);
   const forget = data('orchestra.sensitiveForget', SENSITIVE_FORGET);
-  const body = withoutMentions(flat(text), source).replace(neutral, ' ');
-  for (const m of body.matchAll(source)) {
-    const sentence = body.slice(0, m.index).split(SENTENCE_END).pop();
-    const part = sentence.split(boundary).pop();
-    const negators = [...part.matchAll(negation)];
-    const last = negators.at(-1);
-    if (!last) return true;
-    if (!inScope(part.slice(last.index + last[0].length), last[0], ops, conj, forget)) return true;
-  }
-  return false;
+  const sentence = body.slice(0, index).split(SENTENCE_END).pop();
+  const part = sentence.split(boundary).pop();
+  const last = [...part.matchAll(negation)].at(-1);
+  return Boolean(last) && inScope(part.slice(last.index + last[0].length), last[0], ops, conj, forget);
 }
+
+export function maskedBody(text) {
+  const source = global(data('orchestra.sensitiveOp', SENSITIVE_OP));
+  const neutral = global(data('orchestra.sensitiveNeutral', SENSITIVE_NEUTRAL));
+  return withoutMentions(flat(text), source).replace(neutral, ' ');
+}
+
+export { needsApproval, analyzeApproval, explainApproval } from './intent.mjs';

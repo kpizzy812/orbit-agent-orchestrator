@@ -6,7 +6,7 @@ import { createApprovals } from './orchestra-approvals.mjs';
 import { randomUUID } from 'node:crypto';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
-import { needsApproval, sensitiveOperation } from './approval-filter.mjs';
+import { explainApproval, sensitiveOperation } from './approval-filter.mjs';
 import { createReports, headTail, pickAnswer } from './reports.mjs';
 import { validMetricSlug } from './core-metrics.mjs';
 import { metricsView, metricsContext, createMetricsMonitor } from './metrics-view.mjs';
@@ -385,9 +385,11 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       // no revisiting a chain member (below) and a depth ceiling of MAX_WORKER_CHAIN.
       const leaderHop = route.leader === true && !route.workerNotice;
       // Server-side precheck before anything is resolved or submitted. Siri has its own confirmation path below.
-      if (leaderHop && !siri && !Object.hasOwn(args,'approval') && needsApproval(text)) {
+      const flagged = leaderHop && !siri && !Object.hasOwn(args,'approval') ? explainApproval(text) : null;
+      if (flagged) {
         log('approval_required', targetOf(route), target || args.project);
-        throw Object.assign(new Error(t('The task looks like a push, deploy, merge, release or publication. Pass approval with the exact action, project, branch and environment (up to 240 characters), otherwise the task is not started.')), { status: 400 });
+        throw Object.assign(new Error(t('The task looks like a push, deploy, merge, release or publication. Pass approval with the exact action, project, branch and environment (up to 240 characters), otherwise the task is not started.') + ' ' +
+          t('Detected action: {action}. If the brief only mentions it (a ban, a question, a report), say so without an instruction form.', { action: flagged })), { status: 400 });
       }
       const chain = leaderHop ? [from] : [...(route.chain || []), from];
       requireThat(from && (leaderHop || (chain.length <= MAX_WORKER_CHAIN && !route.noForward)), t('No sender address, or the chain limit was reached.'));

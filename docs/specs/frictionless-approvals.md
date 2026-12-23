@@ -59,7 +59,7 @@ The public API is unchanged: `needsApproval(text)` (used by the leader precheck,
 | --- | --- | --- |
 | `cli` | `git push`, `gh pr merge`, `npm publish`, `docker push`, `systemctl restart`, `kubectl apply`, `terraform apply`, `fly deploy` | always (unless masked as cited syntax) |
 | `verb` | imperative, infinitive, 1st person plural: deploy-imperatives, "roll out", "ship", RU perfective/imperfective imperatives and infinitives | always |
-| `ambiguous` | English base forms (`deploy`, `push`, `merge`, `release`, `publish`, `rollback`); RU `деплой` and nominative nouns | at the clause start (after fillers such as *please, now, then, also, just, force*), after a modal/`to`/*let's*, after a support verb (*do, run, start, trigger, perform, cut, make*, RU equivalents), or as a coordinated imperative (`fix X and push`) — and not followed by a predicate that makes it a subject (`deploy failed`, `the release is …`), unless the predicate is a permission (`deploy is allowed / not forbidden`) |
+| `ambiguous` | English base forms (`deploy`, `push`, `merge`, `release`, `publish`, `rollback`); the Russian noun that is also an imperative ("deploy") and nominative nouns | at the clause start (after fillers such as *please, now, then, also, just, force*), after a modal/`to`/*let's*, after a support verb (*do, run, start, trigger, perform, cut, make*, RU equivalents), or as a coordinated imperative (`fix X and push`) — and not followed by a predicate that makes it a subject (`deploy failed`, `the release is …`), unless the predicate is a permission (`deploy is allowed / not forbidden`) |
 | `noun` | oblique case nouns (RU genitive/instrumental/prepositional), `deployment` | only after a support verb (`run the deployment`, `start the rollout`) |
 | past, participles, 3rd person descriptive | `deployed`, `was merged`, RU past/participles | never (they are reports) |
 
@@ -96,7 +96,7 @@ negatives at 0.
 The detector is a router to the approval card, not the only boundary: a worker still verifies an approval with
 `orchestra_approval` and is told that a retelling of consent is not consent. Still, false negatives matter more than
 false positives, so every cancel rule is narrow and every ambiguous case falls back to "needs approval":
-unknown verb forms of the action stems (`деплоить*`, `выкат*` with an imperative ending) stay directive; the CLI
+unknown verb forms of the action stems stay directive; the CLI
 list is explicit; a gate must contain *only/separately/wait*. The Siri path keeps the strict substring detector.
 
 ## 4. Approval lifecycle and digest

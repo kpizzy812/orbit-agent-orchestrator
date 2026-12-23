@@ -6,6 +6,7 @@ import { evidenceInstruction, readyBranch } from './result-critic.mjs';
 import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
 import { nightWindow, normalizeNight, sameTime, validTime, validZone } from './night.mjs';
 import { followupInstruction, reportSignals } from './intake.mjs';
+import { currentMandate, inForce } from './mandate.mjs';
 
 const MINUTE = 60_000;
 const HEARTBEAT = 2 * MINUTE;
@@ -44,7 +45,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
   const roster = () => sessions();
   const flight = () => Object.values(state.jobs || {}).flatMap(job => [job.active, ...(job.queued || [])]).filter(Boolean);
-  const current = item => item.run?.generation === s.generation;
+  // A run belongs to the mandate, not to one leader: a new provider does not cancel background work (mandate.mjs).
+  const current = item => Boolean(item.run && inForce(s, { generation: item.run.generation }));
   const on = () => store.read().enabled === true;
   const schedule = () => store.read().schedule || config()?.schedule || 'always';
   const night = () => normalizeNight({ ...(config()?.night || {}), ...(store.read().night || {}) });
@@ -146,7 +148,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       starting = true;
       try {
         const why = `${explainScore(item, goal, parts)}${gate.key ? ` · night ${gate.key}` : ''}`;
-        const claimed = store.claim(item.id, visible, s.generation, automatic, { metric: goal === FALLBACK_GOAL ? null : goal.metric, horizonDays: goal.horizonDays, why });
+        const claimed = store.claim(item.id, visible, currentMandate(s), automatic, { metric: goal === FALLBACK_GOAL ? null : goal.metric, horizonDays: goal.horizonDays, why });
         if (gate.key) store.write(d => {
           const runs = d.nightRuns?.key === gate.key ? d.nightRuns : { key: gate.key, runs: 0, tight: 0, unknown: 0 };
           runs.runs++;

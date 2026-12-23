@@ -44,6 +44,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       if (a.status !== 'pending') continue;
       if (!enabled() || a.generation !== s.generation || a.owner !== owner || a.expiresAt <= now()) {
         a.status = a.expiresAt <= now() ? 'expired' : 'cancelled';
+        if (a.status === 'cancelled' && isTask(a)) a.unreported = true; // the orchestrator tells the new leader
         // The Telegram card still shows buttons: the orchestrator tick edits it (sweep()).
         if (a.cardId || a.views?.length) a.cardDirty = true;
         changed = true;
@@ -51,7 +52,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     }
     for (const a of records) {
       // Confirmed-and-queued grants outlive expiresAt, but not a reconfigured orchestrator.
-      if (a.status === 'queued' && (!enabled() || a.generation !== s.generation || a.owner !== owner)) { a.status = 'cancelled'; changed = true; }
+      if (a.status === 'queued' && (!enabled() || a.generation !== s.generation || a.owner !== owner)) { Object.assign(a, { status: 'cancelled', unreported: true, cardDirty: true }); changed = true; }
     }
     if (changed && !opts?.deferSave) save();
   }

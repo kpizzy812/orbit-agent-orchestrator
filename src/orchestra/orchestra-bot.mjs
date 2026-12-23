@@ -18,6 +18,8 @@ import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { migrateLeaderQueue } from './leader-switch.mjs';
 import { sameSeat } from './leader-account.mjs';
+import { inForce } from './mandate.mjs';
+import { safeHtml } from '../bot/telegram-html.mjs';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { clampLines, digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
 
@@ -82,7 +84,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     delete(id) { delete callMap()[id]; },
     clear() { s.callSessions = {}; },
   };
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, liveWatches, privacy, usage,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
@@ -122,7 +124,12 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   const topicAt = (chat, thread) => state.contexts[`${chat}:${thread}`];
   const open = c => c && c.threadId > 1 && !c.closed && !c.deleted;
   const leaderId = id => Boolean(id && (id === s.convId || s.leaderIds?.includes(id)));
-  const current = task => !task.orchestra || task.orchestra.generation === s.generation;
+  const current = task => !task.orchestra || inForce(s, task.orchestra);
+  // Delegated tasks the bot still has: running, waiting, paused by a limit or stopping (the result is on its way).
+  function liveWatches() {
+    const tasks = [...Object.values(state.jobs).flatMap(job => [job.active, job.steer, ...(job.queued || [])]), ...[...activeJobs.values()].map(job => job.task)];
+    return new Set(tasks.map(task => task?.orchestra?.watchId).filter(Boolean));
+  }
 
   function checkLocation(chatId, threadId) {
     if (chatId !== s.chatId && chatId !== owner) throw Error(t('The session is in another chat.'));
@@ -370,7 +377,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     for (const next of state.jobs[task.jobKey]?.queued || []) {
       if (next.orchestra?.target !== pending) continue;
       if (convId) next.explicitConvId = convId;
-      else next.orchestra.generation = null; // skip instead of silently starting an unrelated session
+      else Object.assign(next.orchestra, { generation: null, mandate: null, dropReason: 'route' }); // never start an unrelated session
     }
     // A call lane keeps its session every turn, also when the CLI reuses the leader's id.
     if (task.orchestra?.leader && convId && (task.orchestra.callLane || !s.leaderIds?.includes(convId))) initLeader(task.orchestra, convId);
@@ -453,14 +460,14 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const prevAgent = s.agent;
     const prev = {
       enabled: s.enabled, chatId: s.chatId, threadId: s.threadId, agent: s.agent,
-      convId: s.convId, generation: s.generation, peers: s.peers,
+      convId: s.convId, generation: s.generation, mandate: s.mandate, mandateEnds: s.mandateEnds, peers: s.peers,
       events: [...(s.events || [])],
       approvals: (s.approvals || []).map(a => a.status),
     };
     const restore = () => {
       Object.assign(s, {
         enabled: prev.enabled, chatId: prev.chatId, threadId: prev.threadId, agent: prev.agent,
-        convId: prev.convId, generation: prev.generation, peers: prev.peers, events: prev.events,
+        convId: prev.convId, generation: prev.generation, mandate: prev.mandate, mandateEnds: prev.mandateEnds, peers: prev.peers, events: prev.events,
       });
       if (s.approvals) prev.approvals.forEach((status, i) => { if (s.approvals[i]) s.approvals[i].status = status; });
     };
@@ -559,7 +566,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const rows = list.slice(0, 8).map(r => [button(`${r.state === 'proposed' ? '📝' : '📌'} #${r.id} · ${r.label}`, 'cardRulingView', { id: r.id, project })]);
     rows.push([button(project ? t('‹ Card') : t('‹ All projects'), project ? 'card' : 'cardBoard', project)]);
     const title = project ? t('<b>📌 Decisions · {project}</b>', { project: html(project) }) : t('<b>📌 Owner decisions</b>');
-    return payload([notice, title, list.map(r => html(r.text)).join('\n\n') || t('No decisions yet. Short replies such as “don’t touch it” or “decided” are recorded automatically; /card rule <project|*> <text> adds one by hand.'),
+    return payload([notice, title, list.map(r => html(r.text)).join('\n\n') || html(t('No decisions yet. Short replies such as “don’t touch it” or “decided” are recorded automatically; /card rule <project|*> <text> adds one by hand.')),
       list.length ? t('Open a decision to confirm, reject or revoke it.') : ''].filter(Boolean).join('\n\n'), rows);
   }
   function rulingPage(ctx, id, project = null, notice = '') {
@@ -588,17 +595,17 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     if (verb === 'decisions') return rulingsPage(ctx, first ? (cards.known(first) ? first : null) : inProject);
     if (['revoke', 'restore', 'confirm'].includes(verb)) {
       const result = cards[verb](Number(String(first).replace(/^#/, '')), 'owner');
-      return rulingsPage(ctx, null, result.ok ? t('Decision #{id}: {state}.', { id: result.ruling.id, state: t(result.ruling.state) }) : result.error);
+      return rulingsPage(ctx, null, result.ok ? t('Decision #{id}: {state}.', { id: result.ruling.id, state: t(result.ruling.state) }) : html(result.error));
     }
     if (verb === 'rule') {
       const project = first === '*' ? '*' : first;
       const result = text ? cards.addRuling({ project, kind: 'rule', text, source: 'owner', private: privacy.leaderPrivate(s.agent) || (project !== '*' && privacy.sealed(project)) }) : { ok: false, error: t('Usage: /card rule <project|*> <text>') };
-      return rulingsPage(ctx, project === '*' ? null : project, result.ok ? t('Recorded: {text}', { text: cards.describeRuling(result.ruling, { long: true }) }) : result.error);
+      return rulingsPage(ctx, project === '*' ? null : project, html(result.ok ? t('Recorded: {text}', { text: cards.describeRuling(result.ruling, { long: true }) }) : result.error));
     }
     if (verb === 'set') {
       const [field, ...words] = rest;
       const result = cards.setField(first, field, words.join(' '));
-      return result.ok ? cardPage(ctx, first) : boardPage(ctx, `${result.error} ${t('Usage: /card set <project> live|next|title|aliases <text> (- clears)')}`);
+      return result.ok ? cardPage(ctx, first) : boardPage(ctx, html(`${result.error} ${t('Usage: /card set <project> live|next|title|aliases <text> (- clears)')}`));
     }
     return cards.known(verb) ? cardPage(ctx, verb) : boardPage(ctx, t('Unknown project.'));
   }
@@ -612,7 +619,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     if (action === 'cardRulingView') return rulingPage(ctx, id, project);
     const op = { cardRevoke: 'revoke', cardConfirm: 'confirm', cardRestore: 'restore' }[action];
     const result = op ? cards[op](id, 'owner') : { ok: false, error: t('Unknown operation.') };
-    return rulingPage(ctx, id, project, result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : result.error);
+    return rulingPage(ctx, id, project, result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : html(result.error));
   }
 
   async function notifyAutonomy(rows) {
@@ -673,7 +680,8 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
   const isLeader = ctx => Boolean(bus.enabled() && here(ctx) && validSource(ctx));
   const validSource = ctx => !ctx.threadId || open(topicAt(ctx.chatId, ctx.threadId));
   const connected = () => !s.threadId || open(topicAt(s.chatId, s.threadId));
-  const payload = (text, rows = []) => ({ text, reply_markup:{ inline_keyboard:rows } });
+  // Every screen is sent as Telegram HTML: a literal <placeholder> in a text must not make Telegram refuse it.
+  const payload = (text, rows = []) => ({ text:safeHtml(text), reply_markup:{ inline_keyboard:rows } });
 
   // Only accept actions actually offered on this screen. Keep callback_data short
   // even for long agent names, and expire old confirmations on navigation/restart.

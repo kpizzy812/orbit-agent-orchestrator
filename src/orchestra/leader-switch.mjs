@@ -2,9 +2,19 @@
 // Preserves unstarted waiting messages in order without duplicates, never repeats
 // started operations, and enforces privacy and approval boundaries.
 import { openPrivacy } from '../private/privacy.mjs';
+import { t } from '../i18n.mjs';
 
 export function canCarryLimitHold(task, entry) {
   return Boolean(task && entry && entry.kind === 'task' && !task.quotaContinuation && !task.resumeAfterRestart);
+}
+
+// A worker's result the old leader had received but not finished with. It is data, not a started operation: the new
+// leader gets it again instead of losing it. Everything else that has started is never repeated.
+const isDelivery = task => Boolean(task?.orchestra?.leader && task.orchestra.deliveryId && task.orchestra.from && !task.orchestra.ownerApproval && !task.orchestra.voice);
+function redeliver(task, started) {
+  if (!isDelivery(task)) return null;
+  const next = { ...task, resumeAfterRestart: false };
+  return started ? { ...next, prompt: `${t('[The leader was switched while handling this result. Check what was already done before repeating any action.]')}\n\n${task.prompt}` } : next;
 }
 
 export function migrateLeaderQueue(tasks, { fromAgent, toAgent, fromGeneration, toGeneration, chatId, threadId = 0, privacy = openPrivacy }) {
@@ -51,6 +61,7 @@ export function switchLeaderJob({
 }) {
   const activeJob = activeJobs.get(leadKey) || null;
   const starting = startingJobs.has(leadKey);
+  const startingTask = starting ? startingJobs.get?.(leadKey)?.task : null;
   const heldTask = limitHeld.get(leadKey) || null;
   const limitEntries = state.limitQueue?.entries || null;
   const hadLimitEntry = Boolean(limitEntries && Object.hasOwn(limitEntries, leadKey));
@@ -65,6 +76,8 @@ export function switchLeaderJob({
 
   const rawQueued = prevQueue ?? (Array.isArray(prevJob?.queued) ? prevJob.queued : []);
   const candidates = [];
+  const unfinished = activeJob ? (!activeJob.finishing && !activeJob.stopped && redeliver(activeJob.task, true)) : startingTask ? redeliver(startingTask, false) : null;
+  if (unfinished) candidates.push(unfinished);
   if (!activeJob && !starting && canCarryLimitHold(heldTask, limitEntry)) candidates.push(heldTask);
   if (activeJob?.steered && activeJob.steerTask) candidates.push(activeJob.steerTask);
   else if (!activeJob && !starting && prevJob?.steer) candidates.push(prevJob.steer);

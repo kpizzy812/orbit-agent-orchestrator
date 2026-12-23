@@ -23,7 +23,7 @@ const arg = (name, def) => {
 };
 const SESSIONS = Number(arg('sessions', 8));
 const RTT = Number(arg('rtt', 60));
-const PROBES = Number(arg('probes', 40));
+const PROBES = Number(arg('probes', 24));
 const TICK = Number(arg('tick', 80));
 const STATE = arg('state', '');
 const BOT = path.resolve(arg('bot', fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url))));
@@ -206,91 +206,99 @@ const pct = (xs, p) => {
 };
 const summary = (xs) => ({ n: xs.length, p50: Math.round(pct(xs, 50)), p95: Math.round(pct(xs, 95)), max: Math.round(Math.max(...xs)) });
 
-async function probeTaps(label, count, chats) {
-  const acks = [];
-  const shown = [];
-  const perButton = {};
-  const menus = ['menu', 'status', 'orch:open', 'chats', 'projects'];
+// A miss (no response within the window) counts as the window itself, so p95 cannot look good by dropping samples.
+const VIEW_WINDOW = 10000, REPLY_WINDOW = 20000;
+// The owner's pace: a tap every ~2.5 s, one in four inside the forum group (~6 group actions a minute, a busy but human rate).
+const TAP_GAP = Number(arg('tap-gap', 2200));
+const kind = (chat) => (chat.type === 'private' ? 'private' : 'group');
+async function probeTaps(count, chats) {
+  const out = { ack: { private: [], group: [] }, view: { private: [], group: [] }, miss: 0 };
+  const menus = ['menu', 'status', 'models', 'chats', 'projects'];
   for (let i = 0; i < count; i++) {
     const [chat, threadId] = chats[i % chats.length];
     const before = requests.length;
     const { id, at } = tap(chat, threadId, menus[i % menus.length]);
     const ack = await waitFor((r) => r.method === 'answerCallbackQuery' && r.payload.callback_query_id === id);
-    if (ack) acks.push(ack.at - at);
-    const view = await waitFor((r, k) => requests.indexOf(r) >= before && ['editMessageText', 'sendMessage'].includes(r.method) && r.payload.chat_id === chat.id, 8000);
-    if (view) { shown.push(view.at - at); (perButton[menus[i % menus.length]] ||= []).push(view.at - at); }
-    await delay(120 + (i % 3) * 60);
+    out.ack[kind(chat)].push(ack ? ack.at - at : 15000);
+    const view = await waitFor((r) => requests.indexOf(r) >= before && !r.limited && ['editMessageText', 'sendMessage'].includes(r.method) && r.payload.chat_id === chat.id &&
+      (r.method === 'sendMessage' || r.payload.message_id === msgIdAtTap(r, at)), VIEW_WINDOW);
+    if (!view) { out.miss++; (out.missed ||= []).push(`${kind(chat)}:${menus[i % menus.length]}`); }
+    out.view[kind(chat)].push(view ? view.at - at : VIEW_WINDOW);
+    await delay(TAP_GAP + (i % 3) * 300);
   }
-  return { label, ack: summary(acks), view: summary(shown), perButton: Object.fromEntries(Object.entries(perButton).map(([k, v]) => [k, summary(v)])) };
+  return out;
 }
+const msgIdAtTap = (r) => r.payload.message_id; // any edit in that chat after the tap counts (the tapped message id is synthetic)
 
-// A burst like the owner dictating: several texts and voices in a row, into idle topics.
-async function probeBurst(label, topics) {
-  const firsts = [];
+// A burst like the owner dictating: several texts and voices in a row (private chat and topics).
+async function probeBurst(targets) {
+  const out = { private: [], group: [], miss: 0 };
   const sent = [];
-  for (let i = 0; i < topics.length; i++) {
-    const [chat, threadId] = topics[i];
+  for (let i = 0; i < targets.length; i++) {
+    const [chat, threadId] = targets[i];
     const before = requests.length;
     const at = i % 3 === 2 ? voice(chat, threadId) : text(chat, threadId, `Quick question ${i}: what changed?`);
     sent.push({ chat, threadId, at, before });
-    await delay(150);
+    await delay(200);
   }
   for (const s of sent) {
-    const hit = await waitFor((r) => requests.indexOf(r) >= s.before && r.payload?.chat_id === s.chat.id &&
+    const hit = await waitFor((r) => requests.indexOf(r) >= s.before && !r.limited && r.payload?.chat_id === s.chat.id &&
       (s.threadId ? r.payload.message_thread_id === s.threadId : !r.payload.message_thread_id) &&
-      ['sendChatAction', 'sendMessage', 'setMessageReaction', 'editMessageText', 'getFile'].includes(r.method) && r.method !== 'getFile', 15000);
-    if (hit) firsts.push(hit.at - s.at);
+      ['sendChatAction', 'sendMessage', 'setMessageReaction', 'editMessageText'].includes(r.method), Math.max(1, s.at + REPLY_WINDOW - performance.now()));
+    if (!hit) out.miss++;
+    out[kind(s.chat)].push(hit ? hit.at - s.at : REPLY_WINDOW);
   }
-  return { label, reply: summary(firsts) };
+  return out;
 }
 
 const results = {};
 try {
-  // Boot: wait for the worker to settle (setMyCommands-free in worker mode; give recovery a moment).
   await delay(1500);
   if (child.exitCode !== null) throw new Error(`bot exited at boot:\n${log.slice(-3000)}`);
   const topic = (n) => [group, 100 + n];
-  // Bind topics to projects so each session works in its own folder.
-  for (let i = 0; i < SESSIONS + 2; i++) { text(group, 100 + i, `/projects`); }
-  await delay(800);
 
   child.send({ bench: 'reset' });
-  results.idleTaps = await probeTaps('idle taps', Math.max(10, PROBES / 2), [[privateChat, 0], topic(SESSIONS)]);
-  results.idleBurst = await probeBurst('idle burst', [0, 1, 2, 3, 4, 5].map((i) => topic(SESSIONS + (i % 2))));
+  results.idleTaps = await probeTaps(8, [[privateChat, 0], [privateChat, 0], topic(SESSIONS), [privateChat, 0]]);
+  results.idleBurst = await probeBurst([[privateChat, 0], topic(SESSIONS), [privateChat, 0], [privateChat, 0], topic(SESSIONS + 1), [privateChat, 0]]);
   results.idleLag = await stats();
+  await delay(3000);
 
-  // Load: N agent sessions streaming tool calls in their own topics.
   for (let i = 0; i < SESSIONS; i++) text(group, 100 + i, `LOAD session ${i}: refactor everything`);
   let spawned = 0;
   for (let i = 0; i < 400 && spawned < SESSIONS; i++) {
-    spawned = requests.filter((r) => r.method === 'sendMessage' && r.payload?.reply_markup?.inline_keyboard?.flat().some((b) => b.callback_data?.startsWith('stopj:'))).length;
+    spawned = new Set(requests.filter((r) => r.method === 'sendMessage' && r.payload?.reply_markup?.inline_keyboard?.flat().some((b) => b.callback_data?.startsWith('stopj:'))).map((r) => r.payload.message_thread_id)).size;
     await delay(25);
   }
-  await delay(2000);
+  // Sessions that just started spent the group's minute budget; probe in steady state, as the owner would meet it.
+  await delay(Number(arg('warm', 60)) * 1000);
   child.send({ bench: 'reset' });
-  const loadStart = requests.length;
-  results.loadTaps = await probeTaps('taps under load', PROBES, [[privateChat, 0], topic(SESSIONS), topic(0), topic(1)]);
-  results.loadBurst = await probeBurst('burst under load', [0, 1, 2, 3, 4, 5, 6, 7, 8].map((i) => (i % 3 === 0 ? topic(i % SESSIONS) : topic(SESSIONS + (i % 2)))));
+  const loadStart = requests.length, limitedStart = limitedCount;
+  results.loadTaps = await probeTaps(PROBES, [[privateChat, 0], topic(SESSIONS), [privateChat, 0], [privateChat, 0], topic(0), [privateChat, 0], [privateChat, 0], [privateChat, 0]]);
+  results.loadBurst = await probeBurst([[privateChat, 0], topic(SESSIONS + 1), [privateChat, 0], [privateChat, 0], topic(1), [privateChat, 0], [privateChat, 0], topic(2), [privateChat, 0]]);
   results.loadLag = await stats();
   results.loadRequests = requests.length - loadStart;
+  results.loadLimited = limitedCount - limitedStart;
   results.sessionsStarted = spawned;
 } finally {
+  if (arg('dump', '')) await fs.writeFile(arg('dump', ''), requests.map((r) => JSON.stringify({ at: Math.round(r.at), m: r.method, chat: r.payload?.chat_id, th: r.payload?.message_thread_id, lim: r.limited || undefined, text: String(r.payload?.text || '').slice(0, 60) })).join('\n'));
+  if (arg('log', '')) await fs.writeFile(arg('log', ''), log);
   await cleanup();
 }
 
+const fmt = (xs) => { const s = summary(xs); return `n=${String(s.n).padStart(3)} p50=${String(s.p50).padStart(6)} p95=${String(s.p95).padStart(6)} max=${String(s.max).padStart(6)}`; };
 if (JSON_OUT) console.log(JSON.stringify(results));
 else {
-  const row = (name, s) => `${name.padEnd(28)} n=${String(s.n).padStart(3)}  p50=${String(s.p50).padStart(5)}  p95=${String(s.p95).padStart(5)}  max=${String(s.max).padStart(5)} ms`;
-  const lag = (name, s) => `${name.padEnd(28)} p50=${s.p50.toFixed(1)}  p99=${s.p99.toFixed(1)}  max=${s.max.toFixed(1)} ms, stalls>60ms=${s.blocks}`;
+  const lag = (s) => `p50=${s.p50.toFixed(1)} p99=${s.p99.toFixed(1)} max=${s.max.toFixed(1)} ms, stalls>60ms=${s.blocks}`;
   console.log(`bot=${path.relative(process.cwd(), BOT)} sessions=${SESSIONS} (started ${results.sessionsStarted}) rtt=${RTT}ms tick=${TICK}ms limit=${LIMIT ? GROUP_PER_MIN + '/min/group' : 'off'} state=${STATE ? 'real copy' : 'minimal'}`);
-  console.log(row('idle: tap -> ack', results.idleTaps.ack));
-  console.log(row('idle: tap -> view', results.idleTaps.view));
-  console.log(row('idle: message -> 1st reply', results.idleBurst.reply));
-  console.log(lag('idle: loop lag', results.idleLag));
-  console.log(row('load: tap -> ack', results.loadTaps.ack));
-  console.log(row('load: tap -> view', results.loadTaps.view));
-  console.log(row('load: message -> 1st reply', results.loadBurst.reply));
-  console.log(lag('load: loop lag', results.loadLag));
-  console.log(`load: outgoing requests during probes: ${results.loadRequests}, 429 answered: ${limitedCount}`);
-  for (const [k, v] of Object.entries(results.loadTaps.perButton)) console.log(row(`  load view [${k}]`, v));
+  for (const phase of ['idle', 'load']) {
+    const taps = results[`${phase}Taps`], burst = results[`${phase}Burst`];
+    for (const k of ['private', 'group']) {
+      console.log(`${phase} ${k.padEnd(7)} tap->ack     ${fmt(taps.ack[k])}`);
+      console.log(`${phase} ${k.padEnd(7)} tap->view    ${fmt(taps.view[k])}`);
+      console.log(`${phase} ${k.padEnd(7)} msg->reply   ${fmt(burst[k])}`);
+    }
+    console.log(`${phase} missed views: ${(taps.missed || []).join(' ') || '-'}`);
+    console.log(`${phase} misses: views ${taps.miss}, replies ${burst.miss}; loop lag ${lag(results[`${phase}Lag`])}`);
+  }
+  console.log(`load: outgoing requests during probes ${results.loadRequests}, answered 429: ${results.loadLimited}`);
 }

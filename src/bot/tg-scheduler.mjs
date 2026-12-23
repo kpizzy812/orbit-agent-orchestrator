@@ -2,7 +2,9 @@
 // a minute (~1/s per chat, ~30/s overall). Every running session wants typing and status edits, so low-value calls
 // are budgeted: owner-facing messages (high) always get through, status edits are coalesced to their latest version,
 // typing is dropped when the chat has no spare budget.
-export const LIMITS = { groupPerMin: 18, chatGapMs: 1100, globalPerSec: 25, lowShare: 0.6, typingGapMs: 4500 };
+// reserve: group slots per minute that background calls (normal/status/typing) leave free for 'high' ones, i.e. for the
+// owner's own taps and messages (bot.mjs marks calls made while handling an owner update as high).
+export const LIMITS = { groupPerMin: 18, chatGapMs: 1100, globalPerSec: 25, lowShare: 0.6, typingGapMs: 4500, reserve: 6 };
 const HIGH = 0, NORMAL = 1, STATUS = 2, TYPING = 3;
 const rank = { high: HIGH, normal: NORMAL, status: STATUS, typing: TYPING };
 
@@ -25,7 +27,8 @@ export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTi
     let wait = Math.max(0, c.blockedUntil - t, prio >= STATUS ? c.last + L.chatGapMs - t : 0); // the 1/s spacing only throttles low-value calls
     if (globalTimes.length >= L.globalPerSec) wait = Math.max(wait, 1000 - (t - globalTimes[0]));
     if (c.group) {
-      const cap = prio >= STATUS ? Math.floor(L.groupPerMin * L.lowShare) : L.groupPerMin;
+      const background = L.groupPerMin - L.reserve;
+      const cap = prio === HIGH ? L.groupPerMin : prio >= STATUS ? Math.min(background, Math.floor(L.groupPerMin * L.lowShare)) : background;
       if (c.times.length >= cap) wait = Math.max(wait, 60_000 - (t - c.times[c.times.length - cap]) + 1);
     }
     return wait;
@@ -86,8 +89,13 @@ export function createScheduler({ now = Date.now, setTimer = setTimeout, clearTi
       }
       take(c, t); return exec();
     }
-    const w = waitFor(c, prio, t);
-    if (w > 0) { c.stats.delayed++; await new Promise((r) => setTimer(r, w)); }
+    // Re-check after every wait: other calls may have taken the slot meanwhile (sending anyway is what earns a 429).
+    let w = waitFor(c, prio, t);
+    if (w > 0) c.stats.delayed++;
+    while (w > 0) {
+      await new Promise((r) => setTimer(r, w + 5));
+      w = waitFor(c, prio, now());
+    }
     take(c, now());
     return exec();
   }

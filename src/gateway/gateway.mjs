@@ -328,7 +328,7 @@ function startWorker(user, pending = []) {
   return worker;
 }
 
-async function dispatch(update) {
+async function dispatch(update, receivedAt = Date.now()) {
   const message = update.message;
   const callback = update.callback_query;
   const source = message || callback?.message;
@@ -398,7 +398,8 @@ async function dispatch(update) {
     worker.postVotes.set(vote ? vote[1] : `ch:${channelVote[1]}`,Date.now());
   }
   // Telegram delivers updates serially; worker may handle several tasks concurrently.
-  await new Promise((resolve, reject) => worker.child.send({ type: 'update', update }, (err) => err ? reject(err) : resolve()));
+  // `at`: when the update was pulled from Telegram, so the worker's ui.latency includes the time spent here.
+  await new Promise((resolve, reject) => worker.child.send({ type: 'update', update, at: receivedAt }, (err) => err ? reject(err) : resolve()));
   if (draining && !existingWorker && worker.child.connected) worker.child.send({ type: 'drain' });
   if (message && user.admin) console.info('Inbound sent to worker', update.update_id, message.message_id);
 }
@@ -424,8 +425,9 @@ async function poll() {
     try {
       const response = await telegram('getUpdates', { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] });
       if (!response.ok) throw new Error(response.description || 'getUpdates failed');
+      const receivedAt = Date.now();
       for (const update of response.result) {
-        await dispatch(update);
+        await dispatch(update, receivedAt);
         offset = update.update_id + 1;
         saveOffset(offset);
       }

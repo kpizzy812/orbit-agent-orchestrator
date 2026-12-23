@@ -2,7 +2,7 @@
 // and which saved contexts belong to topics that no longer exist in Telegram.
 const SPECIAL = new Set(['_root']);
 
-// AGY_SYNC_EXCLUDE: extra folders to skip ("name" or "prefix*"). AGY_SYNC_INCLUDE: folders to keep even if
+// ORBIT_SYNC_EXCLUDE (legacy AGY_SYNC_EXCLUDE): extra folders to skip ("name" or "prefix*"). ORBIT_SYNC_INCLUDE: folders to keep even if
 // they start with "_" or are excluded. Comma or whitespace separated.
 export function parseList(value) {
   return String(value || '').split(/[\s,]+/).filter(Boolean);

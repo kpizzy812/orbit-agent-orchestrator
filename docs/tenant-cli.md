@@ -4,7 +4,7 @@ Only a trusted administrator may invite clients. In a private chat, the client g
 
 ## Operator commands
 
-Run from a trusted installation as root with a clean environment. Use the same `AGY_USERS_FILE` as the gateway (CLI default `/etc/agy-bot/users.json`). Set CLIENT_ID to the numeric Telegram ID. Replace the example domain. The lines below are alternatives, not an installation script. Mutations require `--apply`; omitting it is an error, not a dry run.
+Run from a trusted installation as root with a clean environment. Use the same `ORBIT_USERS_FILE` as the gateway (CLI default `/etc/agy-bot/users.json`). Set CLIENT_ID to the numeric Telegram ID. Replace the example domain. The lines below are alternatives, not an installation script. Mutations require `--apply`; omitting it is an error, not a dry run.
 
 ```sh
 node scripts/provision-user.mjs "$CLIENT_ID" --apply
@@ -21,7 +21,7 @@ node scripts/provision-user.mjs deprovision "$CLIENT_ID" --apply
 
 ## Map and host boundaries
 
-Start with `[]` in a root-owned regular file mode `0600` inside a root-owned `0700` directory. Use a canonical absolute path with root-owned, non-writable-by-others ancestors, no symlinks or hard links. First provisioning can create the final directory and file. `deploy/users.example.json` illustrates a **disabled** record only; do not install fictitious accounts. Keep the map and command output private. For invites only, use `AGY_INVITER_ID`. The optional trusted root admin must be bootstrapped separately as described in `advanced.md`; schema validation alone cannot authorize root.
+Start with `[]` in a root-owned regular file mode `0600` inside a root-owned `0700` directory. Use a canonical absolute path with root-owned, non-writable-by-others ancestors, no symlinks or hard links. First provisioning can create the final directory and file. `deploy/users.example.json` illustrates a **disabled** record only; do not install fictitious accounts. Keep the map and command output private. For invites only, use `ORBIT_INVITER_ID`. The optional trusted root admin must be bootstrapped separately as described in `advanced.md`; schema validation alone cannot authorize root.
 
 Telegram IDs are positive integers. UID, GID, home, Telegram ID, endpoint port and domain are each unique across all records; homes cannot nest. Only admin uses UID/GID 0 and it has no tenant endpoint. An endpoint consists of a numeric port 1024–65535 and a plain ASCII DNS hostname normalized to lowercase, not a URL. Check conflicts with global gateway settings and host listeners separately. This CLI does not configure DNS, TLS, routing, firewall rules or services.
 

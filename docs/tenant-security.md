@@ -6,11 +6,11 @@ A mode for a trusted team on a dedicated Linux machine. The shared bot does not 
 
 Follow the [gateway instructions](advanced.md), not the personal-bot instructions. The code directory, its parents, the unit and the shared binaries must be controlled by root and not writable by clients. First install the CLIs available to everyone, plus `gh`, `script` and `nft`. Check DNS and network restrictions. Use an empty array in the private user map; do not copy the fictional accounts from the example.
 
-In the private `gateway.env`, set `BOT_TOKEN` and `AGY_INVITER_ID` (the numeric ID of the trusted invitation administrator). The latter can invite only in a private chat. They do **not** get a shell, a root worker or access to other people's projects. A previously and explicitly registered root administrator can also invite. For the client Mini App, add both parameters or neither:
+In the private `gateway.env`, set `BOT_TOKEN` and `ORBIT_INVITER_ID` (the numeric ID of the trusted invitation administrator). The latter can invite only in a private chat. They do **not** get a shell, a root worker or access to other people's projects. A previously and explicitly registered root administrator can also invite. For the client Mini App, add both parameters or neither:
 
 ```dotenv
-AGY_SETUP_DOMAIN=setup.example.org
-AGY_SETUP_PORT=8790
+ORBIT_SETUP_DOMAIN=setup.example.org
+ORBIT_SETUP_PORT=8790
 ```
 
 This is the single checklist address for new clients: an invitation needs no separate subdomain or manual server setup. Configure DNS and an HTTPS proxy to `127.0.0.1:8790`, preserving the original `Host` without a port number and passing `Authorization` through. Do not log authorization headers and do not cache responses. Do not publish the application directory. Do not pass this port or domain to third-party services. If the proxy keeps running while the gateway is stopped, restrict which local processes may take the port or isolate the listeners on a separate host. Without HTTPS and these parameters, the checklist stays available in the chat.

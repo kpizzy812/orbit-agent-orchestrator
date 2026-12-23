@@ -50,4 +50,4 @@ const tools = [
     async run() { ws.charge(); return JSON.stringify({ ...ws.status(), files: ws.list() }, null, 1); } },
 ];
 
-if (import.meta.url === `file://${process.argv[1]}`) serveMcp({ name: 'agy-toolkit', tools });
+if (import.meta.url === `file://${process.argv[1]}`) serveMcp({ name: 'orbit-toolkit', tools });

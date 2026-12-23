@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { evaluate, normalizeUrl } from '../scripts/vast-browser-guard.mjs';
 
-const P = 'mcp__agy-browser__';
+const P = 'mcp__orbit-browser__';
 function play(steps, opts) {
   let state = {}, now = 1000;
   return steps.map(([tool, input]) => { const r = evaluate(state, P + tool, input, (now += 1000), opts); state = r.state; return r; });

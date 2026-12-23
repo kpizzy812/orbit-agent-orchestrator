@@ -84,27 +84,27 @@ test('search: provider choice and normalized results (mocked backends)', async (
 
 test('toolkit config: secrets only as references; userbot and browser appear only when configured', () => {
   const base = toolkitMcpServers({ HOME: tmp(), BRAVE_API_KEY: 'secret-brave' });
-  assert.deepEqual(Object.keys(base), ['agy-toolkit']);
+  assert.deepEqual(Object.keys(base), ['orbit-toolkit']);
   assert.ok(!JSON.stringify(base).includes('secret-brave'));
-  assert.equal(base['agy-toolkit'].env.BRAVE_API_KEY, '${BRAVE_API_KEY}');
+  assert.equal(base['orbit-toolkit'].env.BRAVE_API_KEY, '${BRAVE_API_KEY}');
   const home = tmp(); const session = path.join(home, 's.enc'); fs.writeFileSync(session, 'x');
   const full = toolkitMcpServers({ HOME: home, TG_API_ID: '1', TG_API_HASH: 'hash-secret', TG_SESSION_KEY: 'key-secret', TG_SESSION_FILE: session, BROWSER_MCP_URL: 'http://127.0.0.1:4000/browser/mcp', BROWSER_MCP_TOKEN: 'tok' });
-  assert.deepEqual(Object.keys(full), ['agy-toolkit', 'agy-telegram', 'agy-browser']);
+  assert.deepEqual(Object.keys(full), ['orbit-toolkit', 'orbit-telegram', 'orbit-browser']);
   assert.ok(!/hash-secret|key-secret|"tok"/.test(JSON.stringify(full)));
-  assert.equal(full['agy-telegram'].env.TG_ALLOW_WRITE, undefined);
+  assert.equal(full['orbit-telegram'].env.TG_ALLOW_WRITE, undefined);
   assert.deepEqual(toolkitMcpServers({ VAST_TOOLKIT: '0' }), {});
 });
 
 test('userbot on a separate host: remote config carries only a token reference; accounts file enables local mode', () => {
   const remote = toolkitMcpServers({ HOME: tmp(), TG_MCP_URL: 'https://tg.example.com:8765/mcp', TG_MCP_TOKEN: 'fake-remote-token-value' });
-  assert.equal(remote['agy-telegram'].type, 'http');
-  assert.equal(remote['agy-telegram'].headers.Authorization, 'Bearer ${TG_MCP_TOKEN}');
+  assert.equal(remote['orbit-telegram'].type, 'http');
+  assert.equal(remote['orbit-telegram'].headers.Authorization, 'Bearer ${TG_MCP_TOKEN}');
   assert.ok(!JSON.stringify(remote).includes('fake-remote-token-value'));
   const accounts = path.join(tmp(), 'accounts.json'); fs.writeFileSync(accounts, '{}');
   const local = toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: accounts, TG_SESSION_KEY: 'k' });
-  assert.equal(local['agy-telegram'].command, 'python3');
-  assert.equal(local['agy-telegram'].env.TG_ACCOUNTS_FILE, '${TG_ACCOUNTS_FILE}');
-  assert.equal(toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: '/nope', TG_SESSION_KEY: 'k' })['agy-telegram'], undefined);
+  assert.equal(local['orbit-telegram'].command, 'python3');
+  assert.equal(local['orbit-telegram'].env.TG_ACCOUNTS_FILE, '${TG_ACCOUNTS_FILE}');
+  assert.equal(toolkitMcpServers({ HOME: tmp(), TG_ACCOUNTS_FILE: '/nope', TG_SESSION_KEY: 'k' })['orbit-telegram'], undefined);
 });
 
 test('MCP server end to end: lists tools, bad args give a readable error, big file comes back in capped pages', async () => {

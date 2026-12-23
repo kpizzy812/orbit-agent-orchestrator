@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TOOLKIT_SERVERS } from '../brand.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PASS = ['TOOLKIT_PROXIES', 'TOOLKIT_PROXY_FILE', 'TOOLKIT_WORKDIR', 'TOOLKIT_MAX_CALLS', 'TOOLKIT_MAX_BYTES', 'TOOLKIT_TASK_TIMEOUT_MIN',
@@ -21,13 +22,13 @@ export function telegramSessionPath(env = process.env) {
 export function toolkitMcpServers(env = process.env) {
   if (env.VAST_TOOLKIT === '0') return {};
   const servers = {
-    'agy-toolkit': { command: process.execPath, args: [path.join(here, 'toolkit-mcp.mjs')], env: refs(PASS, env) },
+    [TOOLKIT_SERVERS.toolkit]: { command: process.execPath, args: [path.join(here, 'toolkit-mcp.mjs')], env: refs(PASS, env) },
   };
   // Userbot. Remote (separate host, token): TG_MCP_URL + TG_MCP_TOKEN. Local: accounts file or single-account env + session.
   if (env.TG_MCP_URL && env.TG_MCP_TOKEN) {
-    servers['agy-telegram'] = { type: 'http', url: env.TG_MCP_URL, headers: { Authorization: 'Bearer ${TG_MCP_TOKEN}' } };
+    servers[TOOLKIT_SERVERS.telegram] = { type: 'http', url: env.TG_MCP_URL, headers: { Authorization: 'Bearer ${TG_MCP_TOKEN}' } };
   } else if (env.TG_SESSION_KEY && (env.TG_ACCOUNTS_FILE ? fs.existsSync(env.TG_ACCOUNTS_FILE) : (env.TG_API_ID && env.TG_API_HASH && fs.existsSync(telegramSessionPath(env))))) {
-    servers['agy-telegram'] = {
+    servers[TOOLKIT_SERVERS.telegram] = {
       command: env.TOOLKIT_PYTHON || 'python3',
       args: [path.join(here, 'userbot', 'tg_mcp.py')],
       env: refs(TG_PASS, env),
@@ -35,7 +36,7 @@ export function toolkitMcpServers(env = process.env) {
   }
   // Browser: runs on the Vast instance (or another dedicated host), never on the bot's master.
   if (env.BROWSER_MCP_URL) {
-    servers['agy-browser'] = { type: 'http', url: env.BROWSER_MCP_URL, ...(env.BROWSER_MCP_TOKEN ? { headers: { Authorization: 'Bearer ${BROWSER_MCP_TOKEN}' } } : {}) };
+    servers[TOOLKIT_SERVERS.browser] = { type: 'http', url: env.BROWSER_MCP_URL, ...(env.BROWSER_MCP_TOKEN ? { headers: { Authorization: 'Bearer ${BROWSER_MCP_TOKEN}' } } : {}) };
   }
   return servers;
 }

@@ -20,7 +20,8 @@ export const LIMITS = {
   chunkSec: 600,
   staleMs: 3600_000,
 };
-const TMP_PREFIX = 'agy-youtube-';
+const TMP_PREFIX = 'orbit-youtube-';
+const LEGACY_TMP_PREFIX = 'agy-youtube-'; // left by older versions; still swept
 const ID_RE = /^[A-Za-z0-9_-]{11}$/;
 const ytBin = () => process.env.YT_DLP_BIN || 'yt-dlp';
 
@@ -92,7 +93,7 @@ async function limited(fn) {
 function sweepStale() {
   try {
     for (const n of fs.readdirSync(os.tmpdir())) {
-      if (!n.startsWith(TMP_PREFIX)) continue;
+      if (!n.startsWith(TMP_PREFIX) && !n.startsWith(LEGACY_TMP_PREFIX)) continue;
       const p = path.join(os.tmpdir(), n);
       try { if (Date.now() - fs.statSync(p).mtimeMs > LIMITS.staleMs) fs.rmSync(p, { recursive: true, force: true }); } catch {}
     }

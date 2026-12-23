@@ -6,6 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { readUsers, updateUsers, validateEndpoint, validateUsers } from '../src/gateway/tenant-registry.mjs';
+import { applyEnvAliases } from '../src/brand.mjs';
 
 const directories = ['projects', '.local', '.local/share', '.local/share/agy-bot',
   '.config', '.claude', '.codex', '.gemini'];
@@ -157,6 +158,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     if (process.getuid?.() !== 0) throw new Error('Run as root on the bot host');
     process.umask(0o077);
+    applyEnvAliases(process.env);
     const result = lifecycle(process.argv.slice(2), { file: process.env.AGY_USERS_FILE || '/etc/agy-bot/users.json' });
     console.log(JSON.stringify(result, null, 2));
     if (result.some(row => row.problems?.length)) process.exitCode = 1;

@@ -19,6 +19,7 @@ test('model ids become readable names', () => {
 
 test('auto branch ids and paths never reach the status', en(() => {
   assert.equal(visibleBranch('agy/topic-c16765de50629a47'), '');
+  assert.equal(visibleBranch('orbit/topic-c16765de50629a47'), '');
   assert.equal(visibleBranch('detached abc1234'), '');
   assert.equal(visibleBranch('feature/ui'), 'feature/ui');
   const text = renderStatus({ title: 'Example', project: 'example-game', agentName: 'claude', model: 'Claude Opus 4.7', effort: 'high', elapsedSec: 1023, branch: 'agy/topic-c16765de50629a47', last: 'ok <b>' });

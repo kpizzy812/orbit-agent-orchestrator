@@ -19,8 +19,10 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createDrainLedger, formatRestartSummary } from '../bot/restart-summary.mjs';
 import { authorizeWorkerRequest, collectFileIds, recoveryEntries, recoveredOwnerVoiceIds } from './gateway-policy.mjs';
 import { enforceWorkerFirewall } from './network-policy.mjs';
+import { applyEnvAliases } from '../brand.mjs';
 
 const dir = APP_ROOT;
+applyEnvAliases(process.env);
 function loadBotToken() {
   if (process.env.BOT_TOKEN) return process.env.BOT_TOKEN;
   const envFile = path.join(dir, '.env');
@@ -45,7 +47,7 @@ const entries = readUsers(usersFile);
 const endpoints = setupEndpoints(entries, process.env);
 const sharedDomain = endpoints.find(endpoint => !endpoint.ownerId)?.domain;
 const inviter = process.env.AGY_INVITER_ID;
-if (inviter && (!/^[1-9]\d*$/.test(inviter) || !Number.isSafeInteger(Number(inviter)))) throw Error('Invalid AGY_INVITER_ID');
+if (inviter && (!/^[1-9]\d*$/.test(inviter) || !Number.isSafeInteger(Number(inviter)))) throw Error('Invalid ORBIT_INVITER_ID (AGY_INVITER_ID)');
 const users = new Map();
 function registerUser(entry) {
   const { telegramId, uid, gid, home } = entry;
@@ -55,7 +57,7 @@ function registerUser(entry) {
   if (!Number.isSafeInteger(telegramId) || telegramId <= 0 || !Number.isSafeInteger(uid) ||
       !Number.isSafeInteger(gid) || typeof home !== 'string' || !path.isAbsolute(home) ||
       ((uid === 0 || gid === 0 || isAdmin) && !authorizedAdmin)) {
-    throw new Error('Each user needs a private non-root UID/GID; root requires explicit AGY_ADMIN_ID');
+    throw new Error('Each user needs a private non-root UID/GID; root requires explicit ORBIT_ADMIN_ID');
   }
   if (users.has(telegramId)) throw new Error('Duplicate account');
   if (entry.defaultAgent && !['claude', 'agy', 'codex', 'gemini'].includes(entry.defaultAgent)) {

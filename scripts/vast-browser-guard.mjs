@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook for the Vast agent's browser tools (matcher: mcp__agy-browser__.*).
+// Claude Code PreToolUse hook for the Vast agent's browser tools (matcher: mcp__orbit-browser__.*; the old mcp__agy-browser__ prefix is accepted too).
 // Open models tend to loop: navigate to the same URL, snapshot, navigate again, ... (22 repeats in one live run).
 // This hook refuses repeats that cannot give new information and caps browser calls in a time window. Tool refusals
 // carry an instruction, so the model moves on to the answer. Fails open: any internal error lets the call through.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { BROWSER_TOOL_PREFIXES } from '../src/brand.mjs';
 
-const PREFIX = 'mcp__agy-browser__';
 export const WINDOW_MS = 10 * 60_000;
 export const DEFAULT_MAX_CALLS = 30;
 // Calls that only read: they do not change the page, so a snapshot taken before them is still current.
@@ -23,7 +23,9 @@ export function normalizeUrl(raw) {
 
 // state: { calls: [timestamps], url: last navigated URL | null, fresh: a snapshot of the current page is in context }
 export function evaluate(state, toolName, input, now = Date.now(), { maxCalls = DEFAULT_MAX_CALLS } = {}) {
-  const name = String(toolName || '').startsWith(PREFIX) ? toolName.slice(PREFIX.length) : String(toolName || '');
+  const raw = String(toolName || '');
+  const prefix = BROWSER_TOOL_PREFIXES.find((p) => raw.startsWith(p));
+  const name = prefix ? raw.slice(prefix.length) : raw;
   const next = { calls: (state?.calls || []).filter((t) => now - t < WINDOW_MS), url: state?.url ?? null, fresh: Boolean(state?.fresh) };
   if (next.calls.length >= maxCalls) {
     return { allow: false, state: next, message: `Browser call limit reached (${maxCalls} in ${WINDOW_MS / 60000} minutes). Stop browsing now and answer with what you already have, saying what you could not find.` };

@@ -64,7 +64,7 @@ test('sweep removes idle unreferenced worktrees, keeps referenced, recent and di
   const left = worktreeList(repo).map((x) => x.dir);
   assert.ok(left.includes(kept) && left.includes(recent) && left.includes(dirty) && !left.includes(idle));
   // auto-named branch of the removed worktree is only deleted when merged into origin's default branch
-  assert.match(git(repo, 'branch', '--list', 'agy/topic-*'), /agy\/topic-/);
+  assert.match(git(repo, 'branch', '--list', 'orbit/topic-*'), /orbit\/topic-/);
 });
 
 test('isMergedIntoDefault needs an origin default branch', (t) => {

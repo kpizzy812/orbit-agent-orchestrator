@@ -36,7 +36,7 @@ test('setup retries invalid input, creates private config and refuses to replace
   assert.equal(config.OWNER_ID,'123');
   assert.equal(config.BOT_TOKEN,token);
   assert.equal(config.PROJECTS_DIR,projects);
-  assert.equal(config.AGY_FOREIGN_WORKTREE_SWEEP,'0');
+  assert.equal(config.ORBIT_FOREIGN_WORKTREE_SWEEP,'0');
   assert.equal(fs.statSync(file).mode & 0o777, 0o600);
   assert.ok(fs.statSync(projects).isDirectory());
   assert.equal(await run(), false);

@@ -24,7 +24,7 @@ export function inScope(path) {
 const nonIds = new Set([3_600_000, 86_400_000, 86_400_001, 4_000_000]); // timers and buffer sizes
 const placeholders = /^(?:openai|anthropic-ai|google|botfather|username|botusername|your_\w+|orchestrator|media|keyframes|property|functools|playwright|unittest|param|returns?|type|typedef|example)$/i;
 const fakeHandles = /^(?:(?:demo|one|another|other)_channel|another|elsewhere|test_channel)$/i;
-const publicHost = /(?:^|\.)(?:example\.(?:com|org|net)|example|invalid|test|localhost|telegram\.org|t\.me|x\.com|twitter\.com|github\.com|githubusercontent\.com|npmjs\.(?:org|com)|nodejs\.org|python\.org|openai\.com|anthropic\.com|google\.com|googleapis\.com|groq\.com|fish\.audio|vast\.ai|docker\.com|docker\.internal|mozilla\.org|w3\.org|shields\.io|keepachangelog\.com|semver\.org|contributor-covenant\.org|jsdelivr\.net|cloudflare\.com|youtube\.com|youtube-nocookie\.com|youtu\.be|fxtwitter\.com|vxtwitter\.com|brave\.com|tavily\.com|nodesource\.com)$/i;
+const publicHost = /(?:^|\.)(?:example\.(?:com|org|net)|example|invalid|test|localhost|telegram\.org|t\.me|x\.com|twitter\.com|github\.com|githubusercontent\.com|npmjs\.(?:org|com)|nodejs\.org|python\.org|openai\.com|anthropic\.com|claude\.ai|google\.com|googleapis\.com|groq\.com|fish\.audio|vast\.ai|docker\.com|docker\.internal|mozilla\.org|w3\.org|shields\.io|keepachangelog\.com|semver\.org|contributor-covenant\.org|jsdelivr\.net|cloudflare\.com|youtube\.com|youtube-nocookie\.com|youtu\.be|fxtwitter\.com|vxtwitter\.com|brave\.com|tavily\.com|nodesource\.com)$/i;
 const fake = /^(?:fake|test|example|dummy|fixture|placeholder|your)[_-]|^(.)\1+$/i;
 
 // Private contour: names of the owner's private projects (from the bot state) must never appear in a distributable

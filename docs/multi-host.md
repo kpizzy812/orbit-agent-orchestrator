@@ -28,7 +28,10 @@ Do this once per host, as its administrator. Everything lives in the home folder
 
 ```bash
 # on the host: a user without sudo and without the docker group
-useradd --create-home --shell /bin/bash orbit-runner
+# Take a uid no process uses. Containers often run as 1000 or 1001: a runner with the same uid could read their
+# environment and stop them.
+ps -e -o uid=,gid= | grep -w 61234            # must print nothing
+useradd --create-home --uid 61234 --user-group --shell /bin/bash orbit-runner
 cd ~orbit-runner && chmod 700 .
 install -d -m 700 -o orbit-runner -g orbit-runner .ssh
 # put the public key of the ORBIT server into .ssh/authorized_keys (mode 600, same owner)

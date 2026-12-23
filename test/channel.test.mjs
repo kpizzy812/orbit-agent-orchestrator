@@ -31,7 +31,7 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
   const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [];
   let clock = Date.parse('2026-12-19T10:00:00Z');
@@ -66,7 +66,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    alertGapMs,
+    alertGapMs, ...(findRun ? { findRun } : {}),
     run: async (prompt) => {
       if (prompt.startsWith('RELEVANCE_RATING')) {
         ratings.push(prompt);
@@ -745,7 +745,7 @@ test('the tick keeps retrying the topic after a failed creation until cards have
 test('the prompt demands the takeaway first, practical advice and the source link, and carries no hardcoded reference post', () => {
   const prompt = rewritePrompt({ persona: 'x', source: { title: 'T', url: 'https://t.me/a/1', text: 'hi' }, links: ['https://t.me/b/2', 'https://blog.example/post', 'https://x.com/someone/status/42?s=20'] });
   assert.match(prompt, /<required_link>\nhttps:\/\/x\.com\/someone\/status\/42\?s=20\n<\/required_link>/, 'x.com beats a blog and a relay');
-  assert.match(prompt, /SOURCE LINK IS MANDATORY/);
+  assert.match(prompt, /SOURCE LINK: when <required_link> is given/);
   assert.match(prompt, /Open with the takeaway/);
   assert.match(prompt, /Practical advice is welcome only when the reader can act on it/);
   assert.doesNotMatch(prompt, /quality_reference|Quality reference|Allow your assistant to use resets|STRUCTURE only/, 'no post is hardcoded as the template for all posts');
@@ -754,31 +754,96 @@ test('the prompt demands the takeaway first, practical advice and the source lin
   assert.match(prompt, /Weekdays must match/);
 });
 
-test('required link priority: x.com, then an outside site, then the telegram post', () => {
+test('required link priority: x.com, then an outside site, never telegram', () => {
   const src = { url: 'https://t.me/a/1' };
   assert.equal(requiredLink(src, ['https://t.me/b/2', 'https://blog.example/p']), 'https://blog.example/p');
   assert.equal(requiredLink(src, ['https://blog.example/p', 'https://twitter.com/u/status/9']), 'https://twitter.com/u/status/9');
-  assert.equal(requiredLink(src, ['https://t.me/b/2', 'https://x.com/u']), 'https://t.me/a/1');
-  assert.equal(requiredLink(src, []), 'https://t.me/a/1');
+  assert.equal(requiredLink(src, ['https://t.me/b/2', 'https://x.com/u']), '');
+  assert.equal(requiredLink(src, []), '');
+  assert.equal(requiredLink({ url: 'https://blog.example/page' }, []), 'https://blog.example/page');
 });
 
-test('a draft without the source link is regenerated once, then refused', async () => {
-  let n = 0;
-  const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: () => (++n === 1 ? '<p>no link here</p>' : `<p>OpenAI <a href="https://x.com/u/status/9">promised</a> it</p>`) });
+const rewrite = async (h) => {
   await started(h);
   await h.channel.poll();
-  const card = lastCard(h); const cid = cidOf(card);
-  await h.channel.callback(cbq(`ch:tr:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  const card = lastCard(h);
+  await h.channel.callback(cbq(`ch:tr:${cidOf(card)}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  return { card, cid: cidOf(card), c: h.channel.state.candidates[cidOf(card)] };
+};
+const html = (h) => h.rich.at(-1).rich_message.html;
+
+test('a post with a primary source: the draft is regenerated once to carry it, and is shown even if the model still omits it', async () => {
+  let n = 0;
+  const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: () => (++n === 1 ? '<p>no link here</p>' : '<p>OpenAI <a href="https://x.com/u/status/9">promised</a> it</p>'), findRun: async () => { throw new Error('must not search'); } });
+  await rewrite(h);
   assert.equal(n, 2);
   assert.match(h.prompts.at(-1), /had no source link/);
-  assert.match(h.rich.at(-1).rich_message.html, /href="https:\/\/x\.com\/u\/status\/9"/);
-  const bad = harness({ feed: [post()], draft: () => '<p>never a link</p>' });
-  await started(bad);
-  await bad.channel.poll();
-  const c2 = lastCard(bad);
-  await bad.channel.callback(cbq(`ch:tr:${cidOf(c2)}`, { chat: { id: -100 }, message_id: c2.message_id }), async () => {});
-  assert.equal(bad.rich.length, 0, 'a linkless post is never shown as a draft');
-  assert.match(bad.sent.at(-1).body, /no source link/);
+  assert.match(html(h), /href="https:\/\/x\.com\/u\/status\/9"/);
+  const stubborn = harness({ feed: [post()], draft: () => '<p>never a link</p>' });
+  const { c } = await rewrite(stubborn);
+  assert.equal(stubborn.prompts.length, 2);
+  assert.equal(c.status, 'draft');
+  assert.match(html(stubborn), /never a link/);
+});
+
+const DONOR = ['https://t.me/other_channel/12', 'https://t.me/elsewhere'];
+const DONOR_DRAFT = () => '<p>Morpho <a href="https://t.me/one_channel/500">raised</a> <a href="https://t.me/other_channel/12">money</a></p>';
+
+test('a post with only Telegram links: none is demanded, shown to the model or kept in the draft', async () => {
+  const h = harness({ feed: [post({ links: DONOR, text: NEWS(`Via ${DONOR[0]}`) })], draft: DONOR_DRAFT });
+  const { c } = await rewrite(h);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.prompts.length, 1, 'no retry for a link');
+  assert.doesNotMatch(h.prompts[0], /t\.me\/(one_channel|other_channel|elsewhere)/);
+  assert.doesNotMatch(h.prompts[0], /^<required_link>$/m);
+  assert.doesNotMatch(html(h), /t\.me|<a /);
+});
+
+test('a post without any link makes a clean draft', async () => {
+  const h = harness({ feed: [post({ links: [] })], draft: () => '<p>Morpho raised money</p>' });
+  const { c } = await rewrite(h);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.prompts.length, 1);
+  assert.match(html(h), /Morpho raised money/);
+});
+
+const PAGE_HTML = '<html><title>Morpho raises</title><article><p>Morpho announces funding led by Paradigm, to build an open credit network for lenders.</p></article></html>';
+const FOUND = 'https://morpho.example/blog/raise';
+const answer = (url) => (prompt) => (prompt.includes(`<required_link>\n${url}`) ? `<p>Morpho <a href="${url}">raised</a> money</p>` : '<p>Morpho raised money</p>');
+
+test('a post without a source: the found page is verified, linked and searched for only once', async () => {
+  const asked = [];
+  const h = harness({ feed: [post({ links: DONOR })], draft: answer(FOUND), findRun: async (p) => { asked.push(p); return FOUND; }, fetchImpl: pageFetch({ 'morpho.example': PAGE_HTML }) });
+  const { card, cid, c } = await rewrite(h);
+  assert.equal(c.primary, FOUND);
+  assert.match(html(h), /href="https:\/\/morpho\.example\/blog\/raise"/);
+  assert.match(h.prompts.at(-1), /<source_page>\nMorpho announces/);
+  await h.channel.callback(cbq(`ch:alt:${cid}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  assert.equal(asked.length, 1);
+  assert.match(html(h), /morpho\.example/);
+});
+
+test('a search that finds nothing usable leaves a draft without a link', async () => {
+  const unrelated = '<html><article><p>A recipe for apple pie with cinnamon.</p></article></html>';
+  const redirect = async (url) => (String(url).includes('jump.example') ? { ok: false, status: 302, headers: { get: () => 'http://127.0.0.1/admin' } } : { ok: true, status: 200, text: async () => PAGE_HTML });
+  const cases = [
+    ['NONE', pageFetch({})],
+    ['https://t.me/other_channel/12', pageFetch({ 'other_channel': PAGE_HTML })],
+    ['https://gone.example/x', pageFetch({})],
+    ['https://pie.example/x', pageFetch({ 'pie.example': unrelated })],
+    ['https://jump.example/x', redirect],
+  ];
+  for (const [reply, fetchImpl] of cases) {
+    const h = harness({ feed: [post({ links: [] })], draft: answer(reply), findRun: async () => reply, fetchImpl });
+    const { c } = await rewrite(h);
+    assert.equal(c.status, 'draft', reply);
+    assert.equal(c.primary, '', reply);
+    assert.doesNotMatch(html(h), /<a /, reply);
+  }
+  const broken = harness({ feed: [post({ links: [] })], draft: answer(FOUND), findRun: async () => { throw new Error('limit'); } });
+  const { c } = await rewrite(broken);
+  assert.equal(c.status, 'draft');
+  assert.equal(c.primary, undefined, 'a failed search is tried again later');
 });
 
 // ---- source page grounding + closing-line rule ----
@@ -1023,7 +1088,7 @@ test('a forwarded post becomes a candidate and goes straight to a draft with the
   assert.equal(c.status, 'draft');
   assert.equal(h.ratings.length, 0, 'the owner chose it, so it is never rated');
   assert.equal(drafts(h).length, 1);
-  assert.match(h.prompts.at(-1), /<required_link>\nhttps:\/\/t\.me\/one_channel\/77/);
+  assert.doesNotMatch(h.prompts.at(-1), /^<required_link>$|t\.me\/one_channel/m, 'the donor post is not a source');
   assert.match(h.prompts.at(-1), /Short forward/);
   const data = drafts(h)[0].reply_markup.inline_keyboard.flat().map((b) => b.callback_data);
   assert.ok(data.some((d) => d.startsWith('ch:alt:')) && data.some((d) => d.startsWith('ch:ed:')) && data.some((d) => d.startsWith('ch:cx:')));

@@ -1757,6 +1757,8 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
     if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
     return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
   },
+  // A post without a primary source: one more model call whose only tool is web search.
+  findRun: channelBin ? (prompt) => claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, tools: 'WebSearch' })(prompt) : null,
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
   log: (entry) => console.error(JSON.stringify(entry)),

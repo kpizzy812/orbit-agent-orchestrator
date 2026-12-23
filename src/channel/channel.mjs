@@ -6,12 +6,13 @@ import { createChannelStore, DAY } from './store.mjs';
 import { actionsFor, feedList, feedPost } from './feed.mjs';
 import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
+import { findPrimarySource } from './primary.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
 import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
 import { addExample, clearExamples, editPrompt, lengthBudget, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
-  canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
+  canonicalUrl, escapeHtml, hasLink, isTelegramLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripTelegramUrls, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -56,7 +57,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl = globalThis.fetch, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
-  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null,
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null,
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -97,9 +98,8 @@ export function createChannel({
     return name && m ? `https://t.me/${name}/${m[1]}` : c.url;
   }
 
-  function allowedLinks(c, extra = []) {
-    return new Set([publicUrl(c), ...(c.links || []), ...extra].map(canonicalUrl).filter(Boolean));
-  }
+  // Where the text was taken from: the donor post and every Telegram link inside it. Never linked from the new post.
+  const donorLinks = (c) => new Set([publicUrl(c), c.url, c.ref, ...(c.links || [])].filter((u) => u && isTelegramLink(u)).map(canonicalUrl));
 
   // ---- delivery place ------------------------------------------------------------------------------------------
   // Cards go to their own topic "📣 Channel" in the orchestrator's forum. If that is impossible the cards still come to the
@@ -548,33 +548,62 @@ export function createChannel({
     return S.published.filter((p) => p.url && p.fp?.w?.filter((w) => mine.has(w)).length >= 3)
       .sort((a, b) => b.at - a.at).slice(0, 3);
   }
+  // A post that came without a primary source gets one search (when a search runner is wired). The answer, found or not,
+  // is kept with the candidate; a failed search is tried again with the next variant.
+  async function lookupSource(c) {
+    if (c.primary !== undefined || !findRun) return { url: c.primary || '', page: '' };
+    try {
+      const got = await findPrimarySource(c.text, { run: findRun, fetchImpl });
+      c.primary = got?.url || '';
+      return got || { url: '', page: '' };
+    } catch (error) {
+      log({ event: 'channel_source_search_failed', error: String(error.message || error).slice(0, 120) });
+      return { url: '', page: '' };
+    }
+  }
+
   async function generate(c, { instruction } = {}) {
     const p = persona();
     const facts = loadFacts(dir);
     const recent = S.published.slice(-3).map((x) => x.preview);
-    const source = { title: c.srcTitle, url: publicUrl(c) || '', date: c.date, text: c.text.slice(0, 3500) };
+    const origin = publicUrl(c) || '';
+    const source = { title: c.srcTitle, url: isTelegramLink(origin) ? '' : origin, date: c.date, text: stripTelegramUrls(c.text.slice(0, 3500)) };
+    const editing = Boolean(instruction && c.draft);
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
-    const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
+    const donor = donorLinks(c);
+    const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')).filter((u) => !donor.has(canonicalUrl(u))) : [];
     const series = relatedPosts(c);
-    const allowed = allowedLinks(c, [...urlsInNote, ...keep, ...series.map((x) => x.url)]);
-    const links = [...c.links, ...urlsInNote].slice(0, 12);
-    const required = requiredLink(source, c.links || []);
-    const sourcePage = required ? await fetchSourcePage(required, { fetchImpl }).catch(() => '') : '';
-    const prompt = instruction && c.draft
+    const own = (c.links || []).filter((u) => !isTelegramLink(u));
+    let required = requiredLink(source, own);
+    let sourcePage = '';
+    if (required) sourcePage = await fetchSourcePage(required, { fetchImpl }).catch(() => '');
+    else {
+      const found = editing ? { url: c.primary || '', page: '' } : await lookupSource(c);
+      required = found.url;
+      sourcePage = found.page || (required ? await fetchSourcePage(required, { fetchImpl }).catch(() => '') : '');
+    }
+    const links = [...own, ...(c.primary ? [c.primary] : []), ...urlsInNote].slice(0, 12);
+    // The donor stays allowed only when the owner typed its address into the edit himself.
+    const allowed = new Set([source.url, ...links, ...urlsInNote, ...keep, ...series.map((x) => x.url)].filter(Boolean).map(canonicalUrl));
+    const prompt = editing
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
       : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
     const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
-    // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
-    const sourced = (b) => !required || hasLink(b, instruction && c.draft ? allowed : new Set([canonicalUrl(required)]));
+    // The primary source is asked for twice and never enforced: a linkless draft is better than no draft. An edit of a draft
+    // that already had no such link is left alone.
+    const wants = required && (!editing || hasLink(c.draft.body, allowed));
+    const sourced = (b) => !wants || hasLink(b, editing ? allowed : new Set([canonicalUrl(required)]));
     let body = clean(await run(prompt));
-    if (body && !sourced(body)) body = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact.`));
+    if (body && !sourced(body)) {
+      const again = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact${editing ? ', unless the owner note asks to remove it' : ''}.`));
+      if (again) body = again;
+    }
     if (!body) throw new Error(t('The model returned an empty post.'));
-    if (!sourced(body)) throw new Error(t('The draft has no source link. Try again.'));
     // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
     const budget = !instruction && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
     if (budget && visibleLength(body) > budget * 1.2) {
       const short = clean(await run(shortenPrompt(body, budget)));
-      if (short && sourced(short)) body = short;
+      if (short && (sourced(short) || !sourced(body))) body = short;
     }
     if (visibleLength(body) > footerLimit()) {
       body = clean(await run(shortenPrompt(body, footerLimit())));

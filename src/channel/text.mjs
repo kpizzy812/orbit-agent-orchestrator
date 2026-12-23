@@ -157,6 +157,13 @@ export function summarize(text, max = 320) {
   return `${cut.slice(0, space > max * 0.6 ? space : max).trim()}…`;
 }
 
+// Telegram channels and posts relay news, they are never its primary source: such a link is not asked for and not inserted.
+export function isTelegramLink(url) {
+  if (/^tg:/i.test(String(url))) return true;
+  try { return /(^|\.)(t\.me|telegram\.me|telegram\.dog|telegra\.ph)$/i.test(new URL(url).hostname.replace(/\.$/, '')); } catch { return false; }
+}
+export const stripTelegramUrls = (s) => String(s ?? '').replace(/https?:\/\/[^\s<>"')\]]+/gi, (u) => (isTelegramLink(u) ? '' : u)).replace(/[ \t]{2,}/g, ' ').trim();
+
 export const stripUrls = (s) => String(s ?? '').replace(/https?:\/\/\S+/g, '').replace(/\s{2,}/g, ' ').trim();
 
 

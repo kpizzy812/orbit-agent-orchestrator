@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import { readUsers } from './tenant-registry.mjs';
 import { loadEnv } from '../config.mjs';
 import { t } from '../i18n.mjs';
-import { monitorUsers } from './tenant-monitor.mjs';
-import { tenantEnv, needsRecovery, requestStatus } from './tenant-runtime.mjs';
+import { monitorUsers, registerAll } from './tenant-monitor.mjs';
+import { deliver, tenantEnv, needsRecovery, requestStatus } from './tenant-runtime.mjs';
 import { createSetupServer, setupEndpoints } from './tenant-tma.mjs';
 import os from 'node:os';
 import { randomBytes } from 'node:crypto';
@@ -111,7 +111,7 @@ function registerUser(entry) {
     admin: authorizedAdmin, defaultAgent: entry.defaultAgent || (authorizedAdmin ? 'agy' : 'claude') });
 
 }
-for (const entry of entries) if (!entry.disabled) registerUser(entry);
+const inactive = registerAll(entries, registerUser);
 const workers = new Map();
 let draining = false;
 // Settles a worker only after both its exit and IPC close (a final report can arrive after 'exit').
@@ -151,7 +151,7 @@ function revoke(id) {
   } else worker.child.kill('SIGTERM');
 }
 const monitor = monitorUsers({
-  initial: entries, revoke,
+  initial: entries.map(entry => inactive.has(entry.telegramId) ? { ...entry, disabled: true } : entry), revoke,
   load() {
     const records = readUsers(usersFile);
     setupEndpoints(records, process.env);
@@ -412,7 +412,16 @@ async function dispatch(update, receivedAt = Date.now()) {
   }
   // Telegram delivers updates serially; worker may handle several tasks concurrently.
   // `at`: when the update was pulled from Telegram, so the worker's ui.latency includes the time spent here.
-  await new Promise((resolve, reject) => worker.child.send({ type: 'update', update, at: receivedAt }, (err) => err ? reject(err) : resolve()));
+  try { await deliver(worker.child, { type: 'update', update, at: receivedAt }, user.admin ? 0 : 10_000); }
+  catch (error) {
+    if (!error.stalled) throw error;
+    // Updates are pulled for everybody in one loop: a client's stopped worker must not hold it. The next message starts a new one.
+    console.error(`Worker ${id} does not read its messages; stopped`);
+    workers.delete(id);
+    worker.controller.abort();
+    try { process.kill(-worker.child.pid, 'SIGKILL'); } catch { worker.child.kill('SIGKILL'); }
+    return;
+  }
   if (draining && !existingWorker && worker.child.connected) worker.child.send({ type: 'drain' });
   if (message && user.admin) console.info('Inbound sent to worker', update.update_id, message.message_id);
 }

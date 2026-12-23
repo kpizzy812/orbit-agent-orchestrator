@@ -62,7 +62,7 @@ In shared-host and self-hosted mode the same holds already, since each tenant wo
 ## 3. Hosted onboarding
 
 1. The operator invites a Telegram ID (`/invite <id>` from `HOSTED_ADMIN_ID`; `/uninvite <id>` removes the tenant and revokes its runners). Others only get their ID on `/start`.
-2. `/connect` creates a one-time enrollment code (15 min, single use; a new `/connect` invalidates the previous code). The bot shows `curl -fsSL https://<gateway>/install.sh | sh -s -- <code>` once, never logs it, and deletes the message when the code expires.
+2. `/connect` creates a one-time enrollment code (15 min, single use; a new `/connect` invalidates the previous code). The bot shows `curl -fsSL https://<gateway>/install.sh | ORBIT_ENROLL_CODE=<code> sh` once, never logs it, and deletes the message when the code expires.
 3. The script is short and readable: it downloads `runner.mjs` (and `app.tar.gz` if the gateway ships one), exchanges the code for a long-lived token (stored `0600` in `~/.config/orbit-runner`), and installs a user systemd service.
 4. `/doctor` in the bot shows each runner: online/offline, runner version, last heartbeat, orchestrator state, and per agent CLI whether it is installed and signed in (presence check only, no credential values leave the VPS). `orbit-runner doctor` shows the same locally.
 5. `/disconnect` revokes every runner and pending code of the tenant: the next poll gets 401, the runner kills the orchestrator and agents, deletes its token and exits. Memory, projects and agent logins stay on the VPS.

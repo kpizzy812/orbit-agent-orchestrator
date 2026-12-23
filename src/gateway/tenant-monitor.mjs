@@ -4,6 +4,22 @@ function sameAccount(a,b) {
   return ['uid','gid','home','defaultAgent','tmaPort','tmaDomain','admin'].every(k => a[k] === b[k]);
 }
 
+// Startup: one client's broken account (a home opened with chmod, a deleted login) must not keep the gateway down for
+// everybody. That client stays blocked until the operator fixes the account and restarts; an admin error is fatal.
+export function registerAll(entries, register, log = console.error) {
+  const failed = new Set();
+  for (const entry of entries) {
+    if (entry.disabled) continue;
+    try { register(entry); }
+    catch (error) {
+      if (entry.admin) throw error;
+      failed.add(entry.telegramId);
+      log(`Client account with uid ${entry.uid} is not active: ${error.message}. Fix it and restart the gateway`);
+    }
+  }
+  return failed;
+}
+
 export function monitorUsers({initial, load, revoke, register}) {
   const known = new Map(initial.map(u => [u.telegramId,u]));
   const blocked = new Set(initial.filter(u => u.disabled).map(u => u.telegramId));

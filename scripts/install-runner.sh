@@ -1,13 +1,15 @@
 #!/bin/sh
 # One-line install of the Orbit runner on YOUR server (no root needed):
-#   curl -fsSL __GATEWAY__/install.sh | sh -s -- <ENROLLMENT_CODE>
+#   curl -fsSL __GATEWAY__/install.sh | ORBIT_ENROLL_CODE=<ENROLLMENT_CODE> sh
 # Read this script first: it downloads one file, enrolls, and installs a user systemd service.
 # Integrity: everything comes from the gateway over TLS. To pin exact files, set ORBIT_RUNNER_SHA256
 # (and ORBIT_APP_SHA256 for the app bundle) to the published hashes; a mismatch aborts the install.
 set -eu
 umask 077
 GATEWAY="__GATEWAY__"
-ORBIT_ENROLL_CODE="${1:?usage: install.sh <enrollment code from /connect>}"
+# The code comes in the environment: arguments of a running script are visible to every local user in `ps`.
+# An argument still works for older instructions.
+ORBIT_ENROLL_CODE="${ORBIT_ENROLL_CODE:-${1:?usage: ORBIT_ENROLL_CODE=<code from /connect> sh install.sh}}"
 export ORBIT_ENROLL_CODE
 command -v node >/dev/null || { echo "Node.js >= 22 is required"; exit 1; }
 # Agents run with the runner's rights. Never as root: create a regular user for Orbit instead.
@@ -33,7 +35,6 @@ elif [ -z "${ORBIT_APP_DIR:-}" ]; then
   echo "This gateway does not ship the orchestrator app: agent jobs only."
   echo "To host your orchestrator: git clone the public Orbit repo and add Environment=ORBIT_APP_DIR=<path> to the service."
 fi
-# The code travels in the environment, not argv, so other local users cannot read it from `ps`.
 node "$DIR/orbit-runner.mjs" enroll "$GATEWAY"
 unset ORBIT_ENROLL_CODE
 if command -v systemctl >/dev/null && systemctl --user show-environment >/dev/null 2>&1; then

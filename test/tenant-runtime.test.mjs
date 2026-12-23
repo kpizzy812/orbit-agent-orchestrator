@@ -7,8 +7,8 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { tenantEnv, needsRecovery, requestStatus } from '../src/gateway/tenant-runtime.mjs';
-import { monitorUsers } from '../src/gateway/tenant-monitor.mjs';
+import { deliver, tenantEnv, needsRecovery, requestStatus } from '../src/gateway/tenant-runtime.mjs';
+import { monitorUsers, registerAll } from '../src/gateway/tenant-monitor.mjs';
 import { setupEndpoints, createSetupServer } from '../src/gateway/tenant-tma.mjs';
 import { readiness } from '../src/bot/readiness.mjs';
 import { authorizeWorkerRequest } from '../src/gateway/gateway-policy.mjs';
@@ -26,6 +26,24 @@ function sign(id, age = 0, key = token) {
   fields.set('hash',createHmac('sha256',secret).update(data).digest('hex'));
   return `tma ${fields}`;
 }
+
+test('one client\'s broken account does not stop the gateway for the others; an admin error does', () => {
+  const lines = [];
+  const register = entry => { if (entry.uid === 902) throw Error('home must be mode 0700'); };
+  assert.deepEqual([...registerAll([one, two, {...one, telegramId:789, disabled:true}], register, line => lines.push(line))], [456]);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /uid 902 .*0700/);
+  assert.throws(() => registerAll([{...two, admin:true}], register), /0700/);
+});
+
+test('a worker that stopped reading its messages is reported instead of holding the polling loop', async () => {
+  await assert.rejects(deliver({ send() {} }, {}, 20), error => error.stalled === true);
+  await deliver({ send(_, done) { done(); } }, {}, 20);
+  await assert.rejects(deliver({ send(_, done) { done(Error('closed')); } }, {}, 20), error => error.message === 'closed' && !error.stalled);
+  const gateway = fs.readFileSync(new URL('../src/gateway/gateway.mjs', import.meta.url), 'utf8');
+  assert.match(gateway, /await deliver\(worker\.child, .*user\.admin \? 0 : 10_000\)/);
+  assert.match(gateway, /registerAll\(entries, registerUser\)/);
+});
 
 test('only scoped identity and profile settings enter worker and recovery environments', () => {
   const env = tenantEnv({...one,BOT_TOKEN:'secret',env:{HOME:two.home},admin:true},shared.AGY_SETUP_DOMAIN);

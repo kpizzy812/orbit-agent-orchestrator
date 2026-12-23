@@ -59,13 +59,15 @@ export function approvalProvider({ approvals, decide, enabled = () => true }) {
     const body = {
       kind: batch ? 'review_batch' : post ? 'post' : 'approval', status: a.status, title: reviewLabel?.[a.status] || label[a.status] || a.status,
       fields: post || batch ? [] : [{ label: t('Project'), value: clip(a.project, 80) }, { label: t('Agent'), value: clip(a.agent, 40) }],
-      summary: batch ? t('Ready branches: record a review decision only. No push, merge, or deployment.') : clip(a.summary, 240),
-      detail: batch ? a.items.map(item => t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}', item)).join('\n\n') : clip(a.text, 2400),
+      summary: batch ? t('Ready branches: record a review decision only. No push, merge, or deployment.')
+        : clip(a.summary, 240) + (post && (a.coverHash || a.photoId) ? ` · ${t('with photo')}` : ''),
+      detail: batch ? a.items.map(item => t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}', item)).join('\n\n')
+        : post ? String(a.text ?? '') : clip(a.text, 2400), // a post is longer than a task: the owner confirms all of it, so show all of it
       ...(batch ? { items: a.items } : {}),
       error: a.error ? clip(a.error, 200) : '', expiresAt: a.status === 'pending' ? a.expiresAt : null,
     };
     // Bind decisions to the exact text, target and, for review batches, manifest.
-    const revision = sha([body.summary, body.detail, a.status, a.project, a.agent, a.target ?? null, a.channel ?? null, ...(batch ? [body.items] : [])]);
+    const revision = sha([body.summary, body.detail, a.status, a.project, a.agent, a.target ?? null, a.channel ?? null, ...(post ? [a.format ?? null, a.coverHash ?? null] : []), ...(batch ? [body.items] : [])]);
     return { id: `approval:${a.id}`, ...body, revision, buttons };
   }
   const find = id => approvals.list().find(a => `approval:${a.id}` === id);

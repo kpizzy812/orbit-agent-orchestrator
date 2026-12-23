@@ -52,7 +52,7 @@ test('install.sh carries the public URL from the environment and is valid sh', a
   const sh = await (await fetch(`${url}/install.sh`)).text();
   assert.ok(!sh.includes('__GATEWAY__'));
   assert.match(sh, /^GATEWAY="https:\/\/orbit-gw\.example\.org"$/m);
-  assert.ok(sh.includes('curl -fsSL https://orbit-gw.example.org/install.sh | sh -s --'));
+  assert.ok(sh.includes('curl -fsSL https://orbit-gw.example.org/install.sh | ORBIT_ENROLL_CODE='));
   const dir = mkdtempSync(join(tmpdir(), 'orbit-sh-')); writeFileSync(join(dir, 'install.sh'), sh);
   execFileSync('sh', ['-n', join(dir, 'install.sh')]);
 });
@@ -73,6 +73,41 @@ test('gateway image recipe copies existing files and checks the same health path
   const code = readFileSync(appPath('src/hosted/runner-gateway.mjs'), 'utf8') + readFileSync(appPath('src/hosted/gateway-config.mjs'), 'utf8');
   for (const name of new Set([...code.matchAll(/env\.([A-Z_]+)/g)].map((m) => m[1])).difference(new Set(['RUNNER_STORE'])))
     assert.match(example, new RegExp(`\\b${name}=`), name);
+});
+
+test('the image context lets in the published tree only: everything in it can be downloaded by anyone', () => {
+  const rules = readFileSync(appPath('deploy/Dockerfile.gateway.dockerignore'), 'utf8').split('\n').filter((l) => l && !l.startsWith('#'));
+  assert.equal(rules[0], '**');
+  const denied = rules.filter((l) => !l.startsWith('!'));
+  for (const line of readFileSync(appPath('.gitignore'), 'utf8').split('\n').filter((l) => l && !/^[!#]/.test(l))) {
+    const name = line.replace(/\/$/, '');
+    if (name === 'gateway.env') continue; // covered by *.env
+    assert.ok(denied.includes(name === '.claude/worktrees' ? '**/.claude' : `**/${name}`), `${line} must stay out of the image`);
+  }
+  // Private patterns come after the allowlist, otherwise a re-included folder brings them back.
+  assert.ok(rules.lastIndexOf('!test/') < rules.indexOf('**/*.pem'));
+  for (const dir of ['src', 'runner', 'scripts', 'docs', 'deploy']) assert.ok(rules.includes(`!${dir}/`), dir);
+});
+
+test('the enrollment code never travels in process arguments', () => {
+  const script = readFileSync(appPath('scripts/install-runner.sh'), 'utf8');
+  const head = script.slice(0, script.indexOf('command -v node')).replace('__GATEWAY__', 'https://gw.invalid');
+  const run = (args, env) => execFileSync('sh', ['-c', `${head}\nprintf %s "$ORBIT_ENROLL_CODE"`, 'install.sh', ...args], { env: { PATH: process.env.PATH, ...env }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  assert.equal(run([], { ORBIT_ENROLL_CODE: 'code-1' }), 'code-1');
+  assert.equal(run(['code-2'], {}), 'code-2', 'older instructions still work');
+  assert.throws(() => run([], {}));
+  assert.match(readFileSync(appPath('src/hosted/hosted-bridge.mjs'), 'utf8'), /install\.sh \| ORBIT_ENROLL_CODE=\$\{enrollment\.code\} sh`/);
+});
+
+test('the anonymous app bundle download is streamed from disk', async (t) => {
+  const bundle = join(mkdtempSync(join(tmpdir(), 'orbit-bundle-')), 'app.tar.gz');
+  writeFileSync(bundle, Buffer.alloc(300_000, 7));
+  const url = await listen(t, createRunnerHandler(createRunnerHub(), { appBundle: bundle }));
+  const res = await fetch(`${url}/app.tar.gz`);
+  assert.equal(res.headers.get('content-length'), '300000');
+  assert.equal((await res.arrayBuffer()).byteLength, 300_000);
+  const code = readFileSync(appPath('src/hosted/runner-http.mjs'), 'utf8');
+  assert.doesNotMatch(code, /readFileSync\(appBundle\)/);
 });
 
 const freePort = async () => {

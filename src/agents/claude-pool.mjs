@@ -108,12 +108,13 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
     return [...new Set(Array.isArray(saved) ? saved : priority)].filter(id => byId.has(id));
   };
 
-  function pickNew() {
+  function pickNew(only = null) {
     const s = store();
-    const open = list.filter(x => !exhaustedUntil(x.id));
+    const allowed = only ? list.filter(x => only.includes(x.id)) : list;
+    const open = allowed.filter(x => !exhaustedUntil(x.id));
     const preferred = priorityOrder().find(id => open.some(x => x.id === id));
     if (preferred) return { sub: byId.get(preferred), allExhausted: false };
-    const pool = open.length ? open : [...list].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id)).slice(0, 1);
+    const pool = open.length ? open : [...allowed].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id)).slice(0, 1);
     const min = Math.min(...pool.map(x => loadOf(x.id)));
     const tied = pool.filter(x => loadOf(x.id) === min);
     // Round-robin among equals: the first tied account at or after the cursor.
@@ -143,7 +144,8 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
     get: id => byId.get(id) || null,
 
     // Choose the account for a CLI process. convId is the session being resumed (null for a new one).
-    acquire({ convId = null } = {}) {
+    // `only`: ids this run may use (a run on another host). A session pinned elsewhere is the caller's check, see accountFor().
+    acquire({ convId = null, only = null } = {}) {
       let sub = null, how = 'new', allExhausted = false;
       if (convId) {
         const pinned = store().pins[convId];
@@ -153,7 +155,7 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
           if (found) { sub = byId.get(found); how = 'located'; }
         }
       }
-      if (!sub) ({ sub, allExhausted } = pickNew());
+      if (!sub) ({ sub, allExhausted } = pickNew(only));
       if (convId) pin(convId, sub.id);
       const lease = { id: sub.id, convId, released: false };
       leases.set(lease, sub.id);
@@ -167,6 +169,13 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
 
     // Read-only twin of acquire(): which account a process for this session would use and until when it is limited
     // (until is 0 when it is free). For a new session: all accounts limited -> the one that frees up first.
+    // The account acquire() would give a run restricted to `only`: null when it is pinned outside or all are limited.
+    accountFor({ convId = null, only }) {
+      const pinned = convId ? store().pins[convId] || locate(convId) : null;
+      const open = id => only.includes(id) && byId.has(id) && !exhaustedUntil(id);
+      return pinned ? (open(pinned) ? pinned : null) : list.map(x => x.id).find(open) || null;
+    },
+
     limitFor({ convId = null } = {}) {
       let sub = null;
       if (convId) {

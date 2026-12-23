@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { APP_ROOT, WEB_DIR } from '../paths.mjs';
-import { AUTO_TOPIC_BRANCH, applyEnvAliases } from '../brand.mjs';
+import { AUTO_TOPIC_BRANCH, applyEnvAliases, bridgeServerName } from '../brand.mjs';
 import { loadEnv, validOwner, validToken } from '../config.mjs';
 import { LOCALES, t, data as langData, localeFromTelegram, setDefaultLocale, withLocale } from '../i18n.mjs';
 import fs from 'node:fs';
@@ -60,6 +60,9 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parsePriority, parseSubscriptions } from '../agents/claude-pool.mjs';
+import { parseHosts } from '../remote/hosts.mjs';
+import { looksHeavy } from '../orchestra/heavy.mjs';
+import { createRemoteHosts } from '../remote/remote-hosts.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
 import { sandboxPlan } from '../toolkit/jail.mjs';
@@ -164,6 +167,13 @@ function worktreeRules(brief = '') {
 // The proof card trusts only exit codes it can see (proof-card.mjs), so the agents are told not to hide them.
 function checkRules() {
   return t('Checks: run tests, builds and linters as the last command of a call and do not cut their output with | tail, | head or | grep, so that their own exit code is visible. If the output is long, write it to a file and then read the end of the file; if a pipe is really needed, start with set -o pipefail. A hidden exit code counts as not verified.');
+}
+
+const REMOTE_RULES = 'Workspace: this session runs on another machine ({host}), in the folder {cwd} with its own copy of the branch. Your commits, new branches and uncommitted files are returned to the main server when you finish; ignored files are not. There is no GitHub login here and no access to the services, databases, logs or other projects of the main server: do not push or deploy, and say so if the task needs it. Other applications work on this machine: stay inside your folder, do not touch containers or services, and leave no process running. Do not create a git worktree.';
+function remoteNotice({ kind, host, branch }) {
+  if (kind === 'conflict') return t('⚠️ The result from {host} did not fit the changed folder. Nothing was overwritten: it is in the branch {branch}.', { host, branch });
+  if (kind === 'skipped') return t('⚠️ These branches from {host} differ from the local ones and were not updated: {branch}', { host, branch });
+  return t('⚠️ The work from {host} has not been brought back: the connection is lost. It stays on that machine and will be collected before the next task in this folder.', { host });
 }
 
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
@@ -322,12 +332,20 @@ function startAgentFileSocket() {
           return;
         }
         if (!route.artifacts) throw new Error('This task has no Telegram file route.');
-        const scope = privacy.isPrivateAgent(route.agentId) ? route.artifactScope
+        let scope = privacy.isPrivateAgent(route.agentId) ? route.artifactScope
           : restrictArtifactScope(route.artifactScope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()));
-        const result = await deliverArtifacts(req.files, scope, route.artifacts, (file) => {
-          if (agentFileRoutes.get(route.token) !== route) throw new Error('The task has ended.');
-          return uploadArtifact(route, file);
-        });
+        let files = req.files, staged = null, result;
+        try {
+          if (route.remote) { // the files are in the session checkout on another host: bring in exactly the named ones
+            staged = fs.realpathSync(fs.mkdtempSync(path.join(TMP_DIR, 'remote-files-')));
+            files = await route.remote.fetchFiles(files, staged);
+            scope = { project: staged, workspace: null, managed: null, blocked: [] };
+          }
+          result = await deliverArtifacts(files, scope, route.artifacts, (file) => {
+            if (agentFileRoutes.get(route.token) !== route) throw new Error('The task has ended.');
+            return uploadArtifact(route, file);
+          });
+        } finally { if (staged) fs.rmSync(staged, { recursive: true, force: true }); }
         for (const item of result.sent) if (route.receipts && route.receipts.length < 50) route.receipts.push({ name: item.name, messageId: item.messageId });
         conn.end(JSON.stringify({ ok: true, ...result }));
       } catch (err) { conn.end(JSON.stringify({ ok: false, error: String(err?.message || err) })); }
@@ -461,6 +479,11 @@ const claudePool = createClaudePool({
   subs: claudeSubs.subs, priority: claudePriority.priority, getState: () => state, save: () => saveState(), homeDir: HOME,
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
+// Other machines for Claude sessions (docs/specs/multi-host.md). Never for client workers.
+const hostRegistry = CLIENT ? parseHosts({}) : parseHosts(ENV);
+for (const error of hostRegistry.errors) console.error(`Hosts: ${error}`);
+const remoteHosts = createRemoteHosts({ config: hostRegistry, getState: () => state, save: () => saveState(), dataDir: DATA_DIR,
+  bridge: path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs'), sshBin: ENV.ORBIT_SSH_BIN || 'ssh' });
 startAgentFileSocket();
 let VAST_ENDPOINT;
 try { VAST_ENDPOINT = vastEndpoint(ENV.VAST_ENDPOINT); }
@@ -2135,7 +2158,7 @@ const managedWorktree = (dir) => { try { return dir.startsWith(fs.realpathSync(w
 
 // Folders some running, waiting or paused work will come back to.
 function worktreesInUse() {
-  const inUse = new Set(orchestra.workspaces?.() || []);
+  const inUse = new Set([...(orchestra.workspaces?.() || []), ...remoteHosts.pendingDirs()]); // pending: work still on another host
   for (const job of activeJobs.values()) inUse.add(job.cwd);
   for (const start of startingJobs.values()) { inUse.add(start.cwd); inUse.add(start.task.workdir); }
   for (const q of queues.values()) for (const task of q) inUse.add(task.workdir);
@@ -3052,6 +3075,15 @@ function claudeSubscriptionLines(ctx) {
     ...(current ? [t('  Current chat is on <code>{id}</code>', { id: escapeHtml(current) })] : [])];
 }
 
+// Extra machines in /status: load, sessions, why one takes no work.
+async function remoteHostLines() {
+  if (!remoteHosts.enabled) return [];
+  const rows = (await remoteHosts.snapshot()).map(({ id, sessions, limit, probe, refusal }) => t('  • <code>{id}</code>: {sessions}/{limit} sessions{load} · {state}', {
+    id: escapeHtml(id), sessions, limit, state: refusal ? `⚠️ ${escapeHtml(refusal)}` : t('available'),
+    load: probe ? t(', load {load}/{cores}, disk {disk}%', { load: probe.load, cores: probe.cores, disk: probe.diskPct }) : '' }));
+  return [t('🖥 <b>Extra hosts</b>'), ...rows];
+}
+
 // Human size like `free -h` / `df -h`: 3.1Gi, 512Mi.
 function humanBytes(n) {
   const units = ['B', 'Ki', 'Mi', 'Gi', 'Ti'];
@@ -3104,6 +3136,7 @@ async function statusPayload(ctx) {
       .map(([key, loop]) => t('🔁 Loop {project} · {agent}: {runCount} passes, {state}', { project: escapeHtml(getProjectLabel(loop.projectKey)), agent: escapeHtml(loop.agentId), runCount: loop.runCount, state: activeJobs.has(key) ? t('running') : t('next in {seconds}s', { seconds: Math.max(0, Math.ceil((loop.nextAt - Date.now()) / 1000)) }) })),
     activeLines.length ? activeLines.join('\n') : '',
     ...claudeSubscriptionLines(ctx),
+    ...await remoteHostLines(),
     t('⏰ Waiting for events: <b>{length}</b> · /watches', { length: Object.values(state.deploymentWatches).filter((watch) => watch.chatId === ctx.chatId && watch.threadId === ctx.threadId).length }),
     t('🔔 tmux pushes: {state}', { state: state.tmuxNotify !== false ? t('ON') : t('OFF') }),
     memOut ? `🧠 RAM: <code>${escapeHtml(memOut)}</code>` : '',
@@ -3679,6 +3712,7 @@ async function runTaskBody(task) {
 
   let statusMsgId = null;
   let statusClosed = false;
+  let placement = null; // set when the session runs on another host
   function closeStatus() {
     if (statusClosed) return;
     statusClosed = true;
@@ -3689,7 +3723,7 @@ async function runTaskBody(task) {
   const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
   const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
   const statusBase = (elapsedSec, accNow = null) => ({
-    title: statusTitleText, project: label, agentName: agent.shortName,
+    title: statusTitleText, project: placement ? `${label} · 🖥 ${placement.host}` : label, agentName: agent.shortName,
     model: resolveModel({ agent, model: statusModel, acc: accNow }), effort: resolveEffort({ agent, effort: statusEffort }),
     elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
   });
@@ -3864,12 +3898,19 @@ async function runTaskBody(task) {
     timing?.(event);
     if (!meta.superseded && orchestra.enabled() && state.orchestra.generation === meta.generation) voiceStream.publish(event);
   });
-  const args = agent.buildArgs({ prompt, convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
-    model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
-    disallowedTools: disallowedTools.length ? disallowedTools : null, settings: guardSettings,
-    appendSystemPrompt: usesClaudeFramework ? (leaderSystem ? `${workspaceRules}\n\n${leaderSystem}` : workspaceRules) : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin,
-    forkSession: Boolean(usesClaudeFramework && convId && orchestra.forkTurn?.(task, convId)) });
-  if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
+  // A session that needs nothing of this machine but its worktree may run on another host (docs/specs/multi-host.md).
+  const remoteNotices = [];
+  if (remoteHosts.enabled && isLinkedWorktreeDir(cwd)) {
+    const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || privateRun || quietAutonomy ||
+      imagePath || audioPath || prompt.includes(TMP_DIR) || hasCcSwitchRoute();
+    const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
+      eligible: agent.id === 'claude' && !local, heavy: Boolean(meta?.heavy) || looksHeavy(task.prompt),
+      accountFor: only => claudePool.accountFor({ convId, only }) })
+      .catch(error => { console.error('Remote hosts:', error.message); return { placement: null, notices: [] }; });
+    placement = placed.placement;
+    remoteNotices.push(...placed.notices);
+    if (!ownsStart()) { placement?.release(); closeStatus(); return; }
+  }
   // Only when the owner talks to this session: background, delegated and voice turns have nobody to press a button.
   const asks = useLiveStdin && !quietCheck && !state.loops[jobKey] && (!meta || isOwnerLeaderTurn(task)) ? promptDesk.session({
     chatId, threadId, replyTo: replyToMsgId, label, title: displayTitle, jobKey, projectKey, agentId: agent.id,
@@ -3880,22 +3921,28 @@ async function runTaskBody(task) {
     onCard: (id) => recordMsgRoutes(chatId, [id], acc.convId, projectKey, agent.id, cwd, jobKey),
     onChange: (open) => { acc.action = open ? t('❓ Waiting for your answer') : t('Thinking...'); updateStatus(true).catch(() => {}); },
   }) : null;
-  if (asks) args.push(...promptArgs(args));
+  const buildArgs = (remote) => {
+    const rules = remote ? `${t(REMOTE_RULES, { host: remote.host, cwd: remote.cwd })}\n${checkRules()}` : workspaceRules;
+    const text = value => remote ? remote.toRemote(value) : value;
+    const list = agent.buildArgs({ prompt: text(prompt), convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
+      model, effort, bridgePath: usesClaudeBridge && !remote ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
+      ...(remote ? { extraMcpServers: { [bridgeServerName(ENV)]: remote.mcpServer } } : {}),
+      disallowedTools: disallowedTools.length ? disallowedTools : null, settings: remote ? null : guardSettings, // the hooks are scripts of this machine
+      appendSystemPrompt: usesClaudeFramework ? text(leaderSystem ? `${rules}\n\n${leaderSystem}` : rules) : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin,
+      forkSession: Boolean(usesClaudeFramework && convId && orchestra.forkTurn?.(task, convId)) });
+    if (spoken && usesClaudeFramework) list.push('--include-partial-messages');
+    return asks ? [...list, ...promptArgs(list)] : list;
+  };
+  const abandon = () => { placement?.release(); closeStatus(); return skipUnstartedTask(jobKey); };
 
-  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
-    closeStatus();
-    return skipUnstartedTask(jobKey);
-  }
-  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation || (quietAutonomy && !orchestra.autonomy.on()))) {
-    closeStatus();
-    return skipUnstartedTask(jobKey);
-  }
+  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return abandon();
+  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation || (quietAutonomy && !orchestra.autonomy.on()))) return abandon();
   const proof = wantsProof(task) && !quietAutonomy ? { before: snapshot(cwd), run: createRunEvidence() } : null; // not awaited: the agent needs seconds before its first edit
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
-  if (clientNeedsProject(projectKey)) { closeStatus(); return skipUnstartedTask(jobKey); }
+  if (clientNeedsProject(projectKey)) return abandon();
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
-  const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
+  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts }) : null;
   const launchOptions = token => ({
     cwd,
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
@@ -3916,7 +3963,29 @@ async function runTaskBody(task) {
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
-  const child = warm?.child || spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...args], { ...launchOptions(secret), detached: processGroup });
+  let child = warm?.child;
+  if (placement) {
+    const { env } = launchOptions(secret);
+    // Only a long-lived token may leave this machine; a login folder has a rotating key and stays here.
+    if (env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_BASE_URL) child = await placement.launch({ args: buildArgs(placement), env, detached: processGroup });
+    else placement.release();
+    if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
+      subLease.release();
+      subLease = claudePool.acquire({ convId });
+    }
+    if (!ownsStart()) { // stopped while the host was answering
+      const abandoned = placement;
+      if (child) { child.once('close', () => abandoned.finish({}).catch(() => {})); child.kill('SIGTERM'); }
+      asks?.close();
+      agentFileRoutes.delete(fileToken);
+      subLease?.release();
+      closeStatus();
+      return;
+    }
+    if (child) agentFileRoutes.get(fileToken).remote = placement;
+    else placement = null;
+  }
+  child ||= spawn('/usr/bin/nice', ['-n', '10', ...(jailed || []), agent.resolvedBin, ...buildArgs(null)], { ...launchOptions(secret), detached: processGroup });
   if (task.telegramVoice) {
     delete task.telegramVoice; // Persist the materialized prompt, not a pending media download.
     persistJob(jobKey, task);
@@ -3976,7 +4045,7 @@ async function runTaskBody(task) {
       jobObj.unackedUserMsgIds.add(uuid);
       jobObj.waitingForBackground = false;
       try {
-        child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: text } })}\n`);
+        child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: placement ? placement.toRemote(text) : text } })}\n`);
       } catch {
         jobObj.unackedUserMsgIds.delete(uuid);
         return false;
@@ -4010,6 +4079,7 @@ async function runTaskBody(task) {
       liveTranscript.bind(jobId, id);
       if (showLive) logBrief(id);
       subLease?.bind(id);
+      placement?.bind(id);
       orchestra.initLeader(task.orchestra, id);
       const route = agentFileRoutes.get(fileToken);
       if (route) route.convId = id;
@@ -4058,7 +4128,7 @@ async function runTaskBody(task) {
   if (useLiveStdin && initialUserUuid) {
     jobObj.unackedUserMsgIds.add(initialUserUuid);
     try {
-      child.stdin.write(`${JSON.stringify({ type: 'user', uuid: initialUserUuid, message: { role: 'user', content: prompt } })}\n`);
+      child.stdin.write(`${JSON.stringify({ type: 'user', uuid: initialUserUuid, message: { role: 'user', content: placement ? placement.toRemote(prompt) : prompt } })}\n`);
     } catch {}
   }
 
@@ -4150,8 +4220,9 @@ async function runTaskBody(task) {
     stdoutLineBuf += chunk.toString('utf8');
     let nl;
     while ((nl = stdoutLineBuf.indexOf('\n')) !== -1) {
-      const line = stdoutLineBuf.slice(0, nl).trim();
+      let line = stdoutLineBuf.slice(0, nl).trim();
       stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+      if (placement) line = line.replaceAll(placement.cwd, cwd); // the owner sees the paths of this machine
       if (!line || asks?.feed(line)) continue;
       try {
         proof?.run.line(line);
@@ -4174,6 +4245,13 @@ async function runTaskBody(task) {
     child.on('close', (code) => resolve(code));
     child.on('error', (err) => { stderrBuf += `\n${err.message}`; resolve(1); });
   });
+  if (placement) { // commits and files come home before anything looks at the worktree
+    jobObj.finishing = true;
+    const notice = await placement.finish({ convId: acc.convId || convId, claudeDir: subLease?.sub.configDir || path.join(HOME, '.claude') });
+    if (notice) remoteNotices.push(notice);
+  }
+  const remoteText = [...new Set(remoteNotices.map(remoteNotice))].join('\n');
+  if (remoteText) await tgSend(chatId, threadId, remoteText).catch(() => null);
 
   asks?.close();
   clearInterval(typingInterval);
@@ -4238,7 +4316,7 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
+    await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);

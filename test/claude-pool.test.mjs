@@ -199,7 +199,7 @@ test('released leases are idempotent and the pin table is bounded', () => {
 test('the bot wires the pool into spawn, exit handling, status and env', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
-  assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId \}\)/, 'chosen per process, resumed by the session id');
+  assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId, only: placement\?\.accounts \}\)/, 'chosen per process, resumed by the session id');
   assert.match(src, /agentEnv\(\{[^\n]*\}, agent\.id, subLease\?\.sub\)/, 'the account environment reaches the spawn');
   assert.match(src, /subLease\.bind\(id\)|subLease\?\.bind\(id\)/, 'a new session id is pinned');
   assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, limitHold\?\.until \?\? quota\.until\)/, 'a limit error marks the account');

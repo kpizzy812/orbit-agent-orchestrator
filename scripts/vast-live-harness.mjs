@@ -96,7 +96,7 @@ async function runLeader(text, meta = {}, cwd = path.join(projects, 'control')) 
   // By default the run uses the host's own Claude config (its user-level MCP servers, e.g. the bot's second bridge copy), exactly as the bot does.
   // HOST_MCP=0 gives a clean config dir for A/B comparison with the earlier clean runs.
   if (process.env.HOST_MCP === '0') { env.CLAUDE_CONFIG_DIR = path.join(home, 'claude-cfg'); fs.mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true }); }
-  for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM/i.test(k)) delete env[k];
+  for (const k of Object.keys(env)) if (/^AGY_(?!FILE_|CLOUD_CONTRACT)/i.test(k)) delete env[k];
   const rec = { ev: 'leader_run', prompt_chars: prompt.length, context_chars: context.length, tools: {}, errors: 0, argErrors: 0, nameErrors: 0, guardBlocks: 0, browserCalls: 0, turns: 0, resumed: Boolean(convId), asked: text.slice(0, 160), auto: Boolean(meta.automatic) };
   const t0 = Date.now();
   const child = spawn(vast.resolvedBin || 'claude', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });

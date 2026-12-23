@@ -38,7 +38,7 @@ const GIT_ID = ['-c', 'user.name=Orbit', '-c', 'user.email=noreply@users.noreply
 // Root bot.mjs/gateway.mjs/notify-hook.mjs are thin compatibility entry points (systemd units, agent hooks) and ARE exported.
 const EXCLUDE = [/^docs\/(memory|orchestration-plan|scheduler|voice|client-first-run-acceptance)\.md$/, /^docs\/public\//, /^tmp\//, /^data\//,
   /^\.claude\//, /^deploy\/users\.json$/, 
-  /^docs\/ru\/(?:deploy-git|deploy-private|client-first-run-acceptance|owner-queue)\.md$/];  // private operations docs; Russian locale files are public
+  /^docs\/ru\/(?:deploy-git|client-first-run-acceptance|owner-queue)\.md$/];  // private operations docs; Russian locale files are public
 // Public file -> private source. The private README stays the owner's; the public one is written for newcomers.
 const OVERLAY = { 'README.md': 'docs/public/README.md', 'docs/architecture.md': 'docs/public/ARCHITECTURE-public.md' };
 const SECRETS = [/\b\d{8,10}:[\w-]{30,}\b/, /\b(?:sk-|gsk_|ghp_|github_pat_|xox[bp]-|AKIA)[\w-]{16,}/, /-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----/];

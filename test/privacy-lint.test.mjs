@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { inScope, rulesFor, scan } from '../scripts/privacy-lint.mjs';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { inScope, privateProjectNeedles, rulesFor, scan } from '../scripts/privacy-lint.mjs';
 
 test('privacy lint covers distributable files but excludes local state and secrets', () => {
   for (const path of ['bot.mjs', 'scripts/ag', 'test/setup.test.mjs', 'rtc/worker.py',
@@ -40,6 +43,18 @@ test('public references and synthetic fixtures are permitted', () => {
     'a'.repeat(32), 'BOT_TOKEN=FAKE_' + 'X'.repeat(30), 'https://localhost:3000']) {
     assert.deepEqual(rulesFor(line, 'test/example.test.mjs'), []);
   }
+});
+
+test('a local names file feeds the private-name rule (whole words, comments ignored)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'orbit-names-'));
+  const names = join(dir, 'names.txt');
+  writeFileSync(names, '# local list\nAcme Quest  # a game\nxy\nsecret-client\n');
+  const needles = privateProjectNeedles(join(dir, 'missing.json'), names);
+  assert.deepEqual(needles, ['Acme Quest', 'secret-client']);
+  assert.deepEqual(rulesFor('the acme quest backlog', 'docs/a.md', needles), ['private project']);
+  assert.deepEqual(rulesFor('acme questions', 'docs/a.md', needles), []);
+  assert.deepEqual(rulesFor('no names here', 'docs/a.md', needles), []);
+  assert.deepEqual(privateProjectNeedles(join(dir, 'missing.json'), join(dir, 'none.txt')), []);
 });
 
 test('repository privacy lint', () => {

@@ -29,14 +29,19 @@ const fake = /^(?:fake|test|example|dummy|fixture|placeholder|your)[_-]|^(.)\1+$
 
 // Private contour: names of the owner's private projects (from the bot state) must never appear in a distributable
 // file. Read from ORBIT_STATE_FILE, else <repo>/data/state.json; a missing or unreadable state yields no needles.
-export function privateProjectNeedles(file = process.env.ORBIT_STATE_FILE || join(root, 'data', 'state.json')) {
+export function privateProjectNeedles(file = process.env.ORBIT_STATE_FILE || join(root, 'data', 'state.json'), namesFile = process.env.ORBIT_PRIVATE_NAMES_FILE || join(root, 'data', 'private-names.txt')) {
+  let names = [];
   try {
     const projects = JSON.parse(readFileSync(file, 'utf8'))?.privacy?.projects;
-    return Object.keys(projects && typeof projects === 'object' && !Array.isArray(projects) ? projects : {}).filter(name => name.length >= 3);
-  } catch { return []; }
+    names = Object.keys(projects && typeof projects === 'object' && !Array.isArray(projects) ? projects : {});
+  } catch { /* no state: no project needles */ }
+  // Local, never committed list (data/ is git-ignored): one private name per line (games, clients, people, domains,
+  // chat ids...), '#' starts a comment. Matched as whole words, case-insensitive.
+  try { names.push(...readFileSync(namesFile, 'utf8').split('\n').map(line => line.replace(/#.*/, '').trim())); } catch { /* optional */ }
+  return [...new Set(names.filter(name => name.length >= 3))];
 }
 const escapeRe = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-export const mentionsPrivateProject = (line, names) => names.some(name => new RegExp(`(?<![\\w-])${escapeRe(name)}(?![\\w-])`, 'i').test(line));
+export const mentionsPrivateProject = (line, names) => names.some(name => new RegExp(`(?<![\\p{L}\\p{N}_-])${escapeRe(name)}(?![\\p{L}\\p{N}_-])`, 'iu').test(line));
 
 // Keep only rule names, never the matched text or surrounding source.
 export function rulesFor(line, path = '', privateNames = []) {

@@ -92,7 +92,7 @@ async function runModel(task, repo, dir) {
     bin = registry.getExact('claude').resolvedBin || 'claude';
     args = ['-p', task.text, '--output-format', 'stream-json', '--verbose', '--dangerously-skip-permissions', '--model', process.env.CLAUDE_MODEL || 'sonnet'];
     env = { ...process.env, IS_SANDBOX: '1' };
-    for (const k of Object.keys(env)) if (/^AGY_|^PLATFORM|^BOT_TOKEN$|^ANTHROPIC_BASE_URL$|^ANTHROPIC_AUTH_TOKEN$/i.test(k)) delete env[k];
+    for (const k of Object.keys(env)) if (/^AGY_|^BOT_TOKEN$|^ANTHROPIC_BASE_URL$|^ANTHROPIC_AUTH_TOKEN$/i.test(k)) delete env[k];
   } else {
     bin = vast.resolvedBin || 'claude';
     const token = randomBytes(16).toString('hex');
@@ -101,7 +101,7 @@ async function runModel(task, repo, dir) {
       bridgePath: mode === 'contract' ? path.join(root, 'scripts', 'agent-bridge.mjs') : null });
     env = vastAgentEnv({ ...process.env, ...(mode === 'contract' ? { AGY_FILE_SOCKET: sock, AGY_FILE_TOKEN: token, AGY_CLOUD_CONTRACT: '1', PROJECTS_DIR: dir } : {}) }, process.env.VAST_ENDPOINT || 'http://127.0.0.1:4100');
     // No production secrets reach the task: drop everything that looks like a credential or bot setting.
-    for (const k of Object.keys(env)) if (k !== 'ANTHROPIC_AUTH_TOKEN' && /^AGY_(?!FILE_|CLOUD_CONTRACT)|^PLATFORM|TOKEN|SECRET|PASSWORD|API_KEY|_KEY$|^BOT_|^OWNER_ID|^TG_|^TELEGRAM|^ORBIT_/i.test(k)) delete env[k];
+    for (const k of Object.keys(env)) if (k !== 'ANTHROPIC_AUTH_TOKEN' && /^AGY_(?!FILE_|CLOUD_CONTRACT)|TOKEN|SECRET|PASSWORD|API_KEY|_KEY$|^BOT_|^OWNER_ID|^TG_|^TELEGRAM|^ORBIT_/i.test(k)) delete env[k];
   }
   const t0 = Date.now();
   const child = spawn(bin, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });

@@ -44,7 +44,6 @@ each step is the restart, and the checks happen afterwards.
 registered by hand in this host's user configs (`~/.claude.json` → `mcpServers.legacy-bridge`,
 `~/.codex/config.toml` → `[mcp_servers.legacy-bridge]`). Bot-launched Claude sessions therefore see the tools twice
 (`mcp__agy-bot__*`, now `mcp__orbit__*`, plus `mcp__legacy-bridge__*`); Codex sessions see them only as `legacy-bridge`.
-The name has nothing to do with the Example Platform platform tools (`other-platform` is a different server).
 
 1. `claude mcp remove -s user legacy-bridge && claude mcp add -s user orbit -- node <checkout>/scripts/agent-bridge.mjs`
 2. In `~/.codex/config.toml` rename the section `[mcp_servers.legacy-bridge]` to `[mcp_servers.orbit]`.
@@ -68,7 +67,7 @@ The host runs `agy-gateway.service` (drop-in `10-restart-recovery.conf`, working
 
 Risk: a wrong drop-in loses restart recovery; two gateways polling one bot token at once (old not stopped) produce
 409 conflicts. `watch_deployment` targets and any scripts naming `agy-gateway.service` must be updated.
-`agy-android-adb-tunnel.service` belongs to the Example Platform emulator setup, not to ORBIT; only its description says AGY.
+Units that only mention AGY in their description but are not part of ORBIT are left alone.
 
 ### 3. Data and config paths, high risk
 

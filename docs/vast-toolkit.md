@@ -18,7 +18,7 @@ Provider order: `BRAVE_API_KEY` → `TAVILY_API_KEY` → self-hosted SearXNG (`S
 Force one with `TOOLKIT_SEARCH_PROVIDER=brave|tavily|searxng`.
 SearXNG: `export SEARXNG_SECRET=$(openssl rand -hex 32); docker compose -f deploy/searxng/docker-compose.yml up -d`.
 
-## Browser (never on the Example Platform master)
+## Browser (never on the main host)
 
 Chromium runs on the Vast instance. Set `BROWSER_MCP=1` for vastproxy: it adds port 8001 to the instance, `serve.sh` installs
 Node, Playwright MCP and Chromium (best effort, logs in `/var/log/playwright-mcp.log`) and starts a TLS + bearer front on 8001.

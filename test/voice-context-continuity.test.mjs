@@ -160,7 +160,7 @@ test('a session the CLI lost is forgotten and the next turn starts new with the 
   assert.equal(h.state.orchestra.convId, null);
   assert.equal(h.api.callSession('call-1'), null);
   const two = await h.say('what is the codeword', 'call-1', 2);
-  const { resumed, prompt } = await h.run(two, 'Example Platform.');
+  const { resumed, prompt } = await h.run(two, 'Nebula.');
   assert.equal(resumed, null);
   assert.match(prompt, /the codeword is nebula/);
   assert.equal(h.state.orchestra.convId, `cli-${two.id}`, 'the new session becomes the leader session');

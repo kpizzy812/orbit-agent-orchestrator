@@ -298,7 +298,7 @@ launched the same day. The pipeline must know the processes of the project it tr
    it. The owner still pays it with one tap from the same message. If the owner prefers it inside the batch, it is a
    one-line change in `side()` plus the manifest hash; it was left out on purpose.
 5. **Not done / residual.** The reward numbers in the config can drift from the project's real table: the playbook
-   should say where the table lives (for the game: `src/shared/rewards.ts`) and the source rejects a severity it
+   should say where the table lives (for example `src/shared/rewards.ts`) and the source rejects a severity it
    does not know, but it does not compare the numbers. Duplicate detection sees only the last 14 days and the first
    200 characters of each report.
 

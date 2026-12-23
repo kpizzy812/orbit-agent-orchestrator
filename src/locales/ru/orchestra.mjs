@@ -496,6 +496,7 @@ export default {
   '✅ The leader now uses the Claude account {account}. The next reply starts a new session.': '✅ Лидер переключён на аккаунт Claude {account}. Следующий ответ начнётся в новой сессии.',
   '[The previous run of this request was cut off by the account limit. Check what was already done before repeating any action.]': '[Прошлый запуск этого запроса оборвался на лимите аккаунта. Прежде чем повторять действия, проверь, что уже сделано.]',
   '🔑 The leader moved to the free Claude account {to}: {from} is at its limit. The recent dialog goes into the new session.': '🔑 Лидер пересажен на свободный аккаунт Claude {to}: {from} упёрся в лимит. Последние реплики переданы в новую сессию.',
+  '🔑 The leader moved to the Claude account {to}: {from} is switched off. The recent dialog goes into the new session.': '🔑 Лидер пересажен на аккаунт Claude {to}: {from} отключён. Последние реплики переданы в новую сессию.',
   'No other allowed provider is available right now.': 'Другого доступного разрешённого провайдера сейчас нет.',
   '⚠️ Could not switch the leader and save state. The previous provider is kept.': '⚠️ Не удалось переключить лидера и сохранить состояние. Оставлен прежний провайдер.',
   'heavy is only available in delegate.': 'heavy доступен только в delegate.',

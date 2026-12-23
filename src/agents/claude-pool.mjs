@@ -9,7 +9,8 @@
 //   CLAUDE_SUB_PRIORITY=personal,work         optional: spend the accounts in this order, the next one only while the
 //                                             previous ones are exhausted; accounts not listed come last
 //   CLAUDE_SUB_DISABLED=work                  optional: never give these accounts to a new session, also when all the
-//                                             others are exhausted; sessions already pinned to them stay there
+//                                             others are exhausted; the bot runs nothing on them: an old session continues
+//                                             as a new one elsewhere, work that waited for their reset is dropped
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -162,6 +163,9 @@ export function createClaudePool({ subs, priority = [], disabled = [], getState,
     enabled,
     get: id => byId.get(id) || null,
     usable: id => byId.has(id) && !off.has(id), // may get new sessions
+    disabled: id => off.has(id),
+    // The session sits on a disabled account: it must not be resumed.
+    disabledFor: convId => off.size > 0 && off.has(store().pins[convId] || locate(convId)),
 
     // Choose the account for a CLI process. convId is the session being resumed (null for a new one).
     // `only`: ids this run may use (a run on another host). A session pinned elsewhere is the caller's check, see accountFor().

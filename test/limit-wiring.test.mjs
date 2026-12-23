@@ -81,7 +81,7 @@ async function glue(over = {}) {
     tg: async (method, body) => { if (method === 'editMessageText') { log.edited.push(body.text); return { ok: true }; } return null; },
     tgSend: async (chat, thread, text) => { log.sent.push(text); return { message_id: 100 + log.sent.length }; },
     t, ...lq, registry: { getExact: () => ({ resolvedBin: '/bin/true' }) },
-    claudePool: { get: () => null, clearExhausted() {} }, spawn: () => { throw new Error('no spawn in tests'); }, agentEnv: () => ({}),
+    claudePool: { get: () => null, clearExhausted() {}, disabled: () => false }, spawn: () => { throw new Error('no spawn in tests'); }, agentEnv: () => ({}),
     runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {}, reseatHeldLeader() {},
     ...over,
   };
@@ -90,6 +90,21 @@ async function glue(over = {}) {
   return { api, deps, log };
 }
 const T = (n, extra = {}) => ({ id: n, jobKey: `k${n}`, chatId: 7, threadId: 0, projectKey: 'p', agentId: 'claude', workdir: '/w', prompt: 'x', displayTitle: `job ${n}`, ...extra });
+
+test('glue: work waiting for a disabled account is dropped before the probe, the rest goes on', async () => {
+  const dropped = [];
+  const { api, deps, log } = await glue({
+    claudePool: { get: () => null, clearExhausted() {}, disabled: id => id === 'off' },
+    seatable: () => false, dropDisabledWork: async (task, account) => { dropped.push([task.id, account]); api.releaseLimitHold(task.jobKey); },
+  });
+  const until = Date.now() + 60 * MIN;
+  api.holdForLimit(T(1), { convId: 'c1', until, limitKind: 'usage', source: 'event', sub: 'off', kind: 'task', label: 'p' });
+  api.holdForLimit(T(2), { convId: 'c2', until, limitKind: 'usage', source: 'event', sub: 'on', kind: 'task', label: 'p' });
+  await api.limitTick();
+  assert.deepEqual(dropped, [[1, 'off']]);
+  assert.deepEqual(Object.keys(deps.state.limitQueue.entries), ['k2']);
+  assert.deepEqual(log.started, []);
+});
 
 test('glue: simultaneous pauses make ONE summary message, later changes edit it', async () => {
   const { api, deps, log } = await glue();

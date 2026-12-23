@@ -1724,7 +1724,10 @@ function moveLeader(id) {
 
 function announceLeaderMove(from, to) {
   const s = state.orchestra;
-  tgSend(s.chatId, s.threadId, t('🔑 The leader moved to the free Claude account {to}: {from} is at its limit. The recent dialog goes into the new session.', { to, from }))
+  const text = claudePool.disabled(from)
+    ? t('🔑 The leader moved to the Claude account {to}: {from} is switched off. The recent dialog goes into the new session.', { to, from })
+    : t('🔑 The leader moved to the free Claude account {to}: {from} is at its limit. The recent dialog goes into the new session.', { to, from });
+  tgSend(s.chatId, s.threadId, text)
     .catch(() => null);
 }
 
@@ -1733,8 +1736,24 @@ function reseatHeldLeader() {
   const held = heldLeaderTurn();
   if (!held || drainingForRestart) return;
   const from = claudePool.limitFor({ convId: state.orchestra.convId }).subId || limitStore(state).entries[LEADER_KEY]?.sub;
-  const to = from && claudePool.exhaustedUntil(from) ? claudePool.freeSub(from) : null;
+  // From a disabled account the leader leaves at once, also when the others are limited: it then waits on one of them.
+  const off = Boolean(from) && claudePool.disabled(from);
+  const to = off ? claudePool.freeSub() || claudePool.limitFor({}).subId
+    : from && claudePool.exhaustedUntil(from) ? claudePool.freeSub(from) : null;
   if (to && moveLeader(to)) announceLeaderMove(from, to);
+}
+
+// Work that waited for the reset of an account that is now disabled is not started. The session file stays.
+async function dropDisabledWork(task, account) {
+  releaseLimitHold(task.jobKey);
+  skipUnstartedTask(task.jobKey);
+  saveStateNow();
+  scheduleLimitSummary(500);
+  const text = t('⏹ Not started: this task was waiting for the Claude account {account}, which is switched off. It is removed from the queue; the session dialog is kept. Send the request again if it is still needed.', { account });
+  await tgSend(task.chatId, task.threadId, text).catch(() => null);
+  if (task.orchestra && !task.orchestra.superseded) {
+    await orchestra.finish(task, task.explicitConvId || null, text, false, 'stopped').catch(error => console.error('Orchestra completion:', error.message));
+  }
 }
 
 const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
@@ -1903,6 +1922,7 @@ function recordProbeUsage(agent, out, code, startedAt, sub) {
 // current usage windows. Only Claude has one; other agents are resumed on the clock alone.
 function probeLimit(entry) {
   if (entry.agentId !== 'claude') return Promise.resolve({ ok: true });
+  if (entry.sub && claudePool.disabled(entry.sub)) return Promise.resolve({ ok: false });
   const agent = registry.getExact('claude');
   if (!agent?.resolvedBin) return Promise.resolve({ ok: false });
   const sub = entry.sub ? claudePool.get(entry.sub) : null;
@@ -1958,6 +1978,10 @@ async function limitTick() {
       if (!limitHeld.has(e.jobKey) && !startingJobs.has(e.jobKey) && state.jobs[e.jobKey]?.active?.id !== e.taskId) delete limitStore(state).entries[e.jobKey];
     }
     reseatHeldLeader();
+    for (const e of waitingEntries(state)) { // before the probe: it would already spend the disabled account
+      const task = e.agentId === 'claude' && e.sub && claudePool.disabled(e.sub) ? limitHeld.get(e.jobKey) : null;
+      if (task && !seatable(task)) await dropDisabledWork(task, e.sub);
+    }
     const out = await runLimitTick(state, {
       cfg: LIMIT_CFG, save: () => saveStateNow(), probe: probeLimit, resume: resumeLimited,
       probeOk: (e) => { if (e.sub) claudePool.clearExhausted(e.sub); clearQuotaHold(state, e.agentId); },
@@ -3770,6 +3794,24 @@ async function runTaskBody(task) {
       codexRolloutExists(ENV.CODEX_HOME || path.join(HOME, '.codex'), convId) === false) {
     console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'preflight' }));
     prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
+    convId = null;
+  }
+  // A disabled account (CLAUDE_SUB_DISABLED) runs nothing, also for sessions that started on it.
+  if (agent.id === 'claude' && convId && claudePool.disabledFor(convId)) {
+    const from = claudePool.limitFor({ convId }).subId;
+    const waited = limitStore(state).entries[jobKey]?.status === 'waiting' || task.quotaContinuation;
+    if (seatable(task)) {
+      const to = claudePool.freeSub() || claudePool.limitFor({}).subId;
+      if (leaderAccount.seat(to)) {
+        Object.assign(task, reseatTask(task));
+        ({ prompt } = task);
+        announceLeaderMove(from, to);
+      }
+    } else if (waited) return dropDisabledWork(task, from);
+    else {
+      Object.assign(task, { prompt: freshThreadPrompt(task.prompt, loadTranscript(convId, DATA_DIR).slice(-4)), explicitConvId: null, resumeAfterRestart: false });
+      ({ prompt } = task);
+    }
     convId = null;
   }
   // The leader's account is at its limit and another one is free: a new leader session there instead of a queue.

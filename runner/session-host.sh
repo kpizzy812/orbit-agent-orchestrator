@@ -187,7 +187,7 @@ node) # <version>: official build into the runner folder, checked against the pu
   [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad version" 64
   [ "$("$root/bin/node" -v 2>/dev/null)" = "$1" ] && { echo "node $1"; exit 0; }
   dist=https://nodejs.org/dist/$1 file=node-$1-linux-x64.tar.xz
-  tmp=$(mktemp -d "$root/home/node.XXXXXX") && cd "$tmp" || die "cannot write to the runner folder"
+  mkdir -p "$root/home" && tmp=$(mktemp -d "$root/home/node.XXXXXX") && cd "$tmp" || die "cannot write to the runner folder"
   curl -fsS -O "$dist/$file" -O "$dist/SHASUMS256.txt" && grep " $file\$" SHASUMS256.txt | sha256sum -c --quiet \
     && mkdir node && tar -xJf "$file" -C node --strip-components=1 || die "node was not downloaded"
   mkdir -p "$root/bin" && rm -rf -- "${root:?}/bin/node-dist" && mv node "$root/bin/node-dist" && cd / && rm -rf -- "$tmp"

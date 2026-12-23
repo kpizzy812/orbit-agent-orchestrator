@@ -2,6 +2,7 @@ export default {
   'Project card: what is live, branches, approvals, owner decisions': 'Карточка проекта: что у пользователей, ветки, согласования, решения',
   'Record a feature launch (private chat only)': 'Зафиксировать запуск фичи (только в личном чате)',
   'Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.': 'Рабочее пространство: ты уже в подготовленной папке и ветке (их выбрал бот). Не создавай git worktree и не клонируй репозиторий рядом без прямой просьбы пользователя. Если изоляция действительно нужна — только в {root}/<проект>/<имя>, и удали её (git worktree remove --force <путь>) сразу после коммита и пуша. Не оставляй worktree в {PROJECTS_DIR} и .claude/worktrees, не ставь зависимости в лишних копиях.',
+  'Checks: run tests, builds and linters as the last command of a call and do not cut their output with | tail, | head or | grep, so that their own exit code is visible. If the output is long, write it to a file and then read the end of the file; if a pipe is really needed, start with set -o pipefail. A hidden exit code counts as not verified.': 'Проверки: запускай тесты, сборки и линтеры последней командой вызова и не обрезай их вывод через | tail, | head или | grep, чтобы был виден их собственный код выхода. Если вывод длинный, запиши его в файл и потом прочитай конец файла; если без конвейера не обойтись, начни с set -o pipefail. Скрытый код выхода считается непроверенным результатом.',
   'Orbit: check BOT_TOKEN and OWNER_ID. First install: npm run setup. Diagnostics: npm run doctor.': 'Orbit: проверь BOT_TOKEN и OWNER_ID. Первая установка: npm run setup. Диагностика: npm run doctor.',
   'The folder is not registered as a project worktree.': 'Папка не зарегистрирована как worktree проекта.',
   '🌿 This is not a Git repository.': '🌿 Это не Git-репозиторий.',
@@ -587,4 +588,14 @@ export default {
   'Bot settings and Vast / Hugging Face keys': 'Настройки бота и ключи Vast / Hugging Face',
   "The Claude CLI was not found on this server.": "Claude CLI не найден на этом сервере.",
   "Channel assistant: news cards, rewrite, publish": "Помощник канала: карточки новостей, переписывание, публикация",
+  '⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.': '⚠️ [{tag}] Прошлую сессию не удалось продолжить. Выполняю задачу в новой сессии.',
+  // Inbox (/inbox)
+  '📥 Inbox': '📥 Входящие',
+  '📥 Inbox · needs you: {n}': '📥 Входящие · ждут тебя: {n}',
+  'Inbox: what needs you, what runs, what is ready': 'Входящие: что ждёт тебя, что в работе, что готово',
+  '✓ Done': '✓ Готово',
+  'Marked as read: {n}': 'Прочитано: {n}',
+  'Already handled': 'Уже обработано',
+  '🔐 No pending approvals.': '🔐 Нет ожидающих согласований.',
+  'Orchestrator': 'Оркестратор',
 };

@@ -1,0 +1,11 @@
+{"type": "thread.started", "thread_id": "thread-1"}
+{"type": "turn.started"}
+{"type": "item.started", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'npm test'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "/bin/bash -lc 'npm test'", "aggregated_output": "# tests 1\n# pass 1\n# fail 0\n", "exit_code": 0, "status": "completed"}}
+{"type": "item.started", "item": {"id": "item_2", "type": "command_execution", "command": "/bin/bash -lc 'npm run build'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_2", "type": "command_execution", "command": "/bin/bash -lc 'npm run build'", "aggregated_output": "", "exit_code": 3, "status": "failed"}}
+{"type": "item.started", "item": {"id": "item_3", "type": "command_execution", "command": "/bin/bash -lc 'npm test 2>&1 | tail -3'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_3", "type": "command_execution", "command": "/bin/bash -lc 'npm test 2>&1 | tail -3'", "aggregated_output": "# duration_ms 174\n", "exit_code": 0, "status": "completed"}}
+{"type": "item.started", "item": {"id": "item_4", "type": "command_execution", "command": "/bin/bash -lc 'npm run lint'", "aggregated_output": "", "exit_code": null, "status": "in_progress"}}
+{"type": "item.completed", "item": {"id": "item_4", "type": "command_execution", "command": "/bin/bash -lc 'npm run lint'", "aggregated_output": "", "exit_code": null, "status": "declined"}}
+{"type": "turn.completed", "usage": {}}

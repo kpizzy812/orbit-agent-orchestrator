@@ -124,8 +124,11 @@ test('unexpected STT errors stay private', async () => {
 import { execFileSync } from 'node:child_process';
 const longAudio = (name, seconds) => {
   const f = path.join(dir, name);
-  // Noisy tone so the Opus file is large (>500 KB) like a long real recording.
-  execFileSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', `anoisesrc=d=${seconds}:c=pink:r=48000`, '-c:a', 'libopus', '-b:a', '64k', f]);
+  // Noise keeps the Opus file large (>500 KB) like a long real recording. Only 20 s are encoded and then repeated without
+  // re-encoding: encoding all 16 minutes looked like a hang on a loaded machine.
+  const piece = path.join(dir, `piece-${name}`), quiet = { stdio: ['ignore', 'pipe', 'pipe'], timeout: 60_000 };
+  execFileSync('ffmpeg', ['-v', 'error', '-nostdin', '-y', '-f', 'lavfi', '-i', 'anoisesrc=d=20:c=pink:r=48000', '-c:a', 'libopus', '-b:a', '64k', piece], quiet);
+  execFileSync('ffmpeg', ['-v', 'error', '-nostdin', '-y', '-stream_loop', '-1', '-i', piece, '-t', String(seconds), '-c', 'copy', f], quiet);
   return f;
 };
 

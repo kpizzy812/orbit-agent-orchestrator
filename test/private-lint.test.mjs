@@ -10,12 +10,17 @@ test('private project names come from the bot state and never from anywhere else
   try {
     const state = join(tmp, 'state.json');
     writeFileSync(state, JSON.stringify({ privacy: { projects: { 'north-star': {}, ab: {}, 'shop.api': { granted: true } } } }));
-    assert.deepEqual(privateProjectNeedles(state).sort(), ['north-star', 'shop.api']);
-    assert.deepEqual(privateProjectNeedles(join(tmp, 'missing.json')), []);
+    // Both sources are explicit: the defaults read this checkout's data/ folder, which must not decide the result.
+    const none = join(tmp, 'no-names.txt');
+    assert.deepEqual(privateProjectNeedles(state, none).sort(), ['north-star', 'shop.api']);
+    assert.deepEqual(privateProjectNeedles(join(tmp, 'missing.json'), none), []);
+    const names = join(tmp, 'names.txt');
+    writeFileSync(names, '# comment\nblue-harbor  # note\nab\n');
+    assert.deepEqual(privateProjectNeedles(state, names).sort(), ['blue-harbor', 'north-star', 'shop.api']);
     writeFileSync(state, '{broken');
-    assert.deepEqual(privateProjectNeedles(state), []);
+    assert.deepEqual(privateProjectNeedles(state, none), []);
     writeFileSync(state, JSON.stringify({ privacy: { projects: ['x'] } }));
-    assert.deepEqual(privateProjectNeedles(state), [], 'an array is not a project map and must not crash');
+    assert.deepEqual(privateProjectNeedles(state, none), [], 'an array is not a project map and must not crash');
   } finally { rmSync(tmp, { recursive: true, force: true }); }
 });
 

@@ -1,0 +1,8 @@
+{"type": "init", "session_id": "s-1", "model": "m"}
+{"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t1", "parameters": {"command": "npm test"}}
+{"type": "tool_result", "tool_id": "t1", "status": "success", "output": "# pass 1\n# fail 0"}
+{"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t2", "parameters": {"command": "npm run build"}}
+{"type": "tool_result", "tool_id": "t2", "status": "success", "output": "Command exited with code: 3"}
+{"type": "tool_use", "tool_name": "run_shell_command", "tool_id": "t3", "parameters": {"command": "npm run lint"}}
+{"type": "tool_result", "tool_id": "t3", "status": "success", "output": ""}
+{"type": "result", "status": "success"}

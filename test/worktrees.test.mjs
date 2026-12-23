@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { useWorktreesRoot } from './worktree-root.mjs';
 import {
   createTopicWorktree, removeTopicWorktree, sweepWorktrees, worktreeList, isLinkedWorktreeDir, isMergedIntoDefault, worktreesRoot,
 } from '../src/agents/git-workspaces.mjs';
 
 function setup(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wt-'));
-  process.env.AGY_WORKTREES_DIR = path.join(home, 'wt');
-  t.after(() => { delete process.env.AGY_WORKTREES_DIR; fs.rmSync(home, { recursive: true, force: true }); });
+  useWorktreesRoot(t, path.join(home, 'wt'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const repo = path.join(home, 'repo');
   fs.mkdirSync(repo);
   const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();

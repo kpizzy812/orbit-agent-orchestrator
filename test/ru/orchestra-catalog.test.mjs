@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { runtimeCatalog } from './catalog.mjs';
 
 const dir = new URL('../../src/locales/ru/', import.meta.url);
 const skip = !fs.existsSync(dir);
@@ -12,8 +13,7 @@ const files = [...list('src/orchestra'), ...list('src/hosted'), ...list('src/voi
 const CALL = /(?<![\w.$])(t|data|langData)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.)*`)/g;
 
 test('every t()/data() key of the orchestra, hosted and voice files is in the ru catalog', { skip }, async () => {
-  const catalog = {};
-  if (!skip) for (const f of ['orchestra', 'voice', 'hosted']) Object.assign(catalog, (await import(new URL(`${f}.mjs`, dir).href)).default);
+  const catalog = await runtimeCatalog();
   const missing = [];
   let seen = 0;
   for (const file of files) {

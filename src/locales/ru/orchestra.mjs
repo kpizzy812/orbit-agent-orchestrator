@@ -253,6 +253,8 @@ export default {
   "The publication is waiting for your confirmation.": "Публикация ждёт вашего подтверждения.",
   "There is a new approval. Check the card in Telegram.": "Есть новое согласование. Проверьте карточку в Telegram.",
   "The request is unavailable.": "Заявка недоступна.",
+  "Already decided.": "Уже решено, повторно не выполняется.",
+  "Already in progress.": "Уже выполняется.",
   "The button is outdated. Open /orchestrator again.": "Кнопка устарела. Открой /orchestrator заново.",
   "The orchestrator and timers are off. Executors that are already running were not stopped.": "Оркестратор и таймеры выключены. Уже запущенные исполнители не остановлены.",
   "Yes, stop": "Да, остановить",

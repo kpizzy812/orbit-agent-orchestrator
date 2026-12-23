@@ -1,7 +1,7 @@
 // Gateway requests are not trusted merely because they arrived over IPC:
 // a worker executes arbitrary code for its owner, so every request is scoped here.
 const CHAT_METHODS = new Set([
-  'sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'deleteMessage',
+  'sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'editMessageReplyMarkup', 'deleteMessage',
   'sendDocument', 'sendPhoto', 'getChat',
 ]);
 const ADMIN_TOPIC_METHODS = new Set([

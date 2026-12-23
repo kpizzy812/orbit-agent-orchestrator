@@ -533,6 +533,7 @@ test('busy workspace queues a confirmed approval and starts it automatically; ot
   await tool(deployRequest);
   activeJobs.set('topic:busy',{cwd:'/projects/app',task:{}});
   let view;
+  hooks.edit=(_,id,p)=>{ if(id===12) view=p; }; // the pressed card itself is edited in place with retries
   const errors=[];
   const original=console.error;
   console.error=line=>errors.push(String(line));

@@ -8,7 +8,7 @@ const paths = new Set(['files/my-file']);
 const authorize = (method, payload) => authorizeWorkerRequest(123, method, payload, files, callbacks, paths);
 
 test('restricts all chat methods to the worker owner in a private chat', () => {
-  for (const method of ['sendMessage', 'sendRichMessage', 'sendPhoto', 'sendDocument', 'sendChatAction', 'editMessageText', 'deleteMessage', 'getChat']) {
+  for (const method of ['sendMessage', 'sendRichMessage', 'sendPhoto', 'sendDocument', 'sendChatAction', 'editMessageText', 'editMessageReplyMarkup', 'deleteMessage', 'getChat']) {
     assert.equal(authorize(method, { chat_id: 123 }), true, method);
     assert.equal(authorize(method, { chat_id: 456 }), false, method);
     assert.equal(authorize(method, { chat_id: -123 }), false, method);

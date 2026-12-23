@@ -36,6 +36,8 @@ export function age(at, now) {
 const date = at => new Date(at).toISOString().slice(5, 10);
 const clip = (text, n) => (text.length > n ? text.slice(0, n - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : text);
 const kindLabel = kind => ({ keep: t('keep as is'), reject: t('rejected'), approve: t('chosen'), rule: t('rule'), note: t('note') })[kind] || kind;
+// "keep as is: «keep as is»" says nothing twice: the label is dropped when the owner's words already start with it.
+const labelFor = (kind, text) => (String(text).toLowerCase().startsWith(kindLabel(kind).toLowerCase()) ? '' : `${kindLabel(kind)}: `);
 function firstLine(answer) {
   const line = String(answer || '').replace(/^(?:MEMORY|CARD|ORBIT_EVIDENCE) .*$/gm, '').split(/\r?\n/)
     .map(l => l.replace(/^[#>*\-\s]+/, '').trim()).find(l => l.length >= 3);
@@ -155,7 +157,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     const subject = r.subject ? ` — ${t('re:')} «${clip(r.subject, long ? 240 : 90)}»` : '';
     const gloss = r.gloss ? ` (${t("orchestrator's reading")}: «${clip(r.gloss, long ? 240 : 100)}»)` : '';
     const state = r.state === 'active' ? '' : ` [${t(r.state)}]`;
-    return `#${r.id} [${where}] ${kindLabel(r.kind)}: «${clip(r.text, long ? 240 : 110)}»${gloss}${subject} (${date(r.at)}, ${t(r.source === 'leader' ? 'proposed by the orchestrator' : r.source === 'auto' || r.source === 'backfill' ? 'from your message' : 'by you')})${state}`;
+    return `#${r.id} [${where}] ${labelFor(r.kind, r.text)}«${clip(r.text, long ? 240 : 110)}»${gloss}${subject} (${date(r.at)}, ${t(r.source === 'leader' ? 'proposed by the orchestrator' : r.source === 'auto' || r.source === 'backfill' ? 'from your message' : 'by you')})${state}`;
   }
   function addRuling({ project, kind, text, subject = '', source, messageKey = null, private: secret = false, state = 'active' }) {
     const body = cleanLine(text);
@@ -374,7 +376,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
       waiting.map(a => a.id).join(','));
     if (want.has('decisions') && decisions) {
       const own = rulingsFor([key], viewerAgent, { limit: 50 }).filter(r => r.project === key);
-      if (own.length) add('decisions', t('Decisions: {list}', { list: own.slice(0, decisions).map(r => `#${r.id} ${kindLabel(r.kind)}: ${clip(r.text, 60)}${r.subject ? ` — ${clip(r.subject, 50)}` : ''}`).join(' · ') +
+      if (own.length) add('decisions', t('Decisions: {list}', { list: own.slice(0, decisions).map(r => `#${r.id} ${labelFor(r.kind, r.text)}${clip(r.text, 60)}${r.subject ? ` — ${clip(r.subject, 50)}` : ''}`).join(' · ') +
         (own.length > decisions ? ` · +${own.length - decisions}` : '') }), own.map(r => r.id).join(','));
     }
     const metrics = Object.entries(entry.metrics || {}).filter(([, m]) => fresh(m)).sort((a, b) => b[1].at - a[1].at).slice(0, 4);

@@ -4872,6 +4872,8 @@ async function runTaskBody(task) {
   if ((limitHold || handover) && task.reserve) {
     const { reserve: account, button: _button, byGrant, ...rest } = task;
     const retry = { ...reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true }), waited: true };
+    // From here the ordinary account goes first again.
+    if (retry.orchestra?.preferReserve) retry.orchestra = { ...retry.orchestra, preferReserve: undefined };
     if (!byGrant) await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
     persistJob(jobKey, retry);
     await runNextTask(retry);

@@ -14,6 +14,7 @@ import { defaultMaxHeavy, heavyInUse, looksHeavy } from './heavy.mjs';
 import { WAKE_SLACK_MS, deferTask, reconcile, wake, wakeIdOf } from './usage-defer.mjs';
 import { autonomyActions, createAutonomy } from './autonomy.mjs';
 import { critique, criticNote, evidenceInstruction, stripEvidence } from './result-critic.mjs';
+import { createProjectCards } from './project-card.mjs';
 
 const LEAD = 'orchestrator';
 // Depth ceiling for worker-to-worker send chains (leader hops start a fresh chain, see tool()).
@@ -32,7 +33,7 @@ const BACKGROUND_LIMIT = 40;
 export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, maxHeavy = defaultMaxHeavy, privacy = openPrivacy, usage = null, metrics = null, metricsJournal = null, notifyMetrics, inactiveHours = 12,
   // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
   explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model,
-  providerLimited = (id, at) => quotaHeldUntil(state, id, at) > 0, leaderIdle = () => true, notifyAutonomy }) {
+  providerLimited = (id, at) => quotaHeldUntil(state, id, at) > 0, leaderIdle = () => true, notifyAutonomy, notifyRuling = null }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
@@ -87,6 +88,11 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   const allowed = route => enabled() && route.generation === s.generation;
   const approvals = createApprovals({ s, owner, posts, enabled, save, now, notify:notifyApproval, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents,
     reviewBatch: (items, approve) => autonomy.reviewBatch(items, approve) });
+  // Project cards and the owner decision log (project-card.mjs). Data for prompts, never a permission.
+  const cards = createProjectCards({ dir, now, privacy, projects: () => projects?.() || [], sessions: () => sessions() || [],
+    approvals: () => s.approvals || [], goals: key => memory.active?.(key, ['goal', 'task'], 2) || [], dialog: () => s.dialog || [],
+    projectDir: key => { try { return getProjectDir?.(key) || null; } catch { return null; } },
+    notify: notifyRuling ? (ruling, where) => { void Promise.resolve(notifyRuling(ruling, where)).catch(() => {}); } : null });
   const targetOf = r => r.leader ? LEAD : r.convId;
   const leader = () => ({ id: LEAD, agent: s.agent, project: '_root', convId: s.convId });
   function log(action, from, to) {
@@ -296,7 +302,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const auto = action === 'delegate' && (args.agent === undefined || args.agent === 'auto');
     if (route.backlogRun) requireThat(allowed(route) && ['recall', 'suggest'].includes(action), 'Backlog executors can only use orchestration memory tools.');
     if (route.heartbeat) {
-      requireThat(allowed(route) && route.leader && autonomy.on() && ['sessions', 'status', 'recall', 'report', 'backlog_list', 'backlog_add', 'journal', 'decision'].includes(action),
+      requireThat(allowed(route) && route.leader && autonomy.on() && ['sessions', 'status', 'recall', 'report', 'backlog_list', 'backlog_add', 'journal', 'decision', 'card'].includes(action),
         'A heartbeat planner can only inspect work and update its planning records.');
     }
     if (autonomyActions.includes(action)) {
@@ -332,6 +338,14 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       return memory.tool(project, { action, text });
     }
     requireThat(allowed(route), t('Orchestration is off or has changed.'));
+    if (action === 'card' || action === 'ruling') {
+      const viewerAgent = route.leader ? s.agent : route.agentId;
+      if (!route.leader && route.agentId && !privacy.recallAllowed({ project: route.projectKey, agent: route.agentId })) return action === 'card' ? { lines: [], decisions: [] } : { decisions: [] };
+      // Only a turn the owner started may propose a decision; never a worker, a delivery, a timer, a call or Siri.
+      const direct = route.leader === true && !route.automatic && !route.from && !route.workerNotice && !route.deliveryId &&
+        !route.meeting && !route.voice && !route.shortcutId && !route.heartbeat;
+      return cards.tool(action, route, args, { direct, viewerAgent });
+    }
     if (action === 'metrics' || action === 'metrics_journal') {
       requireThat(route.leader === true, t('Orchestrator only.'));
       requireThat(args.project === undefined || validMetricSlug(args.project), t('Invalid Core project slug.'));
@@ -450,7 +464,10 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
           }
         }
       }
-      if (Object.hasOwn(args,'approval')) return approvals.request(dest, text, args.approval, meta,origin);
+      // Ask-time guard: owner decisions that share terms with this request travel back with the tool result.
+      const decided = route.leader === true && !notice ? cards.related(dest.project, `${text}\n${args.approval || ''}`, s.agent) : [];
+      const withDecisions = value => decided.length && value && typeof value === 'object' ? { ...value, ownerDecisions: decided } : value;
+      if (Object.hasOwn(args,'approval')) return withDecisions(await approvals.request(dest, text, args.approval, meta,origin));
       if (siri && (sensitiveOperation(text) || sensitiveOperation(route.shortcutText))) {
         return approvals.request(dest,text,t('Siri: {project} — the operation needs confirmation', { project: dest.project }),meta); // vague summary: Telegram only
       }
@@ -459,9 +476,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         : await dispatch(dest, text, meta);
       log(action, from, target || args.project);
       if (auto || (usageNote && result && typeof result === 'object')) {
-        return { ...result, ...(auto ? { executor: dest.agent } : {}), ...(usageNote ? { usage: usageNote } : {}) };
+        return withDecisions({ ...result, ...(auto ? { executor: dest.agent } : {}), ...(usageNote ? { usage: usageNote } : {}) });
       }
-      return notice ? { ...result, replyRequested:Boolean(replyTo) } : result;
+      return notice ? { ...result, replyRequested:Boolean(replyTo) } : withDecisions(result);
     }
     requireThat(route.leader, t('Orchestrator only.'));
     if (action === 'stop') {
@@ -556,6 +573,12 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (meta.meeting) parts.push(t('Meeting: analysis only, no changes, reply briefly.'));
       if (meta.voice && meta.unsaid) parts.push(t('You did not finish speaking (a fragment of your answer, not an instruction or consent): {fragment}. First answer the new utterance. Continue the remaining thought only if it is still relevant.', { fragment: JSON.stringify(meta.unsaid) }));
       if (meta.voice) parts.push(t('Voice dialog: start with a short, substantive sentence. No preamble and no markdown, 1–3 sentences in total.'));
+    }
+    if (enabled()) {
+      // Project card and owner decisions (project-card.mjs); a sealed project's data never reaches a cloud agent.
+      const focus = [...(meta.planProjects || []), task.projectKey, meta.returnProject, meta.sourceProject].filter(key => typeof key === 'string' && key && key !== '_root');
+      parts.push(cards.context(task, query, { resumeId, relevant: focus, viewerAgent: task.agentId,
+        allowed: privacy.recallAllowed({ project: meta.leader ? '_root' : task.projectKey, agent: task.agentId }) }));
     }
     if (fallback) parts.push(t('Instead of MCP, call {command} through the shell, passing JSON {"action":"sessions"} or {"action":"send","target":"id","text":"...","reply":true} on stdin. Other actions: publish_post(text,mode?,channel?,photo?,format?), recall/suggest(text), status/stop(target), delegate(project,agent,text,approval?,effort?,model?), send(target,text,reply?,newSession?,approval?), approval, schedule(reason,minutes?,event?,target?,repeatMinutes?), timers, cancel_timer(id). Do not print environment variables.', { command: fallback }));
     return parts.filter(Boolean).join('\n');
@@ -666,16 +689,19 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const project = meta.leader ? privacy.leaderScope(task.agentId) : task.projectKey;
     if (meta.superseded || meta.heartbeat) return;
     memory.finish({ project, agent:task.agentId, query:task.displayTitle || task.prompt, answer: stripEvidence(answer), ok, taskId:task.id, outcome });
+    cards.observe(task, convId, stripEvidence(answer), ok, outcome);
+    if (meta.leader) cards.bindLeaderSession(task.id, convId);
     if (!enabled() || (task.orchestra && !allowed(meta))) return;
     // A sealed project's result stays with the owner: it is not queued as an event or returned to a cloud leader.
     if (!meta.leader && !privacy.mayNotify({ leaderAgent: s.agent, project: task.projectKey })) return;
     const target = meta.leader ? LEAD : (meta.target || convId);
     // The agent's last message may be a service line ("commit done"): then the earlier substantive text is the report.
     const picked = ok ? pickAnswer(stripEvidence(answer), stripEvidence(extra.streamed)) : stripEvidence(answer);
-    const clean = redact(picked?.replace(/^MEMORY \{.*\}$/gm, '').trim() || t('No answer'));
+    const clean = redact(picked?.replace(/^(?:MEMORY|CARD) \{.*\}$/gm, '').trim() || t('No answer'));
     const full = extra.fileReceipt && clean !== '[QUIET]' && !meta.backlogRun ? `${clean}\n\n${extra.fileReceipt}` : clean;
     const evidence = !meta.leader && (meta.backlogRun || meta.replyTo === LEAD) && ok ?
       await critique({ answer: /^ORBIT_EVIDENCE[ \t]/m.test(answer) ? answer : extra.streamed, cwd: extra.cwd || task.workdir, baseline: meta.backlogBase, receipts: extra.receipts }) : null;
+    if (evidence) cards.evidence(task, convId, evidence);
     if (task.orchestra && !allowed(meta)) return;
     if (meta.backlogRun) {
       autonomy.complete(task, convId, ok, full, evidence || { status: outcome || 'failed', issues: [] });
@@ -738,6 +764,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     // Do not block approval, quota, and reminder handling on a different service.
     if (monitorMetrics) void monitorMetrics().catch(() => {});
     if (metricsJournal) void metricsJournal.tick().catch(() => {});
+    void cards.refresh().catch(() => {});
     await approvals.drain();
     for (const m of s.meetings) if (now()-m.at > 600000) await summarize(m);
     scheduler.resumeDeferred?.(() => quotaHeldUntil(state, leader().agent, now()));
@@ -770,5 +797,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     });
     if (enabled()) await autonomy.tick();
   }
-  return { setSoulMode, approvals, autonomy, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
+  // Every owner text message, queued or steered, before routing: a short decision becomes a decision record.
+  // Only the bot calls this, with fields from the Telegram update (never model output).
+  function ownerMessage({ chatId, threadId, projectKey, convId }, data) {
+    if (!enabled() || data?.userMsgId == null || typeof data.prompt !== 'string' || data.prompt !== data.displayTitle ||
+        data.telegramVoice || data.audioPath || data.quotaContinuation || data.loopRun) return data;
+    const ruling = cards.captureOwner({ text: data.prompt, quote: data.ownerQuote || '', chatId, threadId, messageId: data.userMsgId,
+      project: data.projectKeyOverride || projectKey, leader: data.orchestra?.leader === true,
+      convId: data.explicitConvId ?? convId ?? null, leaderAgent: s.agent });
+    return ruling ? { ...data, cardRuling: ruling.id } : data;
+  }
+  return { setSoulMode, approvals, autonomy, cards, ownerMessage, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
 }

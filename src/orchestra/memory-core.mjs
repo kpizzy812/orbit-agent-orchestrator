@@ -621,6 +621,13 @@ export function createMemory(dir, { now = Date.now, log = entry => console.error
       });
     },
     close: () => db.close(),
+    // Read-only: the newest active cards of the given types in one project (project card "next" line).
+    active(project, types = ['goal', 'task'], limit = 3) {
+      const wanted = new Set(Array.isArray(types) ? types : []);
+      return load(scope(project)).filter(i => wanted.has(i.type) && current(i).state === 'active')
+        .sort((a, b) => Number(current(b).pinned) - Number(current(a).pinned) || b.id - a.id)
+        .slice(0, Math.max(0, Math.min(limit, 20))).map(i => ({ id: i.id, type: i.type, text: current(i).text }));
+    },
     finish,
     decisionLaunches,
     review: (project, tab, number, change) => transaction(() => review(project, tab, number, change)),

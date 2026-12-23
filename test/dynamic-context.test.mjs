@@ -70,15 +70,15 @@ test('classifier: structural kinds are certain, words are keyword-level, nothing
 
 test('classifier: Russian words through the locale catalog, with Unicode word boundaries', () => {
   // "the server went down" / "a player complains" / "thanks!" / "go ahead, launch it" / "user sent an image"
-  assert.equal(classifyIntent('сервер упал').kind, 'infra');
-  assert.equal(classifyIntent('игрок жалуется').kind, 'ticket');
-  assert.equal(classifyIntent('спасибо!').kind, 'chatter');
-  assert.notEqual(classifyIntent('давай, запускай').kind, 'chatter');
-  assert.notEqual(classifyIntent('Пользователь прислал изображение').kind, 'ticket');
+  assert.equal(classifyIntent('\u0441\u0435\u0440\u0432\u0435\u0440 \u0443\u043f\u0430\u043b').kind, 'infra');
+  assert.equal(classifyIntent('\u0438\u0433\u0440\u043e\u043a \u0436\u0430\u043b\u0443\u0435\u0442\u0441\u044f').kind, 'ticket');
+  assert.equal(classifyIntent('\u0441\u043f\u0430\u0441\u0438\u0431\u043e!').kind, 'chatter');
+  assert.notEqual(classifyIntent('\u0434\u0430\u0432\u0430\u0439, \u0437\u0430\u043f\u0443\u0441\u043a\u0430\u0439').kind, 'chatter');
+  assert.notEqual(classifyIntent('\u041f\u043e\u043b\u044c\u0437\u043e\u0432\u0430\u0442\u0435\u043b\u044c \u043f\u0440\u0438\u0441\u043b\u0430\u043b \u0438\u0437\u043e\u0431\u0440\u0430\u0436\u0435\u043d\u0438\u0435').kind, 'ticket');
   // "observer" contains "server" letters in Cyrillic? A word inside another word is not a hit.
   assert.equal(mentions('apple pie', 'app'), false);
   assert.equal(mentions('fix app.', 'app'), true);
-  assert.equal(mentions('проект app-v2', 'app'), false);
+  assert.equal(mentions('\u043f\u0440\u043e\u0435\u043a\u0442 app-v2', 'app'), false);
 });
 
 test('roster keeps every running and queued session, the named project and recent ones; the rest is a count', () => {

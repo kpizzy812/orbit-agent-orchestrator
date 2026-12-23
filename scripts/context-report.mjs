@@ -40,8 +40,8 @@ function summarize(dir) {
 
 // Structural meta for a logged text: async results and heartbeats are not owner messages.
 function metaOf(text) {
-  if (/^(?:delivery:|Evidence check|Result|Результат)/m.test(text.slice(0, 200))) return { from: 'worker', automatic: true };
-  if (/^(?:Heartbeat|Heartbeat:|Пульс)/.test(text)) return { heartbeat: true, automatic: true };
+  if (/^(?:delivery:|Evidence check|Result|\u0420\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442)/m.test(text.slice(0, 200))) return { from: 'worker', automatic: true };
+  if (/^(?:Heartbeat|Heartbeat:|\u041f\u0443\u043b\u044c\u0441)/.test(text)) return { heartbeat: true, automatic: true };
   return {};
 }
 

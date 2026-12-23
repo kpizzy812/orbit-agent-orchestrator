@@ -38,8 +38,8 @@ process.exit(off ? 1 : 0);
   const child = spawn(process.execPath, [path.resolve('src/bot/bot.mjs')], {
     cwd: home, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { HOME: home, PATH: process.env.PATH, OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), CLAUDE_BIN: cli,
-      DEFAULT_AGENT: 'claude', ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_BOT_DATA_DIR: dir, AGY_ADMIN_ENV_FILE: path.join(home, 'admin.env'), CLAUDE_SUBSCRIPTIONS: 'first,marc', CLAUDE_SUB_PRIORITY: 'first,marc',
-      CLAUDE_SUB_FIRST_CONFIG_DIR: path.join(home, 'first'), CLAUDE_SUB_MARC_CONFIG_DIR: path.join(home, 'marc') },
+      DEFAULT_AGENT: 'claude', ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_BOT_DATA_DIR: dir, AGY_ADMIN_ENV_FILE: path.join(home, 'admin.env'), CLAUDE_SUBSCRIPTIONS: 'first,second', CLAUDE_SUB_PRIORITY: 'first,second',
+      CLAUDE_SUB_FIRST_CONFIG_DIR: path.join(home, 'first'), CLAUDE_SUB_SECOND_CONFIG_DIR: path.join(home, 'second') },
   });
   t.after(async () => {
     if (child.exitCode === null) await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
@@ -74,16 +74,16 @@ process.exit(off ? 1 : 0);
   const [, cut, moved] = runs();
   assert.equal(cut.account, 'first');
   assert.ok(cut.resume, 'the old session was resumed until the limit showed up');
-  assert.equal(moved.account, 'marc');
+  assert.equal(moved.account, 'second');
   assert.equal(moved.resume, null, 'a new session');
   assert.match(moved.input, /second request/);
   assert.match(moved.input, /blue door/, 'the recent dialog goes along');
-  assert.match(sent.join('\n'), /moved to the free Claude account marc: first is at its limit/);
+  assert.match(sent.join('\n'), /moved to the free Claude account second: first is at its limit/);
   assert.doesNotMatch(sent.join('\n'), /Message queued|will start by itself|on pause/);
 
   // Both limited: the old behaviour, a queue with the account named.
-  fs.writeFileSync(limited, 'first marc');
+  fs.writeFileSync(limited, 'first second');
   sendText('/o third request', 3);
   await waitFor(() => Object.values(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).limitQueue?.entries || {}).some(e => e.status === 'waiting'));
-  await waitFor(() => sent.some(s => /claude \(marc\) 5-hour limit/i.test(s)));
+  await waitFor(() => sent.some(s => /claude \(second\) 5-hour limit/i.test(s)));
 });

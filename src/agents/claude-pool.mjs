@@ -8,6 +8,8 @@
 //   CLAUDE_SUB_<ID>_OAUTH_TOKEN=...           or a long-lived token from `claude setup-token`
 //   CLAUDE_SUB_PRIORITY=personal,work         optional: spend the accounts in this order, the next one only while the
 //                                             previous ones are exhausted; accounts not listed come last
+//   CLAUDE_SUB_DISABLED=work                  optional: never give these accounts to a new session, also when all the
+//                                             others are exhausted; sessions already pinned to them stay there
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -51,6 +53,18 @@ export function parsePriority(env = {}, subs = parseSubscriptions(env).subs) {
   return { priority, errors };
 }
 
+// CLAUDE_SUB_DISABLED -> { disabled, errors }. Ids are matched case-insensitively: a slip here would spend an
+// account that must not be used. Disabling every account is refused.
+export function parseDisabled(env = {}, subs = parseSubscriptions(env).subs) {
+  const disabled = [], errors = [];
+  for (const id of String(env.CLAUDE_SUB_DISABLED || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean)) {
+    if (!subs.some(s => s.id === id)) errors.push(`CLAUDE_SUB_DISABLED: ${ID.test(id) ? `unknown id ${id}` : 'invalid id'}`);
+    else if (!disabled.includes(id)) disabled.push(id);
+  }
+  if (disabled.length === subs.length) return { disabled: [], errors: [...errors, 'CLAUDE_SUB_DISABLED: at least one account must stay enabled'] };
+  return { disabled, errors };
+}
+
 // Environment for one CLI process on the given subscription. `base` already holds the ambient credentials.
 export function applySubscription(base, sub) {
   const e = { ...base };
@@ -74,9 +88,11 @@ export function sessionFileExists(configDir, convId, fsApi = fs) {
 
 // state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n, priority?: [subId] } lives in the bot
 // state. A stored priority (set with the /usage buttons) overrides the configured one; [] means balance by load.
-export function createClaudePool({ subs, priority = [], getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
+export function createClaudePool({ subs, priority = [], disabled = [], getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
   const list = subs.length ? subs : [{ id: DEFAULT_ID, configDir: null, token: null }];
   const byId = new Map(list.map(s => [s.id, s]));
+  const off = new Set(disabled);
+  const enabled = list.filter(s => !off.has(s.id)); // the only accounts a new session may get
   const leases = new Map(); // lease -> sub id; in-flight processes (in memory only, they die with the bot)
   const store = () => {
     const state = getState();
@@ -105,12 +121,14 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
 
   const priorityOrder = () => {
     const saved = store().priority;
-    return [...new Set(Array.isArray(saved) ? saved : priority)].filter(id => byId.has(id));
+    return [...new Set(Array.isArray(saved) ? saved : priority)].filter(id => byId.has(id) && !off.has(id));
   };
 
   function pickNew(only = null) {
     const s = store();
-    const allowed = only ? list.filter(x => only.includes(x.id)) : list;
+    // A run on another host may use only some accounts; a disabled one is never among them.
+    const hosted = only ? enabled.filter(x => only.includes(x.id)) : enabled;
+    const allowed = hosted.length ? hosted : enabled;
     const open = allowed.filter(x => !exhaustedUntil(x.id));
     const preferred = priorityOrder().find(id => open.some(x => x.id === id));
     if (preferred) return { sub: byId.get(preferred), allExhausted: false };
@@ -141,7 +159,9 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
   return {
     subs: list,
     multi: list.length > 1,
+    enabled,
     get: id => byId.get(id) || null,
+    usable: id => byId.has(id) && !off.has(id), // may get new sessions
 
     // Choose the account for a CLI process. convId is the session being resumed (null for a new one).
     // `only`: ids this run may use (a run on another host). A session pinned elsewhere is the caller's check, see accountFor().
@@ -173,7 +193,7 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
     accountFor({ convId = null, only }) {
       const pinned = convId ? store().pins[convId] || locate(convId) : null;
       const open = id => only.includes(id) && byId.has(id) && !exhaustedUntil(id);
-      return pinned ? (open(pinned) ? pinned : null) : list.map(x => x.id).find(open) || null;
+      return pinned ? (open(pinned) ? pinned : null) : enabled.map(x => x.id).find(open) || null;
     },
 
     limitFor({ convId = null } = {}) {
@@ -183,8 +203,8 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
         sub = pinned && byId.has(pinned) ? byId.get(pinned) : byId.get(locate(convId)) || null;
       }
       if (!sub) {
-        if (list.some(x => !exhaustedUntil(x.id))) return { subId: null, until: 0 };
-        sub = [...list].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id))[0];
+        if (enabled.some(x => !exhaustedUntil(x.id))) return { subId: null, until: 0 };
+        sub = [...enabled].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id))[0];
       }
       return { subId: sub.id, until: exhaustedUntil(sub.id) };
     },
@@ -205,15 +225,15 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
       return true;
     },
     exhaustedUntil,
-    // A free account in priority order (accounts outside the list come last), or null. Takes no lease.
-    freeSub: (except = null) => [...priorityOrder(), ...list.map(x => x.id)].find(id => id !== except && !exhaustedUntil(id)) || null,
+    // A free account in priority order (accounts outside the list come last), or null; never a disabled one. Takes no lease.
+    freeSub: (except = null) => [...priorityOrder(), ...enabled.map(x => x.id)].find(id => id !== except && !exhaustedUntil(id)) || null,
 
     // Order in which new sessions spend the accounts; [] = balance by load. Existing sessions keep their account.
     priority: priorityOrder,
     // Put one account first (the others keep their order behind it); null = balance by load. Saved in the state.
     prefer(id) {
-      if (id !== null && !byId.has(id)) return false;
-      store().priority = id === null ? [] : [...new Set([id, ...priorityOrder(), ...list.map(x => x.id)])];
+      if (id !== null && (!byId.has(id) || off.has(id))) return false;
+      store().priority = id === null ? [] : [...new Set([id, ...priorityOrder(), ...enabled.map(x => x.id)])];
       save();
       return true;
     },
@@ -223,7 +243,7 @@ export function createClaudePool({ subs, priority = [], getState, save = () => {
       const s = store();
       const sessions = new Map(list.map(x => [x.id, 0]));
       for (const id of Object.values(s.pins)) if (sessions.has(id)) sessions.set(id, sessions.get(id) + 1);
-      return list.map(x => ({ id: x.id, active: loadOf(x.id), sessions: sessions.get(x.id), exhaustedUntil: exhaustedUntil(x.id) || null }));
+      return list.map(x => ({ id: x.id, active: loadOf(x.id), sessions: sessions.get(x.id), exhaustedUntil: exhaustedUntil(x.id) || null, disabled: off.has(x.id) }));
     },
     pinnedTo: convId => store().pins[convId] || null,
   };

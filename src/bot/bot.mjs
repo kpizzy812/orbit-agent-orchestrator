@@ -60,7 +60,7 @@ import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { applySubscription, createClaudePool, parsePriority, parseSubscriptions } from '../agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parseDisabled, parsePriority, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { parseHosts } from '../remote/hosts.mjs';
 import { looksHeavy } from '../orchestra/heavy.mjs';
 import { createRemoteHosts } from '../remote/remote-hosts.mjs';
@@ -486,9 +486,10 @@ process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console
 // Client workers always use their own single login.
 const claudeSubs = CLIENT ? { subs: parseSubscriptions({}).subs, errors: [] } : parseSubscriptions(ENV);
 const claudePriority = CLIENT ? { priority: [], errors: [] } : parsePriority(ENV, claudeSubs.subs);
-for (const error of [...claudeSubs.errors, ...claudePriority.errors]) console.error(`Claude subscriptions: ${error}`);
+const claudeOff = CLIENT ? { disabled: [], errors: [] } : parseDisabled(ENV, claudeSubs.subs);
+for (const error of [...claudeSubs.errors, ...claudePriority.errors, ...claudeOff.errors]) console.error(`Claude subscriptions: ${error}`);
 const claudePool = createClaudePool({
-  subs: claudeSubs.subs, priority: claudePriority.priority, getState: () => state, save: () => saveState(), homeDir: HOME,
+  subs: claudeSubs.subs, priority: claudePriority.priority, disabled: claudeOff.disabled, getState: () => state, save: () => saveState(), homeDir: HOME,
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
 // Helper calls (chat titles, channel assistant, cloud contractor) follow CLAUDE_SUB_PRIORITY too and skip a limited account.
@@ -1650,10 +1651,10 @@ const USAGE_PLAN = ['off', 'enforce'].includes(ENV.USAGE_PLAN) ? ENV.USAGE_PLAN 
 const limitChanges = [...LIMIT_CHANGES, ...(ENV.LIMIT_CHANGES || '').split(',').map((s) => Date.parse(s.trim())).filter(Number.isFinite)];
 const usageLedger = createLedger(ledgerPath(DATA_DIR));
 const usageService = createUsageService({ ledger: usageLedger, getUsage: () => limitStore(state).usage || null,
-  getAccounts: () => (claudePool.multi ? claudePool.subs.map((s) => ({ sub: s.id, usage: usageFor(state, s.id) })) : []), calOpts: { limitChanges } });
+  getAccounts: () => (claudePool.multi ? claudePool.enabled.map((s) => ({ sub: s.id, usage: usageFor(state, s.id) })) : []), calOpts: { limitChanges } });
 // The figures of the usage page for accounts with an interactive login; the others keep what their runs report.
 const usageLogins = createUsageLogins({
-  subs: claudePool.subs, homeDir: HOME,
+  subs: claudePool.enabled, homeDir: HOME,
   ambientToken: () => Boolean(agentEnv({}, 'claude').CLAUDE_CODE_OAUTH_TOKEN) || hasCcSwitchRoute(),
   weekReset: (id) => (usageFor(state, id) || readingFromLedger(usageLedger.records(), id))?.week?.resetsAt ?? null,
   record: (id, rateLimit, at) => { recordLimitUsage(state, rateLimit, at, id); saveState(state); },
@@ -1776,7 +1777,7 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
     return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
   },
   // A post without a primary source: one more model call whose only tool is web search.
-  findRun: channelBin ? (prompt) => claudeTextRunner({ bin: channelBin, env: () => agentEnv({}, 'claude'), model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, tools: 'WebSearch' })(prompt) : null,
+  findRun: channelBin ? (prompt) => claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, tools: 'WebSearch' })(prompt) : null,
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
   log: (entry) => console.error(JSON.stringify(entry)),
@@ -2739,10 +2740,10 @@ async function subscriptionUsageText() {
 }
 // Which Claude account new sessions spend first; applies at once and is kept in the state.
 const priorityButtons = () => {
-  if (!claudePool.multi) return [];
+  if (claudePool.enabled.length < 2) return [];
   const first = claudePool.priority()[0] || null;
   const button = (id, label) => ({ text: `${id === first ? '✅ ' : ''}${label}`, callback_data: `subprio:${id || ''}` });
-  const buttons = [...claudePool.subs.map((s) => button(s.id, t('{id} first', { id: s.id }))), button(null, t('⚖️ By load'))];
+  const buttons = [...claudePool.enabled.map((s) => button(s.id, t('{id} first', { id: s.id }))), button(null, t('⚖️ By load'))];
   return Array.from({ length: Math.ceil(buttons.length / 3) }, (_, i) => buttons.slice(i * 3, i * 3 + 3));
 };
 const usageButtons = () => ({ inline_keyboard: [...priorityButtons(), [{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
@@ -3134,7 +3135,7 @@ function chatsMenuPayload(ctx) {
 function claudeSubscriptionLines(ctx) {
   if (!claudePool.multi) return [];
   const rows = claudePool.snapshot().map((sub) => {
-    const state = sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
+    const state = sub.disabled ? t('off for new sessions') : sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
     return t('  • <code>{id}</code>: {active} running, {sessions} sessions · {state}', { id: escapeHtml(sub.id), active: sub.active, sessions: sub.sessions, state: escapeHtml(state) });
   });
   const current = ctx.convId ? claudePool.pinnedTo(ctx.convId) : null;
@@ -4380,7 +4381,7 @@ async function runTaskBody(task) {
       console.log(`Claude subscription ${subLease.sub.id}: limit reached`);
     } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
     // Automatic ticks of the agent pause only when no other account can take them.
-    const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.exhaustedUntil);
+    const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.disabled || sub.exhaustedUntil);
     const providerUntil = limitHold?.until ?? quota?.until ?? (agent.id === 'codex' ? limit?.until : null);
     if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
@@ -6420,7 +6421,7 @@ async function handleMessage(msg) {
   if (cmd === '/limit') {
     const waiting = waitingEntries(state).length;
     await usageLogins.refresh();
-    const usage = claudePool.multi ? claudePool.subs.map((s) => usageLine(usageFor(state, s.id), Date.now(), s.id)) : [usageLine(limitStore(state).usage)];
+    const usage = claudePool.multi ? claudePool.enabled.map((s) => usageLine(usageFor(state, s.id), Date.now(), s.id)) : [usageLine(limitStore(state).usage)];
     const text = [summaryText(state, QUOTA_TZ), ...(waiting ? [] : usage)].filter(Boolean).join('\n');
     await tgSend(chatId, threadId, text, waiting ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } } : {});
     return;

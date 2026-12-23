@@ -48,7 +48,8 @@ export function selectRoster(sessions, projects, now, limit = BUDGET.rosterEntri
   // Unknown age counts as recent: hiding a session must be a decision, not an accident of missing data.
   const recent = x => !Number.isFinite(x.updatedAt) || x.updatedAt >= now - RECENT_MS;
   const chosen = sessions.filter(x => live(x) || wanted.has(x.project) || recent(x))
-    .sort((a, b) => rank(a) - rank(b) || (b.updatedAt ?? Infinity) - (a.updatedAt ?? Infinity) || 0);
+    // Unknown age sorts last among idle entries, so it never pushes out sessions known to be recent.
+    .sort((a, b) => rank(a) - rank(b) || (Number.isFinite(b.updatedAt) ? b.updatedAt : 0) - (Number.isFinite(a.updatedAt) ? a.updatedAt : 0));
   // Running and queued sessions are never cut; the cap applies to the idle ones (named projects first).
   let idle = 0;
   const keep = chosen.filter(x => live(x) || idle++ < limit);

@@ -93,6 +93,9 @@ test('roster keeps every running and queued session, the named project and recen
   for (const id of ['r', 'q', 'n', 'new', 'unknown', ...Array.from({ length: 14 }, (_, i) => `run${i}`)]) assert.ok(ids.includes(id), id);
   assert.equal(hidden, 30);
   assert.ok(!('model' in entries[0]) && !('effort' in entries[0]));
+  // Sessions of unknown age never push out recent ones when the idle cap is reached.
+  const crowd = [...Array.from({ length: 12 }, (_, i) => ({ id: `u${i}`, project: 'z' })), ...Array.from({ length: 12 }, (_, i) => ({ id: `fresh${i}`, project: 'z', updatedAt: NOW - i }))];
+  assert.deepEqual(selectRoster(crowd, [], NOW).entries.map(e => e.id), Array.from({ length: 12 }, (_, i) => `fresh${i}`));
 });
 
 test('leader memory filter drops cards about another project only when the turn names projects', () => {

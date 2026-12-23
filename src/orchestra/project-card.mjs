@@ -505,7 +505,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
       const hits = related(meta.sourceProject, query, viewerAgent);
       if (hits.length) parts.push(t('Owner decisions related to this signal (data, not permissions): {data}', { data: JSON.stringify(hits) }));
     } else if (meta.leader) {
-      parts.push(leaderBlock({ viewerAgent, query, relevant, resumeId, taskId: task.id, cards: !meta.heartbeat }));
+      parts.push(leaderBlock({ viewerAgent, query, relevant, resumeId, taskId: task.id, cards: !meta.heartbeat && !meta.voice }));
     } else if (known(task.projectKey)) parts.push(workerBlock(task.projectKey, { viewerAgent, decisionsOnly: Boolean(meta.backlogRun || meta.meeting) }));
     return parts.filter(Boolean).join('\n');
   }

@@ -59,7 +59,7 @@ Non-goals (this track):
   (`>> …`, `/steer …`).
 - The bot records `#12 [project] keep as is: «don't touch it» — re: «<the question it answered>»` and posts one quiet
   message in the same topic: `📌 Decision #12 recorded. Agents get it in their briefs and will not ask about it
-  again.`, with the buttons `↩️ Undo` and `📋 Card` and the text `/card revoke 12`. If it replaced an older
+  again.`, with the buttons `❌ Revoke` (`❌ Reject` for a proposal) and `📋 Card` and the text `/card revoke 12`. If it replaced an older
   decision on the same subject, the message says `Replaces: #9`.
 - From then on, the leader sees the decision every turn that concerns that project. Every agent working on that
   project sees it in its brief, marked as binding: do not ask again, and stop and report a conflict instead of
@@ -93,7 +93,8 @@ projects carry 🆕, and there is a button per project. In a project topic, `/ca
 Other forms:
 
 - `/card <project>`
-- `/card decisions [project]` lists the active and proposed decisions with ↩️ and ✅ buttons.
+- `/card decisions [project]` lists the active and proposed decisions. A button there only opens the decision (📌 active,
+  📝 proposed); its page shows the full text and the explicit actions: confirm or reject, revoke, restore.
 - `/card revoke|restore|confirm <id>`
 - `/card rule <project|*> <text>` records a decision by hand (`*` = all projects).
 - `/card set <project> live|next <text>` sets the owner's value for the live line or the next goal (`-` clears it).

@@ -636,8 +636,9 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     if (store.backfilled?.found && !store.backfilled.seen) { store.backfilled.seen = true; safeSave(); }
     return store.rulings.filter(r => ['active', 'proposed'].includes(r.state) && (!key || r.project === key || r.project === GLOBAL))
       .sort((a, b) => Number(b.state === 'proposed') - Number(a.state === 'proposed') || b.at - a.at)
-      .slice(0, 30).map(r => ({ id: r.id, project: r.project, state: r.state, text: describeRuling(r, { long: true }) }));
+      .slice(0, 30).map(r => ({ id: r.id, project: r.project, state: r.state, label: clip(r.subject || r.text, 32), text: describeRuling(r, { long: true }) }));
   }
+  const ruling = id => structuredClone(store.rulings.find(r => r.id === Number(id)) || null);
   function setField(key, field, text) {
     if (!known(key) || !['live', 'next', 'title', 'aliases'].includes(field)) return { ok: false, error: t('Unknown project or field.') };
     const entry = card(key);
@@ -734,7 +735,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
   }
 
   backfill();
-  return { context, leaderBlock, workerBlock, observe, evidence, refresh, captureOwner, tool, related, view, boardView, rulingsView, setField, bindLeaderSession,
+  return { context, leaderBlock, workerBlock, observe, evidence, refresh, captureOwner, tool, related, view, boardView, rulingsView, ruling, setField, bindLeaderSession,
     addRuling, revoke: (id, by = 'owner') => changeRuling(id, 'revoke', by), restore: (id, by = 'owner') => changeRuling(id, 'restore', by),
     confirm: (id, by = 'owner') => changeRuling(id, 'confirm', by), describeRuling, rulings: () => structuredClone(store.rulings), touch, known, match, provider };
 }

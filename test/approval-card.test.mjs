@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
@@ -98,4 +98,10 @@ test('deliverCard: not-modified counts as delivered, permanent errors skip retri
   assert.equal(await deliverCard({ edit: async () => { throw new Error('fetch failed'); }, strip: async () => { throw new Error('fetch failed'); },
     attempts: 2, sleep, log: e => log.push(e) }), 'failed');
   assert.equal(log.at(-1).step, 'gave_up');
+});
+
+test('bot wiring: approval card edits and keyboard strips go through the Telegram scheduler as high priority', () => {
+  const src = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+  assert.match(src, /editApproval:\(chat_id,message_id,view\) => tg\('editMessageText',\{[^}]*\},\{priority:'high'\}\)/);
+  assert.match(src, /stripApproval:\(chat_id,message_id\) => tg\('editMessageReplyMarkup',\{.*\},\{priority:'high'\}\)/);
 });

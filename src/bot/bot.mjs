@@ -1494,9 +1494,10 @@ const orchestra = connectOrchestra({
   activeJobs, enqueueTask, stopJob, handoffLeader, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
-  editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}),
+  // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
+  editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'},{priority:'high'}),
   // Last resort for a decided card whose text cannot be replaced: drop the Confirm/Reject buttons.
-  stripApproval:(chat_id,message_id) => tg('editMessageReplyMarkup',{chat_id,message_id,reply_markup:{inline_keyboard:[]}}) });
+  stripApproval:(chat_id,message_id) => tg('editMessageReplyMarkup',{chat_id,message_id,reply_markup:{inline_keyboard:[]}},{priority:'high'}) });
 if (coreMetrics && orchestra.enabled()) void coreMetrics.refresh().catch(() => {});
 // Channel assistant (/channel): candidate news from chosen source channels -> card -> rewrite in the author's voice -> publish on a button.
 // Owner-only and never automatic. Off until /channel on; CHANNEL_ASSISTANT=0 removes it entirely.

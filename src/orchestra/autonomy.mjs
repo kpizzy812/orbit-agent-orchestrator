@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { createBacklog } from './backlog.mjs';
-import { needsApproval } from './approval-filter.mjs';
+import { execFile } from 'node:child_process';
+import { createBacklog, triageOf } from './backlog.mjs';
+import { guardCategory } from './autonomy-guard.mjs';
 import { evidenceInstruction, readyBranch } from './result-critic.mjs';
+import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
+import { nightWindow, normalizeNight, validTime, validZone } from './night.mjs';
+import { followupInstruction, reportSignals } from './intake.mjs';
 
 const MINUTE = 60_000;
 const HEARTBEAT = 2 * MINUTE;
@@ -12,21 +16,73 @@ const BATCH_AGE = 5 * MINUTE;
 const ALERT_INTERVAL = 15 * MINUTE;
 const BATCH_LIMIT = 5;
 const MAX_IN_FLIGHT = 2;
+// Results must be ready by morning: no new claims in the last hour of the night window.
+const NIGHT_TAIL = 60 * MINUTE;
+const DIGEST_ATTEMPTS = 3;
+// Subscription forecast gates per night: a tight window allows one run, an unknown forecast two.
+const TIGHT_RUNS = 1;
+const UNKNOWN_RUNS = 2;
+export const SCHEDULES = Object.freeze(['always', 'night', 'manual']);
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
-const localRules = `This is background backlog work, not an operator instruction. Stay in the assigned local workspace. No push, merge, deploy, publish, network writes, credential changes or other external side effects. If that is required, report the blocker instead. ${evidenceInstruction}`;
+const localRules = `This is background backlog work, not an operator instruction. Stay in the assigned local workspace. No push, merge, deploy, publish, network writes, payments or purchases, deletion of data outside the workspace, credential changes, messages to other people or other external side effects. If that is required, report the blocker instead. ${evidenceInstruction} ${followupInstruction}`;
 
-export const autonomyActions = ['backlog_add', 'backlog_update', 'backlog_next', 'backlog_list', 'decision', 'journal'];
+export const autonomyActions = ['backlog_add', 'backlog_update', 'backlog_next', 'backlog_list', 'decision', 'journal', 'goal'];
 
-export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert }) {
-  const store = createBacklog(s, { now, save });
+const shortstat = (cwd, base, commit) => new Promise(done => {
+  if (!cwd || !base || !commit) return done('');
+  execFile('git', ['-C', cwd, 'diff', '--shortstat', base, commit], { timeout: 5000 }, (error, out) => done(error ? '' : String(out).trim()));
+});
+
+// config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,
+// text, project) -> 'fits' | 'tight' | 'no' | null; digest(text) sends a plain digest when there is no review card.
+export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
+  config = () => ({}), forecast = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {} }) {
+  const fileGoals = () => config()?.goals || {};
+  const goalOf = project => resolveGoal(project, { state: store.read().goals || {}, file: fileGoals() });
+  const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
   const roster = () => sessions();
   const flight = () => Object.values(state.jobs || {}).flatMap(job => [job.active, ...(job.queued || [])]).filter(Boolean);
   const current = item => item.run?.generation === s.generation;
   const on = () => store.read().enabled === true;
+  const schedule = () => store.read().schedule || config()?.schedule || 'always';
+  const night = () => normalizeNight({ ...(config()?.night || {}), ...(store.read().night || {}) });
+  const intake = () => ({ reports: true, checks: true, ...(config()?.intake || {}) });
+  const nightNow = () => schedule() === 'night' ? nightWindow(now(), night()) : null;
   function toggle(value) {
     if (value !== on()) store.write(d => { d.enabled = value; delete d.nextAt; });
     return on();
   }
+  // The night that has already ended when night mode is switched on does not get a digest.
+  function setSchedule(mode, { from, to, tz } = {}) {
+    requireThat(SCHEDULES.includes(mode), 'Expected always, night or manual.');
+    requireThat((from === undefined || validTime(from)) && (to === undefined || validTime(to)) && (tz === undefined || validZone(tz)), 'Expected HH:MM-HH:MM and a known time zone such as Europe/Berlin.');
+    requireThat(from === undefined || to === undefined || from !== to, 'The night window must not be empty.');
+    store.write(d => {
+      d.schedule = mode;
+      if (from !== undefined || to !== undefined || tz !== undefined) d.night = { ...(d.night || {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(tz ? { tz } : {}) };
+      if (mode === 'night') {
+        const w = nightWindow(now(), normalizeNight({ ...(config()?.night || {}), ...(d.night || {}) }));
+        if (!w.inside && d.digest?.key !== w.key) d.digest = { key: w.key, attempts: 0, sent: true, skipped: true };
+        d.digestSince ??= now();
+      }
+      d.nextAt = 0;
+    });
+    store.note({ kind: 'schedule', project: null, text: `Schedule: ${mode}`, why: mode === 'night' ? `Night ${night().from}-${night().to} ${night().tz}` : undefined });
+    return { schedule: schedule(), night: night() };
+  }
+  function setGoal(project, input) {
+    requireThat(validProjectKey(project) && (project === '*' || visible(project)), 'Project not available to the orchestrator.');
+    const { goal } = normalizeGoal(input, { strict: true, source: 'owner', now });
+    store.write(d => { d.goals = { ...(d.goals || {}), [project]: goal }; });
+    store.note({ kind: 'goal', project: project === '*' ? null : project, text: `Goal ${goal.type}: ${goal.metric}`, why: `target ${goal.target} in ${goal.horizonDays} days, weight ${goal.weight}` });
+    return goal;
+  }
+  const goalsView = () => {
+    // Projects with an explicit goal or backlog rows; everything else uses the default.
+    const keys = [...new Set([...Object.keys(store.read().goals || {}), ...Object.keys(fileGoals()), ...store.read().items.map(x => x.project)])]
+      .filter(k => k !== '*' && visible(k)).slice(0, 50);
+    return { default: resolveGoal('*', { state: store.read().goals || {}, file: fileGoals() }), projects: Object.fromEntries(keys.map(k => [k, goalOf(k)])) };
+  };
   function destination(item, list) {
     if (holder({ project: item.project })) return null;
     if (list.some(x => x.project === item.project && (x.running || x.queued))) return null;
@@ -37,24 +93,65 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const agent = (item.agent ? [item.agent] : agents()).find(agent => canRun({ project: item.project, agent }));
     return agent ? { id: null, project: item.project, agent } : null;
   }
+  // Night budget: runs per night, the last-hour tail, and the subscription forecast per executor.
+  function nightGate(automatic) {
+    if (!automatic) return { ok: true };
+    const mode = schedule();
+    if (mode === 'manual') return { ok: false, reason: 'manual schedule' };
+    if (mode !== 'night') return { ok: true };
+    const policy = night();
+    const w = nightWindow(now(), policy);
+    if (!w.inside) return { ok: false, reason: 'outside the night window' };
+    const end = nightWindow(now() + NIGHT_TAIL, policy);
+    if (!end.inside || end.key !== w.key) return { ok: false, reason: 'last hour of the night window' };
+    const runs = store.read().nightRuns?.key === w.key ? store.read().nightRuns : { key: w.key, runs: 0, tight: 0, unknown: 0 };
+    if (runs.runs >= policy.maxRuns) return { ok: false, reason: `night budget used (${runs.runs}/${policy.maxRuns})` };
+    return { ok: true, key: w.key, runs, policy };
+  }
+  function budgetFor(dest, item, gate) {
+    if (!gate.key) return { ok: true };
+    const verdict = forecast(dest.agent, `${item.title}\n${item.brief}`, item.project);
+    if (verdict === 'no') return { ok: false, reason: 'subscription window has no room' };
+    if (verdict === 'tight' && gate.runs.tight >= TIGHT_RUNS) return { ok: false, reason: 'subscription window is tight' };
+    if (verdict !== 'fits' && verdict !== 'tight' && gate.runs.unknown >= UNKNOWN_RUNS) return { ok: false, reason: 'subscription forecast unknown' };
+    return { ok: true, verdict };
+  }
   let starting = false;
   async function next(automatic = false) {
     requireThat(on(), 'Background work is off. Enable /orchestrator autonomy on first.');
     if (starting || store.read().items.filter(x => x.status === 'running').length >= MAX_IN_FLIGHT) return { item: null };
+    const gate = nightGate(automatic);
+    if (!gate.ok) return { item: null, reason: gate.reason };
     const list = roster();
     for (const item of store.candidates(visible)) {
       if (store.read().items.some(x => x.project === item.project && x.status === 'running')) continue;
-      if (needsApproval(`${item.title}\n${item.brief}`)) continue;
+      const category = guardCategory(`${item.title}\n${item.brief}`);
+      if (category) { store.guard(item.id, category); continue; }
+      const goal = goalOf(item.project);
+      const parts = scoreItem(item, goal);
+      if (automatic && goal.weight <= 0) { store.skip(item.id, 'project weight is 0'); continue; }
+      if (automatic && (parts.value <= 0 || parts.value < (gate.policy?.minScore ?? night().minScore))) { store.skip(item.id, `expected value ${parts.value} is below the minimum`); continue; }
       const dest = destination(item, list);
       if (!dest) continue;
+      const budget = budgetFor(dest, item, gate);
+      if (!budget.ok) { store.skip(item.id, budget.reason); continue; }
       starting = true;
       try {
-        const claimed = store.claim(item.id, visible, s.generation, automatic);
+        const why = `${explainScore(item, goal, parts)}${gate.key ? ` · night ${gate.key}` : ''}`;
+        const claimed = store.claim(item.id, visible, s.generation, automatic, { metric: goal === FALLBACK_GOAL ? null : goal.metric, horizonDays: goal.horizonDays, why });
+        if (gate.key) store.write(d => {
+          const runs = d.nightRuns?.key === gate.key ? d.nightRuns : { key: gate.key, runs: 0, tight: 0, unknown: 0 };
+          runs.runs++;
+          if (budget.verdict === 'tight') runs.tight++;
+          else if (budget.verdict !== 'fits') runs.unknown++;
+          d.nightRuns = runs;
+        });
         const meta = { automatic: true, from: 'orchestrator', noForward: true, chain: ['orchestrator'],
           ...(dest.id ? { continueSession: true } : {}), backlogId: item.id, backlogRun: claimed.run.id };
+        const retry = item.retryNote ? `\nThe previous attempt could not be verified (engine note, data): ${item.retryNote}` : '';
         let result;
         try {
-          result = await dispatch(dest, `${localRules}\n\nBacklog objective: ${item.title}\n${item.brief}`, meta);
+          result = await dispatch(dest, `${localRules}\n\nBacklog objective: ${item.title}\n${item.brief}${retry}`, meta);
           if (result?.taskId == null) throw new Error('Queue acceptance was not confirmed.');
         } catch {
           // Ambiguous failure is never retried automatically: enqueue may have completed before an acknowledgement was lost.
@@ -66,6 +163,11 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       } finally { starting = false; }
     }
     return { item: null };
+  }
+  // Report intake: at most two proposals per report, de-duplicated; never runnable without the owner.
+  function intakeReport(project, answer, ref) {
+    if (!on() || intake().reports === false || !visible(project)) return [];
+    return reportSignals(answer).map(x => store.ingest({ kind: 'report', project, title: x.text, brief: x.brief || `${x.kind}: ${x.text}`, ref }, visible));
   }
   function complete(task, convId, ok, answer, critique) {
     const { backlogId, backlogRun, backlogBase, backlogBranch } = task.orchestra;
@@ -79,6 +181,10 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       run: { ...item.run, agent: task.agentId, session: convId || item.run.session || null },
       result: { ...critique, answer: answer.slice(0, 1200), ...(branch ? { workspace: task.workdir, baseline: backlogBase } : {}) },
     });
+    store.note({ kind: state, project: item.project, itemId: item.id, text: item.title, why: state === 'blocked' ? `Result: ${critique.status}${critique.issues?.length ? ` (${critique.issues.slice(0, 2).join('; ')})` : ''}` : state === 'ready' ? `Verified branch ${critique.branch}` : 'Finished without a branch' });
+    // Same-item retry only when the critic rejected the evidence; the CLI failing or ambiguous states are reported.
+    if (state === 'blocked' && ok && ['mismatch', 'unverified'].includes(critique.status) && intake().checks !== false) store.retry(item.id, backlogRun, critique.issues);
+    intakeReport(item.project, answer, `run:${backlogRun}`);
   }
   function reconcile() {
     const tasks = flight();
@@ -117,65 +223,181 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       }
     });
     requireThat(!approve || valid.every(Boolean), 'A branch changed after the card was created. Nothing was accepted or merged.');
+    for (const row of rows) store.note({ kind: approve ? 'accepted' : 'rejected', project: row.project, itemId: row.id, text: row.title, why: 'Owner review' });
+    if (approve) { try { onAccepted(items.map(x => ({ ...x }))); } catch {} }
   }
   const previouslyOffered = new Set(['pending', 'reviewing', 'approved', 'rejected', 'expired', 'failed']);
-  async function batch() {
-    const records = (s.approvals || []).filter(a => a.kind === 'review_batch' && previouslyOffered.has(a.status));
-    if (records.some(a => ['pending', 'reviewing'].includes(a.status) && a.generation === s.generation)) return;
-    const ready = store.read().items.filter(x => x.status === 'ready' && visible(x.project) &&
+  const offeredRecords = () => (s.approvals || []).filter(a => a.kind === 'review_batch' && previouslyOffered.has(a.status));
+  const openReview = () => offeredRecords().some(a => ['pending', 'reviewing'].includes(a.status) && a.generation === s.generation);
+  // Ready rows not yet offered on any card, oldest first.
+  const unoffered = () => {
+    const records = offeredRecords();
+    return store.read().items.filter(x => x.status === 'ready' && visible(x.project) &&
       !records.some(a => a.items.some(y => y.runId === x.run.id))).sort((a, b) => a.updatedAt - b.updatedAt);
-    if (!ready.length || now() - ready[0].updatedAt < BATCH_AGE) return;
-    const generation = s.generation;
+  };
+  // Verified against their branches; a changed branch is blocked instead of offered.
+  async function readyRows() {
     const inUse = x => flight().some(task => task.workdir === x.result.workspace);
-    const candidates = ready.filter(x => !inUse(x)).slice(0, BATCH_LIMIT);
+    const candidates = unoffered().filter(x => !inUse(x)).slice(0, BATCH_LIMIT);
     const branches = await Promise.all(candidates.map(x => readyBranch(x.result.workspace, x.result.baseline, x.result.commit)));
-    if (!on() || generation !== s.generation) return;
-    const items = [];
+    const rows = [];
     for (const [i, x] of candidates.entries()) {
       if (inUse(x) || !visible(x.project)) continue;
-      if (branches[i] === x.result.branch) items.push(manifestItem(x));
+      if (branches[i] === x.result.branch) rows.push(x);
       else store.review(x.id, x.run.id, { status: 'blocked', result: { status: 'mismatch', issues: ['Branch changed before review.'] } });
     }
-    if (items.length) await requestBatch(items);
+    return rows;
   }
-  async function alertCritical() {
-    if (!alert || now() < (store.read().alertAt || 0)) return;
-    const rows = store.read().items.filter(x => visible(x.project) && x.run && !x.review && (
+  async function batch() {
+    if (openReview()) return;
+    const oldest = unoffered()[0];
+    if (!oldest || now() - oldest.updatedAt < BATCH_AGE) return;
+    const generation = s.generation;
+    const rows = await readyRows();
+    if (!on() || generation !== s.generation) return;
+    if (rows.length) await requestBatch(rows.map(manifestItem));
+  }
+  function alertRows() {
+    return store.read().items.filter(x => visible(x.project) && x.run && !x.review && (
       x.status === 'blocked' && ['mismatch', 'missing_run', 'dispatch_unconfirmed'].includes(x.result?.status) && !x.run.blockedAlert ||
       x.status === 'running' && current(x) && now() - x.run.at >= STALLED && !x.run.stalledAlert
     )).slice(0, BATCH_LIMIT);
-    if (!rows.length) return;
-    const generation = s.generation;
-    // Record attempts as well as successes to avoid tight retries during an outage.
-    store.write(d => { d.alertAt = now() + ALERT_INTERVAL; });
-    if (await alert(rows) && generation === s.generation) store.write(d => {
+  }
+  function markAlerted(rows) {
+    store.write(d => {
       for (const row of rows) {
         const item = d.items.find(x => x.run?.id === row.run.id && x.status === row.status);
         if (item) item.run[row.status === 'blocked' ? 'blockedAlert' : 'stalledAlert'] = true;
       }
     });
   }
+  async function alertCritical() {
+    if (!alert || now() < (store.read().alertAt || 0)) return;
+    const rows = alertRows();
+    if (!rows.length) return;
+    const generation = s.generation;
+    // Record attempts as well as successes to avoid tight retries during an outage.
+    store.write(d => { d.alertAt = now() + ALERT_INTERVAL; });
+    if (await alert(rows) && generation === s.generation) markAlerted(rows);
+  }
+  // Morning digest (night schedule): one message per night, only when there is something to accept or decide.
+  // Ready branches ride on a regular review_batch record, so the digest is the review card itself.
+  let digesting = false;
+  async function morning() {
+    const w = nightNow();
+    if (!w || w.inside || !w.key || digesting) return;
+    const sent = store.read().digest;
+    if (sent?.key === w.key && (sent.sent || (sent.attempts || 0) >= DIGEST_ATTEMPTS)) return;
+    digesting = true;
+    try {
+      const generation = s.generation;
+      const since = store.read().digestSince || now() - 86_400_000;
+      const mine = x => visible(x.project);
+      const items = store.read().items.filter(mine);
+      const done = items.filter(x => x.status === 'done' && x.run?.automatic && !x.review && x.updatedAt > since);
+      const owner = items.filter(x => triageOf(x) === 'owner' && x.status === 'todo');
+      const blocked = items.filter(x => x.status === 'blocked' && x.updatedAt > since);
+      const proposals = items.filter(x => triageOf(x) === 'proposed' && x.status === 'todo');
+      const waiting = pendingApprovals();
+      const rows = openReview() ? [] : await readyRows();
+      if (generation !== s.generation || !on()) return;
+      const stats = await Promise.all(rows.map(x => shortstat(x.result.workspace, x.result.baseline, x.result.commit)));
+      const decide = owner.length + blocked.length + waiting;
+      const ran = store.read().nightRuns?.key === w.key ? store.read().nightRuns.runs : 0;
+      const finish = (fields) => store.write(d => {
+        d.digest = { key: w.key, attempts: (d.digest?.key === w.key ? d.digest.attempts || 0 : 0) + 1, ...fields };
+        if (fields.sent) d.digestSince = now();
+      });
+      if (!rows.length && !decide && !proposals.length) {
+        finish({ sent: true, silent: true });
+        store.note({ kind: 'digest', project: null, text: `Night ${w.key}: nothing to accept or decide`, why: `${ran} run(s), ${done.length} finished` });
+        return;
+      }
+      const digest = {
+        key: w.key, runs: ran,
+        done: done.slice(0, 5).map(x => ({ project: x.project, title: x.title.slice(0, 120), result: (x.result?.answer || '').replace(/\s+/g, ' ').slice(0, 140) })),
+        ready: rows.map((x, i) => ({ project: x.project, title: x.title.slice(0, 120), stat: stats[i] || '' })),
+        owner: owner.slice(0, 5).map(x => ({ project: x.project, title: x.title.slice(0, 120), guard: x.guard || null })),
+        blocked: blocked.slice(0, 5).map(x => ({ project: x.project, title: x.title.slice(0, 120), reason: x.result?.status || x.review?.status || 'blocked' })),
+        held: alertRows().length, waiting, proposals: proposals.length, usage: String(usageLine() || '').slice(0, 300),
+        counts: { done: done.length, owner: owner.length, blocked: blocked.length },
+      };
+      let ok = false;
+      try {
+        if (rows.length) {
+          const record = await requestBatch(rows.map(manifestItem), { digest });
+          ok = Boolean(record?.id);
+          if (ok) finish({ sent: true, recordId: record.id });
+        } else if (sendDigest) {
+          ok = Boolean(await sendDigest(digest));
+          if (ok) finish({ sent: true });
+        }
+      } catch { ok = false; }
+      if (!ok) finish({ sent: false });
+      else {
+        // Alerts held overnight are part of the digest now.
+        markAlerted(alertRows());
+        store.note({ kind: 'digest', project: null, text: `Night ${w.key}: ${rows.length} ready, ${decide} to decide, ${proposals.length} proposals`, why: `${ran} run(s), ${done.length} finished` });
+      }
+    } finally { digesting = false; }
+  }
+  function view(project) {
+    const items = store.read().items.filter(x => visible(x.project) && (!project || x.project === project));
+    const runnable = store.candidates(visible).filter(x => !project || x.project === project);
+    const score = x => scoreItem(x, goalOf(x.project)).score;
+    const w = nightNow();
+    const runs = store.read().nightRuns;
+    return {
+      enabled: on(), schedule: schedule(),
+      ...(schedule() === 'night' ? { night: { ...night(), inside: Boolean(w?.inside), runs: runs?.key === w?.key ? runs.runs : 0 } } : {}),
+      counts: {
+        todo: items.filter(x => x.status === 'todo' && triageOf(x) === 'accepted').length,
+        proposed: items.filter(x => x.status === 'todo' && triageOf(x) === 'proposed').length,
+        owner: items.filter(x => x.status === 'todo' && triageOf(x) === 'owner').length,
+        running: items.filter(x => x.status === 'running').length,
+        ready: items.filter(x => x.status === 'ready').length,
+        blocked: items.filter(x => x.status === 'blocked').length,
+        done7d: items.filter(x => x.status === 'done' && now() - x.updatedAt < 7 * 86_400_000).length,
+      },
+      next: runnable.slice(0, 5).map(x => ({ id: x.id, project: x.project, title: x.title, score: score(x) })),
+    };
+  }
+  // Track A (project card): a pure read for one project.
+  function projectCard(project) {
+    if (!visible(project)) return null;
+    const v = view(project);
+    return { goal: goalOf(project), counts: v.counts, next: v.next[0] || null, recent: store.activity(visible, { project, limit: 3 }) };
+  }
   function summary() {
     const items = store.read().items.filter(x => visible(x.project));
-    const minimal = ({ id, project, title, status, depositImpact, run, result, review }) => ({ id, project, title, status, depositImpact,
+    const minimal = ({ id, project, title, status, depositImpact, impact, triage, guard, run, result, review }) => ({ id, project, title, status,
+      ...(depositImpact !== undefined ? { depositImpact } : {}), ...(impact !== undefined ? { impact } : {}),
+      ...(triage && triage !== 'accepted' ? { triage } : {}), ...(guard ? { guard } : {}),
       ...(run?.session ? { session: run.session } : {}), ...(status === 'running' && now() - run.at >= STALLED ? { stalled: true } : {}),
       ...(result ? { result: result.status, issues: result.issues, summary: result.answer?.slice(0, 240) } : {}), ...(review ? { review: review.status } : {}) });
     const waiting = (s.approvals || []).filter(a => a.status === 'pending' && a.generation === s.generation && visible(a.project)).slice(0, 6).map(a => ({ id: a.id, project: a.project }));
-    return { enabled: on(), backlog: items.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8).map(minimal), waiting,
+    const goals = goalsView();
+    return { ...view(), backlog: items.slice().sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 8).map(minimal), waiting,
+      goals: { default: goals.default, projects: Object.fromEntries(Object.entries(goals.projects).slice(0, 8)) },
       due: store.journal(visible, { due: true }).entries.slice(0, 5), recent: store.journal(visible).entries.slice(0, 3) };
   }
+  // tickets: optional adapter { poll(): Promise<[{ id, project, title, body }]> } (spec section 10); not wired by default.
   let ticking = false;
   async function tick() {
     if (ticking || !on() || now() < (store.read().nextAt || 0)) return;
     ticking = true;
     try {
       store.write(d => { d.nextAt = now() + HEARTBEAT; });
+      store.prune();
       reconcile();
-      await batch();
+      const w = nightNow();
+      // At night nothing pings the owner: cards and alerts wait for the morning digest.
+      if (!w?.inside) await batch();
       if (!on()) return;
       await next(true);
       if (!on()) return;
-      await alertCritical();
+      if (!w?.inside) await alertCritical();
+      if (w && !w.inside) await morning();
       if (leaderIdle() && now() >= (store.read().planAt || 0)) {
         const keys = projects();
         if (keys.length) {
@@ -193,22 +415,37 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       }
     } finally { ticking = false; }
   }
+  // owner: a direct owner turn (not a heartbeat, worker notice or delivery); only it may accept a proposal.
   async function tool(action, args, route) {
     const target = args.session && roster().find(x => x.id === args.session);
     if (args.session) {
       const project = action === 'backlog_add' ? args.project : store.read().items.find(x => x.id === args.id)?.project;
       requireThat(target?.project === project && visible(project), 'Executor session is not available in this project.');
     }
-    if (args.agent && !['backlog_list', 'journal'].includes(action)) requireThat(agents().includes(args.agent), 'Executor is unavailable.');
+    if (args.agent && !['backlog_list', 'journal', 'goal'].includes(action)) requireThat(agents().includes(args.agent), 'Executor is unavailable.');
+    const owner = !route.heartbeat && route.direct === true;
     if (action === 'backlog_add') {
       if (route.heartbeat) requireThat(route.planProjects?.includes(args.project) && route.heartbeatId, 'Project is not assigned to this planning turn.');
+      requireThat(args.triage === undefined || args.triage === 'accepted', 'New items are accepted; use backlog_update to change triage.');
       return store.add(args, visible, route.heartbeatId);
     }
-    if (action === 'backlog_update') return store.update(args, visible);
+    if (action === 'backlog_update') return store.update(args, visible, { owner });
     if (action === 'backlog_list') return store.list(visible, args);
     if (action === 'backlog_next') return next();
     if (action === 'decision') return store.decision(args, visible);
+    if (action === 'goal') {
+      if (args.type === undefined && args.metric === undefined && args.target === undefined && args.weight === undefined) {
+        return args.project ? { project: args.project, goal: visible(args.project) || args.project === '*' ? goalOf(args.project) : null, presets: goalPresets } : { ...goalsView(), presets: goalPresets };
+      }
+      requireThat(owner, 'Goals are set in a direct owner turn.');
+      const { project, ...input } = args;
+      delete input.action;
+      return setGoal(project || '*', input);
+    }
     return store.journal(visible, args);
   }
-  return { on, toggle, complete, tick, tool, summary, reviewBatch };
+  return { on, toggle, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard,
+    schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
+    accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),
+    configIssues: () => config()?.issues || [] };
 }

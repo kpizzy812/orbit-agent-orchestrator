@@ -76,3 +76,32 @@ export function similarity(a, b) {
 }
 
 export const DUPLICATE_AT = 0.6;
+
+// Structured follow-ups a worker may append (backlog runs are asked to): ORBIT_FOLLOWUP {"title","brief","kind"}.
+export const followupInstruction = 'If something is left for later, append up to two lines ORBIT_FOLLOWUP {"title":"short local next step","brief":"what and why","kind":"next|not_done|decision|blocked"}. They become proposals for the owner, not tasks.';
+const KINDS = new Set(['next', 'not_done', 'decision', 'blocked']);
+export function followups(text) {
+  const out = [];
+  for (const m of String(text ?? '').matchAll(/^ORBIT_FOLLOWUP[ \t]+(\{.*\})[ \t]*$/gmu)) {
+    try {
+      const v = JSON.parse(m[1]);
+      if (typeof v?.title !== 'string') continue;
+      const title = clean(v.title).slice(0, 160);
+      if (title.length < 6) continue;
+      out.push({ kind: KINDS.has(v.kind) ? v.kind : 'next', text: title, brief: typeof v.brief === 'string' ? clean(v.brief).slice(0, 1000) : '' });
+    } catch {}
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+// At most two signals per report: explicit follow-ups first, then report headings.
+export function reportSignals(text, limit = 2) {
+  const seen = new Set();
+  return [...followups(text), ...parseReport(text)].filter(x => {
+    const key = fingerprint(x.text).join(' ');
+    if (!key || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).slice(0, limit);
+}

@@ -2,6 +2,8 @@
 // The backlog ranks items by expected impact on the project's goal (a unit-free fraction of the goal target),
 // so a revenue project and a stability project compete only through the owner's weights. No project names here.
 import { readFileSync } from 'node:fs';
+import { join, relative, resolve, isAbsolute } from 'node:path';
+import { normalizeNight, validTime, validZone } from './night.mjs';
 
 export const GOAL_TYPES = Object.freeze(['growth', 'revenue', 'deposits', 'stability', 'velocity', 'content', 'custom']);
 export const EFFORT_COST = Object.freeze({ S: 1, M: 2, L: 4 });
@@ -75,10 +77,27 @@ export function readInstallConfig(path, { read = p => readFileSync(p, 'utf8') } 
       }
     }
   }
-  for (const key of ['night', 'intake']) {
-    if (parsed[key] !== undefined) {
-      if (parsed[key] && typeof parsed[key] === 'object' && !Array.isArray(parsed[key])) config[key] = parsed[key];
-      else issues.push(`${key} must be an object.`);
+  const object = value => value && typeof value === 'object' && !Array.isArray(value);
+  if (parsed.night !== undefined) {
+    if (!object(parsed.night)) issues.push('night must be an object.');
+    else {
+      const n = parsed.night;
+      if (n.from !== undefined && !validTime(n.from)) issues.push('night.from must be HH:MM.');
+      if (n.to !== undefined && !validTime(n.to)) issues.push('night.to must be HH:MM.');
+      if (n.tz !== undefined && !validZone(n.tz)) issues.push('night.tz is not a known time zone.');
+      if (n.maxRuns !== undefined && !(Number.isInteger(n.maxRuns) && n.maxRuns >= 0 && n.maxRuns <= 50)) issues.push('night.maxRuns must be an integer from 0 to 50.');
+      config.night = normalizeNight(n);
+    }
+  }
+  if (parsed.intake !== undefined) {
+    if (!object(parsed.intake)) issues.push('intake must be an object.');
+    else {
+      config.intake = {};
+      for (const key of ['reports', 'checks']) {
+        if (parsed.intake[key] === undefined) continue;
+        if (typeof parsed.intake[key] === 'boolean') config.intake[key] = parsed.intake[key];
+        else issues.push(`intake.${key} must be true or false.`);
+      }
     }
   }
   if (parsed.schedule !== undefined) {
@@ -86,6 +105,17 @@ export function readInstallConfig(path, { read = p => readFileSync(p, 'utf8') } 
     else issues.push('schedule must be always, night or manual.');
   }
   return { config, issues };
+}
+
+// The installation file lives in the worker's own data dir. ORBIT_AUTONOMY_CONFIG is honoured only inside it,
+// so a hosted tenant never inherits an administrator's file (and its project keys) through the environment.
+export function configPath(dir, env = process.env) {
+  const fallback = join(dir, 'autonomy.json');
+  const wanted = env.ORBIT_AUTONOMY_CONFIG;
+  if (!wanted) return fallback;
+  const full = resolve(dir, wanted);
+  const rel = relative(resolve(dir), full);
+  return rel && !rel.startsWith('..') && !isAbsolute(rel) ? full : fallback;
 }
 
 export const validProjectKey = key => typeof key === 'string' && (key === DEFAULT_KEY || (key.length <= 100 && /^[\w.@-]+$/u.test(key) && key !== '_root'));
@@ -98,19 +128,19 @@ export function resolveGoal(project, { state = {}, file = {} } = {}) {
 // Legacy items carry only depositImpact; it is their impact.
 export const impactOf = item => finite(item.impact) ? item.impact : finite(item.depositImpact) ? item.depositImpact : 0;
 
-// Unit-free expected value: the share of the goal this item is expected to deliver, weighted by project priority,
-// confidence and effort. Recurring signals (the same problem reported again) rise a little.
+// Unit-free expected value: log1p of the share of the goal this item is expected to deliver (diminishing returns,
+// so an inflated estimate buys little), times confidence over effort. `value` is what minScore compares;
+// the project weight only orders projects. Recurring signals (the same problem reported again) rise a little.
 export function scoreItem(item, goal) {
   const confidence = finite(item.confidence) ? Math.min(1, Math.max(0.1, item.confidence)) : 0.5;
   const cost = EFFORT_COST[item.effort] || EFFORT_COST.M;
-  // A configured goal caps one item at twice its target, so an inflated estimate cannot starve everything else.
-  // Without any configured goal (legacy installations) the raw estimate keeps its old ordering.
-  const share = goal === FALLBACK_GOAL ? impactOf(item) : Math.min(impactOf(item) / goal.target, 2);
+  const share = Math.log1p(Math.max(0, impactOf(item)) / goal.target);
   const recurring = 1 + 0.1 * Math.min(Math.max((item.seen || 1) - 1, 0), 5);
-  const score = goal.weight * share * confidence / cost * recurring;
-  return { score: Math.round(score * 10_000) / 10_000, share: Math.round(share * 1000) / 1000, weight: goal.weight, confidence, cost, recurring };
+  const value = share * confidence / cost;
+  const round = x => Math.round(x * 10_000) / 10_000;
+  return { score: round(goal.weight * value * recurring), value: round(value), share: round(share), weight: goal.weight, confidence, cost, recurring };
 }
 
 export function explainScore(item, goal, parts = scoreItem(item, goal)) {
-  return `score ${parts.score}: weight ${parts.weight} x ${parts.share} of goal "${goal.metric}" (impact ${impactOf(item)} of target ${goal.target}) x confidence ${parts.confidence} / effort ${item.effort || 'M'}${parts.recurring > 1 ? ` x recurring ${parts.recurring}` : ''}`;
+  return `score ${parts.score} = weight ${parts.weight} x log1p(${impactOf(item)}/${goal.target} of "${goal.metric}") ${parts.share} x confidence ${parts.confidence} / effort ${item.effort || 'M'}${parts.recurring > 1 ? ` x recurring ${parts.recurring}` : ''}`;
 }

@@ -95,3 +95,18 @@ configs and hooks point at `<checkout>/scripts/...`.
 
 Risk: the bot loses track of its own project, sessions and approvals; agents in other projects lose the bridge until
 their configs point at the new path. Do it last, in a quiet window, with a state backup.
+
+## Transition: keep the old MCP name for now
+
+While this host's hooks, permission rules and agent prompts still match `mcp__agy-bot__*`, deploy with the old bridge name:
+
+1. Add `ORBIT_MCP_NAME=agy-bot` to the environment of **both** the gateway and the worker (the env file of each service unit,
+   for example `/etc/agy-bot/gateway.env` for the gateway and the worker's own settings file). The name is read when the bot
+   builds the bridge entry for a Claude/Vast session, so it must be set before the restart, not after.
+2. Restart the gateway and the worker. New sessions then list `mcp__agy-bot__orchestra_*`; sessions started earlier keep the
+   name they were launched with until they are restarted.
+3. Check one new session: the tool list shows `mcp__agy-bot__*` only (no `mcp__orbit__*`).
+4. When every hook, permission rule and prompt matches `mcp__orbit__*` (grep `~/.claude/settings.json`, project settings and
+   the host MCP config), remove `ORBIT_MCP_NAME`, restart both services, and check that a new session lists `mcp__orbit__*`.
+
+The setting does not rename anything else: toolkit servers stay `orbit-*` and the browser guard accepts both prefixes.

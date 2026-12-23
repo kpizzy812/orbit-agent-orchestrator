@@ -339,3 +339,14 @@ test('a session on a disabled account is recognised', () => {
   const { pool } = make(['a', 'b'], { opts: { disabled: ['b'] }, state: { claudePool: { pins: { old: 'b', live: 'a' }, exhausted: {}, cursor: 0 } } });
   assert.deepEqual([pool.disabledFor('old'), pool.disabledFor('live'), pool.disabledFor('unknown')], [true, false, false]);
 });
+
+test('a session continued elsewhere leads to its newest successor, never back to a disabled or reserve account', () => {
+  const { pool } = make(['a', 'b', 'c'], { opts: { disabled: ['b'], reserve: 'c' }, state: { claudePool: { pins: { old: 'b', mid: 'c', fresh: 'a', plain: 'a' }, exhausted: {}, cursor: 0 } } });
+  assert.equal(pool.movedTo('old'), null, 'nothing recorded yet');
+  pool.recordMove('old', 'mid');
+  assert.equal(pool.movedTo('old'), null, 'the only successor sits on the reserve');
+  pool.recordMove('mid', 'fresh');
+  assert.equal(pool.movedTo('old'), 'fresh');
+  pool.recordMove('plain', 'fresh');
+  assert.equal(pool.movedTo('plain'), null, 'an ordinary session is left alone');
+});

@@ -121,6 +121,7 @@ test('work parked for an account that became the reserve, and the leader sitting
   } });
   await bot.waitFor(() => bot.sent.some(s => /answer from first/.test(s)));
   assert.equal(bot.on('second').length, 0);
+  assert.match(bot.sent.join('\n'), /This session was on the Claude account second, which is the reserve/);
 });
 
 test('after a lone urgent run the next message is back on the ordinary account and knows the dialog', async (t) => {

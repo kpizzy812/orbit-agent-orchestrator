@@ -1745,6 +1745,15 @@ function reseatHeldLeader() {
   if (to && moveLeader(to)) announceLeaderMove(from, to);
 }
 
+// Told to the owner when an old session cannot be resumed on its account and goes on as a new one.
+function announceSessionMove(task, account, lines, reserve = false) {
+  const why = reserve ? t('the reserve: it is used only with the button under a waiting task') : t('switched off');
+  const text = lines
+    ? t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account with the recent lines of the dialog.', { account, why })
+    : t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account; no saved lines of the dialog were found.', { account, why });
+  return tgSend(task.chatId, task.threadId, text).catch(() => null);
+}
+
 // Work that waited for the reset of an account that is now disabled is not started. The session file stays.
 async function dropDisabledWork(task, account) {
   releaseLimitHold(task.jobKey);
@@ -3871,6 +3880,11 @@ async function runTaskBody(task) {
     prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
     convId = null;
   }
+  // A session that was already continued elsewhere keeps going there, not from the old dialog once more.
+  if (agent.id === 'claude' && convId && !task.reserve && !task.quotaContinuation && limitStore(state).entries[jobKey]?.status !== 'waiting') {
+    const successor = claudePool.movedTo(convId);
+    if (successor) { convId = successor; task.explicitConvId = successor; }
+  }
   // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
   if (agent.id === 'claude') {
     if (task.reserve && (task.reserve !== claudePool.reserveId() || claudePool.exhaustedUntil(task.reserve))) delete task.reserve;
@@ -3882,6 +3896,10 @@ async function runTaskBody(task) {
       const next = reseatTask(task);
       Object.assign(task, next, { prompt: tail.length ? freshThreadPrompt(next.prompt, tail) : next.prompt, resumeAfterRestart: false });
       ({ prompt } = task);
+      if (!task.reserve && !seatable(task)) {
+        task.movedFrom = convId;
+        await announceSessionMove(task, claudePool.reserveId(), tail.length, true);
+      }
       convId = null;
     }
   }
@@ -3898,8 +3916,10 @@ async function runTaskBody(task) {
       }
     } else if (waited) return dropDisabledWork(task, from);
     else {
-      Object.assign(task, { prompt: freshThreadPrompt(task.prompt, loadTranscript(convId, DATA_DIR).slice(-4)), explicitConvId: null, resumeAfterRestart: false });
+      const tail = loadTranscript(convId, DATA_DIR).slice(-4);
+      Object.assign(task, { prompt: freshThreadPrompt(task.prompt, tail), explicitConvId: null, resumeAfterRestart: false, movedFrom: convId });
       ({ prompt } = task);
+      await announceSessionMove(task, from, tail.length);
     }
     convId = null;
   }
@@ -4461,6 +4481,9 @@ async function runTaskBody(task) {
     } catch {}
   }
 
+  // The first status went out before the host was chosen. A run shorter than the edit interval would never name it.
+  if (placement) updateStatus(true).catch(() => {});
+
   let stdoutLineBuf = '';
   child.stdout.on('data', (chunk) => {
     stdoutLineBuf += chunk.toString('utf8');
@@ -4502,6 +4525,7 @@ async function runTaskBody(task) {
   asks?.close();
   clearInterval(typingInterval);
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
+  if (subLease && acc.convId && task.movedFrom && !task.reserve) claudePool.recordMove(task.movedFrom, acc.convId);
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
   pendingLive.clear();
   jobObj.finishing = true;
@@ -4734,6 +4758,7 @@ async function runTaskBody(task) {
       explicitConvId: resumeConv, quotaContinuation: true, quiet: true, preserveMainConv: true, isForumChat: task.isForumChat,
       parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
       ...(task.orchestra ? { orchestra: route } : {}),
+      ...(task.movedFrom ? { movedFrom: task.movedFrom } : {}),
       ...(task.orchestra?.leader || claudePool.reserveId() ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
     holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,

@@ -183,6 +183,24 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
     enabled,
     reserveId: () => held,
     reservedFor: convId => Boolean(held && convId && (store().pins[convId] || locate(convId)) === held),
+    // A session continued elsewhere: the old id leads to the newest one the bot may resume, or null.
+    recordMove(from, to) {
+      if (!from || !to || from === to) return;
+      const moved = store().moved ||= {};
+      delete moved[from];
+      moved[from] = to;
+      const keys = Object.keys(moved);
+      for (const old of keys.slice(0, Math.max(0, keys.length - MAX_PINS))) delete moved[old];
+      save();
+    },
+    movedTo(convId) {
+      const s = store();
+      const closed = id => off.has(s.pins[id] || locate(id)); // disabled or the reserve
+      if (!off.size || !s.moved?.[convId] || !closed(convId)) return null;
+      let id = convId;
+      for (let hop = 0; hop < 10 && s.moved[id] && closed(id); hop++) id = s.moved[id];
+      return closed(id) ? null : id;
+    },
     get: id => byId.get(id) || null,
     usable: id => byId.has(id) && !off.has(id), // may get new sessions
     disabled: id => gone.has(id),

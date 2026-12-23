@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Security
+- Mini App: an unauthenticated request with a broken path could stop the bot; every request error now ends in an answer.
+- Private contour: the open model could pass private text to a cloud agent through `ask_agent`, `generate_image` or `youtube_analyze` while cloud agents were switched off. Each call now asks the bot first. The guard for cloud agents also catches names with spaces, symlinks and searches started above a private folder, and the contractor refuses secret files named directly.
+- `VAST_JAIL=1`: the sandbox shows only what the plan lists (`docs/vast-toolkit.md`), a forged `.git` file no longer opens another folder, and a guard that cannot start blocks the call.
+- The bot's own git calls ignore commands planted in a repository's config, hooks and attributes.
+- Credentials are cut from agent reports, orchestrator events, CLI errors and backlog entries, and the installation's own secrets from every Telegram message. Agent processes no longer inherit the tokens of the other Claude accounts.
+- Links in channel posts: private and local addresses are refused after DNS and on every redirect, the download is capped, and a hostile page can no longer freeze the bot.
+- Shared gateway: one stuck or misconfigured client no longer stops the others. The gateway image packs only public files. The `/connect` command keeps the enrollment code out of the process list.
+- Userbot over HTTP: the token is checked before the body is read, and a silent client no longer blocks TLS connections. The open model cannot publish to a channel; that needs the owner's button.
+- `web_fetch` never goes around configured proxies, and `yt-dlp` ignores config files of the project folder.
+- `npm run doctor` warns when Claude or Gemini would run without permission checks.
+
+### Changed
+- Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
+
 ### Fixed
 - The `opus` and `sonnet` aliases point to Claude Opus 5.6 and Sonnet 5.6.
 - A Claude Code CLI that falls behind no longer goes unnoticed: a daily version check sends the owner one message when a release brings new models or the CLI stays behind for over a week, and a native install is updated at service start, with rollback to the previous version if the new one does not start (`ORBIT_CLI_UPDATE=notify|off`).

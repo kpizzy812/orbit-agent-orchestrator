@@ -79,6 +79,10 @@ export async function doctor(env, { request = fetch, auth = probe, log = console
       else check(status, status ? tr('CLI: sign-in confirmed') : tr('Check the sign-in: {cmd}', { cmd: login[selected.id] }));
     }
   }
+  // Not an error: an unattended agent may be wanted. But a missing line must not grant it silently.
+  for (const [id, key, flag] of [['claude', 'CLAUDE_EXTRA_ARGS', '--dangerously-skip-permissions'], ['gemini', 'GEMINI_EXTRA_ARGS', '--yolo']]) {
+    if (!env[key]?.trim() && executable(registry.getExact(id)?.resolvedBin)) log(tr('! {key} is empty: {agent} runs every command without asking ({flag}). Set the permission flags you want in .env', { key, agent: id, flag }));
+  }
   // No polling, messages, paid inference, redirects, provider output or exceptions in logs.
   const get = async (url, headers) => {
     const result = await request(url, { headers, redirect: 'error', signal: AbortSignal.timeout(8000) });

@@ -15,6 +15,7 @@ export default {
   'Simplified mode: two-way audio is unavailable.': 'Упрощённый режим: двустороннее аудио недоступно.',
   'interrupted': 'прервано',
   // Interactive chat buttons (src/miniapp/chat-actions.mjs); the same texts as the Telegram cards.
+  'with photo': 'с фото',
   "The request is unavailable.": "Заявка недоступна.",
   "The button is outdated. Open /orchestrator again.": "Кнопка устарела. Открой /orchestrator заново.",
   "The request changed. Review it again.": "Заявка изменилась. Проверьте её ещё раз.",

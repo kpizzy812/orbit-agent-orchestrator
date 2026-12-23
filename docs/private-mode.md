@@ -62,7 +62,7 @@ Sealed means: private and no cloud grant.
 - A cloud orchestrator does not see sealed projects or their sessions, cannot delegate or send to them, and a sealed project's worker cannot notify it; its results are not queued as events or returned to it.
 - Memory: a private orchestrator uses its own memory scope (`@orchestrator:private`); recalled memory of a sealed project is never given to a cloud agent; private runs never write global memory. Events produced in private mode are dropped when the orchestrator returns to the cloud.
 - Auto-titles (a cloud model) skip private conversations. Voice (cloud STT/TTS, voice brain, Siri) is refused for private runs and while the orchestrator is private.
-- Cloud Claude-framework agents get a PreToolUse guard (`scripts/private-guard.mjs`) and the `ask_agent`/image bridge refuses sealed folders. The folder list is mirrored to `data/private-dirs.json`. Other cloud agents receive a prompt note only.
+- Cloud Claude-framework agents get a PreToolUse guard (`scripts/private-guard.mjs`) and the `ask_agent`/image bridge refuses sealed folders. The guard also recognises names with spaces or quotes, symlinks into a sealed folder and recursive searches started above one. The folder list is mirrored to `data/private-dirs.json`. Other cloud agents receive a prompt note only.
 - Public export: `scripts/privacy-lint.mjs` and `scripts/export-public.mjs` read the private project names from the bot state (`ORBIT_STATE_FILE`, default `data/state.json`) and fail on any distributable line that names one. `data/` is never exported.
 - A damaged `privacy` field in `state.json` stops the bot instead of unsealing projects.
 
@@ -80,12 +80,14 @@ How it works:
 
 Rules and limits:
 
-- Whatever the caller names goes to the cloud: files, whole folders (`files: ["."]` is a copy of the whole project) and inline snippets. There is no size limit and no per-file accounting; the owner accepts that. Inside folders the copy skips `.git`, `node_modules`, symlinks and secret-looking files (`.env`, keys, credentials). Paths must be inside the caller's working folder.
+- Whatever the caller names goes to the cloud: files, whole folders (`files: ["."]` is a copy of the whole project) and inline snippets. There is no size limit and no per-file accounting; the owner accepts that. Inside folders the copy skips `.git`, `node_modules`, symlinks and secret-looking files (`.env`, keys, credentials); such a file named directly is refused. Paths must be inside the caller's working folder.
 - Each call leaves one line in the bot log ("Vast called <agent> as a cloud contractor") and one JSON line (time, caller, agent, status; no content) in `data/cloud-contracts.jsonl`.
 - At most two contracts run at once; a contract is stopped after `CLOUD_CONTRACT_TIMEOUT_MS` (default 10 minutes, at most 30). The task text is capped at 100,000 characters (command-line limit).
 - Agents: `claude`, `gemini`, `agy`, `codex`. Codex never runs on an Astra model (it burns the usage limit): the model is always passed explicitly. If Vast names a model with `astra` in it, the call is refused with a clear error; if it names none, the bot uses `CLOUD_CONTRACT_CODEX_MODEL`, else the first non-Astra model from the Codex model list, else it refuses and asks for a model.
 - Claude runs without Bash, web tools, sub-agents or MCP, with `--no-session-persistence`, and every file tool passes `scripts/contract-guard.mjs`, which allows only the contractor folder. The other agents run in the folder with their edit-only modes; they have no path hook.
 - The contractor process environment drops the bot route (`AGY_FILE_*`), Vast and Hugging Face variables, `BOT_TOKEN` and `OWNER_ID`.
+
+The same switch covers the other bridge tools that send text to a cloud model (`ask_agent`, `generate_image`, `youtube_analyze`): a private agent's bridge asks the bot before each call and refuses while the switch is off or the bot does not answer.
 
 Settings (bot `.env`): `CLOUD_CONTRACT_TIMEOUT_MS`, `CLOUD_CONTRACT_CODEX_MODEL` (optional default Codex model, never an Astra one).
 

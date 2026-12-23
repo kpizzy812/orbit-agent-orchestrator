@@ -125,7 +125,7 @@ In the Mini App, tap the branch chip in the chat header to switch or create a br
   outside `ORBIT_WORKTREES_DIR` (exported to agents).
 - As a safety net the janitor also removes worktrees agents made on their own (e.g. `PROJECTS_DIR/<name>-x`,
   `.claude/worktrees`) when they are clean, every commit is already on a remote, no process runs inside them and they
-  have been idle for 48 h. New wizard installations disable this last step (`ORBIT_FOREIGN_WORKTREE_SWEEP=0`).
+  have been idle for 48 h. This last step is off unless `ORBIT_FOREIGN_WORKTREE_SWEEP=1` is set.
 
 ## Обновление существующей установки после переезда кода в `src/`
 

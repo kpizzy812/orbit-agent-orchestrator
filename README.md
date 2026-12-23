@@ -153,7 +153,7 @@ Use a hosted Orbit bot but keep the orchestrator, agents, code and subscriptions
 
    ```bash
    curl -fsSL https://<gateway>/install.sh -o install.sh && less install.sh
-   sh install.sh <code>
+   ORBIT_ENROLL_CODE=<code> sh install.sh
    ```
 
    It installs `orbit-runner` as a user systemd service. Optional: set `ORBIT_RUNNER_SHA256` / `ORBIT_APP_SHA256` to pin the downloaded files.
@@ -206,7 +206,7 @@ Orbit gives an AI agent a shell on your server, so read this section.
 - **Forwarded text is data.** Forwarded and inline-bot messages never run as commands.
 - **Approvals.** Outward actions of the orchestrator (push, deploy, posting) need a fresh button press by the owner; approvals are single-use, expire and are bound to one task.
 - **No shell interpolation.** Agents and git are started with argument arrays; branch and project names are validated; uploads are sanitized and stored `0600`; `send_files` stays inside `PROJECTS_DIR` and refuses secret-looking files.
-- **Agent permissions are yours to choose.** Some defaults are permissive so agents can work unattended (for example Claude Code runs with `--dangerously-skip-permissions` unless you set `CLAUDE_EXTRA_ARGS`). Run Orbit as a dedicated non-root user, keep only the projects it needs in `PROJECTS_DIR`, and set the permission flags you want in `.env`.
+- **Agent permissions are yours to choose.** Some defaults are permissive so agents can work unattended (for example Claude Code runs with `--dangerously-skip-permissions` unless you set `CLAUDE_EXTRA_ARGS`). Run Orbit as a dedicated non-root user, keep only the projects it needs in `PROJECTS_DIR`, and set the permission flags you want in `.env`; `npm run doctor` says when they are missing.
 - **Network.** No inbound port is needed. The optional Mini App binds `127.0.0.1` and validates Telegram `initData` (HMAC, owner ID, expiry); put a TLS reverse proxy in front of it.
 - **Multi-user gateway** is for a trusted team, not hostile users: [docs/tenant-security.md](docs/tenant-security.md).
 - **Hosted mode** threat model: [docs/architecture.md](docs/architecture.md#4-threat-model).

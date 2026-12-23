@@ -84,7 +84,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     delete(id) { delete callMap()[id]; },
     clear() { s.callSessions = {}; },
   };
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, liveWatches, privacy, usage,
+  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, privacy, usage,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
@@ -806,7 +806,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
         [button(t('⏱ Timers'), 'timers', 0), button(t('📚 Topics'), 'topics', 0), button(t('🧠 Memory'), 'memory', 1)]);
     }
     rows.push([button(t('🔄 Refresh status'), 'menu'), button(t('⏹ Stop'), 'stop')]);
-    return payload(`${html(status())}\n${isLeader(ctx) && ctx.threadId ? t('Write right in this topic.') : t('Send a task: <code>/o question</code>')}`, rows);
+    const manual = accounts?.note?.();
+    return payload(`${html(status())}${manual ? `\n${html(manual)}` : ''}\n${isLeader(ctx) && ctx.threadId ? t('Write right in this topic.') : t('Send a task: <code>/o question</code>')}`, rows);
   }
 
   function sendView(ctx, { text, reply_markup }) {
@@ -845,14 +846,25 @@ Applies to the leader's next text run (including /o and timers); a reply already
   // Claude accounts the leader can be moved between (empty unless the leader is Claude and there are several).
   const accountList = () => (s.agent === 'claude' && accounts ? accounts.list() : []);
   const freeAccounts = () => accountList().filter(a => !a.current && !a.until);
+  const manual = () => accounts?.manual?.() || null;
 
   async function accountsPage(ctx, notice = '') {
     const button = keyboard(ctx);
     const rows = [], lines = [];
+    const manual = accountList().length ? accounts.manual?.() : null;
     for (const a of accountList()) {
       const reset = a.until ? await Promise.resolve(formatReset?.(a.until)).catch(() => null) : null;
       if (a.until) lines.push(reset ? t('⏸ {account}: at its limit until {reset}', { account: html(a.id), reset: html(reset) }) : t('⏸ {account}: at its limit', { account: html(a.id) }));
-      rows.push([button(`${a.current ? '✓ ' : a.until ? '⏸ ' : ''}${a.id}`, 'account', a.id)]);
+      const label = a.reserve && !a.current ? t('\ud83c\udf99 Orchestrator \u2192 {account}', { account: a.id })
+        : manual?.leader && !a.current ? t('\u21a9\ufe0f Orchestrator back to {account}', { account: a.id }) : a.id;
+      rows.push([button(`${a.current ? '✓ ' : a.until ? '⏸ ' : ''}${label}`, 'account', a.id)]);
+    }
+    if (manual) {
+      rows.push([manual.tasks ? button(t('\u21a9\ufe0f New tasks back to {account}', { account: manual.primary }), 'atasks', false)
+        : button(t('\ud83c\udd95 New tasks \u2192 {account}', { account: manual.reserve }), 'atasks', true)]);
+      lines.push(html(manual.line),
+        t('Now: orchestrator on {leader}, new tasks on {tasks}.', { leader: html(manual.leader ? manual.reserve : manual.primary), tasks: html(manual.tasks ? manual.reserve : manual.primary) }),
+        t('\u2022 Orchestrator: only its dialog moves (a new session with the recent lines), its automatic wake-ups included.\n\u2022 New tasks: new sessions you start yourself. Waiting and old sessions stay.\n\u2022 One waiting task: the Urgent button under it.\nThe choice holds until you switch back.'));
     }
     const text = rows.length
       ? t('Pick the Claude account of the leader. Switching starts a new leader session with the recent dialog; waiting messages stay in the queue.')
@@ -1241,13 +1253,18 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const pick = accountList().find(a => a.id === value);
       if (!pick) return stale();
       if (pick.current) return editOrSend(await accountsPage(ctx));
-      if (pick.until) return editOrSend(await accountsPage(ctx, t('⚠️ This account is at its limit. Pick a free one.')));
+      if (pick.until && !(manual()?.leader && !pick.reserve)) return editOrSend(await accountsPage(ctx, t('⚠️ This account is at its limit. Pick a free one.')));
       try { accounts.use(value); }
       catch (error) {
         log({ event:'orchestra.account.switch', account:value, error:safeReason(error) });
         return editOrSend(await accountsPage(ctx, t('⚠️ Could not switch the account.')));
       }
       return editOrSend(await accountsPage(ctx, t('✅ The leader now uses the Claude account {account}. The next reply starts a new session.', { account: html(value) })));
+    }
+    if (action === 'atasks') {
+      if (!accountList().length || !accounts.manual?.()) return stale();
+      const done = accounts.tasks(value === true);
+      return editOrSend(await accountsPage(ctx, done ? '' : t('\u26a0\ufe0f This account is at its limit. Pick a free one.')));
     }
     if (action === 'model') return editOrSend(modelPage(ctx));
     if (action === 'lpage') return editOrSend(modelPage(ctx, Number.isInteger(value) ? value : undefined));

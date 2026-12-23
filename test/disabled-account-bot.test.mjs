@@ -5,10 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
+import { appendLocalTranscript } from '../src/bot/history.mjs';
 
 process.env.ORBIT_LANG = 'en';
 
-test('a disabled Claude account runs nothing after a restart: waiting work is dropped, running work moves over', async (t) => {
+const task = (home, id, jobKey, convId, prompt) => ({ id, jobKey, chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), explicitConvId: convId, prompt, displayTitle: prompt });
+
+async function boot(t, seed, env = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-disabled-account-'));
   const dir = path.join(home, '.local/share/agy-bot');
   fs.mkdirSync(path.join(home, 'projects/app'), { recursive: true });
@@ -34,17 +37,12 @@ console.log(JSON.stringify({ type: 'result', is_error: off, result: off ? "You'v
 process.exit(off ? 1 : 0);
 `, { mode: 0o700 });
   fs.writeFileSync(path.join(home, 'admin.env'), '');
-  // What a restart finds: one task parked for the reset of the account that is now disabled, one that was running on it.
-  const task = (id, jobKey, convId, prompt) => ({ id, jobKey, chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), explicitConvId: convId, prompt, displayTitle: prompt });
-  const until = Date.now() + 3600_000;
-  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ currentProject: 'app', currentAgent: 'claude', onboarding: { step: 'done' },
-    jobs: { parked: { active: task(1, 'parked', 'conv-parked', 'parked request'), queued: [] }, running: { active: task(2, 'running', 'conv-running', 'running request'), queued: [] } },
-    claudePool: { pins: { 'conv-parked': 'second', 'conv-running': 'second' }, exhausted: { second: { until, at: Date.now() } }, cursor: 0 },
-    limitQueue: { entries: { parked: { id: 'parked', jobKey: 'parked', taskId: 1, kind: 'task', status: 'waiting', priority: 1, at: Date.now(), chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', sub: 'second', convId: 'conv-parked', until, readyAt: until } } } }));
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ currentProject: 'app', currentAgent: 'claude', onboarding: { step: 'done' }, ...seed({ home, dir }) }));
   const child = spawn(process.execPath, [path.resolve('src/bot/bot.mjs')], {
     cwd: home, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { HOME: home, PATH: process.env.PATH, OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), CLAUDE_BIN: cli,
-      DEFAULT_AGENT: 'claude', ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_BOT_DATA_DIR: dir, AGY_ADMIN_ENV_FILE: path.join(home, 'admin.env'), CLAUDE_SUBSCRIPTIONS: 'first,second', CLAUDE_SUB_PRIORITY: 'first', CLAUDE_SUB_DISABLED: 'second',
+      DEFAULT_AGENT: 'claude', ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_BOT_DATA_DIR: dir, AGY_ADMIN_ENV_FILE: path.join(home, 'admin.env'), CLAUDE_SUBSCRIPTIONS: 'first,second', CLAUDE_SUB_PRIORITY: 'first', CLAUDE_SUB_DISABLED: 'second', ...env,
+      CLAUDE_SUB_THIRD_CONFIG_DIR: path.join(home, 'third'),
       CLAUDE_SUB_FIRST_CONFIG_DIR: path.join(home, 'first'), CLAUDE_SUB_SECOND_CONFIG_DIR: path.join(home, 'second') },
   });
   t.after(async () => {
@@ -67,7 +65,18 @@ process.exit(off ? 1 : 0);
     throw new Error(`Timed out. stderr:\n${errors}\nruns:${JSON.stringify(runs().map(r => [r.account, r.resume]))}\nsent:${sent.join('\n')}`);
   };
 
-  const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+  return { runs, sent, waitFor, read: () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) };
+}
+
+test('a disabled Claude account runs nothing after a restart: waiting work is dropped, running work moves over', async (t) => {
+  // What a restart finds: one task parked for the reset of the account that is now disabled, one that was running on it.
+  const { runs, sent, waitFor, read } = await boot(t, ({ home }) => {
+    const until = Date.now() + 3600_000;
+    return {
+    jobs: { parked: { active: task(home, 1, 'parked', 'conv-parked', 'parked request'), queued: [] }, running: { active: task(home, 2, 'running', 'conv-running', 'running request'), queued: [] } },
+    claudePool: { pins: { 'conv-parked': 'second', 'conv-running': 'second' }, exhausted: { second: { until, at: Date.now() } }, cursor: 0 },
+    limitQueue: { entries: { parked: { id: 'parked', jobKey: 'parked', taskId: 1, kind: 'task', status: 'waiting', priority: 1, at: Date.now(), chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', sub: 'second', convId: 'conv-parked', until, readyAt: until } } } };
+  });
   await waitFor(() => sent.some(s => /answer from first/.test(s)) && sent.some(s => /Not started: this task was waiting for the Claude account second/.test(s)));
   await waitFor(() => !Object.keys(read().jobs || {}).length);
   assert.deepEqual(runs().map(r => [r.account, r.resume]), [['first', null]]);
@@ -75,4 +84,20 @@ process.exit(off ? 1 : 0);
   assert.doesNotMatch(runs()[0].input, /parked request/);
   assert.deepEqual(Object.keys(read().limitQueue.entries), []);
   assert.equal(read().claudePool.pins['conv-parked'], 'second', 'the session itself is not touched');
+});
+
+test('a finished session of a disabled account, resumed by hand, continues on the main one with a note, and stays there', async (t) => {
+  const { runs, sent, waitFor, read } = await boot(t, ({ home, dir }) => {
+    appendLocalTranscript(dir, 'conv-old', 'user', 'remember the green window');
+    return { jobs: { chat: { queued: [task(home, 1, 'chat', 'conv-old', 'first follow-up'), task(home, 2, 'chat', 'conv-old', 'second follow-up')] } },
+      claudePool: { pins: { 'conv-old': 'second' }, exhausted: {}, cursor: 0 } };
+  }, { CLAUDE_SUBSCRIPTIONS: 'first,second,third', CLAUDE_SUB_RESERVE: 'third' });
+  await waitFor(() => runs().length === 2 && !Object.keys(read().jobs || {}).length);
+  const [one, two] = runs();
+  assert.deepEqual([one.account, one.resume], ['first', null]);
+  assert.match(one.input, /green window/, 'the recent lines go along');
+  assert.equal(two.account, 'first');
+  assert.match(two.resume, /^conv-first-/, 'the successor is resumed, not the old dialog once more');
+  assert.equal(sent.filter(s => /This session was on the Claude account second, which is switched off/.test(s)).length, 1);
+  assert.equal(read().claudePool.pins['conv-old'], 'second');
 });

@@ -82,7 +82,7 @@ async function glue(over = {}) {
     tgSend: async (chat, thread, text) => { log.sent.push(text); return { message_id: 100 + log.sent.length }; },
     t, ...lq, registry: { getExact: () => ({ resolvedBin: '/bin/true' }) },
     claudePool: { get: () => null, clearExhausted() {}, disabled: () => false }, spawn: () => { throw new Error('no spawn in tests'); }, agentEnv: () => ({}),
-    runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {}, reseatHeldLeader() {},
+    runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {}, reseatHeldLeader() {}, remindPrimaryFree() {},
     ...over,
   };
   const names = Object.keys(deps);

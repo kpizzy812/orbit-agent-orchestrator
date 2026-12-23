@@ -256,7 +256,7 @@ function startWorker(user, pending = []) {
     AGY_ADMIN_MODE: '1',
     // Match the gateway's publication policy even if the admin settings file differs.
     TELEGRAM_POST_CHANNEL: process.env.TELEGRAM_POST_CHANNEL || '',
-    ...Object.fromEntries(['STT_MODEL','FISH_API_KEY','FISH_MODEL','FISH_VOICE_ID','FISH_STREET_VOICE_ID','FISH_TEMPERATURE','FISH_TOP_P','VOICE_FAST_AGENT','VOICE_FAST_MODEL','VOICE_FAST_EFFORT','VOICE_FAST_BRAIN','VOICE_FAST_TIMEOUT_MS','CLAUDE_SUB_PRIORITY','CLAUDE_SUB_DISABLED'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),
+    ...Object.fromEntries(['STT_MODEL','FISH_API_KEY','FISH_MODEL','FISH_VOICE_ID','FISH_STREET_VOICE_ID','FISH_TEMPERATURE','FISH_TOP_P','VOICE_FAST_AGENT','VOICE_FAST_MODEL','VOICE_FAST_EFFORT','VOICE_FAST_BRAIN','VOICE_FAST_TIMEOUT_MS','CLAUDE_SUB_PRIORITY','CLAUDE_SUB_RESERVE','CLAUDE_SUB_DISABLED'].filter(k=>process.env[k]).map(k=>[k,process.env[k]])),
     AGY_BOT_DATA_DIR: process.env.AGY_ADMIN_DATA_DIR,
     AGY_ADMIN_ENV_FILE: process.env.AGY_ADMIN_ENV_FILE,
   } : tenantEnv(user, user.tmaDomain || sharedDomain);

@@ -31,15 +31,18 @@ export function createLeaderAccount({ pool, getOrchestra, save = () => {} }) {
     list: () => {
       if (!pool.multi) return [];
       const id = current();
-      return pool.enabled.map(x => ({ id: x.id, until: pool.exhaustedUntil(x.id) || null, current: x.id === id }));
+      const reserve = pool.reserveId?.();
+      return [...pool.enabled, ...(reserve ? [pool.get(reserve)] : [])].map(x => ({ id: x.id, until: pool.exhaustedUntil(x.id) || null,
+        current: x.id === id, ...(x.id === reserve ? { reserve: true } : {}) }));
     },
     // For acquire({ only }) of a new leader session: the chosen account while it is free.
     only() {
       const id = getOrchestra().leaderSub;
       return id && pool.usable(id) && !pool.exhaustedUntil(id) ? [id] : undefined;
     },
+    // The reserve seats the leader only on the owner's choice: the caller says so.
     seat(id) {
-      if (!pool.usable(id)) return false;
+      if (!pool.usable(id) && !(id && id === pool.reserveId?.())) return false;
       const s = getOrchestra();
       s.leaderSub = id;
       s.convId = null;

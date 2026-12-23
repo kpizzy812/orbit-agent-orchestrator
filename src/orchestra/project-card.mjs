@@ -127,6 +127,10 @@ function mentionAt(text, name) {
   return m ? m.index : -1;
 }
 
+// The structural detector (approval-filter → intent.mjs) does not treat a question as an order. Here it is one: the owner
+// answers "decided" to "Deploy demo to production now?", so the subject is checked as a statement.
+const asOrder = text => String(text).replace(/\?+(?=\s|$)/gu, '.');
+
 const emptyStore = () => ({ schema: SCHEMA, nextId: 1, rulings: [], projects: {}, replies: {}, messages: [], ownerViews: {} });
 
 // sessions(): the leader's visible roster [{id, project, agent, running, queued, title, action}].
@@ -198,7 +202,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     if (project !== GLOBAL && !known(project)) return { ok: false, error: t('Unknown project.') };
     const about = cleanLine(subject);
     // A choice about a push, merge, deploy or release is the approval flow's job, never a standing decision.
-    if (kind === 'approve' && needsApproval(`${body}\n${about}`)) return { ok: false, error: t('Choices about a push, merge, deploy or release go through approval, not the decision log.') };
+    if (kind === 'approve' && needsApproval(asOrder(`${body}\n${about}`))) return { ok: false, error: t('Choices about a push, merge, deploy or release go through approval, not the decision log.') };
     if (messageKey && store.messages.includes(messageKey)) return { ok: false, duplicate: true };
     const same = store.rulings.find(r => ['active', 'proposed'].includes(r.state) && r.project === project && r.text.toLowerCase() === body.toLowerCase() && (r.subject || '') === about);
     if (same) return { ok: true, ruling: same, duplicate: true };
@@ -244,7 +248,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
       // The owner's words stay as they were; the orchestrator's standalone reading is a separate, labelled field.
       const body = cleanLine(text);
       if (!body || !['active', 'proposed'].includes(ruling.state)) return { ok: false, error: t('One short line without sensitive data is required (up to 240 characters).') };
-      if (ruling.kind === 'approve' && needsApproval(body)) return { ok: false, error: t('Choices about a push, merge, deploy or release go through approval, not the decision log.') };
+      if (ruling.kind === 'approve' && needsApproval(asOrder(body))) return { ok: false, error: t('Choices about a push, merge, deploy or release go through approval, not the decision log.') };
       ruling.gloss = body;
     } else return { ok: false, error: t('Unknown operation.') };
     ruling.updatedAt = at;

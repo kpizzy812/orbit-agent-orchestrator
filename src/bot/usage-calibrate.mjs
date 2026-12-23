@@ -19,6 +19,11 @@ export const CLASSES = Object.freeze(['input', 'output', 'cacheRead', 'cacheCrea
 // The relative price of the four token classes is the same for every Claude model: output 5x input, cache read 0.1x, cache write 1.25x.
 export const PRICE_RATIO = Object.freeze({ input: 1, output: 5, cacheRead: 0.1, cacheCreation: 1.25 });
 
+// Moments at which Anthropic changed how much a window holds. The utilization is always counted by the rules of the moment, so
+// the same dollar moves it differently on the two sides: segments before the last change describe another window.
+// Holiday 2026 promotion (Claude help center, "Holiday 2026 usage promotion"): usage counts half in both windows.
+export const LIMIT_CHANGES = Object.freeze([Date.UTC(2026, 11, 21, 19), Date.UTC(2027, 0, 4)]);
+
 export const CAL_DEFAULTS = Object.freeze({
   minDelta: 0.02,        // a segment must see at least 2% of the window grow: readings are coarse, and a smaller step biases the fit
   minSegments: 8,        // below this the estimate is a draft
@@ -28,6 +33,7 @@ export const CAL_DEFAULTS = Object.freeze({
   minCoverage: 0.3,      // together the segments should span at least 30% of a window
   maxSpread: 3,          // hi/lo of the interval above this -> draft
   minBackground: 12,     // background term only from this many segments
+  limitChanges: LIMIT_CHANGES,
   boot: 100,
   seed: 0x1d2f,
 });
@@ -183,8 +189,11 @@ const capOf = (beta) => (beta > 1e-12 ? 1 / beta : null);
 export function fitWindow(records, { sub = 'main', key = 'five_hour', opts = {}, now = Date.now() } = {}) {
   const o = { ...CAL_DEFAULTS, ...opts };
   const fams = familiesOf(key);
-  const segs = buildSegments(records, { sub, key, opts: o }).filter(s => fams.some(f => s.f[f].some(v => v > 0)));
-  if (!segs.length) return null;
+  const seen = buildSegments(records, { sub, key, opts: o }).filter(s => fams.some(f => s.f[f].some(v => v > 0)));
+  if (!seen.length) return null;
+  const changedAt = Math.max(...o.limitChanges.filter(at => at <= now && seen.some(s => s.t0 < at)), 0);
+  const fresh = seen.filter(s => s.t0 >= changedAt);
+  const segs = fresh.length >= o.minSegments ? fresh : seen; // too few yet: the mixed history, marked as a draft
   const L = windowLength(key);
   // A family has its own coefficient when it appears in enough segments; otherwise it inherits the pooled one.
   const famSegs = Object.fromEntries(fams.map(f => [f, segs.filter(s => s.f[f].reduce((x, v) => x + v, 0) > 0).length]));
@@ -247,13 +256,14 @@ export function fitWindow(records, { sub = 'main', key = 'five_hour', opts = {},
   const worst = Object.values(capacity).filter(c => c && c.lo && c.hi).reduce((m, c) => Math.max(m, c.hi / c.lo), 1);
   if (worst > o.maxSpread) reasons.push('wide-interval');
   if (Object.values(capacity).every(c => !c)) reasons.push('no-signal');
+  if (changedAt && segs === seen) reasons.push('limit-changed');
   return {
     sub, key, segments: segs.length, spanMs: span, coverage, draft: reasons.length > 0, reasons,
     weights: Object.fromEntries(CLASSES.map((c, i) => {
       const sorted = classBoots[i].sort((a, b) => a - b);
       return [c, { w: main.omega[i], lo: quantile(sorted, 0.1), hi: quantile(sorted, 0.9), source: fitClasses && main.omega[i] !== 1 ? 'fit' : 'prior' }];
     })),
-    backgroundPerHour: main.bg, capacity, at: now,
+    backgroundPerHour: main.bg, capacity, at: now, ...(changedAt ? { changedAt } : {}),
   };
 }
 

@@ -1,5 +1,13 @@
 export default {
   'Claude usage (percent used): 5 hours {five}, week {week}.': 'Расход Claude (доля использованного лимита): 5 часов {five}, неделя {week}.',
+  'Claude usage, account {account} (percent used): 5 hours {five}, week {week}.': 'Расход Claude, аккаунт {account} (доля использованного лимита): 5 часов {five}, неделя {week}.',
+  '📊 Claude subscriptions: {n} accounts, each with its own limits': '📊 Подписки Claude: аккаунтов {n}, у каждого свои лимиты',
+  'Reported by Claude at {time} ({ago} ago).': 'Данные Claude на {time} ({ago} назад).',
+  '{label}: ≈{used} used (estimate from tokens, the last reading is stale)': '{label}: использовано ≈{used} (оценка по токенам, последние показания устарели)',
+  '{label}: ≈{used} used (estimate)': '{label}: использовано ≈{used} (оценка)',
+  'account {account}': 'аккаунт {account}',
+  'the limit has changed': 'лимит изменился',
+  'Claude changed the limits on {date}: the percentages above already include it, the capacity is counted from the data since then.': 'Claude изменил лимиты {date} (например, 2x-акция): проценты выше это уже учитывают, ёмкость считается по данным после этой даты.',
   'reading stale': 'данные устарели',
   'no reading': 'нет данных',
   '{label}: cached reading is stale; current usage is unknown': '{label}: данные устарели; текущий расход неизвестен',

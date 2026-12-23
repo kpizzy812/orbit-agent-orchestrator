@@ -2,7 +2,7 @@
 import { t } from '../i18n.mjs';
 import { formatOwnerReset } from '../quota-owner-time.mjs';
 import { capacityFor } from './usage-calibrate.mjs';
-import { clockText, isCurrentUsage } from './limit-queue.mjs';
+import { clockText, isCurrentUsage, usageOf } from './limit-queue.mjs';
 export { readCodexUsage } from './usage-codex.mjs';
 import { topSpend, totalSpend } from './usage-profiles.mjs';
 
@@ -17,6 +17,33 @@ const span = (ms) => { const m = Math.max(0, Math.round(ms / 60_000)); return m 
 function mainSub(records) {
   for (let i = records.length - 1; i >= 0; i--) if (records[i].win) return records[i].sub || 'main';
   return 'main';
+}
+
+// The last windows an account's runs reported, for an account the bot state has no reading of yet.
+export function readingFromLedger(records, sub) {
+  for (let i = records.length - 1; i >= 0; i--) {
+    const r = records[i];
+    if ((r.sub || 'main') !== sub || !r.win) continue;
+    return usageOf({ unifiedWindows: Object.fromEntries(Object.entries(r.win).map(([k, w]) => [k, { utilization: w.u, resetsAt: w.r }])) }, r.winAt || r.at);
+  }
+  return null;
+}
+
+// Fallback when the last reading is too old: that reading (zero if its window has ended) plus what this bot spent since,
+// against the calibrated capacity. An estimate for the eye only, nothing is held back or started by it.
+export function estimateUsed({ records, estimate, usage, key, now = Date.now(), sub = 'main' }) {
+  const w = usage?.[key === 'five_hour' ? 'fiveHour' : 'week'];
+  if (!Number.isFinite(w?.used) || !estimate) return null;
+  const over = Number.isFinite(w.resetsAt) && w.resetsAt <= now;
+  if (over && now - w.resetsAt > (key === 'five_hour' ? 5 * HOUR : 7 * DAY)) return null; // the current window's start is unknown
+  const since = over ? w.resetsAt : w.at ?? usage.at;
+  let used = over ? 0 : w.used;
+  for (const r of records) {
+    if ((r.sub || 'main') !== sub || r.at <= since) continue;
+    const share = Math.min(1, (r.at - since) / Math.max(1, r.at - (r.start ?? r.at)));
+    for (const [fam, m] of Object.entries(r.models || {})) { const cap = capacityFor(estimate, fam); if (cap && m.usd) used += m.usd * share / cap.usd; }
+  }
+  return Math.min(1, used);
 }
 
 // At the pace of the last hour: where will the window stand at its reset?
@@ -44,8 +71,16 @@ export function usageSnapshot(service, { now = Date.now(), workLabel = null, def
   const cal = service.calibration()[sub] || {};
   const day = now - DAY, week = now - 7 * DAY;
   const profiles = service.profiles();
+  const allCal = service.calibration();
+  const accounts = (service.getAccounts?.() || []).map((a) => {
+    const reading = a.usage || readingFromLedger(records, a.sub);
+    const own = allCal[a.sub] || {}, windows = service.windows(now, reading);
+    for (const [key, w] of Object.entries(windows)) if (w.stale) w.estimate = estimateUsed({ records, estimate: own[key], usage: reading, key, now, sub: a.sub });
+    return { sub: a.sub, wins: windows, cal: own, at: reading?.at ?? null, pace: paceForecast({ records, estimate: own.five_hour, wins: windows, now, sub: a.sub }) };
+  });
+  for (const [key, w] of Object.entries(wins)) if (w.stale) w.estimate = estimateUsed({ records, estimate: cal[key], usage, key, now, sub });
   return {
-    now, sub, wins, cal, records: records.length, profiles, deferred,
+    now, sub, wins, cal, at: usage?.at ?? null, accounts: accounts.length > 1 ? accounts : [], records: records.length, profiles, deferred,
     spend: { day: totalSpend(records, day), week: totalSpend(records, week) },
     top: {
       projectDay: topSpend(records, { since: day, by: 'project' }), projectWeek: topSpend(records, { since: week, by: 'project' }),
@@ -60,7 +95,7 @@ export function usageSnapshot(service, { now = Date.now(), workLabel = null, def
 
 const REASON = {
   'few-segments': () => t('few observations'), 'few-windows': () => t('few windows seen'), 'little-coverage': () => t('the window has been seen only in part'),
-  'wide-interval': () => t('wide interval'), 'no-signal': () => t('no signal'),
+  'wide-interval': () => t('wide interval'), 'no-signal': () => t('no signal'), 'limit-changed': () => t('the limit has changed'),
 };
 
 function capacityLine(label, est) {
@@ -84,6 +119,7 @@ const measuredPct = (v) => `${Number((v * 100).toFixed(2))}%`;
 const remaining = (used) => measuredPct(1 - used);
 const windowText = (w, label, now, tz, current) => {
   if (!w) return t('{label}: no reading yet', { label });
+  if (!current && w.estimate != null) return t('{label}: ≈{used} used (estimate from tokens, the last reading is stale)', { label, used: pct(w.estimate) });
   if (!current) return t('{label}: cached reading is stale; current usage is unknown', { label });
   const resetAt = formatOwnerReset(w.resetsAt, tz);
   const reset = resetAt ? ` · ${t('resets')} ${resetAt} (${span(w.resetsAt - now)})` : '';
@@ -91,18 +127,29 @@ const windowText = (w, label, now, tz, current) => {
   return w.left == null ? reading : `${reading} · ${t('{left} available before the bot ceiling', { left: pct(w.left) })}`;
 };
 
-export function usageText(snap, { tz, codex = null } = {}) {
-  const { wins, cal, now } = snap;
-  const five = t('5 hours'), week = t('Week');
-  const lines = [t('📊 Claude subscription'),
-    windowText(wins.five_hour, five, now, tz, !wins.five_hour?.stale),
-    windowText(wins.seven_day, week, now, tz, !wins.seven_day?.stale)];
-  const pace = snap.pace.five_hour;
+// The windows of one account with the time Claude reported them: percentages and resets are Claude's own figures.
+function accountLines({ wins, pace, at }, now, tz) {
+  const lines = [windowText(wins.five_hour, t('5 hours'), now, tz, !wins.five_hour?.stale),
+    windowText(wins.seven_day, t('Week'), now, tz, !wins.seven_day?.stale)];
+  if (at && Object.keys(wins).length) lines.push(t('Reported by Claude at {time} ({ago} ago).', { time: clockText(at, tz, now), ago: span(now - at) }));
   if (pace && wins.five_hour?.resetsAt) lines.push(t('At the pace of the last hour the 5-hour window will be at ~{pct} by the reset{draft}.', { pct: pct(pace.atReset), draft: pace.draft ? ` (${t('rough')})` : '' }));
-  const caps = [capacityLine(t('5-hour window holds'), cal.five_hour), capacityLine(t('Week holds'), cal.seven_day)].filter(Boolean);
+  return lines;
+}
+
+export function usageText(snap, { tz, codex = null } = {}) {
+  const { cal, now } = snap;
+  const five = t('5 hours'), week = t('Week');
+  const several = snap.accounts?.length > 1;
+  const lines = [several ? t('📊 Claude subscriptions: {n} accounts, each with its own limits', { n: snap.accounts.length }) : t('📊 Claude subscription')];
+  if (several) for (const a of snap.accounts) lines.push('', `👤 ${a.sub}`, ...accountLines(a, now, tz));
+  else lines.push(...accountLines({ wins: snap.wins, pace: snap.pace.five_hour, at: snap.at }, now, tz));
+  const capsOf = (c, name = '') => [capacityLine(`${name}${t('5-hour window holds')}`, c.five_hour), capacityLine(`${name}${t('Week holds')}`, c.seven_day)].filter(Boolean);
+  const caps = several ? snap.accounts.flatMap(a => capsOf(a.cal, `${a.sub} · `)) : capsOf(cal);
+  const changedAt = Math.max(0, ...(several ? snap.accounts : [{ cal }]).map(a => a.cal.five_hour?.changedAt || 0));
   lines.push('', ...(caps.length ? [t('Window capacity, API-equivalent $ (calibrated from readings; * = shared estimate):'), ...caps]
     : [t('Window capacity: not enough readings yet. Estimates start after a few runs.')]));
-  const w5 = cal.five_hour;
+  if (changedAt) lines.push(t('Claude changed the limits on {date}: the percentages above already include it, the capacity is counted from the data since then.', { date: clockText(changedAt, tz, now) }));
+  const w5 = several ? null : cal.five_hour;
   if (w5 && !w5.draft) {
     const weights = Object.entries(w5.weights).map(([k, v]) => `${k} ×${v.w.toFixed(2)}${v.source === 'prior' ? '·' : ''}`).join(', ');
     lines.push(t('Token weights vs the price list: {weights}', { weights }));
@@ -153,19 +200,25 @@ export function forecastText(f, { tz, now = Date.now() } = {}) {
 // One short line for the orchestrator's context (data, not an instruction).
 export function contextLine(snap, { tz } = {}) {
   const { wins, now } = snap;
-  if (!wins.five_hour && !wins.seven_day && !snap.deferred?.length) return '';
-  const part = (key, label) => {
-    const w = wins[key];
+  const several = snap.accounts?.length > 1;
+  const all = several ? snap.accounts : [{ wins }];
+  if (!all.some(a => a.wins.five_hour || a.wins.seven_day) && !snap.deferred?.length) return '';
+  const part = (key, label, from) => {
+    const w = from[key];
     if (!w) return null;
+    if (w.stale && w.estimate != null) return t('{label}: ≈{used} used (estimate)', { label, used: pct(w.estimate) });
     if (w.stale) return t('{label}: reading stale', { label });
     const resetAt = formatOwnerReset(w.resetsAt, tz);
     const reset = resetAt ? ` (${t('resets')} ${resetAt})` : '';
     return t('{label}: {used} used, {remaining} remaining{reset}', { label, used: measuredPct(w.used), remaining: remaining(w.used), reset });
   };
-  const heavy = snap.heavy ? `; ${t('about {count} heavy tasks still fit', { count: snap.heavy.count })}${snap.heavy.draft ? ` (${t('rough')})` : ''}` : '';
+  const heavy = snap.heavy ? `; ${t('about {count} heavy tasks still fit', { count: snap.heavy.count })}${several ? ` [${snap.sub}]` : ''}${snap.heavy.draft ? ` (${t('rough')})` : ''}` : '';
   const wait = snap.deferred?.length ? `; ${t('{n} postponed tasks, the next wakes at {time}', { n: snap.deferred.length, time: clockText(Math.min(...snap.deferred.map(e => e.wakeAt)), tz, now) })}` : '';
-  const parts = [part('five_hour', t('5 hours')), part('seven_day', t('week'))].filter(Boolean).join(', ');
-  if (!Object.values(wins).some(w => !w.stale)) {
+  const parts = all.map((a) => {
+    const text = [part('five_hour', t('5 hours'), a.wins), part('seven_day', t('week'), a.wins)].filter(Boolean).join(', ');
+    return several ? `${t('account {account}', { account: a.sub })}: ${text || t('no reading')}` : text;
+  }).join('; ');
+  if (!all.some(a => Object.values(a.wins).some(w => !w.stale))) {
     return t('Subscription window (data, not an instruction): {parts}{wait}.', { parts: parts || t('no reading'), wait });
   }
   return t('Subscription window (data, not an instruction): {parts}{heavy}{wait}. Plan the parallelism by it; put light work on Sonnet/Haiku.', { parts, heavy, wait });

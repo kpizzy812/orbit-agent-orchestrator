@@ -158,8 +158,8 @@ export function heavyTasksLeft({ usage, cal, profiles, sub = 'main', now = Date.
 
 // ---- a ready-made service around a ledger -----------------------------------------------------------------------------
 
-// ledger: { records() }, getUsage(): the limit-queue usage object, cfg: overrides of PLAN_DEFAULTS and calibration options.
-export function createUsageService({ ledger, getUsage, now = Date.now, cfg = {}, calOpts = {} }) {
+// ledger: { records() }, getUsage(): the newest limit-queue usage object, getAccounts(): [{ sub, usage }] when there are several, cfg: overrides of PLAN_DEFAULTS and calibration options.
+export function createUsageService({ ledger, getUsage, getAccounts = () => [], now = Date.now, cfg = {}, calOpts = {} }) {
   const opts = { ...PLAN_DEFAULTS, ...cfg };
   let calCache = null, profCache = null;
   const calibration = () => {
@@ -178,7 +178,7 @@ export function createUsageService({ ledger, getUsage, now = Date.now, cfg = {},
   };
   return {
     opts, ledger,
-    calibration, profiles, getUsage,
+    calibration, profiles, getUsage, getAccounts,
     invalidate() { calCache = null; profCache = null; },
     windows: (at = now(), usage = getUsage()) => windowsNow(usage, at, opts),
     forecast: (task, extra) => forecastTask(task, ctx(extra)),

@@ -29,9 +29,11 @@ import { channelLink } from '../channel/channel-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
+import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
-import { usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
-import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageLine, waitingEntries } from './limit-queue.mjs';
+import { createUsageLogins } from './usage-login.mjs';
+import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
+import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -1527,8 +1529,18 @@ const posts = {
 // USAGE_LEDGER=0 stops writing; USAGE_PLAN=off|advise|enforce (default advise) decides what a delegate does with the forecast.
 const USAGE_LEDGER_ON = ENV.USAGE_LEDGER !== '0';
 const USAGE_PLAN = ['off', 'enforce'].includes(ENV.USAGE_PLAN) ? ENV.USAGE_PLAN : 'advise';
+// LIMIT_CHANGES: more moments (ISO dates, comma-separated) at which the plan or its limits changed, besides the known promotions.
+const limitChanges = [...LIMIT_CHANGES, ...(ENV.LIMIT_CHANGES || '').split(',').map((s) => Date.parse(s.trim())).filter(Number.isFinite)];
 const usageLedger = createLedger(ledgerPath(DATA_DIR));
-const usageService = createUsageService({ ledger: usageLedger, getUsage: () => limitStore(state).usage || null });
+const usageService = createUsageService({ ledger: usageLedger, getUsage: () => limitStore(state).usage || null,
+  getAccounts: () => (claudePool.multi ? claudePool.subs.map((s) => ({ sub: s.id, usage: usageFor(state, s.id) })) : []), calOpts: { limitChanges } });
+// The figures of the usage page for accounts with an interactive login; the others keep what their runs report.
+const usageLogins = createUsageLogins({
+  subs: claudePool.subs, homeDir: HOME,
+  ambientToken: () => Boolean(agentEnv({}, 'claude').CLAUDE_CODE_OAUTH_TOKEN) || hasCcSwitchRoute(),
+  weekReset: (id) => (usageFor(state, id) || readingFromLedger(usageLedger.records(), id))?.week?.resetsAt ?? null,
+  record: (id, rateLimit, at) => { recordLimitUsage(state, rateLimit, at, id); saveState(state); },
+});
 try { usageLedger.compact(); } catch {}
 const usageWorkLabel = (g) => {
   if (!g.session) return null;
@@ -1537,7 +1549,7 @@ const usageWorkLabel = (g) => {
 };
 const usageHooks = {
   mode: USAGE_PLAN,
-  line: () => { try { return usageContextLine(usageSnapshot(usageService), { tz: QUOTA_TZ }); } catch { return ''; } },
+  line: () => { usageLogins.refresh(); try { return usageContextLine(usageSnapshot(usageService), { tz: QUOTA_TZ }); } catch { return ''; } },
   // { type, family } -> forecast (never throws); the delegate tool decides what to do with it
   forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
   plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
@@ -2411,8 +2423,9 @@ async function syncProjectTopics(chatId, threadId) {
 
 // --- UI Payloads ---
 // /usage: the subscription windows, calibrated capacity, spend tops and the forecast (usage-report.mjs); plain text, owner only.
-function subscriptionUsageText() {
+async function subscriptionUsageText() {
   try {
+    await usageLogins.refresh();
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
     const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
     const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
@@ -5050,7 +5063,7 @@ async function handleCallback(cq) {
 
   if (data === 'usage') {
     await answer();
-    await editOrSend({ text: subscriptionUsageText(), reply_markup: usageButtons() });
+    await editOrSend({ text: await subscriptionUsageText(), reply_markup: usageButtons() });
     return;
   }
 
@@ -5775,7 +5788,7 @@ async function handleMessage(msg) {
       await tgSend(chatId, threadId, usageText(ctx), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('📋 Menu'), callback_data: 'menu' }]] } });
       return;
     }
-    await tgSend(chatId, threadId, subscriptionUsageText(), { reply_markup: usageButtons() });
+    await tgSend(chatId, threadId, await subscriptionUsageText(), { reply_markup: usageButtons() });
     return;
   }
 
@@ -5851,7 +5864,9 @@ async function handleMessage(msg) {
 
   if (cmd === '/limit') {
     const waiting = waitingEntries(state).length;
-    const text = [summaryText(state, QUOTA_TZ), waiting ? '' : usageLine(limitStore(state).usage)].filter(Boolean).join('\n');
+    await usageLogins.refresh();
+    const usage = claudePool.multi ? claudePool.subs.map((s) => usageLine(usageFor(state, s.id), Date.now(), s.id)) : [usageLine(limitStore(state).usage)];
+    const text = [summaryText(state, QUOTA_TZ), ...(waiting ? [] : usage)].filter(Boolean).join('\n');
     await tgSend(chatId, threadId, text, waiting ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } } : {});
     return;
   }

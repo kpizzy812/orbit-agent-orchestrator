@@ -121,6 +121,34 @@ export function parseLedger(text, since = 0) {
   return out.sort((a, b) => a.at - b.at);
 }
 
+// `claude -p --resume` reports total_cost_usd and modelUsage for the whole session so far, not for this run. The file keeps
+// what the CLI said; every reader works with the difference to the previous line of the same session. A line where any
+// counter went down is a session that started counting again: it is taken as it is.
+const COUNTERS = ['input', 'output', 'cacheRead', 'cacheCreation', 'usd'];
+export function perRunRecords(records) {
+  const last = new Map(); // agent:session -> models as reported
+  return records.map((r) => {
+    if (!r.session || r.kind === 'probe' || !r.models || !Object.keys(r.models).length) return r;
+    const key = `${r.agent || 'claude'}:${r.session}`;
+    const prev = last.get(key);
+    last.set(key, r.models);
+    if (!prev) return r;
+    const now = (fam, c) => r.models[fam]?.[c] || 0;
+    if (Object.keys(prev).some(fam => COUNTERS.some(c => now(fam, c) < (prev[fam][c] || 0) - 1e-6))) return r;
+    const models = {}, tok = { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 };
+    let usd = 0;
+    for (const fam of Object.keys(r.models)) {
+      const m = Object.fromEntries(COUNTERS.map(c => [c, Math.round(Math.max(0, now(fam, c) - (prev[fam]?.[c] || 0)) * 1e6) / 1e6]));
+      if (!COUNTERS.some(c => m[c] > 0)) continue; // not used in this run
+      models[fam] = m;
+      for (const c of Object.keys(tok)) tok[c] += m[c];
+      usd += m.usd;
+    }
+    const model = Object.entries(models).sort((a, b) => b[1].usd - a[1].usd)[0]?.[0] || r.model;
+    return { ...r, model, models, tok, usd };
+  });
+}
+
 export function readRecords(file, since = 0, { fsApi = fs } = {}) {
   try { return parseLedger(fsApi.readFileSync(file, 'utf8'), since); } catch { return []; }
 }
@@ -129,7 +157,11 @@ export function readRecords(file, since = 0, { fsApi = fs } = {}) {
 export function compactLedger(file, now = Date.now(), { fsApi = fs, keepMs = LEDGER_KEEP_MS, minBytes = COMPACT_OVER_BYTES } = {}) {
   try {
     if (fsApi.statSync(file).size < minBytes) return false;
-    const keep = readRecords(file, now - keepMs, { fsApi });
+    const all = readRecords(file, 0, { fsApi }), since = now - keepMs;
+    // The last old line of a session that goes on is the baseline of its running totals (perRunRecords).
+    const alive = new Set(all.filter(r => r.at >= since && r.session).map(r => r.session));
+    const baseline = new Map(all.filter(r => r.at < since && alive.has(r.session)).map(r => [r.session, r]));
+    const keep = [...baseline.values(), ...all.filter(r => r.at >= since)];
     const tmp = `${file}.${process.pid}.tmp`;
     fsApi.writeFileSync(tmp, keep.map(r => JSON.stringify(r)).join('\n') + (keep.length ? '\n' : ''), { mode: 0o600 });
     fsApi.renameSync(tmp, file);
@@ -144,7 +176,8 @@ export function createLedger(file, { fsApi = fs, now = Date.now } = {}) {
     try {
       const st = fsApi.statSync(file);
       if (cache && cache.size === st.size && cache.mtimeMs === st.mtimeMs) return cache.records;
-      const records = parseLedger(fsApi.readFileSync(file, 'utf8'), now() - LEDGER_KEEP_MS);
+      const since = now() - LEDGER_KEEP_MS;
+      const records = perRunRecords(parseLedger(fsApi.readFileSync(file, 'utf8'))).filter(r => r.at >= since);
       cache = { size: st.size, mtimeMs: st.mtimeMs, records };
       return records;
     } catch { cache = null; return []; }

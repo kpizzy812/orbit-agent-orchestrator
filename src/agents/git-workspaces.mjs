@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
 import { gitSync } from './safe-git.mjs';
+import { sparseExcludes } from '../bot/project-config.mjs';
 import { TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
 
 function git(cwd, args, timeout = 10000) {
@@ -127,8 +128,28 @@ function worktreeDestination(projectKey, branch) {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(projectKey)) throw new Error(t('Invalid project.'));
   const parent = path.join(worktreesRoot(), projectKey);
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const slug = branch.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48);
-  return path.join(parent, `${slug}-${randomBytes(3).toString('hex')}`);
+  return path.join(parent, `${branchSlug(branch)}-${randomBytes(3).toString('hex')}`);
+}
+export const branchSlug = (branch) => branch.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 48);
+
+/**
+ * `git worktree add` honouring the project's sparse list: [add arguments, ...commands to run inside the new folder].
+ * The config is read from the main copy, never from the branch being checked out. The main copy keeps all its files.
+ */
+export function worktreeAddPlan(base, args) {
+  const excludes = sparseExcludes(worktreeList(base)[0]?.dir);
+  if (!excludes.length) return [['worktree', 'add', ...args]];
+  return [['worktree', 'add', '--no-checkout', ...args],
+    ['sparse-checkout', 'set', '--no-cone', '/*', ...excludes.map((p) => `!/${p}`)], ['reset', '--hard', '--quiet']];
+}
+function addWorktree(base, target, args) {
+  const [add, ...inside] = worktreeAddPlan(base, args);
+  git(base, add, 30000);
+  for (const command of inside) git(target, command, 120000);
+}
+
+export function headCommit(dir) {
+  try { return git(dir, ['rev-parse', '--verify', 'HEAD']); } catch { return null; }
 }
 
 const GB = 1024 ** 3;
@@ -164,7 +185,7 @@ export function createTopicWorktree(base, _projectsDir, projectKey) {
   const branch = `${TOPIC_BRANCH_PREFIX}${randomBytes(8).toString('hex')}`;
   const target = worktreeDestination(projectKey, branch);
   try {
-    git(base, ['worktree', 'add', '-b', branch, target, 'HEAD'], 30000);
+    addWorktree(base, target, ['-b', branch, target, 'HEAD']);
     return fs.realpathSync(target);
   } catch (err) {
     throw new Error(t('Could not create the topic worktree: {error}', { error: String(err.stderr || err.message).trim().slice(-500) }));
@@ -227,9 +248,9 @@ export function selectBranch(base, _projectsDir, projectKey, branch, createNew =
   try {
     if (createNew) {
       git(base, ['fetch', 'origin', 'main'], 30000);
-      git(base, ['worktree', 'add', '-b', branch, target, 'origin/main'], 30000);
+      addWorktree(base, target, ['-b', branch, target, 'origin/main']);
     } else {
-      git(base, ['worktree', 'add', target, branch], 30000);
+      addWorktree(base, target, [target, branch]);
     }
     return fs.realpathSync(target);
   } catch (err) {

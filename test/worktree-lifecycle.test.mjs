@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 const args = process.argv.slice(2);
 const again = fs.existsSync('done.txt');
-fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), again, deps: fs.existsSync('node_modules/dep/index.js'), rules: args[args.indexOf('--append-system-prompt') + 1] }) + '\\n');
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), again, resumed: args[args.indexOf('--resume') + 1], deps: fs.existsSync('node_modules/dep/index.js'), rules: args[args.indexOf('--append-system-prompt') + 1] }) + '\\n');
 fs.writeFileSync('tmp/profile.bin', 'big');
 fs.writeFileSync(again ? 'draft.txt' : 'done.txt', 'x');
 if (!again) execSync('git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm done');
@@ -92,8 +92,22 @@ console.log(JSON.stringify({ type: 'result', session_id: 'life-session', result:
   assert.equal(fs.existsSync(path.join(repo, 'done.txt')), false);
   await stop();
 
-  // 3. The session continues in the same folder, not in the main copy; unsaved work is kept and reported.
-  saveJob(job({ workdir: first.cwd, explicitConvId: 'life-session' }), { reclaimedWorktrees: state().reclaimedWorktrees });
+  // 3. A topic that lost its folder choice and has no removal record still runs its session in that folder, not in the main copy.
+  const topic = { chatId: -987, threadId: 10, projectKey: 'demo', agentId: 'claude', convId: 'life-session', workdir: null, ownedWorktrees: [], title: 't', models: {}, efforts: {} };
+  const history = { 'demo:claude': [{ id: 'life-session', workdir: first.cwd, title: 'work', updatedAt: Date.now() }] };
+  const reclaimed = state().reclaimedWorktrees;
+  fs.writeFileSync(stateFile, JSON.stringify({ contexts: { '-987:10': topic }, history }));
+  start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_WORKTREE_GRACE_MIN: '60' });
+  child.send({ type: 'update', update: { message: { chat: { id: -987, type: 'supergroup', is_forum: true }, from: { id: 123 }, text: 'continue', message_id: 5, is_topic_message: true, message_thread_id: 10 } } });
+  await until('topic run', () => log().length === 2 && state().finishedWorktrees?.[first.cwd]);
+  assert.deepEqual([log()[1].cwd, log()[1].resumed], [first.cwd, 'life-session']);
+  await stop();
+  git(first.cwd, 'clean', '-qfd');
+  git(repo, 'worktree', 'remove', '--force', first.cwd);
+  fs.writeFileSync(runs, `${JSON.stringify(first)}\n`);
+
+  // 4. A queued task continues in the same folder; unsaved work is kept and reported.
+  saveJob(job({ workdir: first.cwd, explicitConvId: 'life-session' }), { reclaimedWorktrees: reclaimed });
   start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_WORKTREE_REPORT_HOURS: '0' });
   await until('second run', () => log().length === 2);
   assert.deepEqual([log()[1].cwd, log()[1].again], [first.cwd, true]);

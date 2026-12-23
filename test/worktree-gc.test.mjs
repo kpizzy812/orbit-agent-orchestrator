@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_DISK_MIN_FREE_GB = '0';
 const { createTopicWorktree, diskRoom, selectBranch, worktreeList } = await import('../src/agents/git-workspaces.mjs');
-const { inspectWorktree, prepareWorktree, reclaimWorktree, restoreWorktree, sweepWorktrees, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
+const { inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
 const { evaluate } = await import('../scripts/worktree-guard.mjs');
 
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
@@ -178,4 +178,45 @@ test('little disk space: no new worktree from the bot, a restore or an agent', a
   const root = process.env.ORBIT_WORKTREES_DIR;
   assert.match(evaluate(`git worktree add ${root}/demo/x`, home, root).message, /Low disk space/);
   assert.equal(evaluate('git status', home, root).allow, true);
+});
+
+test('a project may leave folders out of new worktrees; restore does the same and the main copy keeps everything', async (t) => {
+  const { repo } = setup(t);
+  write(path.join(repo, 'art/big.bin'), 'x');
+  write(path.join(repo, 'public/models/m.glb'), 'x');
+  write(path.join(repo, 'public/index.html'), 'x');
+  write(path.join(repo, 'art/tool/package.json'), '{}');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'assets');
+  write(path.join(repo, '.orbit-project.json'), JSON.stringify({ worktree: { sparseExclude: ['art/', 'public/models', '../x', '/', '*', '-n', '.git'] } }));
+  const dir = createTopicWorktree(repo, null, 'demo');
+  const has = (file) => fs.existsSync(path.join(dir, file));
+  assert.deepEqual(['art', 'public/models/m.glb', 'public/index.html', 'package.json'].map(has), [false, false, true, true]);
+  assert.equal(status(dir), '');
+  assert.equal(status(repo), '?? .orbit-project.json');
+  assert.ok(fs.existsSync(path.join(repo, 'art/big.bin')));
+  const info = await prepareWorktree(repo, dir);
+  assert.deepEqual([info.excluded, info.linked], [['art', 'public/models'], ['.']]);
+  assert.match(worktreeBrief(info), /art, public\/models.*sparse-checkout add/);
+  git(dir, 'sparse-checkout', 'add', '/art/');
+  assert.equal(has('art/big.bin'), true);
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'work');
+  const gone = await reclaimWorktree(repo, dir);
+  assert.equal(gone.removed, true);
+  await restoreWorktree(repo, dir, gone);
+  assert.deepEqual([has('art'), has('public/index.html'), status(dir)], [false, true, '']);
+  assert.equal(git(dir, 'rev-parse', 'HEAD'), gone.head);
+});
+
+test('a missing worktree without a record is found by its folder name', async (t) => {
+  const { repo, home } = setup(t);
+  const dir = createTopicWorktree(repo, null, 'demo');
+  const branch = git(dir, 'branch', '--show-current');
+  assert.equal(reclaimedWorktree(repo, 'demo', dir), null); // still there
+  await reclaimWorktree(repo, dir);
+  assert.deepEqual(reclaimedWorktree(repo, 'demo', dir), { branch, head: null });
+  git(repo, 'branch', '-qD', branch);
+  assert.deepEqual(reclaimedWorktree(repo, 'demo', dir), { branch, head: null }); // merged topic branches are deleted
+  assert.equal(reclaimedWorktree(repo, 'other', dir), null);
+  assert.equal(reclaimedWorktree(repo, 'demo', path.join(home, 'elsewhere-abc123')), null);
 });

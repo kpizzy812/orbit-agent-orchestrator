@@ -154,7 +154,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
         blocked.add(c.convId);
         continue;
       }
-      add(c.convId, c.projectKey, c.agentId, { ctx:c, workdir:c.workdir || getProjectDir(c.projectKey), model:c.models?.[c.agentId], effort:c.efforts?.[c.agentId] });
+      add(c.convId, c.projectKey, c.agentId, { ctx:c, workdir:c.workdir || out.get(c.convId)?.workdir || getProjectDir(c.projectKey), model:c.models?.[c.agentId], effort:c.efforts?.[c.agentId] });
     }
     for (const [key, job] of Object.entries(state.jobs)) {
       if (key === leadKey) continue;

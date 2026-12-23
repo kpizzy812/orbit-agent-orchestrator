@@ -126,6 +126,7 @@ export default {
   'there are commits that are not on the remote': 'есть коммиты, которых нет на удалённом сервере',
   'Low disk space: {free} free, new working copies need at least {min}.': 'Мало места на диске: свободно {free}, для новых рабочих копий нужно не меньше {min}.',
   // worktree-gc
+  "Not checked out here to save disk space (still in git): {paths}. If the task needs one of them: git sparse-checkout add '/<path>/'. Do not copy it from the main copy.": "Здесь не выгружены ради места на диске (в git они есть): {paths}. Если для задачи нужна одна из них: git sparse-checkout add '/<путь>/'. Не копируй её из основной копии.",
   'an unfinished merge or rebase': 'незавершённый merge или rebase',
   'there are commits outside any branch': 'есть коммиты вне веток',
   'the task is still running': 'задача ещё работает',

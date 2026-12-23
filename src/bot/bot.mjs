@@ -94,8 +94,8 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
-import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
+import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
 import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
 import {
@@ -632,8 +632,12 @@ function getCtx(chatId, threadId) {
 function getCtxWorkdir(ctx) {
   const base = getProjectDir(ctx.projectKey);
   const saved = ctx.isTopic ? ctx.raw.workdir : state.workspaceDirs[`${ctx.key}:${ctx.projectKey}`];
-  return registeredWorktree(base, saved) || base;
+  // A topic may have lost its choice while the session still belongs to a folder.
+  const wanted = saved || (ctx.convId && state.history[`${ctx.projectKey}:${ctx.agentId}`]?.find((c) => c.id === ctx.convId)?.workdir);
+  // A removed worktree stays the answer: it is put back before anything runs there, so the session keeps its dialog.
+  return registeredWorktree(base, wanted) || (reclaimedInfo(base, ctx.projectKey, wanted) ? wanted : base);
 }
+const reclaimedInfo = (base, projectKey, dir) => reclaimedWorktree(base, projectKey, dir, state.reclaimedWorktrees);
 
 function setCtxWorkdir(ctx, dir, owned = false) {
   const resolved = registeredWorktree(getProjectDir(ctx.projectKey), dir);
@@ -2179,12 +2183,13 @@ function cleanupOwnedWorktrees(key) {
       || Object.values(state.workspaceDirs).includes(item.dir);
     const busy = [...activeJobs.values()].some((job) => job.cwd === item.dir)
       || [...queues.values()].some((q) => q.some((task) => task.workdir === item.dir));
+    const last = !shared && !busy && fs.existsSync(item.dir) ? { branch: branchName(item.dir), head: headCommit(item.dir) } : null;
     const reason = shared ? t('the worktree is selected by another chat') : busy ? t('the task is still running') :
       removeTopicWorktree(getProjectDir(item.projectKey), item.dir);
     if (reason) {
       kept.push(item);
       failures.push(`${item.dir}: ${reason}`);
-    } else if (topic?.workdir === item.dir) topic.workdir = null;
+    } else if (last) rememberReclaimed(item.dir, last); // a reopened topic comes back to the same folder and dialog
   }
   if (topic) topic.ownedWorktrees = kept;
   else if (kept.length) (state.pendingWorktreeCleanup ||= {})[key] = kept;
@@ -2281,8 +2286,6 @@ async function sweepManagedWorktrees() {
         if (!isMergedIntoDefault(base, tree.branch) || worktreeIdleMs(tree.dir) <= WORKTREE_MERGED_IDLE_MS) continue;
         const result = await reclaimWorktree(base, tree.dir, { kept: () => worktreesInUse().has(tree.dir) });
         if (!result.removed) continue;
-        for (const ctx of Object.values(state.contexts)) if (ctx.workdir === tree.dir) ctx.workdir = null;
-        for (const [key, dir] of Object.entries(state.workspaceDirs)) if (dir === tree.dir) delete state.workspaceDirs[key];
         rememberReclaimed(tree.dir, result);
         console.log(`Worktree released (merged): ${tree.dir}`);
       }
@@ -2348,18 +2351,19 @@ async function waitForDiskRoom(task, starting, ownsStart) {
 
 // A backlog continuation checks its branch before it is queued, so the folder must be back by then.
 async function restoreWorkdir(base, dir) {
-  const saved = !fs.existsSync(dir) && state.reclaimedWorktrees?.[dir];
+  const projectKey = path.basename(path.dirname(dir));
+  const saved = reclaimedInfo(base, projectKey, dir);
   if (!saved) return;
   await restoreWorktree(base, dir, saved);
-  delete state.reclaimedWorktrees[dir];
-  noteFinishedWorktree(path.basename(path.dirname(dir)), dir); // removed again if the task never starts
+  delete state.reclaimedWorktrees?.[dir];
+  noteFinishedWorktree(projectKey, dir); // removed again if nothing runs there
 }
 
 // The folder a task runs in: creates the worktree a queued task was promised, puts back one removed after the session ended.
 // Returns null when the start was cancelled meanwhile.
 async function taskWorkspace(task, base, starting, ownsStart) {
   if (task.workdir) await worktreeSettled(task.workdir);
-  const saved = !task.needsWorktree && task.workdir && !fs.existsSync(task.workdir) ? state.reclaimedWorktrees?.[task.workdir] : null;
+  const saved = task.needsWorktree ? null : reclaimedInfo(base, task.projectKey, task.workdir);
   while (task.needsWorktree || saved) {
     if (!await waitForDiskRoom(task, starting, ownsStart)) {
       if (ownsStart()) startingJobs.delete(task.jobKey); // restart: state.jobs keeps the task
@@ -2368,7 +2372,7 @@ async function taskWorkspace(task, base, starting, ownsStart) {
     try {
       if (saved) {
         const dir = await restoreWorktree(base, task.workdir, saved);
-        delete state.reclaimedWorktrees[task.workdir];
+        delete state.reclaimedWorktrees?.[task.workdir];
         console.log(`Worktree restored: ${dir}`);
       } else {
         task.workdir = createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey) || task.workdir;
@@ -2536,6 +2540,7 @@ function nextParallelTopicTitle(chatId, projectKey, hint = '') {
 }
 
 async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {}) {
+  if (opts.workdir) await restoreWorkdir(getProjectDir(projectKey), opts.workdir).catch(() => {});
   // Checked before the Telegram topic exists: a temporary topic without its own worktree would edit the shared folder.
   if (opts.isTemp && worktreeList(getProjectDir(projectKey)).length) {
     const room = diskRoom();
@@ -2806,6 +2811,7 @@ async function getDiffSummary(cwd) {
 
 async function diffPayload(ctx) {
   const cwd = getCtxWorkdir(ctx);
+  await restoreWorkdir(getProjectDir(ctx.projectKey), cwd).catch((err) => console.error('Worktree restore:', err.message));
   const label = getProjectLabel(ctx.projectKey);
   const info = await getDiffSummary(cwd);
   if (!info.isRepo) {
@@ -3217,8 +3223,9 @@ async function statusPayload(ctx) {
   return { text, reply_markup: { inline_keyboard: stopRows } };
 }
 
-function runQuickShell(ctx, cmd) {
+async function runQuickShell(ctx, cmd) {
   const cwd = getCtxWorkdir(ctx);
+  await restoreWorkdir(getProjectDir(ctx.projectKey), cwd).catch((err) => console.error('Worktree restore:', err.message));
   const label = getProjectLabel(ctx.projectKey);
   const startedAt = Date.now();
   return new Promise((resolve) => {
@@ -3417,7 +3424,7 @@ function quotaRouteAvailable({ agentIdOverride, projectKeyOverride, workdirOverr
   const agent = registry.getExact(agentIdOverride);
   const base = getProjectDir(projectKeyOverride);
   if (!agent?.resolvedBin || (orchestra?.leader && state.orchestra.convId !== explicitConvId)) return false;
-  if ((registeredWorktree(base, workdirOverride) || base) !== workdirOverride) return false;
+  if ((registeredWorktree(base, workdirOverride) || base) !== workdirOverride && !reclaimedInfo(base, projectKeyOverride, workdirOverride)) return false;
   return !(agent.id === 'codex' && agent.claudeFramework &&
     fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(explicitConvId));
 }
@@ -4405,9 +4412,9 @@ async function runTaskBody(task) {
     await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
+  if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
-  if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   if (agent.id === 'vast') touchVast();
   const topicKey = makeCtxKey(chatId, threadId);
   const topic = state.contexts[topicKey];

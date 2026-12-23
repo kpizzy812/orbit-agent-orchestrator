@@ -194,11 +194,16 @@ other dot folders) are not taken. It is not a symlink on purpose: `npm ci` in a 
 workspace links would lead to the main copy's sources. Otherwise nothing is installed; the agent is told the install command that
 uses the package manager's shared cache. For a worktree made by hand: `node scripts/worktree-deps.mjs <folder>`.
 
+**Sparse checkout.** A project with heavy folders in git can leave them out of new worktrees: put
+`{"worktree": {"sparseExclude": ["assets", "public/models"]}}` into `.orbit-project.json` in its main folder (plain paths, no
+patterns). The main copy keeps every file. Agents are told what is missing and how to get it
+(`git sparse-checkout add '/<path>/'`). Exclude only what ordinary tasks can do without: a build or test that reads it fails.
+
 **Scratch.** Every worktree gets a git-ignored `tmp/` (`.orbit-tmp/` when the project tracks its own `tmp/`). Agents are told to put
 builds, profiles and other bulky output there; it is deleted with the worktree.
 
 **Removal.** A worktree that no chat has selected is removed 15 min after its session ends (`ORBIT_WORKTREE_GRACE_MIN`) when nothing
-in it is unsaved; the branch stays. If the session continues later, the worktree is put back at the same path first. Other idle
+in it is unsaved; the branch stays. If the session continues later (also in a reopened or old topic), the worktree is put back at the same path first, so the dialog is kept. Other idle
 managed worktrees are removed after 6 h, and one selected by a chat when its branch is merged into `origin`'s default branch and it has
 been idle for 24 h. Never removed: uncommitted or untracked files, an unfinished merge or rebase, commits outside any branch, a folder
 some process works in, a branch waiting for review, and ignored files that may be data (e.g. `.env`). Regenerable output (`node_modules`, `tmp`,

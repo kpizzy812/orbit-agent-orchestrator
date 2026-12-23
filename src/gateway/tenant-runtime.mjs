@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { defaultWorktreesRoot } from '../brand.mjs';
+import { APP_ROOT } from '../paths.mjs';
 
 // Construct the worker environment from scratch. Never spread a gateway or registry object.
 export function tenantEnv(user, setupDomain) {
@@ -26,7 +27,7 @@ export function tenantEnv(user, setupDomain) {
 export function needsRecovery(user, run = execFileSync) {
   if (user.admin || !user.uid || !user.gid) throw Error('Expected unprivileged identity');
   try {
-    return run(process.execPath, [path.join(import.meta.dirname, 'scripts/worker-recovery.mjs')], {
+    return run(process.execPath, [path.join(APP_ROOT, 'scripts/worker-recovery.mjs')], {
       uid: user.uid, gid: user.gid, cwd: '/', env: { HOME:user.home },
       timeout: 2000, killSignal:'SIGKILL', encoding:'utf8', maxBuffer:64,
       stdio:['ignore','pipe','ignore'],

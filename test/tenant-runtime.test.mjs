@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { tenantEnv, needsRecovery, requestStatus } from '../src/gateway/tenant-runtime.mjs';
 import { monitorUsers } from '../src/gateway/tenant-monitor.mjs';
 import { setupEndpoints, createSetupServer } from '../src/gateway/tenant-tma.mjs';
@@ -44,6 +45,32 @@ test('only scoped identity and profile settings enter worker and recovery enviro
   assert.throws(()=>needsRecovery({...one,uid:0}));
   for (const chat_id of ['123',[123],{id:123},two.telegramId]) {
     assert.equal(authorizeWorkerRequest(one.telegramId,'sendMessage',{chat_id}),false);
+  }
+});
+
+// No `run` stub: the real helper must be found and executed under an unprivileged identity.
+test('the real recovery helper reports unfinished client jobs after a gateway restart', async t=>{
+  const root = fs.mkdtempSync(path.join(os.tmpdir(),'recovery-'));
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  fs.chmodSync(root,0o755);
+  // A copy, because an unprivileged uid may be unable to traverse to the checkout.
+  for (const dir of ['src','scripts']) fs.cpSync(path.resolve(dir),path.join(root,dir),{recursive:true});
+  const runtime = await import(pathToFileURL(path.join(root,'src/gateway/tenant-runtime.mjs')));
+  const asRoot = process.getuid()===0;
+  const user = {uid:asRoot ? 65534 : process.getuid(), gid:asRoot ? 65534 : process.getgid(), home:path.join(root,'home')};
+  const dir = path.join(user.home,'.local/share/agy-bot');
+  fs.mkdirSync(dir,{recursive:true});
+  // Explicit modes: a restrictive umask would hide both the code and the state from that uid.
+  for (const name of fs.readdirSync(root,{recursive:true})) {
+    const entry = path.join(root,name);
+    fs.chmodSync(entry,fs.statSync(entry).isDirectory() ? 0o755 : 0o644);
+  }
+  const file = path.join(dir,'state.json');
+  for (const [state,expected] of [[{jobs:{a:{active:{chatId:1}}}},true],[{jobs:{a:{queued:[]}}},false]]) {
+    fs.writeFileSync(file,JSON.stringify(state));
+    fs.chmodSync(file,0o600);
+    if (asRoot) fs.chownSync(file,user.uid,user.gid);
+    assert.equal(runtime.needsRecovery(user),expected);
   }
 });
 

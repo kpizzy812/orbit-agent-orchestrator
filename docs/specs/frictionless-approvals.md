@@ -204,7 +204,8 @@ logged and gives no sources (never a half-read config):
 ```json
 { "sources": [ { "id": "game", "project": "<project key>", "url": "http://127.0.0.1:<port>/api/agent",
   "tokenEnv": "<ENV VAR with the bearer token>", "list": "support_tickets", "reply": "support_reply",
-  "pollMinutes": 10, "maxPerDay": 20, "agent": "claude", "scope": null } ] }
+  "pollMinutes": 10, "maxPerDay": 20, "agent": "claude", "scope": null,
+  "playbook": "<optional file with the project's process rules>", "bounty": { "rewards": {"minor": 1, "major": 2}, "firstBonus": 0, "weeklyCap": 0 } } ] }
 ```
 - Validation: loopback or private hosts only; a remote host needs `allowRemote: true` **and** https; no credentials in
   the URL; `tokenEnv` must name a variable (the token itself is never in the file); command names are plain words.
@@ -252,6 +253,55 @@ logged and gives no sources (never a half-read config):
 - `/orchestrator tickets` shows sources, drafts, running runs, the day's count and the scope state;
   `/orchestrator tickets poll` polls now.
 
+### 7.4 Project processes: the bug bounty (owner addendum)
+
+Real failure that prompted this section: tickets from the in-game "report a bug" button were triaged as ordinary
+support. The player got a reply, but the report was not marked and no reward was filed, although the bug bounty had
+launched the same day. The pipeline must know the processes of the project it triages for.
+
+1. **Knowledge reaches the triage run.** The brief carries a *project process rules* block, trusted owner-written
+   text of at most 4000 characters, from two places: the source's `playbook` file (path relative to the config file;
+   rules for the bug bounty, rewards, the weekly payout) and `knowledge(project)`, the hook through which track A's
+   project card supplies its own text (the card is the preferred home for these rules; the file is the fallback).
+   The ticket text and the other players' reports stay untrusted data. When a `bounty` section is configured, the
+   brief also gets the reward table, the first-finder bonus and the weekly cap from the config, so numbers are not
+   guessed. The brief is shortened step by step (messages, other reports, playbook) so that it always fits the
+   8000 characters that `dispatch()` accepts. (The first version of the pipeline could exceed that limit with a long
+   thread; this is fixed and tested.)
+2. **A bounty report always gets a verdict proposal.** The source config has an optional section
+   `"bounty": { "list": "bug_list", "mark": "bug_mark", "payout": "bug_payout", "rewards": {"minor": N, …},
+   "firstBonus": N, "weeklyCap": N, "unit": "…" }` (names are command names of the source; the numbers mirror the
+   project's reward table and are not copied into the repo). `poll()` reads the reports of the last 14 days
+   (player and account ids dropped) and links each to its ticket. For a report that is still `new` the final line is
+   `ORBIT_TICKET {…, "bug": {"status": "confirmed|duplicate|not_bug|need_info", "severity", "of", "question"}}`. The
+   server checks the verdict with the rules of the source: `confirmed` needs a configured severity, `duplicate` an
+   *earlier* report id, `need_info` a question. The reward is computed by the server from the table (reward + first
+   bonus), never taken from the agent.
+3. **The card is a verdict card, not a reply card.** It shows "Bug #N: proposed confirmed, severity S, reward R (paid
+   in the weekly batch after your approval)", the finding and an optional note for the player. The only apply button
+   is `✅ Apply verdict and notify the player`: it calls the source's `bug_mark` once (single use, `sending` state, no
+   retry); the source records the status, writes to the player and files the reward. No plain `support_reply` is
+   sent for such a report. Without a valid verdict the card has no apply button and says so. The owner corrects the
+   proposal with `/orchestrator ticket <id> bug confirmed <severity> | duplicate <earlier id> | not_bug | need_info
+   <question>` (the reward is recomputed). A report that is already sorted is plain support again.
+4. **The weekly payout is a separate owner decision in the morning list.** Every poll (`pollMinutes`) the module asks
+   `bug_payout` *without* `confirm` (a read-only plan). If something is payable it keeps exactly one draft record
+   `payout` per source; a changed plan updates the draft in place. The morning digest lists it
+   ("Weekly bug payout: N to M accounts") with its **own** `💰 Pay N` button, even when no approval is waiting, and it is
+   counted in "Waiting for you". Pressing the button re-reads the plan: if it differs from what the card showed,
+   nothing is paid, the card is redrawn and the owner presses again; otherwise `bug_payout` with `confirm: true` runs
+   once (`sending` state, no retry; after a restart in `sending` the card says the outcome is unknown). The source pays
+   every report at most once, so a lost response cannot double-pay.
+
+   Deviation from the wording of the addendum: the payout is in the morning *list*, but **not** under "accept all".
+   It moves currency to player accounts, and a batch button that was meant for "start these tasks" must not carry
+   it. The owner still pays it with one tap from the same message. If the owner prefers it inside the batch, it is a
+   one-line change in `side()` plus the manifest hash; it was left out on purpose.
+5. **Not done / residual.** The reward numbers in the config can drift from the project's real table: the playbook
+   should say where the table lives (for the game: `src/shared/rewards.ts`) and the source rejects a severity it
+   does not know, but it does not compare the numbers. Duplicate detection sees only the last 14 days and the first
+   200 characters of each report.
+
 ## 8. Integration points (tracks A, B, C)
 
 | Interface | Provided by D | Used by |
@@ -261,7 +311,8 @@ logged and gives no sources (never a half-read config):
 | `tickets.poll(source)` | normalized open tickets with `fresh` | C intake (`proposed` items) |
 | `approvalDigest.section()` / `claimMorning()` | approvals block for one morning message | C digest (planned, not in v1) |
 | `explainApproval(text)` | the action class that needs approval | B/C guard messages |
-| `tickets.pending()` | ticket drafts waiting for the owner | A (card), digest |
+| `tickets.pending()` / `tickets.side()` | ticket drafts and the weekly payout waiting for the owner | A (card), digest |
+| `createTickets({ knowledge })` | hook: text of the project's processes (the project card) for the triage brief | A (card) |
 
 ## 9. Test plan
 
@@ -276,6 +327,9 @@ logged and gives no sources (never a half-read config):
 - Tickets: normalizer strips IDs; loopback-only URL check; strict `ORBIT_TICKET`; debounce and one run per update;
   concurrency, daily limit, scope only when granted; owner card; send once under a double tap; failed stays failed;
   `sending` after restart → `unknown`; outdated and expired cards; `finish()` skips memory and leader events.
+  Bounty (`test/orchestra-tickets-bounty.test.mjs`): config validation, ids dropped, brief with rules and a length limit,
+  verdict checks, apply calls `bug_mark` only, no verdict → no button, command override, payout draft/hash/double tap/changed
+  plan, morning list with its own button and never in the batch.
 - All tests run with `ORBIT_LANG=en` set by the test itself where text is asserted; Russian only as `\u` escapes.
 
 ## 10. Risks

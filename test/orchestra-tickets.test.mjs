@@ -67,7 +67,7 @@ test('sources accept loopback/private hosts only unless remote https is explicit
 
 test('the ORBIT_TICKET line is parsed strictly; the brief marks the ticket as untrusted data', () => {
   assert.deepEqual(parseTicketLine(finishLine({ kind: 'bug', reply: 'Fixed soon.', summary: 'Off by one', branch: 'fix/x', commit: 'a'.repeat(40) })),
-    { kind: 'bug', reply: 'Fixed soon.', summary: 'Off by one', branch: 'fix/x', commit: 'a'.repeat(40) });
+    { kind: 'bug', reply: 'Fixed soon.', summary: 'Off by one', branch: 'fix/x', commit: 'a'.repeat(40), bug: null });
   assert.equal(parseTicketLine('ORBIT_TICKET {"kind":"refund","reply":"x"}'), null);
   assert.equal(parseTicketLine('ORBIT_TICKET {broken'), null);
   assert.equal(parseTicketLine('no line'), null);

@@ -18,7 +18,7 @@ const HOUR = 3_600_000;
 const ready = (id = 'item-1') => ({ id, runId: `run-${id}`, project: 'app', branch: `orbit/${id}`, commit: 'a'.repeat(40) });
 const callbacks = markup => (markup?.inline_keyboard || []).flat().map(b => b.callback_data);
 
-function unit({ start = Date.UTC(2026, 11, 23, 6, 0), pending = () => false } = {}) {
+function unit({ start = Date.UTC(2026, 11, 23, 6, 0), pending = () => false, extra = undefined } = {}) {
   let clock = start;
   const s = { generation: 1, chatId: OWNER, threadId: 0 };
   const sent = [], edits = [], hosts = [], reviews = [];
@@ -27,7 +27,7 @@ function unit({ start = Date.UTC(2026, 11, 23, 6, 0), pending = () => false } = 
     resolve: () => { throw new Error('no sessions'); }, dispatch: async () => ({}),
     projects: () => ['app'], getProjectDir: () => null, agents: () => ['claude'], log: () => {} });
   const digest = createApprovalDigest({ s, owner: OWNER, approvals, now: () => clock, save: () => {}, tz: 'UTC', hour: 9, morningPending: pending,
-    send: async (chatId, threadId, text, opts) => { sent.push({ text, opts }); return { message_id: 500 + sent.length }; },
+    send: async (chatId, threadId, text, opts) => { sent.push({ text, opts }); return { message_id: 500 + sent.length }; }, ...(extra ? { extra } : {}),
     edit: async (chatId, id, card) => edits.push({ id, card }), updateCard: async () => {}, hostCard: async id => { hosts.push(id); } });
   return { s, approvals, digest, sent, edits, hosts, reviews, ask: (text, summary) => approvals.request({ project: 'app', agent: 'claude', id: null }, text, summary),
     set: ms => { clock = ms; } };
@@ -170,4 +170,17 @@ test('bot: a review card hosting the approvals renders one accept-all for both',
   assert.deepEqual(buttons.filter(b => /^orch:(?:yes|dg:all):/.test(b)), [`orch:dg:all:${section.id}`], 'one accept-all, from the combined list');
   assert.ok(buttons.includes(`orch:no:${review.id}`));
   assert.ok(Buffer.byteLength(card.text) < 4096);
+});
+
+test('side cards (the weekly payout) ride on the section with their own button, never under accept-all', async () => {
+  const pay = [{ text: 'Pay', callback_data: 'orch:tk:pay:abcdef12' }];
+  const h = unit({ extra: () => ({ lines: ['Weekly bug payout: 2 reports'], rows: [pay], count: 1 }) });
+  const section = h.digest.openSection();
+  assert.ok(section, 'a payout alone is worth a section');
+  assert.match(section.text, /Waiting for you: 1/);
+  assert.match(section.text, /Weekly bug payout/);
+  assert.deepEqual(callbacks({ inline_keyboard: section.buttons }), ['orch:tk:pay:abcdef12']);
+  await h.ask('deploy to prod', 'Deploy app to prod');
+  const both = h.digest.openSection();
+  assert.deepEqual(callbacks({ inline_keyboard: both.buttons }), [`orch:dg:all:${both.id}`, 'orch:tk:pay:abcdef12']);
 });

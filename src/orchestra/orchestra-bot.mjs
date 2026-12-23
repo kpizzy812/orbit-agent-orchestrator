@@ -92,7 +92,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     updateCard, enabled: () => bus.enabled() && connected(), log,
     morningPending: () => bus.autonomy.morningPending(),
     hostCard: id => { const a = bus.approvals.get(id); return a ? updateCard(a) : null; },
-    extra: () => { const n = tickets.pending().length; return n ? [t('🎫 Ticket replies waiting: {count}. Each has its own card; they are never sent in a batch.', { count: n })] : []; } });
+    extra: () => tickets.side() });
   // Ticket sources live outside the repo (data/tickets.json or ORBIT_TICKETS_FILE); re-read at most once a minute.
   const ticketFile = process.env.ORBIT_TICKETS_FILE || join(dir || 'data', 'tickets.json');
   let ticketConfig = null, ticketConfigAt = 0;
@@ -1043,13 +1043,20 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
       }
     }
-    const ticket = /^orch:tk:(send|close|edit|drop):([a-f0-9]{8})$/.exec(data);
+    const ticket = /^orch:tk:(send|close|edit|drop|pay):([a-f0-9]{8})$/.exec(data);
     if (ticket) {
       if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
       try {
         const decided = await tickets.decide(ticket[2], ticket[1], actor);
         if (decided.hint) { await tgSend(ctx.chatId, ctx.threadId, decided.hint); return true; }
         if (!decided.changed) return editOrSend(payload(t('This ticket card was already decided or is outdated.')));
+        if (decided.record.kind === 'payout') {
+          // A payout is pressed from the morning list: that message keeps its other buttons, the result is a message of its own.
+          const result = tickets.card(decided.record);
+          const message = await tgSend(ctx.chatId, ctx.threadId, result.text, { parse_mode: 'HTML', reply_markup: result.reply_markup });
+          if (message?.message_id) { decided.record.chatId = ctx.chatId; decided.record.messageId = message.message_id; save(); }
+          return true;
+        }
         return editOrSend(tickets.card(decided.record));
       } catch (error) {
         return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));

@@ -4242,8 +4242,8 @@ async function runTaskBody(task) {
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   activeJobs.delete(jobKey);
-  if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   liveTranscript.finish(jobId);
+  if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   if (agent.id === 'vast') touchVast();
   const topicKey = makeCtxKey(chatId, threadId);
   const topic = state.contexts[topicKey];

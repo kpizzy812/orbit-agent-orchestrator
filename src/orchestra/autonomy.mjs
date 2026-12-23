@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { execFile } from 'node:child_process';
+import { git } from '../agents/safe-git.mjs';
 import { createBacklog, triageOf } from './backlog.mjs';
 import { guardCategory } from './autonomy-guard.mjs';
 import { evidenceInstruction, readyBranch } from './result-critic.mjs';
@@ -30,7 +30,7 @@ export const autonomyActions = ['backlog_add', 'backlog_update', 'backlog_next',
 
 const shortstat = (cwd, base, commit) => new Promise(done => {
   if (!cwd || !base || !commit) return done('');
-  execFile('git', ['-C', cwd, 'diff', '--shortstat', base, commit], { timeout: 5000 }, (error, out) => done(error ? '' : String(out).trim()));
+  git(cwd, ['diff', '--shortstat', base, commit], { timeout: 5000 }).then(out => done(out.trim()), () => done(''));
 });
 
 // config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,

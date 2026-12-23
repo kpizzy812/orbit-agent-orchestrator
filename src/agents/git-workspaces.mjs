@@ -1,14 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
+import { gitSync } from './safe-git.mjs';
 import { AUTO_TOPIC_BRANCH, TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
 
 function git(cwd, args, timeout = 10000) {
-  return execFileSync('git', ['-C', cwd, ...args], {
-    encoding: 'utf8', timeout, stdio: ['ignore', 'pipe', 'pipe'],
-  }).trim();
+  return gitSync(cwd, args, { timeout }).trim();
 }
 
 // These run on the bot's event loop (status screens, every task start), so the common answers come from the
@@ -168,6 +166,10 @@ export function removeTopicWorktree(base, dir) {
     }
     // Regenerable caches (node_modules, build output) never block removal; other ignored files might be local data.
     if (precious.length) return t('there are ignored files that cannot be restored automatically: {names}', { names: names(precious) });
+    // Submodule contents are not inspected (that would run git with the submodule's own config), so they block removal.
+    const submodule = git(registered, ['ls-files', '--stage', '-z']).split('\0').filter((l) => l.startsWith('160000 '))
+      .map((l) => l.slice(l.indexOf('\t') + 1)).find((p) => fs.existsSync(path.join(registered, p, '.git')));
+    if (submodule) return t('there is a checked-out submodule: {name}', { name: submodule });
     git(base, ['worktree', 'remove', '--force', registered], 30000);
     return null;
   } catch (err) {

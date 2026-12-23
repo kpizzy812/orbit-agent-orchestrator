@@ -1,4 +1,5 @@
 import { data } from '../i18n.mjs';
+import { redact } from '../redact.mjs';
 
 // Automatic backlog intake: turns agent reports, failed checks and waiting owner buttons into backlog signals,
 // and de-duplicates them against open items. Pure helpers; the backlog store owns persistence.
@@ -17,8 +18,8 @@ const MAX_SIGNALS = 6;
 const STOP = new Set(('the and for with from into that this then than are was were will would should could can not '
   + 'add fix make use run check update test tests task item local project need needs').split(' '));
 
-const clean = value => String(value ?? '').normalize('NFKC').replace(/[\p{Cc}\p{Cf}]+/gu, ' ')
-  .replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').replace(/\s+/gu, ' ').trim();
+const clean = value => redact(String(value ?? '').normalize('NFKC').replace(/[\p{Cc}\p{Cf}]+/gu, ' '))
+  .replace(/\s+/gu, ' ').trim();
 const heading = line => line.replace(/^\s{0,3}(?:#{1,6}\s*|[-*+]\s+|\d+[.)]\s+)?(?:\*\*|__)?/u, '').replace(/(?:\*\*|__)?\s*:?\s*(?:\*\*|__)?\s*$/u, '');
 
 function sectionOf(line) {

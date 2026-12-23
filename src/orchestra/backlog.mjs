@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { guardCategory } from './autonomy-guard.mjs';
 import { impactOf } from './goals.mjs';
 import { DUPLICATE_AT, fingerprint, similarity } from './intake.mjs';
+import { redact } from '../redact.mjs';
 
 const MAX_ITEMS = 500;
 const MAX_LINKS = 12;
@@ -21,13 +22,13 @@ export const triageOf = item => item.triage || 'accepted';
 const check = (condition, message) => { if (!condition) throw Object.assign(new Error(message), { status: 400 }); };
 const text = (value, limit, name) => {
   check(typeof value === 'string' && value.trim() && value.length <= limit, `Expected ${name} (up to ${limit} characters).`);
-  return value.trim().replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]');
+  return redact(value.trim());
 };
 const number = (value, name) => {
   check(typeof value === 'number' && Number.isFinite(value), `Expected a finite number for ${name}.`);
   return value;
 };
-const activityText = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').replace(/\s+/gu, ' ').trim();
+const activityText = value => redact(String(value ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ')).replace(/\s+/gu, ' ').trim();
 
 // Owns only the autonomy subtree of the worker's persistent state. Mutations are synchronous so two
 // tool calls/ticks cannot claim the same row while one waits for the queue or Telegram.

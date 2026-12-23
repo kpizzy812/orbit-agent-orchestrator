@@ -18,6 +18,7 @@ import { createStateStore } from './state-store.mjs';
 import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
 import { createVoiceStream } from '../voice/voice-stream.mjs';
 import { validFishVoiceId, createFishTts, shortcutSpeech } from '../voice/fish-tts.mjs';
+import { createListen, isListenVoice } from '../voice/listen.mjs';
 import { signVoicePost } from '../voice/voice-approval.mjs';
 import { createJarvis } from '../voice/jarvis.mjs';
 import { createShortcutTts } from '../voice/jarvis-tts.mjs';
@@ -225,16 +226,44 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, caption }) {
-  const method = photo ? 'sendPhoto' : 'sendDocument';
-  if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
-  const form = new FormData();
-  form.append('chat_id', String(chatId));
-  if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
-  if (caption) form.append('caption', caption);
-  form.append(photo ? 'photo' : 'document', new Blob([bytes]), name);
-  const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
-  return response.json();
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, caption }) {
+  const method = voice ? 'sendVoice' : photo ? 'sendPhoto' : 'sendDocument';
+  const send = async (method) => {
+    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+    if (caption) form.append('caption', caption);
+    form.append(method === 'sendVoice' ? 'voice' : photo ? 'photo' : 'document', new Blob([bytes]), name);
+    const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
+    return response.json();
+  };
+  const result = await send(method);
+  // Telegram refuses a "voice" it cannot play (or one from an account that forbids voice messages): still deliver the file.
+  return voice && result?.ok === false ? send('sendDocument') : result;
+}
+
+// One Telegram voice message (ogg/opus). Goes through the rate scheduler like every other call.
+async function tgSendVoice(chatId, threadId, bytes, { seconds, replyTo, caption } = {}) {
+  const exec = async () => {
+    const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
+    if (WORKER_MODE) {
+      return gatewayCall('sendVoice', { chat_id: chatId, ...threadExtra(threadId), ...reply, filename: 'voice.ogg', duration: seconds,
+        ...(caption ? { caption } : {}), bytes: bytes.toString('base64') });
+    }
+    const form = new FormData();
+    form.append('chat_id', String(chatId));
+    if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
+    if (seconds) form.append('duration', String(seconds));
+    if (caption) form.append('caption', caption);
+    if (replyTo) form.append('reply_parameters', JSON.stringify(reply.reply_parameters));
+    form.append('voice', new Blob([bytes], { type: 'audio/ogg' }), 'voice.ogg');
+    return (await fetch(`${API_BASE}/sendVoice`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' })).json();
+  };
+  const live = currentInteraction();
+  const data = await withRetry(() => tgScheduler.run('sendVoice', { chat_id: chatId }, { priority: live ? 'high' : 'normal' }, exec), { attempts: 3 });
+  if (data?.ok) return data.result;
+  throw Object.assign(new Error(`TG sendVoice failed: ${data?.description || 'unknown error'}`), { tgData: data });
 }
 
 function startAgentFileSocket() {
@@ -1197,7 +1226,27 @@ function splitText(text, maxLen = 3600) {
   return chunks;
 }
 
-const copyStore = createCopyStore();
+// The "Listen" button appears only when some speech engine can answer it (Fish or local Piper).
+let listenSvc = null;
+const copyStore = createCopyStore({ listen: () => Boolean(listenSvc?.available(listenVoice())) });
+
+// Voice for "Listen" and voice replies: the owner's choice (/voice), else Fish when configured, else the local Russian voice.
+const listenVoice = () => (isListenVoice(state.listenVoice) && listenSvc?.available(state.listenVoice) ? state.listenVoice : fish ? 'fish' : 'dmitri');
+const voiceReplyOn = (chatId, threadId) => state.voiceReply?.[makeCtxKey(chatId, threadId)] === true;
+
+// Speaks `text` into the chat as a voice message. Never throws: the user sees a short notice instead.
+async function speakInto(chatId, threadId, text, replyTo) {
+  const typing = setInterval(() => tg('sendChatAction', { chat_id: chatId, ...threadExtra(threadId), action: 'record_voice' }, { priority: 'typing' }).catch(() => {}), 4500);
+  tg('sendChatAction', { chat_id: chatId, ...threadExtra(threadId), action: 'record_voice' }, { priority: 'typing' }).catch(() => {});
+  try {
+    const note = await listenSvc.voiceNote(text, listenVoice());
+    await tgSendVoice(chatId, threadId, note.audio, { seconds: note.seconds, replyTo });
+    if (note.truncated) await tgSend(chatId, threadId, t('🔊 The reply is long: only the first part was voiced.')).catch(() => {});
+  } catch (err) {
+    console.error(JSON.stringify({ event: 'voice.listen_failed', status: err?.status, error: String(err?.message || err).slice(0, 120) }));
+    await tgSend(chatId, threadId, err?.status === 429 ? t('🔊 Too many voice requests at once. Try again in a moment.') : t('🔊 Could not voice this reply.')).catch(() => {});
+  } finally { clearInterval(typing); }
+}
 
 async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '') {
   replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText) : replyMarkup;
@@ -4000,6 +4049,11 @@ async function runTaskBody(task) {
       : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
     const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
+    // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
+    if (voiceTask && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
+        exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
+      speakInto(chatId, threadId, body, sentIds[0]);
+    }
   }
 
   if (staleRetry) {
@@ -4116,6 +4170,20 @@ function inLanguage(from, fn) {
   return withLocale(lang, fn);
 }
 
+const VOICE_NAMES = { fish: 'Fish', 'fish-street': 'Fish street', dmitri: 'Dmitri', irina: 'Irina' };
+function voiceSettingsPayload(chatId, threadId) {
+  const current = listenVoice();
+  const on = voiceReplyOn(chatId, threadId);
+  const voices = Object.keys(VOICE_NAMES).filter(v => listenSvc?.available(v) && (v !== 'fish-street' || validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())));
+  return {
+    text: t('🔊 Voice\nVoice for "Listen" and voice replies: {voice}\nVoice reply in this chat: {state}\n\nWhen it is on, a voice message gets a voice message back (the text stays above it).', { voice: VOICE_NAMES[current], state: on ? t('on') : t('off') }),
+    reply_markup: { inline_keyboard: [
+      [{ text: on ? t('🎙 Voice reply: on') : t('🎙 Voice reply: off'), callback_data: 'vo:r' }],
+      voices.map(v => ({ text: `${v === current ? '✅ ' : ''}${VOICE_NAMES[v]}`, callback_data: `vo:${v}` })),
+    ] },
+  };
+}
+
 async function handleCallback(cq) {
   if (cq.from?.id !== OWNER_ID) {
     console.error(`Blocked callback from unauthorized user: ${cq.from?.id}`);
@@ -4150,6 +4218,30 @@ async function handleCallback(cq) {
       await tgSendDocument(chatId, threadId, 'reply.md', full, t('📋 Full reply text')).catch(() => {});
     }
     return;
+  }
+
+  if (data.startsWith('ls:')) {
+    const full = copyStore.get(data) || (cq.message?.text || cq.message?.caption || '').trim();
+    if (!full || !listenSvc) return answer(t('The text is outdated — copy it from the message itself'));
+    await answer(t('🔊 Voicing…'));
+    speakInto(chatId, threadId, full, msgId); // in the background: the tap is already answered
+    return;
+  }
+
+  if (data.startsWith('vo:')) {
+    if (!TRUSTED_OWNER) return answer();
+    await answer();
+    if (data === 'vo:r') {
+      state.voiceReply ||= {};
+      const key = makeCtxKey(chatId, threadId);
+      if (state.voiceReply[key]) delete state.voiceReply[key]; else state.voiceReply[key] = true;
+      saveState(state);
+    } else if (isListenVoice(data.slice(3)) && listenSvc?.available(data.slice(3))) {
+      state.listenVoice = data.slice(3);
+      saveState(state);
+    }
+    const p = voiceSettingsPayload(chatId, threadId);
+    return tg('editMessageText', { chat_id: chatId, message_id: msgId, text: p.text, reply_markup: p.reply_markup }).catch(() => {});
   }
 
   const editOrSend = async (payload) => {
@@ -5440,6 +5532,21 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (cmd === '/voice' && listenSvc) {
+    if (!TRUSTED_OWNER) return tgSend(chatId, threadId, t('Settings are available to the administrator only.'));
+    const arg = cmdArg.trim().toLowerCase();
+    if (/^reply (on|off)$/.test(arg)) {
+      state.voiceReply ||= {};
+      const key = makeCtxKey(chatId, threadId);
+      if (arg.endsWith('on')) state.voiceReply[key] = true; else delete state.voiceReply[key];
+      saveState(state);
+    } else if (arg === 'street') state.listenVoice = 'fish-street';
+    else if (isListenVoice(arg) && listenSvc.available(arg)) state.listenVoice = arg;
+    if (arg) saveState(state);
+    const p = voiceSettingsPayload(chatId, threadId);
+    return tgSend(chatId, threadId, p.text, { reply_markup: p.reply_markup });
+  }
+
   if (cmd === '/settings') {
     if (!TRUSTED_OWNER) {
       await tgSend(chatId, threadId, t('Settings are available to the administrator only.'));
@@ -6100,6 +6207,7 @@ const rtc = TMA_URL && ENV.STT_API_KEY && ENV.RTC_PYTHON ? createRtc({
 const shortcutTts = TMA_URL && ENV.RTC_PYTHON ? createShortcutTts({
   python:ENV.RTC_PYTHON,espeak:ENV.RTC_ESPEAK,piperDir:ENV.RTC_PIPER_DIR,
 }) : null;
+listenSvc = createListen({ fish, piper: shortcutTts, log: (entry) => console.log(JSON.stringify(entry)) });
 // Use the native Codex executable, never the optional Claude Code proxy.
 const fastEnabled = ENV.VOICE_FAST_BRAIN === '1';
 let fastConfig;

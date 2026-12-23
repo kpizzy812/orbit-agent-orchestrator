@@ -2,7 +2,7 @@
 // a worker executes arbitrary code for its owner, so every request is scoped here.
 const CHAT_METHODS = new Set([
   'sendMessage', 'sendRichMessage', 'sendChatAction', 'editMessageText', 'editMessageReplyMarkup', 'deleteMessage',
-  'sendDocument', 'sendPhoto', 'getChat',
+  'sendDocument', 'sendPhoto', 'sendVoice', 'getChat',
 ]);
 const ADMIN_TOPIC_METHODS = new Set([
   'createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic',

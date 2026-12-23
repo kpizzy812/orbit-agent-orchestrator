@@ -212,7 +212,11 @@ async function telegram(method, data, isUpload = false, cancellation) {
     if (data.message_thread_id != null) form.append('message_thread_id', String(data.message_thread_id));
     if (data.caption) form.append('caption', String(data.caption));
     if (data.parse_mode === 'HTML') form.append('parse_mode','HTML');
-    form.append(method === 'sendPhoto' ? 'photo' : 'document', new Blob([bytes]), path.basename(data.filename));
+    if (method === 'sendVoice') {
+      if (Number.isSafeInteger(data.duration) && data.duration > 0) form.append('duration', String(data.duration));
+      if (data.reply_parameters) form.append('reply_parameters', JSON.stringify(data.reply_parameters));
+    }
+    form.append(method === 'sendPhoto' ? 'photo' : method === 'sendVoice' ? 'voice' : 'document', new Blob([bytes]), path.basename(data.filename));
     body = form;
   } else {
     headers = { 'content-type': 'application/json' };
@@ -323,7 +327,7 @@ function startWorker(user, pending = []) {
         if (bytes.length > 20 * 1024 * 1024) throw new Error('File download exceeds 20 MB');
         result = bytes.toString('base64');
       } else {
-        result = await telegram(method, payload, method === 'sendDocument' || method === 'sendPhoto', worker.controller.signal);
+        result = await telegram(method, payload, method === 'sendDocument' || method === 'sendPhoto' || method === 'sendVoice', worker.controller.signal);
         if (method === 'getFile' && result.ok && result.result?.file_path) {
           remember(worker.paths, result.result.file_path);
         }

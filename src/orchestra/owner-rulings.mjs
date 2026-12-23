@@ -16,7 +16,7 @@ const EN = {
   block: /\b(?:not|isn'?t|wasn'?t|nothing'?s) (?:decided|settled|agreed)\b|\bmaybe\b|\bperhaps\b|\bshould we\b|\bwhat if\b/i,
 };
 const FAMILIES = ['keep', 'rule', 'reject', 'approve'];
-const LIMIT = 280, LINES = 3, FIELD = 240;
+const LIMIT = 280, LINES = 3, FIELD = 240, WORDS = 16, LEAD = 12;
 
 function patterns(key) {
   const out = [EN[key]];
@@ -47,7 +47,12 @@ export function classifyRuling(message) {
   if (/\?\s*$/.test(text) || /^\//.test(text)) return null;
   const flat = text.replace(/\s+/g, ' ').toLowerCase();
   if (patterns('block').some(re => re.test(flat))) return null;
-  for (const kind of FAMILIES) if (patterns(kind).some(re => re.test(flat))) return cleanLine(text) ? { kind } : null;
+  if (flat.split(' ').length > WORDS) return null;
+  // The decision words must lead the message: "don't touch it, it works" is a decision,
+  // "add a button and don't touch the header" is a task brief.
+  for (const kind of FAMILIES) {
+    if (patterns(kind).some(re => { const m = re.exec(flat); return m && m.index <= LEAD; })) return cleanLine(text) ? { kind } : null;
+  }
   return null;
 }
 
@@ -70,5 +75,6 @@ export function sameSubject(a, b) {
   let common = 0;
   for (const term of x) if (y.has(term)) common++;
   const union = x.size + y.size - common;
-  return common >= 2 && union > 0 && common / union >= 0.5;
+  // Short subjects: half of all stems shared, or two thirds of the shorter one (a paraphrase of the same question).
+  return common >= 2 && union > 0 && (common / union >= 0.5 || common / Math.min(x.size, y.size) >= 0.66);
 }

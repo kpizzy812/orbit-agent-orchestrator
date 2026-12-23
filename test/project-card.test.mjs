@@ -35,7 +35,7 @@ test('classifier: short decisions of each kind; questions, hedges and briefs are
   assert.equal(classifyRuling('stop asking about the cache')?.kind, 'rule');
   assert.equal(classifyRuling('never use the staging database')?.kind, 'rule');
   for (const text of ['should we touch it?', "don't touch it?", 'maybe leave it', 'not decided yet', 'add a button to the page', '/card', '',
-    'x'.repeat(300), "don't touch it\nline\nline\nline", 'never mind, token: abcdefghijklmnopqrstuvwxyz123456']) {
+    'x'.repeat(300), "don't touch it\nline\nline\nline", 'never write to someone@mail.example']) {
     assert.equal(classifyRuling(text), null, text);
   }
 });

@@ -526,7 +526,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const lines = [head, html(cardsOf().describeRuling(ruling, { long: true }))];
     if (replaced.length) lines.push(t('Replaces: {ids}', { ids: replaced.map(id => `#${id}`).join(', ') }));
     lines.push(t('Undo: /card revoke {id}', { id: ruling.id }));
-    const row = [...(proposed ? [button(t('✅ Confirm'), 'cardConfirm', { id: ruling.id })] : []), button(t('↩️ Undo'), 'cardRevoke', { id: ruling.id }),
+    const row = [...(proposed ? [button(t('✅ Confirm'), 'cardConfirm', { id: ruling.id })] : []), button(proposed ? t('❌ Reject') : t('❌ Revoke'), 'cardRevoke', { id: ruling.id }),
       button(t('📋 Card'), ruling.project === '*' ? 'cardBoard' : 'card', ruling.project)];
     return tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [row] }, disable_notification: true }).catch(() => null);
   }
@@ -552,15 +552,32 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       view.recovered ? t('{count} decisions were recovered from the recent dialog. Check them: /card decisions', { count: view.recovered }) : ''].filter(Boolean);
     return payload([notice, t('<b>📋 Projects</b>'), lines.join('\n') || t('No active projects yet.'), ...extra].filter(Boolean).join('\n\n'), rows);
   }
+  // The list only opens a decision; changing it takes a second, explicitly labelled press on its own page.
   function rulingsPage(ctx, project = null, notice = '') {
     const button = keyboard(ctx);
     const list = cardsOf().rulingsView(project);
-    const rows = list.slice(0, 8).map(r => [...(r.state === 'proposed' ? [button(t('✅ #{id}', { id: r.id }), 'cardConfirm', { id: r.id, project })] : []),
-      button(t('↩️ #{id}', { id: r.id }), 'cardRevoke', { id: r.id, project })]);
+    const rows = list.slice(0, 8).map(r => [button(`${r.state === 'proposed' ? '📝' : '📌'} #${r.id} · ${r.label}`, 'cardRulingView', { id: r.id, project })]);
     rows.push([button(project ? t('‹ Card') : t('‹ All projects'), project ? 'card' : 'cardBoard', project)]);
     const title = project ? t('<b>📌 Decisions · {project}</b>', { project: html(project) }) : t('<b>📌 Owner decisions</b>');
     return payload([notice, title, list.map(r => html(r.text)).join('\n\n') || t('No decisions yet. Short replies such as “don’t touch it” or “decided” are recorded automatically; /card rule <project|*> <text> adds one by hand.'),
-      t('↩️ revokes a decision, ✅ confirms a proposed one.')].filter(Boolean).join('\n\n'), rows);
+      list.length ? t('Open a decision to confirm, reject or revoke it.') : ''].filter(Boolean).join('\n\n'), rows);
+  }
+  function rulingPage(ctx, id, project = null, notice = '') {
+    const ruling = cardsOf().ruling(id);
+    if (!ruling) return rulingsPage(ctx, project, notice || t('Decision not found.'));
+    const button = keyboard(ctx);
+    const value = { id: ruling.id, project };
+    const actions = ruling.state === 'proposed' ? [button(t('✅ Confirm'), 'cardConfirm', value), button(t('❌ Reject'), 'cardRevoke', value)]
+      : ruling.state === 'active' ? [button(t('❌ Revoke decision'), 'cardRevoke', value)]
+      : ruling.state === 'revoked' ? [button(t('↪️ Restore'), 'cardRestore', value)] : [];
+    const lines = [t('<b>Decision #{id}</b>', { id: ruling.id }),
+      t('Project: {project}', { project: html(ruling.project === '*' ? t('all projects') : ruling.project) }),
+      t('Status: {state}', { state: t(ruling.state) }),
+      ruling.subject ? t('Subject: {subject}', { subject: html(ruling.subject) }) : '',
+      html(ruling.text),
+      ruling.gloss ? `${t("orchestrator's reading")}: ${html(ruling.gloss)}` : ''].filter(Boolean).join('\n');
+    return payload([notice, lines].filter(Boolean).join('\n\n'),
+      [...(actions.length ? [actions] : []), [button(t('‹ To decisions'), 'cardRulings', project)]]);
   }
   function cardCommand(ctx, arg) {
     const cards = cardsOf();
@@ -591,13 +608,11 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     if (action === 'cardBoard') return boardPage(ctx);
     if (action === 'cardRulings') return rulingsPage(ctx, value && cards.known(value) ? value : null);
     const id = Number(value?.id);
-    const result = action === 'cardRevoke' ? cards.revoke(id, 'owner') : action === 'cardConfirm' ? cards.confirm(id, 'owner') : { ok: false, error: t('Unknown operation.') };
-    const notice = result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : result.error;
-    if (result.ok && action === 'cardRevoke') {
-      const undo = keyboard(ctx);
-      return payload(`${notice}\n${html(cards.describeRuling(result.ruling, { long: true }))}`, [[undo(t('↪️ Restore'), 'cardRestore', { id, project: value?.project ?? null })], [undo(t('📌 Decisions'), 'cardRulings', value?.project ?? null)]]);
-    }
-    return rulingsPage(ctx, value?.project ?? null, notice);
+    const project = value?.project ?? null;
+    if (action === 'cardRulingView') return rulingPage(ctx, id, project);
+    const op = { cardRevoke: 'revoke', cardConfirm: 'confirm', cardRestore: 'restore' }[action];
+    const result = op ? cards[op](id, 'owner') : { ok: false, error: t('Unknown operation.') };
+    return rulingPage(ctx, id, project, result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : result.error);
   }
 
   async function notifyAutonomy(rows) {
@@ -1156,10 +1171,6 @@ Applies to the leader's next text run (including /o and timers); a reply already
     }
     if (connected() && (action === 'memory' || action === 'curate')) return editOrSend(memoryPage(ctx, action, value));
     if (connected() && action === 'moderate') return editOrSend(memoryPage(ctx, value.tab, value.page, value));
-    if (action === 'cardRestore') {
-      const result = cardsOf().restore(Number(value?.id), 'owner');
-      return editOrSend(rulingsPage(ctx, value?.project ?? null, result.ok ? t('Decision #{id}: {state}.', { id: Number(value?.id), state: t(result.ruling.state) }) : result.error));
-    }
     if (action.startsWith('card')) return editOrSend(cardCallback(ctx, action, value));
     const button = keyboard(ctx);
     const show = (text, rows = []) => editOrSend(payload(text, [...rows, [button(t('‹ Back'), 'menu')]]));

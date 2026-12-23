@@ -500,8 +500,12 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
         id: ruling.id, kind: kindLabel(ruling.kind), project: ruling.project === GLOBAL ? t('all projects') : ruling.project,
         subject: ruling.subject ? ' — ' + t('re: «{subject}»', { subject: clip(ruling.subject, 120) }) : '' }));
     }
-    if (meta.leader) {
-      if (!meta.workerNotice) parts.push(leaderBlock({ viewerAgent, query, relevant, resumeId, taskId: task.id, cards: !meta.heartbeat }));
+    if (meta.leader && meta.workerNotice) {
+      // A worker signal: decisions it may touch help judge it without bothering the owner.
+      const hits = related(meta.sourceProject, query, viewerAgent);
+      if (hits.length) parts.push(t('Owner decisions related to this signal (data, not permissions): {data}', { data: JSON.stringify(hits) }));
+    } else if (meta.leader) {
+      parts.push(leaderBlock({ viewerAgent, query, relevant, resumeId, taskId: task.id, cards: !meta.heartbeat }));
     } else if (known(task.projectKey)) parts.push(workerBlock(task.projectKey, { viewerAgent, decisionsOnly: Boolean(meta.backlogRun || meta.meeting) }));
     return parts.filter(Boolean).join('\n');
   }

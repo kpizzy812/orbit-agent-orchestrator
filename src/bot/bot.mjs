@@ -1351,6 +1351,15 @@ function getMsgRoute(chatId, msgId) {
   return state.msgRoutes[`${chatId}:${msgId}`] || null;
 }
 
+// The bot message the owner replied to (or the part they quoted): the most precise subject of a short owner
+// decision such as "don't touch it" (src/orchestra/project-card.mjs). Only bot messages, never the topic root.
+function ownerQuoteOf(msg, ctx) {
+  const reply = msg?.reply_to_message;
+  if (!reply?.from?.is_bot || (ctx.isTopic && reply.message_id === ctx.threadId)) return undefined;
+  const text = msg.quote?.text || reply.text || reply.caption;
+  return typeof text === 'string' && text.trim() ? text.slice(-600) : undefined;
+}
+
 function resolveReplyTaskOpts(msg, ctx) {
   const replyId = msg?.reply_to_message?.message_id;
   if (!replyId) return null;
@@ -2986,6 +2995,8 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
   try {
     taskData = orchestra.prepare(ctx, taskData);
     if (taskData !== requested && await clientProjectGate(ctx, taskData)) return { rejected: true, noProject: true };
+    // A short owner decision ("don't touch it", "decided") becomes a decision record, also for steered messages.
+    try { taskData = orchestra.ownerMessage?.(ctx, taskData) ?? taskData; } catch (err) { console.error('Owner decision capture:', err.message); }
     if (requested.quotaContinuation && (
       ['jobKeyOverride', 'projectKeyOverride', 'agentIdOverride', 'workdirOverride', 'explicitConvId']
         .some(key => !requested[key] || requested[key] !== taskData[key]) ||
@@ -5304,7 +5315,7 @@ async function handleMessage(msg) {
   if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
   if (channel && cmd === '/channel') return channel.command({ chatId, threadId, isForum: isForumChat }, cmdArg);
   if (channel && await channel.onMessage(msg, threadId)) return;
-  if (['/orchestrator', '/o', '/memory', '/feature_launch'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
+  if (['/orchestrator', '/o', '/memory', '/card', '/feature_launch'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
 
   if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
     const p = await githubPayload();
@@ -5783,12 +5794,12 @@ async function handleMessage(msg) {
 
   // Explicit steer: /steer <text> or >> <text>
   if (cmd === '/steer' && cmdArg) {
-    await enqueueTask(ctx, { prompt: cmdArg, displayTitle: cmdArg, isForumChat, userMsgId: msg.message_id, ...replyOpts }, true);
+    await enqueueTask(ctx, { prompt: cmdArg, displayTitle: cmdArg, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts }, true);
     return;
   }
   if (rawText.startsWith('>> ')) {
     const steerPrompt = rawText.slice(3).trim();
-    if (steerPrompt) await enqueueTask(ctx, { prompt: steerPrompt, displayTitle: steerPrompt, isForumChat, userMsgId: msg.message_id, ...replyOpts }, true);
+    if (steerPrompt) await enqueueTask(ctx, { prompt: steerPrompt, displayTitle: steerPrompt, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts }, true);
     return;
   }
 
@@ -5937,7 +5948,7 @@ async function handleMessage(msg) {
 
   // Plain text (also forwards agent slash commands like /plan, /compact, /goal, /boost, /btw)
   if (rawText) {
-    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ...replyOpts });
+    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts });
   }
 }
 
@@ -6376,6 +6387,7 @@ async function setupCommands() {
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },
         { command: 'memory', description: t('Goals, tasks and experience') },
+        { command: 'card', description: t('Project card: what is live, branches, approvals, owner decisions') },
         ...(coreMetrics ? [{ command: 'feature_launch', description: t('Record a feature launch (private chat only)') }] : []),
         ...(channel ? [{ command: 'channel', description: t('Channel assistant: news cards, rewrite, publish') }] : []),
         { command: 'bg', description: t('Start a parallel chat right in this topic') },

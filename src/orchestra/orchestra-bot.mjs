@@ -77,7 +77,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     clear() { s.callSessions = {}; },
   };
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
-    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy,
+    providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where),
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
@@ -450,6 +450,91 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     const c = topicAt(s.chatId, s.threadId);
     if (!open(c)) return `${c?.closed ? t('topic closed') : t('topic deleted')} — /orchestrator on`;
     return topicDeepLink(s.chatId, s.threadId) || t('topic #{id}', { id: s.threadId });
+  }
+
+  // ---------- project card and owner decisions (/card, see src/orchestra/project-card.mjs) ----------
+  const cardsOf = () => bus.cards;
+  async function notifyRuling(ruling, { chatId, threadId, replaced = [], refined = false } = {}) {
+    if (chatId == null || !bus.enabled()) return null;
+    const button = keyboard({ chatId, threadId });
+    const proposed = ruling.state === 'proposed';
+    const head = proposed ? t('📝 The orchestrator proposes decision #{id}. It becomes binding only after you confirm it.', { id: ruling.id })
+      : refined ? t('✏️ Decision #{id}: the orchestrator added its reading of it.', { id: ruling.id })
+      : t('📌 Decision #{id} recorded. Agents get it in their briefs and will not ask about it again.', { id: ruling.id });
+    const lines = [head, html(cardsOf().describeRuling(ruling, { long: true }))];
+    if (replaced.length) lines.push(t('Replaces: {ids}', { ids: replaced.map(id => `#${id}`).join(', ') }));
+    lines.push(t('Undo: /card revoke {id}', { id: ruling.id }));
+    const row = [...(proposed ? [button(t('✅ Confirm'), 'cardConfirm', { id: ruling.id })] : []), button(t('↩️ Undo'), 'cardRevoke', { id: ruling.id }),
+      button(t('📋 Card'), ruling.project === '*' ? 'cardBoard' : 'card', ruling.project)];
+    return tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [row] }, disable_notification: true }).catch(() => null);
+  }
+  function cardPage(ctx, project) {
+    const button = keyboard(ctx);
+    const view = cardsOf().view(project);
+    if (!view) return boardPage(ctx, t('Unknown project.'));
+    const body = view.lines.map(l => `${l.changed ? '🆕 ' : ''}${html(l.text)}`).join('\n') || t('Nothing known yet: no results, approvals, decisions or git data for this project.');
+    const marked = view.lines.some(l => l.changed);
+    return payload([t('<b>📋 {project} · card</b>', { project: html(project) }), body, marked ? t('🆕 changed since you last looked') : ''].filter(Boolean).join('\n\n'),
+      [[button(t('📌 Decisions ({count})', { count: view.rulings }), 'cardRulings', project), button(t('🔄 Refresh'), 'card', project)], [button(t('‹ All projects'), 'cardBoard')]]);
+  }
+  function boardPage(ctx, notice = '') {
+    const button = keyboard(ctx);
+    const view = cardsOf().boardView();
+    const rows = [];
+    for (let i = 0; i < view.rows.length; i += 2) rows.push(view.rows.slice(i, i + 2).map(r => button(`${r.changed ? '🆕 ' : ''}${r.project}`, 'card', r.project)));
+    rows.push([button(t('📌 Decisions'), 'cardRulings', null)]);
+    const lines = view.rows.map(r => `${r.changed ? '🆕 ' : ''}${html(r.text)}`);
+    const extra = [view.global ? t('Decisions for all projects: {count}', { count: view.global }) : '',
+      view.proposed ? t('Proposed by the orchestrator, waiting for you: {count}', { count: view.proposed }) : '',
+      view.recovered ? t('{count} decisions were recovered from the recent dialog. Check them: /card decisions', { count: view.recovered }) : ''].filter(Boolean);
+    return payload([notice, t('<b>📋 Projects</b>'), lines.join('\n') || t('No active projects yet.'), ...extra].filter(Boolean).join('\n\n'), rows);
+  }
+  function rulingsPage(ctx, project = null, notice = '') {
+    const button = keyboard(ctx);
+    const list = cardsOf().rulingsView(project);
+    const rows = list.slice(0, 8).map(r => [...(r.state === 'proposed' ? [button(t('✅ #{id}', { id: r.id }), 'cardConfirm', { id: r.id, project })] : []),
+      button(t('↩️ #{id}', { id: r.id }), 'cardRevoke', { id: r.id, project })]);
+    rows.push([button(project ? t('‹ Card') : t('‹ All projects'), project ? 'card' : 'cardBoard', project)]);
+    const title = project ? t('<b>📌 Decisions · {project}</b>', { project: html(project) }) : t('<b>📌 Owner decisions</b>');
+    return payload([notice, title, list.map(r => html(r.text)).join('\n\n') || t('No decisions yet. Short replies such as “don’t touch it” or “decided” are recorded automatically; /card rule <project|*> <text> adds one by hand.'),
+      t('↩️ revokes a decision, ✅ confirms a proposed one.')].filter(Boolean).join('\n\n'), rows);
+  }
+  function cardCommand(ctx, arg) {
+    const cards = cardsOf();
+    const [verb = '', first = '', ...rest] = arg.split(/\s+/).filter(Boolean);
+    const text = rest.join(' ');
+    const inProject = ctx.isTopic && !here(ctx) && cards.known(ctx.projectKey) ? ctx.projectKey : null;
+    if (!verb) return inProject ? cardPage(ctx, inProject) : boardPage(ctx);
+    if (verb === 'decisions') return rulingsPage(ctx, first ? (cards.known(first) ? first : null) : inProject);
+    if (['revoke', 'restore', 'confirm'].includes(verb)) {
+      const result = cards[verb](Number(String(first).replace(/^#/, '')), 'owner');
+      return rulingsPage(ctx, null, result.ok ? t('Decision #{id}: {state}.', { id: result.ruling.id, state: t(result.ruling.state) }) : result.error);
+    }
+    if (verb === 'rule') {
+      const project = first === '*' ? '*' : first;
+      const result = text ? cards.addRuling({ project, kind: 'rule', text, source: 'owner', private: privacy.leaderPrivate(s.agent) || (project !== '*' && privacy.sealed(project)) }) : { ok: false, error: t('Usage: /card rule <project|*> <text>') };
+      return rulingsPage(ctx, project === '*' ? null : project, result.ok ? t('Recorded: {text}', { text: cards.describeRuling(result.ruling, { long: true }) }) : result.error);
+    }
+    if (verb === 'set') {
+      const [field, ...words] = rest;
+      const result = cards.setField(first, field, words.join(' '));
+      return result.ok ? cardPage(ctx, first) : boardPage(ctx, `${result.error} ${t('Usage: /card set <project> live|next <text> (- clears)')}`);
+    }
+    return cards.known(verb) ? cardPage(ctx, verb) : boardPage(ctx, t('Unknown project.'));
+  }
+  function cardCallback(ctx, action, value) {
+    const cards = cardsOf();
+    if (action === 'card') return value && cards.known(value) ? cardPage(ctx, value) : boardPage(ctx);
+    if (action === 'cardBoard') return boardPage(ctx);
+    if (action === 'cardRulings') return rulingsPage(ctx, value && cards.known(value) ? value : null);
+    const id = Number(value?.id);
+    const result = action === 'cardRevoke' ? cards.revoke(id, 'owner') : action === 'cardConfirm' ? cards.confirm(id, 'owner') : { ok: false, error: t('Unknown operation.') };
+    const notice = result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : result.error;
+    if (result.ok && action === 'cardRevoke') {
+      const undo = keyboard(ctx);
+      return payload(`${notice}\n${html(cards.describeRuling(result.ruling, { long: true }))}`, [[undo(t('↪️ Restore'), 'cardRestore', { id, project: value?.project ?? null })], [undo(t('📌 Decisions'), 'cardRulings', value?.project ?? null)]]);
+    }
+    return rulingsPage(ctx, value?.project ?? null, notice);
   }
 
   async function notifyAutonomy(rows) {
@@ -881,6 +966,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
     }
     if (connected() && (action === 'memory' || action === 'curate')) return editOrSend(memoryPage(ctx, action, value));
     if (connected() && action === 'moderate') return editOrSend(memoryPage(ctx, value.tab, value.page, value));
+    if (action === 'cardRestore') {
+      const result = cardsOf().restore(Number(value?.id), 'owner');
+      return editOrSend(rulingsPage(ctx, value?.project ?? null, result.ok ? t('Decision #{id}: {state}.', { id: Number(value?.id), state: t(result.ruling.state) }) : result.error));
+    }
+    if (action.startsWith('card')) return editOrSend(cardCallback(ctx, action, value));
     const button = keyboard(ctx);
     const show = (text, rows = []) => editOrSend(payload(text, [...rows, [button(t('‹ Back'), 'menu')]]));
     if (action === 'stop') return show(t('Stop the leader, clear its queue and delete all timers? Executors will keep working.'),
@@ -1006,6 +1096,12 @@ Applies to the leader's next text run (including /o and timers); a reply already
         if (!result.ok) return send(usage);
         if (result.created) void metricsJournal.tick().catch(() => {});
         return send(result.created ? t('Launch recorded. The 24h and 7d comparisons will fill in as data becomes available.') : t('This launch is already recorded.'));
+      }
+      if (cmd === '/card') {
+        if (!privateChat && (!bus.enabled() || chatId !== s.chatId)) return send(t('The project card is available in a private chat or the connected forum.'));
+        if (!bus.enabled()) return send(status());
+        const view = cardCommand(ctx, arg);
+        return tgSend(chatId, threadId, view.text.slice(0, 4000), { parse_mode: 'HTML', reply_markup: view.reply_markup });
       }
       if (cmd === '/memory') {
         if (!privateChat && (!bus.enabled() || chatId !== s.chatId)) return send(t('Memory is available in a private chat or the connected forum.'));

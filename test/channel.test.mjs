@@ -817,6 +817,17 @@ test('the prompt writes for a broad audience: no technical padding from the link
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src, ownerNote: 'a long analysis please' }), /Length: about/, 'an owner note may ask for more');
 });
 
+test('the prompt keeps the author stance and irony, forbids unsupported numbers and continues the series of earlier posts', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'news' };
+  const series = [{ url: 'https://t.me/own/7', preview: '<p>Earlier post about the same theme</p>' }];
+  const prompt = rewritePrompt({ persona: 'x', source: src, series });
+  assert.match(prompt, /STANCE: this is the author's own channel with his own view and irony, not a retelling/);
+  assert.match(prompt, /never as a fact and never as an accusation/);
+  assert.match(prompt, /NUMBERS: price moves, percentages and dates only when they stand in the source/);
+  assert.match(prompt, /<earlier_posts_on_this_topic>\n1\. https:\/\/t\.me\/own\/7\nEarlier post about the same theme/);
+  assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<earlier_posts_on_this_topic>\n/);
+});
+
 test('an overgrown fresh draft is cut back to the size of its source once', async () => {
   const fat = `<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news. ${'Technical detail about schemes and byte sizes. '.repeat(40)}</p>`;
   const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: (p) => (/too long/.test(p) ? '<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news, short.</p>' : fat) });

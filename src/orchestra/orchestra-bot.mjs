@@ -7,6 +7,8 @@ import { createOrchestra } from './orchestra.mjs';
 import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
+import { createTickets, loadTicketConfig } from './tickets.mjs';
+import { join } from 'node:path';
 import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
@@ -83,13 +85,26 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const digest = createApprovalDigest({ s, owner, approvals: bus.approvals, now: now ?? Date.now, save, send: tgSend, edit: editApproval,
-    updateCard, enabled: () => bus.enabled() && connected(), log });
+    updateCard, enabled: () => bus.enabled() && connected(), log,
+    extra: () => { const n = tickets.pending().length; return n ? [t('🎫 Ticket replies waiting: {count}. Each has its own card; they are never sent in a batch.', { count: n })] : []; } });
+  // Ticket sources live outside the repo (data/tickets.json or ORBIT_TICKETS_FILE); re-read at most once a minute.
+  const ticketFile = process.env.ORBIT_TICKETS_FILE || join(dir || 'data', 'tickets.json');
+  let ticketConfig = null, ticketConfigAt = 0;
+  const ticketSources = () => {
+    const at = Date.now();
+    if (!ticketConfig || at - ticketConfigAt > 60_000) { ticketConfigAt = at; ticketConfig = { sources: [] }; ticketConfig = loadTicketConfig(ticketFile); }
+    return ticketConfig;
+  };
+  const tickets = createTickets({ s, owner, now: now ?? Date.now, save, dispatch: (dest, text, meta) => bus.dispatch(dest, text, meta), scopes: bus.scopes,
+    send: tgSend, edit: editApproval, enabled: () => !client && bus.enabled() && connected(), agents, config: ticketSources, log });
+  bus.setTicketSink(result => tickets.finished(result));
   // The orchestrator tick plus the approval lifecycle: expired cards lose their buttons, the digest goes out on time.
   async function tick(running) {
     await bus.tick(running);
     if (!bus.enabled()) return;
     await bus.approvals.sweep().catch(error => log({ event: 'orchestra.approval.sweep', error: safeReason(error) }));
     await digest.tick().catch(error => log({ event: 'orchestra.digest.tick', error: safeReason(error) }));
+    await tickets.tick().catch(error => log({ event: 'orchestra.tickets.tick', error: safeReason(error) }));
   }
   async function decideDigest(id, actor = owner, method = 'miniapp') {
     if (!bus.enabled() || !connected()) throw Object.assign(new Error(t('Orchestration is off or has changed.')), { status: 409 });
@@ -270,6 +285,16 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
         throw Error('The backlog workspace is not available or its branch is not clean.');
       }
       meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
+    } else if (meta.ticket) {
+      // Ticket triage always runs in a fresh worktree: a fix lands on its own branch, never in the project folder.
+      workdir = isolate(getProjectDir(dest.project), dest.project);
+      if (!workdir) throw Error('Ticket triage requires an isolated Git worktree.');
+      key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
+      conv = null;
+      target = null;
+      const initial = await cleanBranch(workdir);
+      if (!initial) throw Error('The ticket workspace branch is not clean.');
+      meta = { ...meta, ticket: { ...meta.ticket, base: initial.head, branch: initial.branch } };
     } else if (meta.automatic && !meta.leader && (parallel || workspaceBusy(key, workdir))) {
       // The new task may run beside the busy one in its own git worktree.
       let isolated = null;
@@ -859,6 +884,18 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
       }
     }
+    const ticket = /^orch:tk:(send|close|edit|drop):([a-f0-9]{8})$/.exec(data);
+    if (ticket) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      try {
+        const decided = await tickets.decide(ticket[2], ticket[1], actor);
+        if (decided.hint) { await tgSend(ctx.chatId, ctx.threadId, decided.hint); return true; }
+        if (!decided.changed) return editOrSend(payload(t('This ticket card was already decided or is outdated.')));
+        return editOrSend(tickets.card(decided.record));
+      } catch (error) {
+        return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
+      }
+    }
     const requests = /^orch:requests:(back|\d{1,2})$/.exec(data);
     const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
     if (requests || vote) {
@@ -1085,6 +1122,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
         }
         return;
       }
+      if (arg === 'tickets' || arg.startsWith('tickets ') || arg.startsWith('ticket ')) {
+        if (!here(ctx) && !privateChat) return send(t('Open tickets in the orchestrator topic or in the private chat.'));
+        try { return send(await tickets.command(arg.replace(/^tickets?/, ''), owner)); }
+        catch (error) { return send(t('⚠️ {reason}', { reason: safeReason(error) })); }
+      }
       if (arg === 'scope' || arg.startsWith('scope ')) {
         if (!here(ctx) && !privateChat) return send(t('Open scopes in the orchestrator topic or in the private chat.'));
         return send(bus.scopes.command(arg.slice(5), owner));
@@ -1134,8 +1176,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator peers off|project|all
 /orchestrator timers | cancel ID | audit | memory list
 /orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }) + '\n' +
-        t('/orchestrator approvals | approvals digest | scope list | scope grant <kind> <project|*> [hours] | scope revoke <id|all>'));
+        t('/orchestrator approvals | approvals digest | scope list | scope grant <kind> <project|*> [hours] | scope revoke <id|all>') + '\n' +
+        t('/orchestrator tickets [poll] | ticket <id> <new reply text>'));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, tick, digest, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
+  return { ...bus, tick, digest, tickets, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
 }

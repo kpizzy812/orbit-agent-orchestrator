@@ -688,6 +688,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     if (meta.watchId && watch()[meta.watchId]) { delete watch()[meta.watchId]; save(); drainHeavy().catch(() => {}); }
     const project = meta.leader ? privacy.leaderScope(task.agentId) : task.projectKey;
     if (meta.superseded || meta.heartbeat) return;
+    // A ticket triage run: no memory, no leader event, one owner card through the tickets module (tickets.mjs).
+    if (meta.ticket) {
+      if (!allowed(meta)) return;
+      const source = /^ORBIT_TICKET[ \t]/m.test(answer) ? answer : extra.streamed || answer;
+      const evidence = ok ? await critique({ answer: /^ORBIT_EVIDENCE[ \t]/m.test(answer) ? answer : extra.streamed, cwd: extra.cwd || task.workdir,
+        baseline: meta.ticket.base, receipts: extra.receipts }).catch(() => null) : null;
+      await ticketSink?.({ meta: meta.ticket, answer: source, ok, outcome, evidence });
+      return;
+    }
     memory.finish({ project, agent:task.agentId, query:task.displayTitle || task.prompt, answer: stripEvidence(answer), ok, taskId:task.id, outcome });
     if (!enabled() || (task.orchestra && !allowed(meta))) return;
     // A sealed project's result stays with the owner: it is not queued as an event or returned to a cloud leader.
@@ -793,5 +802,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     });
     if (enabled()) await autonomy.tick();
   }
-  return { setSoulMode, approvals, scopes, autonomy, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
+  let ticketSink = null;
+  const setTicketSink = fn => { ticketSink = fn; };
+  return { setTicketSink, setSoulMode, approvals, scopes, autonomy, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, tool, talk, snapshot, finish, tick, dispatch, leader };
 }

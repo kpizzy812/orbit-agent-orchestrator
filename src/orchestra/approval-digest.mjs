@@ -40,7 +40,7 @@ export function describe(a) {
 }
 
 export function createApprovalDigest({ s, owner, approvals, now, save, send, edit, updateCard, enabled = () => true,
-  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {} }) {
+  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => [] }) {
   const state = () => (s.approvalDigest ||= { digests: [], remindersDay: '', reminders: 0, morningDay: '', lastSentAt: 0, snoozeUntil: 0 });
   // A restart during a batch decision: never replay it, show it as interrupted.
   for (const d of state().digests) if (d.status === 'deciding') { d.status = 'failed'; d.error = 'interrupted'; }
@@ -73,6 +73,8 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
       if (r.ready && manifest.length < MAX_READY && a) manifest.push({ id: a.id, hash: recordHash(a) });
     }
     if (record) record.items = manifest;
+    // Other owner cards (ticket replies) are listed for context only: never accepted from here.
+    try { for (const line of extra() || []) lines.push(html(line)); } catch {}
     const buttons = [];
     if (record && manifest.length) buttons.push([{ text: t('✅ Accept all ready ({count})', { count: manifest.length }), callback_data: `orch:dg:all:${record.id}` }]);
     buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, ...(record ? [{ text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }] : [])]);

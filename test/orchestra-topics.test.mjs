@@ -1,3 +1,4 @@
+import { seatable } from '../src/orchestra/leader-account.mjs';
 import { openPrivacy } from '../src/private/privacy.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -608,6 +609,7 @@ function quotaHarness(t) {
     getQueue: () => queued, persistJob: () => env.persist?.(), drainingForRestart: false,
     runNextTask: async task => { started.push(task); }, clientProjectGate: async () => false,
     placeVoiceTask, ownerTurn, voiceTarget, voiceStream: { publish() {} }, privacy: openPrivacy,
+    LEADER_KEY: leadKey, seatable, reseatHeldLeader() {},
   };
   const queue = source.slice(source.indexOf('function quotaRouteAvailable('), source.indexOf('async function runNextTask('));
   const enqueue = Function(...Object.keys(deps), `let taskSeq = 1; ${queue}; return enqueueTask`)(...Object.values(deps));

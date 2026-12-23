@@ -17,6 +17,7 @@ import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { migrateLeaderQueue } from './leader-switch.mjs';
+import { sameSeat } from './leader-account.mjs';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { clampLines, digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
 
@@ -38,7 +39,7 @@ async function defaultFormatOwnerReset(epochMs) {
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
-  formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
+  formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000,
   isolate = (base, project) => createTopicWorktree(base, null, project), restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
   const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
@@ -355,6 +356,8 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       }
       return;
     }
+    // Started before the leader moved to another account: the old session must not come back.
+    if (!sameSeat(s, meta)) return;
     s.convId = id;
     s.leaderIds = [...new Set([...(s.leaderIds || []), id])].slice(-100);
     save();
@@ -754,6 +757,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const voice = voiceButton(ctx.chatId);
       if (voice) rows.push([voice]);
       if (here(ctx) || privateChat) rows.push([{text:t('🔐 Approvals ({count})', { count: bus.approvals.pending().length }),callback_data:'orch:requests:0'}]);
+      if (accountList().length) rows.push([button(t('🔑 Claude account'), 'accounts')]);
       rows.push([button(t('🤖 Agent'), 'agents'), button(t('🎛 Model'), 'model'), button(t('🔗 Agent link'), 'peers')],
         [button(t('⏱ Timers'), 'timers', 0), button(t('📚 Topics'), 'topics', 0), button(t('🧠 Memory'), 'memory', 1)]);
     }
@@ -794,10 +798,28 @@ Applies to the leader's next text run (including /o and timers); a reply already
     return payload(text, [...rows, [button(t('‹ Back'), 'menu')]]);
   }
 
+  // Claude accounts the leader can be moved between (empty unless the leader is Claude and there are several).
+  const accountList = () => (s.agent === 'claude' && accounts ? accounts.list() : []);
+  const freeAccounts = () => accountList().filter(a => !a.current && !a.until);
+
+  async function accountsPage(ctx, notice = '') {
+    const button = keyboard(ctx);
+    const rows = [], lines = [];
+    for (const a of accountList()) {
+      const reset = a.until ? await Promise.resolve(formatReset?.(a.until)).catch(() => null) : null;
+      if (a.until) lines.push(reset ? t('⏸ {account}: at its limit until {reset}', { account: html(a.id), reset: html(reset) }) : t('⏸ {account}: at its limit', { account: html(a.id) }));
+      rows.push([button(`${a.current ? '✓ ' : a.until ? '⏸ ' : ''}${a.id}`, 'account', a.id)]);
+    }
+    const text = rows.length
+      ? t('Pick the Claude account of the leader. Switching starts a new leader session with the recent dialog; waiting messages stay in the queue.')
+      : t('There is only one Claude account to use.');
+    return payload([notice, text, lines.join('\n')].filter(Boolean).join('\n\n'), [...rows, [button(t('‹ Back'), 'menu')]]);
+  }
+
   let limitNotice = null;
   let limitNoticeInFlight = null;
 
-  async function notifyLimit(ctx, { agentId = null, limitKind = 'usage', until = null, episodeAt = null, replyToMsgId = null, actor = null } = {}) {
+  async function notifyLimit(ctx, { agentId = null, limitKind = 'usage', until = null, episodeAt = null, replyToMsgId = null, actor = null, account = null } = {}) {
     if (!bus.enabled() || !isLeader(ctx) || actor !== owner) return { sent: false };
     const tNow = typeof now === 'function' ? now() : Date.now();
     const id = agentId || s.agent;
@@ -815,7 +837,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
     limitNoticeInFlight = flight;
     try {
       const entry = registry.getExact?.(id) || registry.list().find(a => a.id === id);
-      const provider = entry?.shortName || entry?.name || id;
+      const name = entry?.shortName || entry?.name || id;
+      const provider = account ? `${name} (${account})` : name;
       const reasonMap = {
         five_hour: t('{provider} 5-hour limit', { provider }),
         weekly: t('{provider} weekly limit', { provider }),
@@ -837,10 +860,12 @@ Applies to the leader's next text run (including /o and timers); a reply already
       ];
       if (alternatives.length) lines.push(t('The provider is not switched automatically — you can pick another one below.'));
       const text = lines.join('\n');
-      const reply_markup = alternatives.length
-        ? { inline_keyboard: [[{ text: t('🤖 Switch leader provider'), callback_data: 'orch:agents' }]] }
-        : { inline_keyboard: [] };
-      const markupKey = alternatives.length ? 'agents' : 'none';
+      const row = [
+        ...(freeAccounts().length ? [{ text: t('🔑 Switch Claude account'), callback_data: 'orch:accounts' }] : []),
+        ...(alternatives.length ? [{ text: t('🤖 Switch leader provider'), callback_data: 'orch:agents' }] : []),
+      ];
+      const reply_markup = { inline_keyboard: row.length ? [row] : [] };
+      const markupKey = row.map(b => b.callback_data).join() || 'none';
       if (sameEpisode(limitNotice) && tNow - limitNotice.sentAt < limitCooldownMs) {
         if (limitNotice.text === text && limitNotice.markupKey === markupKey) {
           return { sent: false, suppressed: true };
@@ -856,7 +881,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       }
       const opts = {
         ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
-        ...(alternatives.length ? { reply_markup } : {}),
+        ...(row.length ? { reply_markup } : {}),
       };
       const sent = await tgSend(ctx.chatId, ctx.threadId, text, opts).catch(() => null);
       if (!sent) return { sent: false };
@@ -1011,6 +1036,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (actor !== owner || !isLeader(ctx) || !connected()) return false;
       return sendView(ctx, agentsPage(ctx, availableProviders(ctx)));
     }
+    if (data === 'orch:accounts') {
+      if (actor !== owner || !isLeader(ctx) || !connected()) return false;
+      return sendView(ctx, await accountsPage(ctx));
+    }
     // Morning digest: pause night runs (owner only); work already running is not interrupted.
     if (data === 'orch:np') {
       if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
@@ -1148,6 +1177,19 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return editOrSend(payload(t('⚠️ Could not switch the leader and save state. The previous provider is kept.'), [[back(t('‹ Back'), 'menu')]]));
       }
       return home();
+    }
+    if (action === 'accounts') return editOrSend(await accountsPage(ctx));
+    if (action === 'account') {
+      const pick = accountList().find(a => a.id === value);
+      if (!pick) return stale();
+      if (pick.current) return editOrSend(await accountsPage(ctx));
+      if (pick.until) return editOrSend(await accountsPage(ctx, t('⚠️ This account is at its limit. Pick a free one.')));
+      try { accounts.use(value); }
+      catch (error) {
+        log({ event:'orchestra.account.switch', account:value, error:safeReason(error) });
+        return editOrSend(await accountsPage(ctx, t('⚠️ Could not switch the account.')));
+      }
+      return editOrSend(await accountsPage(ctx, t('✅ The leader now uses the Claude account {account}. The next reply starts a new session.', { account: html(value) })));
     }
     if (action === 'model') return editOrSend(modelPage(ctx));
     if (action === 'lpage') return editOrSend(modelPage(ctx, Number.isInteger(value) ? value : undefined));

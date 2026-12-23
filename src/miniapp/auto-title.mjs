@@ -55,7 +55,7 @@ export function claudeTitleRunner({ bin, env = {}, timeoutMs = 25000, launch = s
     try {
       child = launch(bin, ['-p', prompt, '--model', TITLE_MODEL, '--output-format', 'text', '--tools', '', '--setting-sources', '',
         '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence', '--permission-mode', 'dontAsk'],
-      { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      { cwd, env: typeof env === 'function' ? env() : env, stdio: ['ignore', 'pipe', 'ignore'] });
     } catch (error) { return finish(error); }
     child.stdout.on('data', d => { out += d; if (out.length > 4000) finish(null, out); });
     child.once('error', finish);

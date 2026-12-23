@@ -95,6 +95,6 @@ ORBIT_HOST_ALPHA_MAX_LOAD=8
   await until('second topic', () => context(21)?.workdir);
   say('hello', 21);
   await until('local run', () => fs.existsSync(path.join(home, 'ran-here'))); // the answer itself may wait for the group rate limit
-  assert.match(stderr, /"alpha":"unreachable"/);
+  assert.match(stderr, /"alpha":"(unreachable|start failed)"/); // which one depends on the age of the last probe
   assert.doesNotMatch(fs.readFileSync(path.join(home, 'ssh.log'), 'utf8') + stderr, /fake-token/);
 });

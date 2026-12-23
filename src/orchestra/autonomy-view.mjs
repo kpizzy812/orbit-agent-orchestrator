@@ -8,6 +8,18 @@ const guardLabel = category => ({ deploy: t('deploy or publish'), money: t('mone
 const reasonLabel = reason => ({ mismatch: t('evidence mismatch'), unverified: t('result not verified'), missing_run: t('session not found'),
   dispatch_unconfirmed: t('queue did not confirm'), stale: t('branch changed'), rejected: t('rejected'), failed: t('failed') })[reason] || reason;
 
+// Keeps whole lines within a character budget (Telegram allows 4096 per message; the review rows need the rest).
+export function clampLines(lines, max) {
+  const out = [];
+  let used = 0;
+  for (const line of lines) {
+    if (used + line.length + 1 > max) { out.push('…'); break; }
+    out.push(line);
+    used += line.length + 1;
+  }
+  return out;
+}
+
 // HTML lines for the digest header of a review card (or a plain digest message without ready branches).
 export function digestLines(d) {
   const lines = [t('🌙 <b>Night {key}</b> · ORBIT runs: {runs}', { key: escapeHtml(d.key), runs: d.runs ?? 0 })];
@@ -24,7 +36,7 @@ export function digestLines(d) {
   for (const x of d.blocked || []) decide.push(`• ${escapeHtml(x.project)} · ${escapeHtml(one(x.title, 100))} — ${escapeHtml(reasonLabel(x.reason))}`);
   if (d.held) decide.push(t('• {count} background alert(s) held overnight: /orchestrator autonomy status', { count: d.held }));
   if (d.waiting) decide.push(t('• Approvals waiting: {count} · /orchestrator approvals', { count: d.waiting }));
-  if (decide.length) lines.push('', t('❓ <b>Needs your decision</b>'), ...decide);
+  if (decide.length) lines.push('', t('❓ <b>Needs your decision</b>'), ...decide.slice(0, 8));
   if (d.proposals) lines.push('', t('💡 New proposals: {count} · /orchestrator autonomy proposals', { count: d.proposals }));
   if (d.usage) lines.push('', `📊 ${escapeHtml(one(d.usage, 280))}`);
   lines.push('', t('Accepting records a review only: nothing is merged, pushed or deployed.'));

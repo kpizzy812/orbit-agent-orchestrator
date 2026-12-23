@@ -14,7 +14,7 @@ import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { migrateLeaderQueue } from './leader-switch.mjs';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
-import { digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
+import { clampLines, digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
 
 let ownerResetLoader = null;
 async function defaultFormatOwnerReset(epochMs) {
@@ -464,7 +464,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   // A morning digest without ready branches (with branches it rides on the review card, see approvalCard).
   async function notifyDigest(digest) {
     if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
-    const sent = await tgSend(s.chatId, s.threadId, digestLines(digest).join('\n').slice(0, 3900),
+    const sent = await tgSend(s.chatId, s.threadId, clampLines(digestLines(digest), 3900).join('\n'),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]] } }).catch(() => null);
     return Boolean(sent?.message_id);
   }
@@ -769,10 +769,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const failure = a.status === 'failed' ? ` · ${html(problem)}` : '';
       const rowLabel = { accepted:t('accepted'), rejected:t('rejected'), failed:t('not accepted') };
       lines.push(`🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`);
-      if (a.digest) lines.push(...digestLines(a.digest).map(line => line.slice(0, 400)), '');
-      lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'),
-        ...a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
-          Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`])))));
+      const reviewRows = a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
+        Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`]))));
+      // The digest shares one Telegram message (4096) with the exact review rows, which are never shortened.
+      if (a.digest) lines.push(...clampLines(digestLines(a.digest), Math.max(500, 3700 - reviewRows.join('\n').length)), '');
+      lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'), ...reviewRows);
     }
     if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
     const rows = [];

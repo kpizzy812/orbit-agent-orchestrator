@@ -13,7 +13,7 @@ const { FALLBACK_GOAL, configPath, normalizeGoal, readInstallConfig, resolveGoal
 const { guardCategory } = await import('../src/orchestra/autonomy-guard.mjs');
 const { nightWindow, normalizeNight } = await import('../src/orchestra/night.mjs');
 const { fingerprint, followups, parseReport, reportSignals, similarity } = await import('../src/orchestra/intake.mjs');
-const { digestLines, logLines, statusLines } = await import('../src/orchestra/autonomy-view.mjs');
+const { clampLines, digestLines, logLines, statusLines } = await import('../src/orchestra/autonomy-view.mjs');
 
 const minute = 60_000;
 const at = (h, m = 0, day = 23) => Date.UTC(2026, 11, day, h, m);
@@ -302,4 +302,16 @@ test('a guarded item is moved to the owner at claim time; delegated reports feed
   assert.equal((await h.bus.tool(direct, { action: 'backlog_list', triage: 'proposed' })).items[0].title, 'Add pagination to the export endpoint');
   assert.ok(h.bus.autonomy.projectCard('app').counts.proposed >= 1);
   assert.equal(h.bus.autonomy.projectCard('secret'), null);
+});
+
+test('a full digest is clamped by whole lines and escapes HTML', () => {
+  const row = i => ({ project: `p${i}`, title: `<b>Title</b> ${'x'.repeat(150)}`, result: 'y'.repeat(200), stat: '3 files changed', reason: 'mismatch', guard: 'money' });
+  const rows = [0, 1, 2, 3, 4].map(row);
+  const d = { key: '2026-12-23', runs: 6, done: rows, ready: rows, owner: rows, blocked: rows, held: 2, waiting: 3, proposals: 7, usage: 'u'.repeat(400), counts: { done: 9 } };
+  const all = digestLines(d);
+  assert.ok(!all.join('\n').includes('<b>Title'));
+  const clamped = clampLines(all, 1500);
+  assert.ok(clamped.join('\n').length <= 1502);
+  assert.equal(clamped.at(-1), '\u2026');
+  assert.ok(clamped.every(line => all.includes(line) || line === '\u2026'));
 });

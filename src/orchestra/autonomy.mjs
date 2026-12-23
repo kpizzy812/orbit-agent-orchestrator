@@ -392,7 +392,12 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       reconcile();
       const w = nightNow();
       // At night nothing pings the owner: cards and alerts wait for the morning digest, which goes first.
-      if (w && !w.inside) await morning();
+      if (w && !w.inside) {
+        // A failing digest must not stall the rest of the heartbeat; it counts as an attempt and gives up after three.
+        try { await morning(); } catch {
+          store.write(d => { d.digest = { key: w.key, attempts: (d.digest?.key === w.key ? d.digest.attempts || 0 : 0) + 1, sent: false }; });
+        }
+      }
       const digested = () => { const d = store.read().digest; return !w || (d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS)); };
       if (!w?.inside && digested()) await batch();
       if (!on()) return;

@@ -57,7 +57,7 @@ export function messageLink({ chatId, threadId, messageId }) {
 // deps: state (state.inbox is ours), owner (private chat id), jobs/approvals/limits/pauses -> arrays, label(project),
 // title(item) -> current session title, alive(item) -> the topic still exists.
 export function createInbox({ state, owner, save = () => {}, now = Date.now, jobs = () => [], approvals = () => [], limits = () => [],
-  pauses = () => [], label = (p) => p, title = (x) => x.title, alive = () => true, resetText = () => '' }) {
+  pauses = () => [], prompts = () => [], label = (p) => p, title = (x) => x.title, alive = () => true, resetText = () => '' }) {
   function store() {
     if (!state.inbox || typeof state.inbox !== 'object' || Array.isArray(state.inbox)) state.inbox = {};
     const s = state.inbox;
@@ -103,13 +103,14 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
       approvals: all ? approvals().length : 0,
       attention: shown.filter((r) => r.kind !== 'result'),
       pauses: waiting.filter(mine),
+      prompts: prompts().filter(mine),
       working: running.filter(mine).sort((a, b) => a.startedAt - b.startedAt),
       limits: limits().filter(mine),
       results: shown.filter((r) => r.kind === 'result'),
       elsewhere: all ? 0 : results.length - shown.length + waiting.filter((x) => !mine(x)).length,
     };
   }
-  const needs = (v) => v.approvals + v.attention.length + v.pauses.length;
+  const needs = (v) => v.approvals + v.prompts.length + v.attention.length + v.pauses.length;
   const badge = (chatId) => needs(view(chatId));
 
   function row(r, n, at, detail) {
@@ -129,6 +130,11 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
     if (count) {
       out.push('', t('🔴 <b>Needs you: {n}</b>', { n: count }));
       if (v.approvals) out.push(t('• 🔐 Waiting for your approval: {n}', { n: v.approvals }));
+      for (const p of v.prompts.slice(0, INBOX_LIMITS.attention)) {
+        const link = messageLink(p), name = esc(clip(title(p) || t('Chat'), INBOX_LIMITS.title));
+        out.push(`• ${p.kind === 'question' ? '❓' : '🔑'} <b>${esc(label(p.projectKey))}</b> · ${link ? `<a href="${esc(link)}">${name}</a>` : name} · ${esc(ageText(p.at, at))}${detail ? `\n   <i>${esc(clip(p.text, detail))}</i>` : ''}`);
+      }
+      out.push(...more(v.prompts.length - INBOX_LIMITS.attention));
       for (const p of v.pauses.slice(0, 3)) out.push(t('• ⏸ <b>{project}</b> · {agent}: limit reached, press "Continue" in its chat', { project: esc(label(p.projectKey)), agent: esc(p.agentId) }));
       out.push(...more(v.pauses.length - 3), ...take(v.attention, INBOX_LIMITS.attention), ...more(v.attention.length - INBOX_LIMITS.attention));
     } else out.push('', t('✨ Nothing needs you right now.'));

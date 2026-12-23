@@ -71,6 +71,10 @@ import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
 import { createInbox } from './inbox.mjs';
+import { createPromptDesk } from './prompt-card.mjs';
+import { promptArgs } from '../agents/cli-prompts.mjs';
+import { createRunEvidence } from '../agents/run-evidence.mjs';
+import { createProofCards, snapshot } from './proof-card.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -150,6 +154,11 @@ function hasClaudeSessionFile(convId, cwd = null) {
 function worktreeRules() {
   const root = worktreesRoot();
   return t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
+}
+
+// The proof card trusts only exit codes it can see (proof-card.mjs), so the agents are told not to hide them.
+function checkRules() {
+  return t('Checks: run tests, builds and linters as the last command of a call and do not cut their output with | tail, | head or | grep, so that their own exit code is visible. If the output is long, write it to a file and then read the end of the file; if a pipe is really needed, start with set -o pipefail. A hidden exit code counts as not verified.');
 }
 
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
@@ -1494,7 +1503,10 @@ function resolveReplyTaskOpts(msg, ctx) {
 }
 
 // --- Inbox: one screen of what needs the owner, what runs and what is ready (inbox.mjs) ---
+// The CLI's own questions and permission requests as buttons (prompt-card.mjs).
+const promptDesk = createPromptDesk({ owner: OWNER_ID, tg, send: tgSend });
 const inbox = createInbox({
+  prompts: () => promptDesk.list(),
   state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
   jobs: () => [...activeJobs.values(), ...startingJobs.values()].map((j) => ({
     jobKey: j.jobKey, convId: j.convId || j.task?.explicitConvId || null, projectKey: j.projectKey, agentId: j.agentId, chatId: j.chatId, threadId: j.threadId,
@@ -1524,6 +1536,17 @@ setInterval(() => {
   if (!drainingForRestart) inbox.refresh((message_id, p) => tg('editMessageText', { chat_id: OWNER_ID, message_id, text: p.text, parse_mode: 'HTML',
     disable_web_page_preview: true, reply_markup: p.reply_markup }, { priority: 'status', key: 'inbox' })).catch((err) => console.error('Inbox refresh:', err.message));
 }, 5000).unref();
+
+// --- Proof card: a finished coding task is shown as facts from git and exit codes (proof-card.mjs) ---
+const proofs = createProofCards({ state, save: () => saveState(state) });
+const wantsProof = (task) => !(task.orchestra?.leader || task.orchestra?.voice || task.orchestra?.shortcutId || task.orchestra?.callId || state.loops[task.jobKey]);
+async function sendProofCard(chatId, threadId, card, replyToMsgId, copyText, rows = []) {
+  const extra = { disable_web_page_preview: true, reply_markup: copyStore.withCopy({ inline_keyboard: [...card.reply_markup.inline_keyboard, ...rows] }, copyText),
+    ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}) };
+  const sent = await tgSend(chatId, threadId, card.text, { parse_mode: 'HTML', ...extra }).catch(() => tgSend(chatId, threadId, card.plain, extra));
+  proofs.sent(card.id, sent?.message_id);
+  return sent?.message_id ? [sent.message_id] : [];
+}
 
 // --- Parallel Jobs & Queues ---
 let jobSeq = Date.now();
@@ -3634,7 +3657,7 @@ async function runTaskBody(task) {
   // Incoming Telegram files live in TMP_DIR, outside the working folder: without the rule a non-bypass run cannot open them.
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks }, permissions: { allow: readAllowRules(TMP_DIR) } } : null;
   if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
-  const workspaceRules = worktreeRules();
+  const workspaceRules = `${worktreeRules()}\n${checkRules()}`;
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {
     prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
@@ -3651,6 +3674,17 @@ async function runTaskBody(task) {
     appendSystemPrompt: usesClaudeFramework ? (leaderSystem ? `${workspaceRules}\n\n${leaderSystem}` : workspaceRules) : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin,
     forkSession: Boolean(usesClaudeFramework && convId && orchestra.forkTurn?.(task, convId)) });
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
+  // Only when the owner talks to this session: background, delegated and voice turns have nobody to press a button.
+  const asks = useLiveStdin && !quietCheck && !state.loops[jobKey] && (!meta || isOwnerLeaderTurn(task)) ? promptDesk.session({
+    chatId, threadId, replyTo: replyToMsgId, label, title: displayTitle, jobKey, projectKey, agentId: agent.id,
+    write(message) {
+      if (jobObj.stdinClosed || !child.stdin?.writable) throw new Error('stdin is closed');
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+    },
+    onCard: (id) => recordMsgRoutes(chatId, [id], acc.convId, projectKey, agent.id, cwd, jobKey),
+    onChange: (open) => { acc.action = open ? t('❓ Waiting for your answer') : t('Thinking...'); updateStatus(true).catch(() => {}); },
+  }) : null;
+  if (asks) args.push(...promptArgs(args));
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
     closeStatus();
@@ -3660,6 +3694,7 @@ async function runTaskBody(task) {
     closeStatus();
     return skipUnstartedTask(jobKey);
   }
+  const proof = wantsProof(task) && !quietAutonomy ? { before: snapshot(cwd), run: createRunEvidence() } : null; // not awaited: the agent needs seconds before its first edit
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) { closeStatus(); return skipUnstartedTask(jobKey); }
@@ -3921,8 +3956,9 @@ async function runTaskBody(task) {
     while ((nl = stdoutLineBuf.indexOf('\n')) !== -1) {
       const line = stdoutLineBuf.slice(0, nl).trim();
       stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
-      if (!line) continue;
+      if (!line || asks?.feed(line)) continue;
       try {
+        proof?.run.line(line);
         const before = acc.streamed.length;
         agent.parseLine(line, acc);
         if (acc.streamed.length > before) liveTranscript.assistant(jobId, acc.streamed.slice(before), { append: Boolean(agent.streamsDeltas) });
@@ -3943,6 +3979,7 @@ async function runTaskBody(task) {
     child.on('error', (err) => { stderrBuf += `\n${err.message}`; resolve(1); });
   });
 
+  asks?.close();
   clearInterval(typingInterval);
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
@@ -4101,7 +4138,17 @@ async function runTaskBody(task) {
     const full = alreadyDelivered
       ? footer
       : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
-    const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    const quietReply = task.orchestra?.automatic && body === '[QUIET]';
+    const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
+      delivered: alreadyDelivered || Boolean(transcriptPrefix), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: footer.slice(statusIcon.length).trim(),
+      session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
+    let sentIds = [];
+    if (card) {
+      // A reply that does not fit into the card goes first, as before; the card closes the task.
+      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, full.slice(0, -footer.length).trim(), undefined, replyToMsgId);
+      sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
+        footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
+    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
     if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
       convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
@@ -4266,6 +4313,28 @@ async function handleCallback(cq) {
   if (data !== 'inbox' && !data.startsWith('ib:')) inbox.detach(chatId, msgId);
 
   if (data.startsWith('ch:') && channel) return channel.callback(cq, answer, threadId);
+  if (data.startsWith('pr:')) return answer(await promptDesk.tap(cq));
+
+  if (data.startsWith('pf:')) {
+    const hit = proofs.tap(data, chatId);
+    if (hit.kind === 'diff') {
+      await answer();
+      const shown = await proofs.diff(hit.item);
+      if (shown.file) return tgSendDocument(chatId, threadId, shown.file.name, shown.file.text, shown.html.replace(/<[^>]+>/g, '')).catch(() => {});
+      return tgSend(chatId, threadId, shown.html || shown.toast, { ...(shown.html ? { parse_mode: 'HTML' } : {}), reply_parameters: { message_id: msgId, allow_sending_without_reply: true } }).catch(() => {});
+    }
+    await answer(hit.toast);
+    if (!hit.kind) return;
+    const { item } = hit, others = (cq.message?.reply_markup?.inline_keyboard || []).filter((row) => !row.some((b) => b.callback_data?.startsWith('pf:')));
+    const redraw = (m) => tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [...m.inline_keyboard, ...others] } }).catch(() => {});
+    await redraw(hit.reply_markup);
+    if (hit.kind === 'accepted') { inbox.handled({ jobKey: item.jobKey, convId: item.convId }); return; }
+    // Exactly what a reply to the card would do; if the session can no longer be found, nothing is sent to another one.
+    const route = resolveReplyTaskOpts({ message_id: msgId, reply_to_message: { message_id: msgId } }, ctx) || (ctx.convId === item.convId ? {} : null);
+    const queued = route ? await enqueueTask(ctx, { prompt: hit.prompt, displayTitle: hit.title, isForumChat, replyToMsgId: msgId, ...route }) : { rejected: true };
+    if (queued?.rejected) await redraw(proofs.release(item.id));
+    return;
+  }
 
   if (data.startsWith('cp:')) {
     const full = copyStore.get(data) || (cq.message?.text || cq.message?.caption || '').trim();
@@ -5439,6 +5508,8 @@ async function handleMessage(msg) {
     if (!onboarding) addToBatch(ctx, msg, { isForumChat, replyOpts: resolveReplyTaskOpts(msg, ctx) || {} });
     return;
   }
+
+  if (await promptDesk.reply(msg)) return; // the owner's own words for a question or a refusal
 
   if (cmd === '/stop') {
     const loopStopped = stopLoop(getJobKey(ctx));

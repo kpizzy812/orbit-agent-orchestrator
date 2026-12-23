@@ -1,5 +1,4 @@
 // The whole path through the real bot process: task -> agent run -> proof card -> buttons.
-// Skipped until bot.mjs is connected to the card (docs/specs/proof-card.md).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

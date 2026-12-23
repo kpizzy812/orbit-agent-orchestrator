@@ -1,6 +1,6 @@
 # Next features: comparison, ranking and task split
 
-Status: research of 2026-12-23. Feature 1 is implemented on branch `orbit/killer-1`; the rest are proposals.
+Status: research of 2026-12-23. Features 1, 2 and 4 are implemented; the rest are proposals.
 Links to vendor pages are left out: the privacy lint allows only a fixed list of hosts.
 "Not found" means the public pages read for this note do not mention it, not that it does not exist.
 
@@ -26,15 +26,15 @@ Value: new user / owner of many sessions, 1-5. Effort: S up to a day, M a few da
 | # | Feature | Value | Effort | Main risk | How to check |
 |---|---|---|---|---|---|
 | 1 | **Inbox** `/inbox`: one screen of what needs you (done) | 4 / 5 | M | a wrong "question" guess | share of rows closed by a reply; time from a question to the answer |
-| 2 | **Proof card**: after a coding task the bot itself reports the diff, which test commands really ran and their exit codes, with *Diff*, *Fix it*, *Accept* | 5 / 5 | M | each CLI reports commands differently; a green card must never overclaim | recorded event streams of every CLI; a run without tests must say "not checked" |
+| 2 | **Proof card** (done): after a coding task the bot itself reports the diff, which test commands really ran and their exit codes, with *Diff*, *Fix it*, *Accept* | 5 / 5 | M | each CLI reports commands differently; a green card must never overclaim | recorded event streams of every CLI; a run without tests must say "not checked" |
 | 3 | **Merge desk** `/merge`: ready branches, predicted conflicts between them and with main, one tap to assemble a local integration branch | 2 / 5 | M | a clean text merge can still break behaviour | fixture repositories with known conflicts; main and remotes must stay byte-identical |
-| 4 | **Prompts as buttons**: the CLI's own questions and permission prompts become Telegram buttons | 5 / 3 | M | a prompt that expires while the owner sleeps; must fail closed | fake CLI that asks, times out, gets a late tap |
+| 4 | **Prompts as buttons** (done): the CLI's own questions and permission prompts become Telegram buttons | 5 / 3 | M | a prompt that expires while the owner sleeps; must fail closed | fake CLI that asks, times out, gets a late tap |
 | 5 | **Undo a turn**: a snapshot before each turn and one button to return the files | 4 / 4 | M | losing the owner's own edits made meanwhile | property tests: undo only when nothing changed since |
 | 6 | **Continue on another agent** at a limit, with a short handover of the session | 3 / 5 | M | context leak from a private project; quality drop | handover contains the goal, state and next step; the privacy policy refuses sealed projects |
 | 7 | **First result in five minutes**: installer plus `/demo` that fixes a bug in a sample repository | 5 / 1 | S-M | keeping the installer safe on many systems | clean containers; time from install to the first reply |
 | 8 | **Duel**: one task to two agents in two worktrees, side-by-side proof cards, pick one | 3 / 3 | M | doubles the subscription use | needs 2 and 3 first; the usage forecast is shown before the start |
 
-Order: 2 next, then 4 (a new user meets both in the first hour), 3 for many parallel sessions.
+Next: 3, for many parallel sessions.
 
 ## 3. Independent tasks
 

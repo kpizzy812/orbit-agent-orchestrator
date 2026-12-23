@@ -1,11 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { needsApproval } from './approval-filter.mjs';
+import { guardCategory } from './autonomy-guard.mjs';
+import { impactOf } from './goals.mjs';
+import { DUPLICATE_AT, fingerprint, similarity } from './intake.mjs';
 
 const MAX_ITEMS = 500;
 const MAX_LINKS = 12;
 const MAX_LIST = 20;
 const MAX_DECISIONS = 500;
 const statuses = ['todo', 'running', 'ready', 'done', 'blocked', 'cancelled'];
+export const triages = ['accepted', 'proposed', 'owner'];
+const efforts = ['S', 'M', 'L'];
+const OPEN = ['todo', 'running', 'ready', 'blocked'];
+const MAX_ACTIVITY = 200;
+const MAX_IGNORED = 200;
+const IGNORE_FOR = 30 * 86_400_000;
+const PROPOSAL_TTL = 14 * 86_400_000;
+const DAY = 86_400_000;
+// Items saved before triage existed are leader-added and runnable.
+export const triageOf = item => item.triage || 'accepted';
 const check = (condition, message) => { if (!condition) throw Object.assign(new Error(message), { status: 400 }); };
 const text = (value, limit, name) => {
   check(typeof value === 'string' && value.trim() && value.length <= limit, `Expected ${name} (up to ${limit} characters).`);
@@ -15,12 +27,21 @@ const number = (value, name) => {
   check(typeof value === 'number' && Number.isFinite(value), `Expected a finite number for ${name}.`);
   return value;
 };
-const rank = (a, b) => b.depositImpact - a.depositImpact || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+const activityText = value => String(value ?? '').replace(/[\p{Cc}\p{Cf}]+/gu, ' ').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]').replace(/\s+/gu, ' ').trim();
 
 // Owns only the autonomy subtree of the worker's persistent state. Mutations are synchronous so two
 // tool calls/ticks cannot claim the same row while one waits for the queue or Telegram.
-export function createBacklog(s, { save, now = Date.now }) {
+// scoreOf(item) ranks runnable items (goal-aware, see goals.mjs); the default keeps the legacy deposit order.
+export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
   const read = () => s.autonomy || { items: [], decisions: [] };
+  const rank = (a, b) => scoreOf(b) - scoreOf(a) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
+  // "What ORBIT did itself and why": a bounded, redacted ring that the owner reads with /orchestrator autonomy log.
+  function note(d, entry) {
+    const row = { at: now(), kind: entry.kind, project: entry.project ?? null, text: activityText(entry.text).slice(0, 200),
+      ...(entry.itemId ? { itemId: entry.itemId } : {}), ...(entry.why ? { why: activityText(entry.why).slice(0, 300) } : {}) };
+    d.activity = [...(d.activity || []), row].slice(-MAX_ACTIVITY);
+    return row;
+  }
   function write(change) {
     const draft = structuredClone(read());
     const result = change(draft);
@@ -38,13 +59,31 @@ export function createBacklog(s, { save, now = Date.now }) {
     check(item, 'Backlog item not found.');
     return item;
   };
-  function fields(d, item, args, visible) {
+  // intake=true: a guarded text becomes an owner-only item instead of an error (signals are not instructions).
+  function fields(d, item, args, visible, { intake = false } = {}) {
     if (args.title !== undefined) item.title = text(args.title, 160, 'title');
     if (args.brief !== undefined) item.brief = text(args.brief, 3000, 'brief');
-    check(!needsApproval(`${item.title}\n${item.brief}`), 'Backlog work must stay local. Request sensitive actions separately through owner approval.');
+    const category = item.allowed ? null : guardCategory(`${item.title}\n${item.brief}`);
+    if (category) {
+      check(intake, `Backlog work must stay local (${category}). Request sensitive actions separately through owner approval.`);
+      item.triage = 'owner';
+      item.guard = category;
+    } else delete item.guard;
     if (args.depositImpact !== undefined) {
       item.depositImpact = number(args.depositImpact, 'depositImpact');
       check(item.depositImpact >= 0, 'Expected non-negative depositImpact.');
+    }
+    if (args.impact !== undefined) {
+      item.impact = number(args.impact, 'impact');
+      check(item.impact >= 0 && item.impact <= 1e12, 'Expected a non-negative impact in goal units.');
+    }
+    if (args.confidence !== undefined) {
+      check(typeof args.confidence === 'number' && args.confidence >= 0.1 && args.confidence <= 1, 'Expected confidence from 0.1 to 1.');
+      item.confidence = args.confidence;
+    }
+    if (args.effort !== undefined) {
+      check(efforts.includes(args.effort), 'Expected effort S, M or L.');
+      item.effort = args.effort;
     }
     if (args.session !== undefined) item.session = args.session === null ? null : text(args.session, 200, 'session');
     if (args.agent !== undefined) item.agent = args.agent === null ? null : text(args.agent, 80, 'agent');
@@ -68,16 +107,19 @@ export function createBacklog(s, { save, now = Date.now }) {
   }
   function add(args, visible, planningId) {
     check(visible(args.project), 'Project not available to the orchestrator.');
-    check(args.title !== undefined && args.brief !== undefined && args.depositImpact !== undefined, 'Title, brief and depositImpact are required.');
+    check(args.title !== undefined && args.brief !== undefined && (args.impact !== undefined || args.depositImpact !== undefined), 'Title, brief and impact are required.');
     return write(d => {
       check(d.items.length < MAX_ITEMS, 'Backlog is full.');
       if (planningId) {
         check(d.planId === planningId && d.lastPlanAdded !== planningId, 'This heartbeat can add at most one item.');
         d.lastPlanAdded = planningId;
       }
-      const item = { id: randomUUID(), project: args.project, status: 'todo', dependsOn: [], session: null, agent: null, createdAt: now(), updatedAt: now() };
+      const item = { id: randomUUID(), project: args.project, status: 'todo', triage: 'accepted', dependsOn: [], session: null, agent: null,
+        source: { kind: planningId ? 'planner' : 'manual', at: now() }, createdAt: now(), updatedAt: now() };
       fields(d, item, args, visible);
+      item.fingerprint = fingerprint(`${item.title} ${item.brief}`);
       d.items.push(item);
+      note(d, { kind: 'added', project: item.project, itemId: item.id, text: item.title, why: planningId ? 'Planner heartbeat' : 'Orchestrator' });
       return item;
     });
   }

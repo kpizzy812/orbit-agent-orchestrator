@@ -828,6 +828,18 @@ test('the prompt keeps the author stance and irony, forbids unsupported numbers 
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<earlier_posts_on_this_topic>\n/);
 });
 
+test('the permanent tone rule (satire, irony, dark humour, hook plus usefulness) is in every prompt and the default persona', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'news' };
+  for (const prompt of [rewritePrompt({ persona: 'x', source: src }), editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: 'shorter', source: src, required: src.url })]) {
+    assert.match(prompt, /TONE \(permanent rule for every post\): satire, irony and a bit of dark humour; never boring/);
+    assert.match(prompt, /engineer and an ordinary ChatGPT user enjoy it equally/);
+    assert.match(prompt, /hook and at the same time be useful/);
+  }
+  const base = loadPersona(join(tmpdir(), 'no-such-channel-dir')).text;
+  assert.match(base, /satire, irony and a bit of dark humour/);
+  assert.doesNotMatch(base, /Technical part|for technical terms and tickers/);
+});
+
 test('an overgrown fresh draft is cut back to the size of its source once', async () => {
   const fat = `<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news. ${'Technical detail about schemes and byte sizes. '.repeat(40)}</p>`;
   const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: (p) => (/too long/.test(p) ? '<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news, short.</p>' : fat) });

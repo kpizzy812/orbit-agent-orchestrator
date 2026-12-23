@@ -24,6 +24,8 @@ async function splitAudio(file, dir) {
   return { chunks: fs.readdirSync(dir).filter(n => n.startsWith('chunk')).sort().map(n => path.join(dir, n)) };
 }
 
+// The provider refused the key itself (revoked, mistyped): the caller offers to replace it.
+const rejectedKey = () => ({ text: null, error: t('The speech recognition service rejected the saved key.'), final: false, rejected: true });
 
 // Transcribes a downloaded Telegram voice file with the already configured Orbit STT.
 // Returns { text } on success, or { text: null, error, final } where final=true means
@@ -44,6 +46,7 @@ export async function transcribeTelegramVoice(file, transcribe) {
     return { text: result.text };
   } catch (err) {
     if (err?.status === 413) return { text: null, error: t('The voice message is too long.'), final: true };
+    if (err?.rejected) return rejectedKey();
     const error = err?.status === 503 ? t('Recognition is disabled.') : t('Could not recognize the speech.');
     return { text: null, error, final: false };
   }
@@ -72,6 +75,7 @@ async function transcribeLong(file, transcribe) {
     if (text.length > MAX_CHUNKED_CHARS) return { text: null, final: true, error: t('The transcript is too long — send a shorter one.') };
     return { text };
   } catch (err) {
+    if (err?.rejected) return rejectedKey();
     if (err?.status === 503) return { text: null, error: t('Recognition is disabled.'), final: false };
     return { text: null, error: t('Could not recognize the speech.'), final: false };
   } finally {

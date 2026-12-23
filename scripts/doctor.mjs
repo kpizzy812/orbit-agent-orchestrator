@@ -96,7 +96,7 @@ export async function doctor(env, { request = fetch, auth = probe, log = console
       check(info.result?.url === '', info.result?.url === '' ? tr('Telegram: polling available') : tr('A webhook is active. Disable it before starting polling'));
     } catch { check(false, tr('Telegram API: check BOT_TOKEN and the network')); }
   }
-  if (env.FISH_API_KEY || env.STT_API_KEY || env.RTC_PIPER_DIR) check(!!env.TMA_URL, tr('Mini App voice: TMA_URL is required'));
+  if (env.RTC_PIPER_DIR) check(!!env.TMA_URL, tr('Mini App voice: TMA_URL is required'));
   if (env.STT_API_KEY) {
     try {
       await get('https://api.groq.com/openai/v1/models', { Authorization: `Bearer ${env.STT_API_KEY}` });

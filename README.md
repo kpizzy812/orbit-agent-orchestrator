@@ -38,6 +38,7 @@ orbit: ✅ 3 files changed, 42 tests passed. Push to origin/feature/rate-limit? 
 - **Forward anything.** Forward a batch of messages (logs, bug reports, screenshots, voice notes) and they become one task. Forwarded text is always treated as content, never as a command.
 - **Files both ways.** Send photos, documents and voice; agents can send result files back (secrets such as `.env` and keys are refused).
 - **Optional Mini App and voice.** A Telegram Mini App with chat, history and a voice mode (speech-to-text via an API of your choice, local Piper or Fish Audio TTS).
+- **Voice in a minute.** Paste a free Groq key in `/settings` → Voice and the bot understands voice messages, no server access needed: [docs/voice-setup.md](docs/voice-setup.md).
 - **Hosted mode.** Use someone else's bot while the orchestrator and agents run on *your* VPS through an outbound-only runner (`/connect`).
 - **Small and auditable.** Plain Node.js, zero runtime npm dependencies, one process; state lives in `data/` and `.env`.
 

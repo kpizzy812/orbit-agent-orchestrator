@@ -71,7 +71,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const { backlogId, backlogRun, backlogBase, backlogBranch } = task.orchestra;
     const item = store.read().items.find(x => x.id === backlogId && x.run?.id === backlogRun && x.project === task.projectKey && current(x));
     if (!item || item.status !== 'running') return;
-    const branch = critique.branch && critique.branch === backlogBranch && critique.status === 'verified';
+    const branch = critique.branch && critique.branch === backlogBranch && ['verified', 'noted'].includes(critique.status);
     const status = !ok || ['mismatch', 'unverified'].includes(critique.status) || (critique.commit && !branch) ? 'blocked' : branch ? 'ready' : 'done';
     // A non-branch result must not silently accept unreported local changes.
     const state = status === 'done' && critique.workspaceChanged ? 'blocked' : status;

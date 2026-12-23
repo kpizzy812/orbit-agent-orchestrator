@@ -12,6 +12,9 @@ export function createStateStore(filePath, getState, { delayMs = 150, maxWaitMs 
   const nextTmp = () => `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
   const ensureDir = () => fsApi.mkdirSync?.(path.dirname(filePath), { recursive: true });
   let timer = null, dirtySince = 0, writing = null, dirty = false, writes = 0;
+  // Snapshots are numbered when serialized: an older one must never replace a newer one on disk. inFlight counts
+  // async writes not yet on disk, which flushSync() has to cover because the caller may exit right after it.
+  let issued = 0, committed = 0, inFlight = 0;
 
   const serialize = () => JSON.stringify(getState(), null, 2);
 
@@ -19,15 +22,22 @@ export function createStateStore(filePath, getState, { delayMs = 150, maxWaitMs 
     if (!dirty) return;
     dirty = false; dirtySince = 0;
     const body = serialize();
+    const seq = ++issued;
     const tmp = nextTmp();
+    inFlight++;
     try {
       ensureDir();
       await fsApi.promises.writeFile(tmp, body, { mode: 0o600 });
-      await fsApi.promises.rename(tmp, filePath);
+      // Check and rename without yielding, so no flushSync() can slip in between them.
+      if (seq < committed) { fsApi.unlinkSync(tmp); return; }
+      fsApi.renameSync(tmp, filePath);
+      committed = seq;
       writes++;
     } catch (err) {
       dirty = true; onError('state write failed:', err.message);
       fsApi.promises.unlink(tmp).catch(() => {});
+    } finally {
+      inFlight--;
     }
   }
 
@@ -57,12 +67,14 @@ export function createStateStore(filePath, getState, { delayMs = 150, maxWaitMs 
     },
     flushSync() {
       if (timer) { clearTimeout(timer); timer = null; }
-      if (!dirty) return;
+      if (!dirty && !inFlight) return;
       dirty = false;
+      const seq = ++issued;
       const tmp = nextTmp();
       ensureDir();
       fsApi.writeFileSync(tmp, serialize(), { mode: 0o600 });
       fsApi.renameSync(tmp, filePath);
+      committed = seq;
       writes++;
     },
     get pending() { return dirty || Boolean(writing); },

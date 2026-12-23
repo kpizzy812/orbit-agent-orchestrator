@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
+import { useWorktreesRoot } from './worktree-root.mjs';
 import { worktreeAddTarget, evaluate } from '../scripts/worktree-guard.mjs';
 import { createTopicWorktree } from '../src/agents/git-workspaces.mjs';
 import { sweepWorktrees } from '../src/agents/worktree-gc.mjs';
@@ -28,15 +29,15 @@ test('guard allows managed paths and blocks everything else', () => {
 
 test('guard hook exits 2 for a blocked command and 0 otherwise', () => {
   const script = path.resolve('scripts/worktree-guard.mjs');
-  const run = (command) => spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_input: { command }, cwd: '/repo' }), env: { ...process.env, AGY_WORKTREES_DIR: ROOT }, encoding: 'utf8' });
+  const run = (command) => spawnSync(process.execPath, [script], { input: JSON.stringify({ tool_input: { command }, cwd: '/repo' }), env: { ...process.env, ORBIT_WORKTREES_DIR: ROOT }, encoding: 'utf8' });
   assert.equal(run('git worktree add /tmp/nope').status, 2);
   assert.equal(run('npm test').status, 0);
 });
 
 test('foreign sweep removes only clean, pushed, idle worktrees outside the managed dir', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fw-'));
-  process.env.AGY_WORKTREES_DIR = path.join(home, 'wt');
-  t.after(() => { delete process.env.AGY_WORKTREES_DIR; fs.rmSync(home, { recursive: true, force: true }); });
+  useWorktreesRoot(t, path.join(home, 'wt'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const git = (cwd, ...a) => execFileSync('git', ['-C', cwd, ...a], { encoding: 'utf8' }).trim();
   const remote = path.join(home, 'remote.git');
   execFileSync('git', ['init', '-q', '--bare', '-b', 'main', remote]);

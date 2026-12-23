@@ -20,6 +20,19 @@ Switch in one tap with `/agent` (or `ag -a <agent>` in the terminal):
     - A quick parallel run right in the same topic: the **`🔀 Parallel here`** button (while the agent is busy) or the **`/bg <task>`** command. Each session has its own live status and a `#xxxx` tag, and you can continue it with a plain **Reply** to the agent's answer.
     - A longer, separate branch: the **`⚡ Temporary topic`** button (or `/parallel`). At the bottom of replies and in the menu there are **`🔒 Close topic`** and **`🗑 Delete topic`** buttons (`/close`, `/deltopic`); the conversation history stays available in `/chats` and `/history`.
   - If two parallel tasks run in the same folder, the bot warns the user and reminds the agent to use a separate `git worktree`.
+- **📥 Inbox (`/inbox`):** every session on one screen, sorted by what needs you.
+  - 🔴 *Needs you*: approvals, open questions and permission requests of the CLI, replies that end with a question, failed runs, limit pauses that wait for a button. 🟢 *Working*: running sessions with their age and queue. ⏸ *Paused by a limit*: they continue by themselves. 📬 *New results*: replies you have not reacted to yet.
+  - A numbered button opens the row: in the same chat it quotes the original answer, and a reply to that card continues the session; for a forum topic it gives a link to the exact message. A row closes when you write to its session, open a result, or press *Done* / *Mark results as read*. Telegram does not tell bots what you have read.
+  - In the private chat the latest inbox message edits itself (at most every 20 seconds, only on a change), so you can pin it. A group shows only its own sessions and is refreshed by the button.
+  - Tasks delegated by the orchestrator appear under *Working*; their results go to the orchestrator, not to the inbox. Rows are kept for three days.
+- **❓ Agent questions and permissions as buttons (Claude Code and other agents on its framework):** when the CLI itself asks something, the bot shows a card in the same chat and the run waits.
+  - A question shows its options as buttons (several can be chosen when the agent allows it), or reply to the card with your own words. A permission request shows the exact command: *Allow once*, *Until the task ends* (only the rules listed on the card, nothing is saved to settings) or *Deny*; a reply denies it and tells the agent what to do instead.
+  - No answer within 60 minutes, a restart or a failed delivery means "not allowed". Only the owner can answer, once. Open cards are at the top of `/inbox`.
+  - Background, delegated, voice and `/loop` runs do not ask. These buttons are not an approval of a push or deploy: those are confirmed separately. Codex, Gemini CLI and Antigravity send no such requests in the mode the bot uses.
+- **🧾 Proof card:** a task that changed files or ran checks ends in a card with facts collected by the bot, not by the agent ([details](specs/proof-card.md)).
+  - 🟢 tests passed (the bot saw exit code 0 and nothing was edited after it), 🟡 partly checked, ⚪ not checked, 🔴 a check failed or the reply contradicts the facts. Below: changed files, checks with exit codes, the commit and whether it was pushed, what nobody checked and what is needed from you.
+  - *Fix it* / *Run the checks* sends a follow-up to the same session, *What changed* shows the patch, *Accept* only marks the result as seen: it never pushes, merges or deploys.
+  - The bot's rules ask agents not to cut test output with `| tail` or `| head`: a pipe hides the exit code, and such a run is 🟡 at most.
 - **📖 Session history (`/history`):** paged view of `👤 You` / `🤖 Agent` messages (including chats started on your computer in `tmux`), plus an export of the full history to a `.md` file
 - **⚡ Interrupt on the fly:** the `⚡ Interrupt now` button (or `/steer <text>` / `>> <text>`) interrupts the current step and immediately sends a new instruction to the same chat
 - **🎛 Model and effort selection (`/model`):** a live list of models from `agy models` plus presets for `claude`/`codex`/`gemini`
@@ -173,11 +186,16 @@ other dot folders) are not taken. It is not a symlink on purpose: `npm ci` in a 
 workspace links would lead to the main copy's sources. Otherwise nothing is installed; the agent is told the install command that
 uses the package manager's shared cache. For a worktree made by hand: `node scripts/worktree-deps.mjs <folder>`.
 
+**Sparse checkout.** A project with heavy folders in git can leave them out of new worktrees: put
+`{"worktree": {"sparseExclude": ["assets", "public/models"]}}` into `.orbit-project.json` in its main folder (plain paths, no
+patterns). The main copy keeps every file. Agents are told what is missing and how to get it
+(`git sparse-checkout add '/<path>/'`). Exclude only what ordinary tasks can do without: a build or test that reads it fails.
+
 **Scratch.** Every worktree gets a git-ignored `tmp/` (`.orbit-tmp/` when the project tracks its own `tmp/`). Agents are told to put
 builds, profiles and other bulky output there; it is deleted with the worktree.
 
 **Removal.** A worktree that no chat has selected is removed 15 min after its session ends (`ORBIT_WORKTREE_GRACE_MIN`) when nothing
-in it is unsaved; the branch stays. If the session continues later, the worktree is put back at the same path first. Other idle
+in it is unsaved; the branch stays. If the session continues later (also in a reopened or old topic), the worktree is put back at the same path first, so the dialog is kept. Other idle
 managed worktrees are removed after 6 h, and one selected by a chat when its branch is merged into `origin`'s default branch and it has
 been idle for 24 h. Never removed: uncommitted or untracked files, an unfinished merge or rebase, commits outside any branch, a folder
 some process works in, a branch waiting for review, and ignored files that may be data (e.g. `.env`). Regenerable output (`node_modules`, `tmp`,

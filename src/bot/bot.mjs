@@ -70,6 +70,11 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
+import { createInbox } from './inbox.mjs';
+import { createPromptDesk } from './prompt-card.mjs';
+import { promptArgs } from '../agents/cli-prompts.mjs';
+import { createRunEvidence } from '../agents/run-evidence.mjs';
+import { createProofCards, snapshot } from './proof-card.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -82,8 +87,8 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
-import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
+import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import {
   listExternalAgyChats,
   loadTranscript,
@@ -151,6 +156,11 @@ function worktreeRules(brief = '') {
   const root = worktreesRoot();
   const rules = t('Workspace: you are already in a prepared folder and branch (the bot chose them). Do not create a git worktree or clone the repository next to it unless the user asks directly. If isolation is really needed, use only {root}/<project>/<name>, and remove it (git worktree remove --force <path>) right after committing and pushing. Do not leave worktrees in {PROJECTS_DIR} or .claude/worktrees, and do not install dependencies in extra copies.', { root, PROJECTS_DIR });
   return brief ? `${rules} ${brief}` : rules;
+}
+
+// The proof card trusts only exit codes it can see (proof-card.mjs), so the agents are told not to hide them.
+function checkRules() {
+  return t('Checks: run tests, builds and linters as the last command of a call and do not cut their output with | tail, | head or | grep, so that their own exit code is visible. If the output is long, write it to a file and then read the end of the file; if a pipe is really needed, start with set -o pipefail. A hidden exit code counts as not verified.');
 }
 
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
@@ -569,8 +579,12 @@ function getCtx(chatId, threadId) {
 function getCtxWorkdir(ctx) {
   const base = getProjectDir(ctx.projectKey);
   const saved = ctx.isTopic ? ctx.raw.workdir : state.workspaceDirs[`${ctx.key}:${ctx.projectKey}`];
-  return registeredWorktree(base, saved) || base;
+  // A topic may have lost its choice while the session still belongs to a folder.
+  const wanted = saved || (ctx.convId && state.history[`${ctx.projectKey}:${ctx.agentId}`]?.find((c) => c.id === ctx.convId)?.workdir);
+  // A removed worktree stays the answer: it is put back before anything runs there, so the session keeps its dialog.
+  return registeredWorktree(base, wanted) || (reclaimedInfo(base, ctx.projectKey, wanted) ? wanted : base);
 }
+const reclaimedInfo = (base, projectKey, dir) => reclaimedWorktree(base, projectKey, dir, state.reclaimedWorktrees);
 
 function setCtxWorkdir(ctx, dir, owned = false) {
   const resolved = registeredWorktree(getProjectDir(ctx.projectKey), dir);
@@ -1494,6 +1508,52 @@ function resolveReplyTaskOpts(msg, ctx) {
   };
 }
 
+// --- Inbox: one screen of what needs the owner, what runs and what is ready (inbox.mjs) ---
+// The CLI's own questions and permission requests as buttons (prompt-card.mjs).
+const promptDesk = createPromptDesk({ owner: OWNER_ID, tg, send: tgSend });
+const inbox = createInbox({
+  prompts: () => promptDesk.list(),
+  state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
+  jobs: () => [...activeJobs.values(), ...startingJobs.values()].map((j) => ({
+    jobKey: j.jobKey, convId: j.convId || j.task?.explicitConvId || null, projectKey: j.projectKey, agentId: j.agentId, chatId: j.chatId, threadId: j.threadId,
+    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', queued: (queues.get(j.jobKey) || []).length,
+    leader: Boolean(j.task?.orchestra?.leader), hidden: Boolean(j.task?.orchestra?.heartbeat),
+  })),
+  approvals: () => (orchestra.enabled() ? orchestra.approvals.pending() : []),
+  limits: () => waitingEntries(state),
+  pauses: () => Object.values(quotaPauses(state)).filter((p) => p.status === 'waiting' && p.autoAt == null),
+  resetText: (list) => { const at = list.map((e) => e.until).filter((x) => x > 0); return at.length ? formatOwnerReset(Math.min(...at), QUOTA_TZ) : ''; },
+  // A topic is named by the owner; a private-chat session gets its (auto) title from the history.
+  title: (x) => {
+    if (x.leader || (x.convId && x.convId === state.orchestra?.convId)) return t('Orchestrator');
+    const topic = isTopicCtx(x.threadId) ? state.contexts[makeCtxKey(x.chatId, x.threadId)]?.title : '';
+    return topic || (x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId)?.title) || x.title;
+  },
+  alive: (x) => !isTopicCtx(x.threadId) || Boolean(state.contexts[makeCtxKey(x.chatId, x.threadId)]),
+});
+// A finished run enters the inbox when its answer is for the owner: a delegated worker reports to the orchestrator instead.
+function noteResult(task, result) {
+  const meta = task.orchestra;
+  if (meta && (meta.replyTo === 'orchestrator' || meta.callId || meta.meeting || meta.voice)) return;
+  if (state.loops[task.jobKey] && result.kind !== 'failed') return; // the loop goes on by itself
+  inbox.record({ jobKey: task.jobKey, chatId: task.chatId, threadId: task.threadId, title: task.displayTitle || task.prompt || '', ...result });
+}
+setInterval(() => {
+  if (!drainingForRestart) inbox.refresh((message_id, p) => tg('editMessageText', { chat_id: OWNER_ID, message_id, text: p.text, parse_mode: 'HTML',
+    disable_web_page_preview: true, reply_markup: p.reply_markup }, { priority: 'status', key: 'inbox' })).catch((err) => console.error('Inbox refresh:', err.message));
+}, 5000).unref();
+
+// --- Proof card: a finished coding task is shown as facts from git and exit codes (proof-card.mjs) ---
+const proofs = createProofCards({ state, save: () => saveState(state) });
+const wantsProof = (task) => !(task.orchestra?.leader || task.orchestra?.voice || task.orchestra?.shortcutId || task.orchestra?.callId || state.loops[task.jobKey]);
+async function sendProofCard(chatId, threadId, card, replyToMsgId, copyText, rows = []) {
+  const extra = { disable_web_page_preview: true, reply_markup: copyStore.withCopy({ inline_keyboard: [...card.reply_markup.inline_keyboard, ...rows] }, copyText),
+    ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}) };
+  const sent = await tgSend(chatId, threadId, card.text, { parse_mode: 'HTML', ...extra }).catch(() => tgSend(chatId, threadId, card.plain, extra));
+  proofs.sent(card.id, sent?.message_id);
+  return sent?.message_id ? [sent.message_id] : [];
+}
+
 // --- Parallel Jobs & Queues ---
 let jobSeq = Date.now();
 let taskSeq = Date.now();
@@ -2018,12 +2078,13 @@ function cleanupOwnedWorktrees(key) {
       || Object.values(state.workspaceDirs).includes(item.dir);
     const busy = [...activeJobs.values()].some((job) => job.cwd === item.dir)
       || [...queues.values()].some((q) => q.some((task) => task.workdir === item.dir));
+    const last = !shared && !busy && fs.existsSync(item.dir) ? { branch: branchName(item.dir), head: headCommit(item.dir) } : null;
     const reason = shared ? t('the worktree is selected by another chat') : busy ? t('the task is still running') :
       removeTopicWorktree(getProjectDir(item.projectKey), item.dir);
     if (reason) {
       kept.push(item);
       failures.push(`${item.dir}: ${reason}`);
-    } else if (topic?.workdir === item.dir) topic.workdir = null;
+    } else if (last) rememberReclaimed(item.dir, last); // a reopened topic comes back to the same folder and dialog
   }
   if (topic) topic.ownedWorktrees = kept;
   else if (kept.length) (state.pendingWorktreeCleanup ||= {})[key] = kept;
@@ -2120,8 +2181,6 @@ async function sweepManagedWorktrees() {
         if (!isMergedIntoDefault(base, tree.branch) || worktreeIdleMs(tree.dir) <= WORKTREE_MERGED_IDLE_MS) continue;
         const result = await reclaimWorktree(base, tree.dir, { kept: () => worktreesInUse().has(tree.dir) });
         if (!result.removed) continue;
-        for (const ctx of Object.values(state.contexts)) if (ctx.workdir === tree.dir) ctx.workdir = null;
-        for (const [key, dir] of Object.entries(state.workspaceDirs)) if (dir === tree.dir) delete state.workspaceDirs[key];
         rememberReclaimed(tree.dir, result);
         console.log(`Worktree released (merged): ${tree.dir}`);
       }
@@ -2186,18 +2245,19 @@ async function waitForDiskRoom(task, starting, ownsStart) {
 
 // A backlog continuation checks its branch before it is queued, so the folder must be back by then.
 async function restoreWorkdir(base, dir) {
-  const saved = !fs.existsSync(dir) && state.reclaimedWorktrees?.[dir];
+  const projectKey = path.basename(path.dirname(dir));
+  const saved = reclaimedInfo(base, projectKey, dir);
   if (!saved) return;
   await restoreWorktree(base, dir, saved);
-  delete state.reclaimedWorktrees[dir];
-  noteFinishedWorktree(path.basename(path.dirname(dir)), dir); // removed again if the task never starts
+  delete state.reclaimedWorktrees?.[dir];
+  noteFinishedWorktree(projectKey, dir); // removed again if nothing runs there
 }
 
 // The folder a task runs in: creates the worktree a queued task was promised, puts back one removed after the session ended.
 // Returns null when the start was cancelled meanwhile.
 async function taskWorkspace(task, base, starting, ownsStart) {
   if (task.workdir) await worktreeSettled(task.workdir);
-  const saved = !task.needsWorktree && task.workdir && !fs.existsSync(task.workdir) ? state.reclaimedWorktrees?.[task.workdir] : null;
+  const saved = task.needsWorktree ? null : reclaimedInfo(base, task.projectKey, task.workdir);
   while (task.needsWorktree || saved) {
     if (!await waitForDiskRoom(task, starting, ownsStart)) {
       if (ownsStart()) startingJobs.delete(task.jobKey); // restart: state.jobs keeps the task
@@ -2206,7 +2266,7 @@ async function taskWorkspace(task, base, starting, ownsStart) {
     try {
       if (saved) {
         const dir = await restoreWorktree(base, task.workdir, saved);
-        delete state.reclaimedWorktrees[task.workdir];
+        delete state.reclaimedWorktrees?.[task.workdir];
         console.log(`Worktree restored: ${dir}`);
       } else {
         task.workdir = createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey) || task.workdir;
@@ -2374,6 +2434,7 @@ function nextParallelTopicTitle(chatId, projectKey, hint = '') {
 }
 
 async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {}) {
+  if (opts.workdir) await restoreWorkdir(getProjectDir(projectKey), opts.workdir).catch(() => {});
   // Checked before the Telegram topic exists: a temporary topic without its own worktree would edit the shared folder.
   if (opts.isTemp && worktreeList(getProjectDir(projectKey)).length) {
     const room = diskRoom();
@@ -2634,6 +2695,7 @@ async function getDiffSummary(cwd) {
 
 async function diffPayload(ctx) {
   const cwd = getCtxWorkdir(ctx);
+  await restoreWorkdir(getProjectDir(ctx.projectKey), cwd).catch((err) => console.error('Worktree restore:', err.message));
   const label = getProjectLabel(ctx.projectKey);
   const info = await getDiffSummary(cwd);
   if (!info.isRepo) {
@@ -2765,6 +2827,8 @@ function mainMenuPayload(ctx, isForumChat = false) {
     ],
   ];
 
+  const waiting = inbox.badge(ctx.chatId);
+  keyboard.unshift([{ text: waiting ? t('📥 Inbox · needs you: {n}', { n: waiting }) : t('📥 Inbox'), callback_data: 'inbox' }]);
   if (WORKER_MODE && !ADMIN_MODE) keyboard.push([{ text: '🔐 GitHub', callback_data: 'git:check' }]);
   if (TMA_URL && !ctx.isTopic && ctx.chatId === OWNER_ID) keyboard.unshift([{ text: t('✨ Open app'), web_app: { url: TMA_URL } }]);
 
@@ -3033,8 +3097,9 @@ async function statusPayload(ctx) {
   return { text, reply_markup: { inline_keyboard: stopRows } };
 }
 
-function runQuickShell(ctx, cmd) {
+async function runQuickShell(ctx, cmd) {
   const cwd = getCtxWorkdir(ctx);
+  await restoreWorkdir(getProjectDir(ctx.projectKey), cwd).catch((err) => console.error('Worktree restore:', err.message));
   const label = getProjectLabel(ctx.projectKey);
   const startedAt = Date.now();
   return new Promise((resolve) => {
@@ -3224,7 +3289,7 @@ function quotaRouteAvailable({ agentIdOverride, projectKeyOverride, workdirOverr
   const agent = registry.getExact(agentIdOverride);
   const base = getProjectDir(projectKeyOverride);
   if (!agent?.resolvedBin || (orchestra?.leader && state.orchestra.convId !== explicitConvId)) return false;
-  if ((registeredWorktree(base, workdirOverride) || base) !== workdirOverride) return false;
+  if ((registeredWorktree(base, workdirOverride) || base) !== workdirOverride && !reclaimedInfo(base, projectKeyOverride, workdirOverride)) return false;
   return !(agent.id === 'codex' && agent.claudeFramework &&
     fs.existsSync(path.join(HOME, '.claude', 'projects')) && !hasClaudeSessionFile(explicitConvId));
 }
@@ -3282,6 +3347,8 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
   }
   if (task.explicitConvId === undefined) task.explicitConvId = ctx.convId || null;
   orchestra.approvals.bind(task);
+  // The owner answered this session: its earlier question or result no longer waits in the inbox.
+  if (!task.quotaContinuation && (!task.orchestra || ownerTurn(task))) inbox.handled({ jobKey, convId: task.explicitConvId });
 
   if (activeJobs.has(jobKey) || startingJobs.has(jobKey) || limitHeld.has(jobKey)) {
     const activeJob = activeJobs.get(jobKey);
@@ -3755,7 +3822,7 @@ async function runTaskBody(task) {
   // Incoming Telegram files live in TMP_DIR, outside the working folder: without the rule a non-bypass run cannot open them.
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks }, permissions: { allow: readAllowRules(TMP_DIR) } } : null;
   if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
-  const workspaceRules = worktreeRules(worktreeInfo);
+  const workspaceRules = `${worktreeRules(worktreeInfo)}\n${checkRules()}`;
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {
     prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
@@ -3772,6 +3839,17 @@ async function runTaskBody(task) {
     appendSystemPrompt: usesClaudeFramework ? (leaderSystem ? `${workspaceRules}\n\n${leaderSystem}` : workspaceRules) : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin,
     forkSession: Boolean(usesClaudeFramework && convId && orchestra.forkTurn?.(task, convId)) });
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
+  // Only when the owner talks to this session: background, delegated and voice turns have nobody to press a button.
+  const asks = useLiveStdin && !quietCheck && !state.loops[jobKey] && (!meta || isOwnerLeaderTurn(task)) ? promptDesk.session({
+    chatId, threadId, replyTo: replyToMsgId, label, title: displayTitle, jobKey, projectKey, agentId: agent.id,
+    write(message) {
+      if (jobObj.stdinClosed || !child.stdin?.writable) throw new Error('stdin is closed');
+      child.stdin.write(`${JSON.stringify(message)}\n`);
+    },
+    onCard: (id) => recordMsgRoutes(chatId, [id], acc.convId, projectKey, agent.id, cwd, jobKey),
+    onChange: (open) => { acc.action = open ? t('❓ Waiting for your answer') : t('Thinking...'); updateStatus(true).catch(() => {}); },
+  }) : null;
+  if (asks) args.push(...promptArgs(args));
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {
     closeStatus();
@@ -3781,6 +3859,7 @@ async function runTaskBody(task) {
     closeStatus();
     return skipUnstartedTask(jobKey);
   }
+  const proof = wantsProof(task) && !quietAutonomy ? { before: snapshot(cwd), run: createRunEvidence() } : null; // not awaited: the agent needs seconds before its first edit
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) { closeStatus(); return skipUnstartedTask(jobKey); }
@@ -4042,8 +4121,9 @@ async function runTaskBody(task) {
     while ((nl = stdoutLineBuf.indexOf('\n')) !== -1) {
       const line = stdoutLineBuf.slice(0, nl).trim();
       stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
-      if (!line) continue;
+      if (!line || asks?.feed(line)) continue;
       try {
+        proof?.run.line(line);
         const before = acc.streamed.length;
         agent.parseLine(line, acc);
         if (acc.streamed.length > before) liveTranscript.assistant(jobId, acc.streamed.slice(before), { append: Boolean(agent.streamsDeltas) });
@@ -4064,6 +4144,7 @@ async function runTaskBody(task) {
     child.on('error', (err) => { stderrBuf += `\n${err.message}`; resolve(1); });
   });
 
+  asks?.close();
   clearInterval(typingInterval);
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
@@ -4129,8 +4210,8 @@ async function runTaskBody(task) {
     await orchestra.finish(task, acc.convId || convId, wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
-  activeJobs.delete(jobKey);
   if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
+  activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
   if (agent.id === 'vast') touchVast();
   const topicKey = makeCtxKey(chatId, threadId);
@@ -4204,6 +4285,7 @@ async function runTaskBody(task) {
       reply_markup: footerMarkup,
     }).catch(() => null);
     if (sent?.message_id && acc.convId) recordMsgRoutes(chatId, [sent.message_id], acc.convId, projectKey, agent.id, cwd);
+    if (!staleRetry) noteResult(task, { kind: 'failed', convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sent?.message_id || null, workdir: cwd, text: failure });
   } else {
     const cleaned = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim();
     const body = (task.orchestra?.replyTo === 'orchestrator' ? stripEvidence(cleaned) : cleaned) || t('(reply is empty)');
@@ -4222,8 +4304,20 @@ async function runTaskBody(task) {
     const full = alreadyDelivered
       ? footer
       : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
-    const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    const quietReply = task.orchestra?.automatic && body === '[QUIET]';
+    const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
+      delivered: alreadyDelivered || Boolean(transcriptPrefix), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: footer.slice(statusIcon.length).trim(),
+      session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
+    let sentIds = [];
+    if (card) {
+      // A reply that does not fit into the card goes first, as before; the card closes the task.
+      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, full.slice(0, -footer.length).trim(), undefined, replyToMsgId);
+      sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
+        footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
+    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
+    if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
+      convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
     if (voiceTask && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
@@ -4376,12 +4470,37 @@ async function handleCallback(cq) {
     if (!acked) acked = tg('answerCallbackQuery', text ? { callback_query_id: cq.id, text } : { callback_query_id: cq.id }).catch(() => {});
     return acked;
   };
-  const ackTimer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status'].includes(data) ? (ack(), null)
+  const ackTimer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status', 'inbox'].includes(data) ? (ack(), null)
     : setTimeout(() => ack(), CALLBACK_ACK_MS);
   const answer = (text = '') => { clearTimeout(ackTimer); return ack(text); };
   const ctx = getCtx(chatId, threadId);
 
+  // The self-updating inbox message became another screen: stop editing it.
+  if (data !== 'inbox' && !data.startsWith('ib:')) inbox.detach(chatId, msgId);
+
   if (data.startsWith('ch:') && channel) return channel.callback(cq, answer, threadId);
+  if (data.startsWith('pr:')) return answer(await promptDesk.tap(cq));
+
+  if (data.startsWith('pf:')) {
+    const hit = proofs.tap(data, chatId);
+    if (hit.kind === 'diff') {
+      await answer();
+      const shown = await proofs.diff(hit.item);
+      if (shown.file) return tgSendDocument(chatId, threadId, shown.file.name, shown.file.text, shown.html.replace(/<[^>]+>/g, '')).catch(() => {});
+      return tgSend(chatId, threadId, shown.html || shown.toast, { ...(shown.html ? { parse_mode: 'HTML' } : {}), reply_parameters: { message_id: msgId, allow_sending_without_reply: true } }).catch(() => {});
+    }
+    await answer(hit.toast);
+    if (!hit.kind) return;
+    const { item } = hit, others = (cq.message?.reply_markup?.inline_keyboard || []).filter((row) => !row.some((b) => b.callback_data?.startsWith('pf:')));
+    const redraw = (m) => tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [...m.inline_keyboard, ...others] } }).catch(() => {});
+    await redraw(hit.reply_markup);
+    if (hit.kind === 'accepted') { inbox.handled({ jobKey: item.jobKey, convId: item.convId }); return; }
+    // Exactly what a reply to the card would do; if the session can no longer be found, nothing is sent to another one.
+    const route = resolveReplyTaskOpts({ message_id: msgId, reply_to_message: { message_id: msgId } }, ctx) || (ctx.convId === item.convId ? {} : null);
+    const queued = route ? await enqueueTask(ctx, { prompt: hit.prompt, displayTitle: hit.title, isForumChat, replyToMsgId: msgId, ...route }) : { rejected: true };
+    if (queued?.rejected) await redraw(proofs.release(item.id));
+    return;
+  }
 
   if (data.startsWith('cp:')) {
     const full = copyStore.get(data) || (cq.message?.text || cq.message?.caption || '').trim();
@@ -5243,6 +5362,40 @@ async function handleCallback(cq) {
     return;
   }
 
+  if (data === 'inbox' || data === 'ib:clear') {
+    if (data === 'ib:clear') { await answer(t('Marked as read: {n}', { n: inbox.clear(chatId) })); }
+    else await answer();
+    const p = inbox.render(chatId);
+    // "Refresh" with nothing new: Telegram refuses an identical edit, and that is fine (never a second copy of the screen).
+    await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: p.text, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup }).catch(() => {});
+    inbox.attach(chatId, msgId, p);
+    return;
+  }
+  if (data === 'ib:ap') {
+    const sent = orchestra.enabled() ? await orchestra.digest.sendDigest('manual', { chatId, threadId }) : null;
+    return answer(sent ? '' : t('🔐 No pending approvals.'));
+  }
+  if (/^ib:[ox]:\d{1,15}$/.test(data)) {
+    const item = inbox.get(Number(data.slice(5)));
+    if (!item || (chatId !== OWNER_ID && item.chatId !== chatId)) return answer(t('Already handled'));
+    if (data.startsWith('ib:x:')) {
+      inbox.done(item.id);
+      await answer(t('✓ Done'));
+      return tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+    }
+    await answer();
+    const card = inbox.card(item, chatId);
+    const sent = await tgSend(chatId, threadId, card.text, { parse_mode: 'HTML', disable_web_page_preview: true,
+      ...(card.here && item.messageId ? { reply_parameters: { message_id: item.messageId, allow_sending_without_reply: true } } : {}),
+      ...(card.reply_markup ? { reply_markup: card.reply_markup } : {}) }).catch(() => null);
+    // A reply to this card continues that very session, but only from its own chat: elsewhere it would fork the topic's queue.
+    if (sent?.message_id && card.here && (item.threadId || 0) === (threadId || 0) && item.convId) {
+      recordMsgRoutes(chatId, [sent.message_id], item.convId, item.projectKey, item.agentId, item.workdir, item.jobKey);
+    }
+    if (sent && item.kind === 'result') inbox.done(item.id);
+    return;
+  }
+
   if (data === 'status') {
     await answer();
     await editOrSend(await statusPayload(ctx));
@@ -5527,6 +5680,8 @@ async function handleMessage(msg) {
     if (!onboarding) addToBatch(ctx, msg, { isForumChat, replyOpts: resolveReplyTaskOpts(msg, ctx) || {} });
     return;
   }
+
+  if (await promptDesk.reply(msg)) return; // the owner's own words for a question or a refusal
 
   if (cmd === '/stop') {
     const loopStopped = stopLoop(getJobKey(ctx));
@@ -6033,6 +6188,13 @@ async function handleMessage(msg) {
     const usage = claudePool.multi ? claudePool.subs.map((s) => usageLine(usageFor(state, s.id), Date.now(), s.id)) : [usageLine(limitStore(state).usage)];
     const text = [summaryText(state, QUOTA_TZ), ...(waiting ? [] : usage)].filter(Boolean).join('\n');
     await tgSend(chatId, threadId, text, waiting ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } } : {});
+    return;
+  }
+
+  if (cmd === '/inbox') {
+    const p = inbox.render(chatId);
+    const sent = await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup });
+    inbox.attach(chatId, sent?.message_id, p);
     return;
   }
 
@@ -6733,6 +6895,7 @@ async function setupCommands() {
       commands: [
         { command: 'setup', description: t('First steps and setup in a private chat') },
         { command: 'menu', description: t('Main menu (project, agent, model)') },
+        { command: 'inbox', description: t('Inbox: what needs you, what runs, what is ready') },
         { command: 'jarvis', description: t('Siri and the action button (private chat only)') },
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },

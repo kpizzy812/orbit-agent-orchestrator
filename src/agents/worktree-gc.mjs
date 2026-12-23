@@ -8,7 +8,8 @@ import { promisify } from 'node:util';
 import { t } from '../i18n.mjs';
 import { AUTO_TOPIC_BRANCH } from '../brand.mjs';
 import {
-  assertDiskRoom, isMergedIntoDefault, isRegenerable, nameList, registeredWorktree, usedByProcess, worktreeIdleMs, worktreeList, worktreesRoot,
+  assertDiskRoom, branchSlug, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
+  worktreeList, worktreesRoot,
 } from './git-workspaces.mjs';
 
 const run = promisify(execFile);
@@ -128,7 +129,11 @@ export function restoreWorktree(base, dir, { branch = null, head = null }) {
     assertDiskRoom();
     const named = Boolean(branch) && !branch.startsWith('(');
     const exists = named && await git(base, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
-    const add = (...args) => git(base, ['worktree', 'add', ...args], 10 * MIN);
+    const add = async (...args) => {
+      const [first, ...inside] = worktreeAddPlan(base, args);
+      await git(base, first, 10 * MIN);
+      for (const command of inside) await git(dir, command, 10 * MIN);
+    };
     try {
       await fsp.mkdir(path.dirname(dir), { recursive: true, mode: 0o700 });
       await git(base, ['worktree', 'prune']);
@@ -140,6 +145,22 @@ export function restoreWorktree(base, dir, { branch = null, head = null }) {
       return fs.realpathSync(dir);
     } catch (err) { throw new Error(t('Could not create the worktree: {error}', { error: gitError(err) })); }
   });
+}
+
+/**
+ * How to bring back a managed worktree that no longer exists: the removal record, else the branch its folder name stands for
+ * (worktrees removed before records were kept). Null for anything that is not a missing worktree of this project.
+ */
+export function reclaimedWorktree(base, projectKey, dir, records = {}) {
+  if (typeof dir !== 'string' || !path.isAbsolute(dir) || lstat(dir)) return null;
+  try { if (path.dirname(dir) !== path.join(fs.realpathSync(worktreesRoot()), projectKey)) return null; } catch { return null; }
+  if (records[dir]) return records[dir];
+  const name = /^(.+)-[0-9a-f]{6}$/.exec(path.basename(dir))?.[1];
+  if (!name || !worktreeList(base).length) return null;
+  const found = localBranches(base).filter((branch) => branchSlug(branch) === name);
+  if (found.length === 1) return { branch: found[0], head: null };
+  const topic = /^(orbit|agy)-topic-([0-9a-f]{16})$/.exec(name); // a merged topic branch is deleted with its worktree
+  return !found.length && topic ? { branch: `${topic[1]}/topic-${topic[2]}`, head: null } : null;
 }
 
 /** Resolves when no removal or restore is running in this folder. */
@@ -225,7 +246,7 @@ async function linkModules(from, to) {
 async function linkDependencies(main, dir) {
   const linked = [], install = new Map();
   const files = (await git(dir, ['ls-files', '-z', '--', 'package.json', '*/package.json'])).split('\0')
-    .filter((f) => f && !f.includes('node_modules/')).slice(0, 300);
+    .filter((f) => f && !f.includes('node_modules/') && fs.existsSync(path.join(dir, f))).slice(0, 300);
   const lockOf = (rel) => {
     for (let at = rel; ; at = path.dirname(at)) {
       const hit = LOCKS.find(([name]) => fs.existsSync(path.join(dir, at, name)));
@@ -271,10 +292,11 @@ export async function prepareWorktree(base, dir) {
     if (done?.ready) return done;
     // An interrupted run left half-linked folders: start them over.
     for (const rel of done?.started || []) await fsp.rm(path.join(dir, rel, 'node_modules'), { recursive: true, force: true });
-    const missing = (await git(dir, ['ls-files', '-z', '--', 'package.json', '*/package.json'])).split('\0').filter((f) => f && !f.includes('node_modules/'))
+    const missing = (await git(dir, ['ls-files', '-z', '--', 'package.json', '*/package.json'])).split('\0').filter((f) => f && !f.includes('node_modules/') && fs.existsSync(path.join(dir, f)))
       .map((f) => path.dirname(f)).filter((rel) => !lstat(path.join(dir, rel, 'node_modules')));
     await fsp.writeFile(file, JSON.stringify({ started: missing }));
-    const info = { ready: true, tmp: await scratchDir(dir), ...await linkDependencies(main, dir) };
+    const excluded = await git(dir, ['sparse-checkout', 'list']).then((out) => out.split('\n').filter((l) => l.startsWith('!/')).map((l) => l.slice(2)), () => []);
+    const info = { ready: true, tmp: await scratchDir(dir), excluded, ...await linkDependencies(main, dir) };
     await fsp.writeFile(file, JSON.stringify(info));
     return info;
   });
@@ -287,6 +309,7 @@ export function worktreeBrief(info) {
   return [
     t('This folder is a temporary worktree: after the session it is removed if there are no uncommitted changes (the branch stays). Commit everything that must survive.'),
     t('Put builds, profiles, recordings, downloads and other bulky output in {tmp}/ inside this folder: git ignores it and it is deleted with the worktree. Do not write them to /tmp or next to the project.', { tmp: info.tmp }),
+    info.excluded?.length ? t("Not checked out here to save disk space (still in git): {paths}. If the task needs one of them: git sparse-checkout add '/<path>/'. Do not copy it from the main copy.", { paths: nameList(info.excluded) }) : '',
     info.linked.length ? t('Dependencies are ready: {dirs} is hard-linked to the main copy. Do not edit files inside it by hand; change dependencies only with the package manager. Never replace it with a symlink.', { dirs: nameList(info.linked.map(at)) }) : '',
     ...info.install.slice(0, 5).map(({ dir, command }) => t('Dependencies in {dir} are not linked (the lock file differs or the main copy has none). If you need them: {command}', { dir: dir === '.' ? './' : dir, command })),
   ].filter(Boolean).join(' ');

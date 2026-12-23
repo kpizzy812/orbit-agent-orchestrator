@@ -5,7 +5,8 @@ const CONFIG_NAME = '.orbit-project.json';
 const MAX_BYTES = 4096;
 const GITHUB_REPO = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?\/[A-Za-z0-9._-]{1,100}$/;
 
-function readLinkedRepo(projectDir) {
+/** The project's own settings (.orbit-project.json in its main folder), or null. */
+export function readProjectConfig(projectDir) {
   if (typeof projectDir !== 'string' || !path.isAbsolute(projectDir)) return null;
   try {
     // Do not follow a config symlink or block on a FIFO in the project folder.
@@ -22,11 +23,26 @@ function readLinkedRepo(projectDir) {
       }
       if (len > MAX_BYTES) return null;
       const config = JSON.parse(bytes.toString('utf8', 0, len));
-      const repo = config && Object.hasOwn(config, 'linkedRepo') ? config.linkedRepo : null;
-      if (typeof repo !== 'string' || !GITHUB_REPO.test(repo) || /\/(?:\.|\.\.)$|\.git$/i.test(repo)) return null;
-      return repo;
+      return config && typeof config === 'object' && !Array.isArray(config) ? config : null;
     } finally { closeSync(fd); }
   } catch { return null; }
+}
+
+function readLinkedRepo(projectDir) {
+  const config = readProjectConfig(projectDir);
+  const repo = config && Object.hasOwn(config, 'linkedRepo') ? config.linkedRepo : null;
+  if (typeof repo !== 'string' || !GITHUB_REPO.test(repo) || /\/(?:\.|\.\.)$|\.git$/i.test(repo)) return null;
+  return repo;
+}
+
+// Plain paths inside the project only: no patterns, nothing that could reach outside or re-include everything.
+const plainPath = (value) => typeof value === 'string' && value.length <= 200 && !/[*?[\]!#\\\x00-\x1f]/.test(value) &&
+  !value.startsWith('-') && value.split('/').every((part) => part && part !== '.' && part !== '..' && part !== '.git' && part === part.trim());
+
+/** Folders (or files) new worktrees of this project leave out: {"worktree": {"sparseExclude": ["assets"]}}. */
+export function sparseExcludes(projectDir) {
+  const list = readProjectConfig(projectDir)?.worktree?.sparseExclude;
+  return Array.isArray(list) ? list.map((v) => (typeof v === 'string' ? v.replace(/\/+$/, '') : v)).filter(plainPath).slice(0, 50) : [];
 }
 
 // Pass the canonical, already-authorized project directory, never the task checkout.

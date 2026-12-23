@@ -2,13 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { runtimeCatalog } from './catalog.mjs';
 
 const dir = new URL('../../src/locales/ru/', import.meta.url);
 const skip = !fs.existsSync(dir);
 const CALL = /(?<![\w.$])(t|data|langData)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\$]|\\.)*`)/g;
 
 test('every t()/data() key of bot.mjs is in the ru catalog', { skip }, async () => {
-  const catalog = skip ? {} : (await import(new URL('bot.mjs', dir).href)).default;
+  const catalog = await runtimeCatalog();
   const src = fs.readFileSync(new URL('../../src/bot/bot.mjs', import.meta.url), 'utf8');
   const missing = [];
   let seen = 0;

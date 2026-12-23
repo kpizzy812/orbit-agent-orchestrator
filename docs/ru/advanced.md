@@ -20,6 +20,19 @@
     - Быстрая параллель прямо в том же топике: кнопка **`🔀 Параллельно здесь`** (когда агент занят) или команда **`/bg <задача>`**. У каждой сессии свой живой статус и тег `#xxxx`, а продолжить её можно простым **Reply** на ответ агента.
     - Долгая отдельная ветка: кнопка **`⚡ Временный топик`** (или `/parallel`). Внизу ответов и в меню есть кнопки **`🔒 Закрыть топик`** и **`🗑 Удалить топик`** (`/close`, `/deltopic`) — история диалога при этом остаётся в `/chats` и `/history`.
   - Если две параллельные задачи запущены в одной папке — бот предупреждает пользователя и напоминает агенту использовать отдельный `git worktree`.
+- **📥 Входящие (`/inbox`):** все сессии на одном экране, сверху то, что ждёт тебя.
+  - 🔴 *Ждут тебя*: согласования, открытые вопросы и запросы прав от CLI, ответы, которые кончаются вопросом, упавшие запуски, паузы по лимиту с кнопкой. 🟢 *В работе*: идущие сессии, их время и очередь. ⏸ *На паузе из-за лимита*: продолжат сами. 📬 *Новые результаты*: ответы, на которые ты ещё не отреагировал.
+  - Кнопка с номером открывает строку: в том же чате она цитирует исходный ответ, и ответ на эту карточку продолжает сессию; для топика даёт ссылку на точное сообщение. Строка закрывается, когда ты написал в сессию, открыл результат или нажал «Готово» / «Отметить результаты прочитанными». Что именно ты прочитал, Telegram ботам не сообщает.
+  - В личном чате последнее сообщение «Входящие» обновляется само (не чаще раза в 20 секунд и только при изменениях), его можно закрепить. В группе видны только её сессии, обновление по кнопке.
+  - Задачи, которые раздал оркестратор, видны в разделе «В работе»; их результат получает оркестратор. Строки хранятся три дня.
+- **❓ Вопросы и права агента кнопками (Claude Code и агенты на его основе):** когда вопрос задаёт сам CLI, бот показывает карточку в том же чате, а запуск ждёт.
+  - У вопроса варианты идут кнопками (можно выбрать несколько, если агент разрешил), либо ответь на карточку своими словами. Запрос прав показывает точную команду: «Разрешить один раз», «До конца задачи» (только правила с карточки, в настройки ничего не пишется) или «Запретить»; ответ на карточку запрещает действие и объясняет агенту, что делать вместо него.
+  - Нет ответа 60 минут, перезапуск или сбой доставки означают «не разрешено». Ответить может только владелец и один раз. Открытые карточки стоят вверху `/inbox`.
+  - Фоновые, порученные, голосовые запуски и `/loop` не спрашивают. Эти кнопки не заменяют согласование пуша или деплоя: оно идёт отдельно. Codex, Gemini CLI и Antigravity в режиме, который использует бот, таких запросов не присылают.
+- **🧾 Карточка-доказательство:** задача, в которой менялись файлы или запускались проверки, заканчивается карточкой с фактами, которые собрал бот, а не агент ([подробности](../specs/proof-card.md)).
+  - 🟢 тесты прошли (бот видел код выхода 0, и после этого ничего не правили), 🟡 проверено частично, ⚪ не проверено, 🔴 проверка упала или ответ расходится с фактами. Ниже: изменённые файлы, проверки с кодами выхода, коммит и отправлен ли он, что никто не проверил и что нужно от тебя.
+  - Кнопка исправления или запуска проверок пишет в ту же сессию, «Что изменилось» показывает патч, «Принять» только отмечает результат просмотренным: пуш, слияние и деплой она не делает.
+  - Правила бота просят агентов не обрезать вывод тестов через `| tail` и `| head`: конвейер прячет код выхода, и такой запуск получает не больше 🟡.
 - **📖 История сессии (`/history`):** постраничный просмотр сообщений `👤 Ты` / `🤖 Агент` (включая чаты, начатые на компе в `tmux`) + выгрузка всей истории в `.md` файл
 - **⚡ Перебить на лету:** кнопка `⚡ Перебить сейчас` (или `/steer <текст>` / `>> <текст>`) прерывает текущий шаг и сразу шлёт новую инструкцию в тот же чат
 - **🎛 Выбор модели и effort (`/model`):** живой список моделей из `agy models` + пресеты для `claude`/`codex`/`gemini`
@@ -120,11 +133,16 @@ other dot folders) are not taken. It is not a symlink on purpose: `npm ci` in a 
 workspace links would lead to the main copy's sources. Otherwise nothing is installed; the agent is told the install command that
 uses the package manager's shared cache. For a worktree made by hand: `node scripts/worktree-deps.mjs <folder>`.
 
+**Sparse checkout.** A project with heavy folders in git can leave them out of new worktrees: put
+`{"worktree": {"sparseExclude": ["assets", "public/models"]}}` into `.orbit-project.json` in its main folder (plain paths, no
+patterns). The main copy keeps every file. Agents are told what is missing and how to get it
+(`git sparse-checkout add '/<path>/'`). Exclude only what ordinary tasks can do without: a build or test that reads it fails.
+
 **Scratch.** Every worktree gets a git-ignored `tmp/` (`.orbit-tmp/` when the project tracks its own `tmp/`). Agents are told to put
 builds, profiles and other bulky output there; it is deleted with the worktree.
 
 **Removal.** A worktree that no chat has selected is removed 15 min after its session ends (`ORBIT_WORKTREE_GRACE_MIN`) when nothing
-in it is unsaved; the branch stays. If the session continues later, the worktree is put back at the same path first. Other idle
+in it is unsaved; the branch stays. If the session continues later (also in a reopened or old topic), the worktree is put back at the same path first, so the dialog is kept. Other idle
 managed worktrees are removed after 6 h, and one selected by a chat when its branch is merged into `origin`'s default branch and it has
 been idle for 24 h. Never removed: uncommitted or untracked files, an unfinished merge or rebase, commits outside any branch, a folder
 some process works in, a branch waiting for review, and ignored files that may be data (e.g. `.env`). Regenerable output (`node_modules`, `tmp`,

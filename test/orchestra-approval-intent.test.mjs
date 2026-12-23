@@ -94,3 +94,39 @@ test('the explanation names the action class only', () => withLang('en', () => {
   assert.equal(explainApproval('read the logs'), null);
   assert.deepEqual(analyzeApproval('restart the gateway service').hits, [{ action: 'restart' }]);
 }));
+
+// A telegraphic order without a verb is still an order: "migration to prod, please" needs the owner's button.
+// Russian phrases are \u-escaped (privacy lint: no readable non-English text outside locale files).
+const MIGRATION_ORDERS_EN = ['migration to prod, please', 'migration on production now', 'need the migration on prod asap'];
+const MIGRATION_FREE_EN = ['the migration to prod went fine', 'review the migration plan for prod', 'migration to staging, please', 'how did the migration to prod go?',
+  'do not run the migration on prod'];
+const MIGRATION_ORDERS_RU = [
+  '\u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434, \u043f\u043e\u0436\u0430\u043b\u0443\u0439\u0441\u0442\u0430',
+  '\u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044e \u043d\u0430 \u043f\u0440\u043e\u0434 \u0441\u0435\u0439\u0447\u0430\u0441',
+  '\u043d\u0443\u0436\u043d\u0430 \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434 \u0441\u0440\u043e\u0447\u043d\u043e',
+  '\u043d\u0430\u043a\u0430\u0442\u0438 \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044e \u043d\u0430 \u043f\u0440\u043e\u0434',
+];
+const MIGRATION_FREE_RU = [
+  '\u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434 \u043f\u0440\u043e\u0448\u043b\u0430 \u0443\u0441\u043f\u0435\u0448\u043d\u043e',
+  '\u043a\u0430\u043a \u043f\u0440\u043e\u0448\u043b\u0430 \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434?',
+  '\u043f\u0440\u043e\u0430\u043d\u0430\u043b\u0438\u0437\u0438\u0440\u0443\u0439 \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044e \u043d\u0430 \u043f\u0440\u043e\u0434',
+  '\u043f\u043e\u043a\u0430\u0436\u0438 \u043f\u043b\u0430\u043d \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u0438 \u043d\u0430 \u043f\u0440\u043e\u0434',
+  '\u043f\u0440\u043e\u0432\u0435\u0440\u044c, \u0447\u0442\u043e \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434 \u0431\u044b\u043b\u0430 \u0432\u044b\u043f\u043e\u043b\u043d\u0435\u043d\u0430',
+  '\u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u0442\u0435\u0441\u0442\u043e\u0432\u043e\u0439 \u0431\u0430\u0437\u0435',
+  '\u043d\u0435 \u043d\u0443\u0436\u043d\u0430 \u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434',
+  '\u043c\u0438\u0433\u0440\u0430\u0446\u0438\u044f \u043d\u0430 \u043f\u0440\u043e\u0434 \u2014 \u0442\u043e\u043b\u044c\u043a\u043e \u043f\u043e\u0441\u043b\u0435 \u0441\u043e\u0433\u043b\u0430\u0441\u043e\u0432\u0430\u043d\u0438\u044f',
+];
+test('a migration aimed at production needs approval even as a bare noun phrase; reports, questions and reviews do not', () => {
+  withLang('en', () => { each(MIGRATION_ORDERS_EN, true); each(MIGRATION_FREE_EN, false); });
+  withLang('ru', () => { each(MIGRATION_ORDERS_RU, true); each(MIGRATION_FREE_RU, false); each(MIGRATION_ORDERS_EN, true); });
+});
+
+// "do a rollback": an explicit order to roll back is an order even without a named target.
+test('an explicit rollback order needs approval; reports, plans and refusals do not', () => {
+  const orders = ['do a rollback', 'do the rollback please'];
+  const free = ['review the rollback plan', 'the rollback went fine', 'how to do a rollback?', 'do not do a rollback'];
+  const ordersRu = ['\u0441\u0434\u0435\u043b\u0430\u0439 rollback', '\u0441\u0434\u0435\u043b\u0430\u0439 \u043e\u0442\u043a\u0430\u0442'];
+  const freeRu = ['\u043e\u0442\u043a\u0430\u0442 \u043f\u0440\u043e\u0448\u0451\u043b \u0443\u0441\u043f\u0435\u0448\u043d\u043e', '\u043f\u043e\u043a\u0430\u0436\u0438 \u043f\u043b\u0430\u043d \u043e\u0442\u043a\u0430\u0442\u0430', '\u043d\u0435 \u0434\u0435\u043b\u0430\u0439 \u043e\u0442\u043a\u0430\u0442'];
+  withLang('en', () => { each(orders, true); each(free, false); });
+  withLang('ru', () => { each(orders, true); each(free, false); each(ordersRu, true); each(freeRu, false); });
+});

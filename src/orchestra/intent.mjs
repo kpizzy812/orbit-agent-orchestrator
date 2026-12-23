@@ -19,9 +19,12 @@ const EN = {
     { a: 'merge', re: /^squash$/u, f: 'amb', need: 'git' },
     { a: 'release', re: /^release$/u, f: 'amb' },
     { a: 'publish', re: /^publish$/u, f: 'amb' },
-    { a: 'rollback', re: /^(?:rollback|revert)$/u, f: 'amb', need: 'env' },
+    { a: 'rollback', re: /^rollback$/u, f: 'amb', need: 'roll' },
+    { a: 'rollback', re: /^revert$/u, f: 'amb', need: 'env' },
     { a: 'restart', re: /^(?:restart|recreate|reload)$/u, f: 'amb', need: 'service' },
     { a: 'restart', re: /^reboot$/u, f: 'amb', need: 'host' },
+    // A telegraphic order "migration to prod, please" has no verb, but a migration aimed at production is a production write.
+    { a: 'prod-write', re: /^migrations?$/u, f: 'amb', need: 'prod', strict: true },
   ],
   // Multi-word verbs, matched on the clause text.
   phrases: [
@@ -168,6 +171,9 @@ function needMet(need, words, R) {
   if (need === 'host') return has(R.host) || needMet('service', words, R);
   if (need === 'service') return words.some((w, i) => parts(w.w).some(p => test(R.service, p)) && !(i > 0 && test(R.notService, words[i - 1].w)));
   if (need === 'env') return has(R.envTarget);
+  if (need === 'prod') return has(R.env);
+  // "do a rollback": the word itself is unambiguous, so an explicit run/do verb stands in for a named target.
+  if (need === 'roll') return has(R.envTarget) || words.some(w => test(R.support, w.w));
   if (need === 'git') return has(R.git) || words.some(w => /^[0-9a-f]{7,40}$/u.test(w.w));
   return R[need] ? has(R[need]) : true;
 }
@@ -198,6 +204,14 @@ function isDirective(m, words, clause, ctx, R) {
   };
   const support = supportAt();
   if (support >= 0) { m.supportAt = words[support].at; return true; }
+  // A noun that is an order only in telegraphic form: nothing but fillers before it and after its production target
+  // ("migration to prod, please"), never a report, a question or a review request ("migration to prod went fine").
+  if (m.strict) {
+    const lead = w => test(R.fillers, w) || test(R.modal, w) || test(R.det, w) || test(R.adj, w) || ctx.negator(w);
+    // After the target only fillers: "det" and "adj" would let a past-tense word such as "last" through.
+    const trail = w => test(R.fillers, w) || test(R.modal, w) || test(R.now, w) || test(R.toward, w);
+    return words.slice(0, i).every(w => lead(w.w)) && words.slice(i + 1).every(w => trail(w.w) || parts(w.w).some(p => test(R.env, p)));
+  }
   if (f === 'noun') {
     if (next && !/[,;:]/u.test(sepAfter) && test(R.support, next.w)) { m.supportAt = next.at; return true; }
     return ctx.inherit;

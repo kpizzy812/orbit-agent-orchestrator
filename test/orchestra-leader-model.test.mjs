@@ -139,9 +139,9 @@ test('leader model: per agent, unsupported effort ignored, stale buttons rejecte
   assert.equal(s.leaderModels.a, 'm1');
   await api.command(ctx, '/orchestrator', 'agent b');
   assert.equal(s.agent, 'b');
-  let seen = false;
-  await api.callback(ctx, old, () => { seen = true; }, owner, 1);
-  assert.equal(seen, false);
+  let shown;
+  await api.callback(ctx, old, v => { shown = v; }, owner, 1);
+  assert.match(shown.text, /outdated, nothing was done/); // a fresh menu, the old choice is not applied
   assert.equal(s.leaderModels.a, 'm1');
   view = await click(api, ctx, api.menu(ctx), 'Model');
   assert.match(view.text, /not supported/);

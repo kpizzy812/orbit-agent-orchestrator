@@ -277,7 +277,7 @@ export default {
   "The request is unavailable.": "Заявка недоступна.",
   "Already decided.": "Уже решено, повторно не выполняется.",
   "Already in progress.": "Уже выполняется.",
-  "The button is outdated. Open /orchestrator again.": "Кнопка устарела. Открой /orchestrator заново.",
+  "That screen was outdated, nothing was done. Here is the current one.": "Этот экран устарел, ничего не выполнено. Вот актуальный.",
   "The orchestrator and timers are off. Executors that are already running were not stopped.": "Оркестратор и таймеры выключены. Уже запущенные исполнители не остановлены.",
   "Yes, stop": "Да, остановить",
   "Stop the leader, clear its queue and delete all timers? Executors will keep working.": "Остановить лидера, очистить его очередь и удалить все таймеры? Исполнители продолжат работу.",

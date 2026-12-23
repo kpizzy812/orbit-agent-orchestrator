@@ -56,7 +56,7 @@ import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
-import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, SEARCH_PATH } from '../agents/agents.mjs';
+import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
 import { sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint, vastSettingsEnv } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
@@ -151,7 +151,7 @@ function worktreeRules() {
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
 function vastSandboxCommand(cwd) {
   const script = path.join(BOT_DIR, 'scripts', 'vast-sandbox.sh');
-  const plan = sandboxPlan({ cwd, env: { ...process.env, HOME, BOT_DIR }, botDir: BOT_DIR, dataDir: DATA_DIR, projectsDir: PROJECTS_DIR, worktreesDir: worktreesRoot() });
+  const plan = sandboxPlan({ cwd, env: { ...process.env, HOME, BOT_DIR }, botDir: BOT_DIR, dataDir: DATA_DIR, projectsDir: PROJECTS_DIR, worktreesDir: worktreesRoot(), inboxDir: TMP_DIR });
   const file = path.join(TMP_DIR, `vast-plan-${process.pid}-${Date.now()}.json`);
   fs.writeFileSync(file, JSON.stringify(plan), { mode: 0o600 });
   setTimeout(() => fs.rmSync(file, { force: true }), 30000).unref();
@@ -3580,7 +3580,8 @@ async function runTaskBody(task) {
   // Opt-in (VAST_JAIL=1): the Vast agent also gets the strict jail (fails closed). Off by default.
   if (agent.id === 'vast' && ENV.VAST_JAIL === '1') guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
     command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'vast-jail.mjs'))}` }] });
-  const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks } } : null;
+  // Incoming Telegram files live in TMP_DIR, outside the working folder: without the rule a non-bypass run cannot open them.
+  const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks }, permissions: { allow: readAllowRules(TMP_DIR) } } : null;
   if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
   const workspaceRules = worktreeRules();
   if (!usesClaudeFramework && !convId) prompt = `${workspaceRules}\n\n${prompt}`;
@@ -3615,7 +3616,7 @@ async function runTaskBody(task) {
   const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
   const launchOptions = token => ({
     cwd,
-    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   const artifacts = meta?.shortcutId ? null : artifactTracker();

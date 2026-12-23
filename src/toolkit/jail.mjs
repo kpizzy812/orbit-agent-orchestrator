@@ -54,14 +54,17 @@ export function jailContext(env = process.env, cwd = process.cwd()) {
     ...(env.BOT_DATA_DIR ? [env.BOT_DATA_DIR] : []), ...(env.VAST_JAIL_DENY || '').split(':').filter(Boolean)].map((p) => real(path.resolve(p)));
   // The bot's own data folder is off limits even when the project is the bot repository.
   if (env.BOT_DIR) deny.push(real(path.join(env.BOT_DIR, 'data')));
-  return { home, cwd: c, allow, deny };
+  // Incoming chat files: the file-reading tools may open them, nothing may change them.
+  const inbox = env.ORBIT_INBOX_DIR ? real(path.resolve(env.ORBIT_INBOX_DIR)) : null;
+  return { home, cwd: c, allow, deny, inbox };
 }
 
 // Why a single path is refused, or null.
-export function denyPath(raw, ctx) {
+export function denyPath(raw, ctx, { reading = false } = {}) {
   const word = String(raw).replace(/^~(?=\/|$)/, ctx.home).replace(/^\$\{?HOME\}?/, ctx.home);
   const abs = path.resolve(ctx.cwd, word);
   const r = real(abs);
+  const incoming = reading && ctx.inbox && inside(r, ctx.inbox);
   for (const p of new Set([abs, r])) {
     const parts = p.split(path.sep);
     const base = parts[parts.length - 1];
@@ -70,12 +73,13 @@ export function denyPath(raw, ctx) {
     if (p === '/etc/shadow' || p.startsWith('/etc/sudoers')) return 'system secret';
     // An allowed root that itself lies inside a protected folder (e.g. the task folder) is exempt from that folder.
     const d = ctx.deny.find((x) => inside(p, x) && !ctx.allow.some((a) => inside(a, x) && inside(p, a)));
-    if (d) return `protected folder (${path.basename(d) || d})`;
+    if (d && !incoming) return `protected folder (${path.basename(d) || d})`;
   }
-  if (inside(r, ctx.cwd) || ctx.allow.some((a) => inside(r, a)) || SYSTEM_READ.some((a) => inside(r, a))) return null;
+  if (incoming || inside(r, ctx.cwd) || ctx.allow.some((a) => inside(r, a)) || SYSTEM_READ.some((a) => inside(r, a))) return null;
   return 'outside the project folder';
 }
 
+const READ_TOOLS = new Set(['Read', 'Glob', 'Grep']);
 const PATH_KEYS = ['file_path', 'notebook_path', 'path', 'workdir', 'cwd', 'output', 'directory', 'dir'];
 function toolPaths(name, input) {
   const out = [];
@@ -94,7 +98,7 @@ export function evaluate(input, ctx = jailContext(process.env, input?.cwd || pro
   const name = input?.tool_name || '';
   const ti = input?.tool_input || {};
   const deny = (why) => ({ allow: false, message: `Access denied: ${why}. The Vast agent may only work inside its project folder and may not touch secrets.` });
-  for (const p of toolPaths(name, ti)) { const why = denyPath(p, ctx); if (why) return deny(why); }
+  for (const p of toolPaths(name, ti)) { const why = denyPath(p, ctx, { reading: READ_TOOLS.has(name) }); if (why) return deny(why); }
   if (name === 'Bash' || typeof ti.command === 'string') {
     const cmd = String(ti.command || '');
     if (ENV_DUMP.test(cmd)) return deny('dumping the environment is not allowed');
@@ -111,7 +115,7 @@ export function evaluate(input, ctx = jailContext(process.env, input?.cwd || pro
 }
 
 // ---- (3) sandbox plan: what vast-sandbox.sh keeps visible / hides -------------------------------
-export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsDir, worktreesDir }) {
+export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsDir, worktreesDir, inboxDir }) {
   const ctx = jailContext(env, cwd);
   const keep = [...new Set([ctx.cwd, gitCommonDir(ctx.cwd), env.TOOLKIT_WORKDIR].filter(Boolean))];
   const hideDirs = ['/opt', path.join(ctx.home, '.ssh'), path.join(ctx.home, '.aws'), path.join(ctx.home, '.gnupg'), path.join(ctx.home, '.kube'),
@@ -132,5 +136,7 @@ export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsD
     }
   }
   const exists = (p) => { try { fs.statSync(p); return true; } catch { return false; } };
-  return { keep: keep.filter(exists), hideDirs: hideDirs.filter(exists), hideFiles: hideFiles.filter(exists) };
+  // The inbox usually sits inside a hidden folder: bring it back read-only (left as is when the project contains it).
+  const readOnly = inboxDir && !keep.some((k) => inside(real(inboxDir), k)) ? [inboxDir].filter(exists) : [];
+  return { keep: keep.filter(exists), readOnly, hideDirs: hideDirs.filter(exists), hideFiles: hideFiles.filter(exists) };
 }

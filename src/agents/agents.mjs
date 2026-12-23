@@ -23,6 +23,15 @@ export function codexLaunchDefaults({ convId, model, effort }) {
   };
 }
 
+// Claude Code asks for permission to read outside the working folder, and a headless run cannot answer. These session
+// rules (passed with --settings, the user's own config is not touched) open one folder for reading only. A leading
+// "//" means an absolute path; a symlinked folder needs both spellings.
+export function readAllowRules(dir) {
+  const spellings = new Set([path.resolve(dir)]);
+  try { spellings.add(fs.realpathSync(dir)); } catch { /* not created yet */ }
+  return [...spellings].map((p) => `Read(/${p.replace(/[*?[\]]/g, '\\$&')}/**)`);
+}
+
 const commonEfforts = ['low', 'medium', 'high', 'xhigh'];
 const delegateLevels = {
   agy: ['none', ...commonEfforts, 'max'],

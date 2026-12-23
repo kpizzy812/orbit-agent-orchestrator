@@ -587,4 +587,5 @@ export default {
   'Bot settings and Vast / Hugging Face keys': 'Настройки бота и ключи Vast / Hugging Face',
   "The Claude CLI was not found on this server.": "Claude CLI не найден на этом сервере.",
   "Channel assistant: news cards, rewrite, publish": "Помощник канала: карточки новостей, переписывание, публикация",
+  '⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.': '⚠️ [{tag}] Прошлую сессию не удалось продолжить. Выполняю задачу в новой сессии.',
 };

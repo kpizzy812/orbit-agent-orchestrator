@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createTopicWorktree, removeTopicWorktree, worktreeList } from '../src/agents/git-workspaces.mjs';
 import { createAgentRegistry, prewarmModels, readAllowRules } from '../src/agents/agents.mjs';
+import { useWorktreesRoot } from './worktree-root.mjs';
 
 const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
 
@@ -61,7 +62,35 @@ test('Codex photo prompt remains positional before the variadic image option', (
   assert.equal(codex.buildArgs({ prompt: 'Plain text', convId: null }).at(-1), 'Plain text');
 });
 
-function requestFor(child, timeout = 5000) {
+// Waits end on the awaited event or on the worker exiting. The deadline only stops a hung run: it is not a speed
+// check, so it is far above what a loaded machine needs.
+const HANG_GUARD_MS = 60_000;
+
+async function waitUntil(child, condition, details) {
+  const deadline = Date.now() + HANG_GUARD_MS;
+  let lastError = '';
+  const met = () => { try { return condition(); } catch (err) { lastError = err.message; return false; } };
+  while (!met()) {
+    const exited = child.exitCode !== null || child.signalCode !== null;
+    if (exited || Date.now() > deadline) {
+      if (met()) return;
+      assert.fail(`${exited ? 'Worker exited' : 'Timed out'} while waiting. ${details()} ${lastError}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
+// Undefined until the file holds complete JSON: it can be observed while the fake agent is still writing it.
+const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return undefined; } };
+
+// Each worker gets its own temporary directory, so leftovers of other runs on the machine cannot affect it.
+function privateTmp(home) {
+  const dir = path.join(home, 'tmp');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function requestFor(child, timeout = HANG_GUARD_MS) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { cleanup(); reject(new Error('No worker request')); }, timeout);
     const onMessage = (message) => {
@@ -82,7 +111,7 @@ test('worker uses private per-home state and gateway IPC without bot token', asy
   fs.mkdirSync(projects, { mode: 0o700 });
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'claude' },
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'claude' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   t.after(async () => {
@@ -127,7 +156,7 @@ test('agent tables are sent as native rich Markdown', async (t) => {
   { mode: 0o700 });
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
       PROJECTS_DIR: projects, DEFAULT_PROJECT: 'demo', DEFAULT_AGENT: 'agy', AGY_BIN: bin },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
@@ -141,14 +170,14 @@ test('agent tables are sent as native rich Markdown', async (t) => {
   });
   let stderr = '';
   child.stderr.on('data', (buffer) => { stderr += buffer; });
-  const pending = requestFor(child, 15000);
+  const pending = requestFor(child);
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' },
     from: { id: 123 }, text: 'Show the table', message_id: 1 } } });
   let request = await pending;
   const methods = [];
   while (request.method !== 'sendRichMessage') {
     methods.push(request.method);
-    const next = requestFor(child, 15000);
+    const next = requestFor(child);
     child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 2 } } });
     request = await next.catch((err) => { throw new Error(`${err.message}; methods: ${methods.join(', ')}; stderr: ${stderr}`); });
   }
@@ -184,7 +213,7 @@ conn.on('error', (error) => fs.writeFileSync(process.env.AGY_TEST_PROBE, JSON.st
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeAgent}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_TEST_PHOTO: photo, AGY_TEST_PROBE: probe },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -211,12 +240,9 @@ conn.on('error', (error) => fs.writeFileSync(process.env.AGY_TEST_PROBE, JSON.st
     child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 41 } } });
   });
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'send photo', message_id: 1 } } });
-  for (let i = 0; i < 150 && !fs.existsSync(probe) && child.exitCode === null; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  }
+  await waitUntil(child, () => readJson(probe), () => stderr);
   assert.equal(uploaded, true, stderr);
-  assert.ok(fs.existsSync(probe), stderr);
-  assert.deepEqual(JSON.parse(fs.readFileSync(probe, 'utf8')), {
+  assert.deepEqual(readJson(probe), {
     ok: true, status: 'delivered', sent: [{ index: 0, name: 'photo.png', messageId: 42 }], failed: [],
   });
 });
@@ -241,7 +267,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   fs.writeFileSync(envFile, `DEFAULT_AGENT=codex\nCODEX_BIN=${fakeAgent}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'codex', AGY_TEST_ARGS: captured },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -276,10 +302,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   } } });
   update(1, 'first', 'Compare both pictures');
   update(2, 'second');
-  for (let i = 0; i < 100 && !fs.existsSync(captured) && child.exitCode === null; i++) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  assert.ok(fs.existsSync(captured), `${errors}\n${JSON.stringify(requests)}`);
+  await waitUntil(child, () => fs.readFileSync(captured, 'utf8').endsWith('\n'), () => `${errors}\n${JSON.stringify(requests)}`);
   const args = JSON.parse(fs.readFileSync(captured, 'utf8').trim());
   const prompt = args[args.indexOf('--image') - 1];
   const imagePaths = args.slice(args.indexOf('--image') + 1);
@@ -310,7 +333,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'test-loop-session', re
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeAgent}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_TEST_RUNS: runs },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -334,13 +357,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'test-loop-session', re
   const update = (text, id) => child.send({ type: 'update', update: { message: {
     chat: { id: 123, type: 'private' }, from: { id: 123 }, text, message_id: id,
   } } });
-  const waitFor = async (condition, timeout = 25000) => {
-    const until = Date.now() + timeout;
-    while (!condition() && Date.now() < until && child.exitCode === null) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-    assert.ok(condition(), stderr || 'Loop did not progress');
-  };
+  const waitFor = (condition) => waitUntil(child, condition, () => stderr || 'Loop did not progress');
   update('/loop migrate all mechanics', 1);
   await waitFor(() => fs.existsSync(runs) && fs.readFileSync(runs, 'utf8').trim().split('\n').length >= 1);
   await waitFor(() => JSON.parse(fs.readFileSync(stateFile, 'utf8')).loops['dm:123:_root:claude:' + projects]?.runCount === 1);
@@ -370,7 +387,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'session-after-first', 
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeAgent}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_TEST_RUNS: runs },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -392,13 +409,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'session-after-first', 
   const update = (text, id) => child.send({ type: 'update', update: { message: {
     chat: { id: 123, type: 'private' }, from: { id: 123 }, text, message_id: id,
   } } });
-  const waitFor = async (condition) => {
-    const deadline = Date.now() + 5000;
-    while (!condition() && Date.now() < deadline && child.exitCode === null) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.ok(condition(), errors || 'Loop did not resume the active session');
-  };
+  const waitFor = (condition) => waitUntil(child, condition, () => errors || 'Loop did not resume the active session');
   update('Start task', 1);
   await waitFor(() => fs.existsSync(runs));
   update('/loop continue task', 2);
@@ -424,7 +435,7 @@ test('agent jobs run below the worker CPU priority', async (t) => {
   { mode: 0o700 });
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
       PROJECTS_DIR: projects, DEFAULT_PROJECT: 'demo', DEFAULT_AGENT: 'agy', AGY_BIN: bin, AGY_NICE_PROBE: probe },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
@@ -443,8 +454,7 @@ test('agent jobs run below the worker CPU priority', async (t) => {
   });
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' },
     from: { id: 123 }, text: 'Check', message_id: 1 } } });
-  const deadline = Date.now() + 10000;
-  while (!fs.existsSync(probe) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 20));
+  await waitUntil(child, () => fs.readFileSync(probe, 'utf8') !== '', () => stderr);
   assert.equal(Number(fs.readFileSync(probe, 'utf8')), Math.min(19, os.getPriority() + 10), stderr);
 });
 
@@ -454,7 +464,7 @@ test('worker retries Telegram rate limits after retry_after', async (t) => {
   fs.mkdirSync(projects);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'claude' },
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'claude' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
   t.after(async () => {
@@ -486,7 +496,7 @@ test('callback acknowledgement bypasses message rate-limit backoff', async (t) =
   fs.mkdirSync(projects);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', OWNER_ID: '123',
       PROJECTS_DIR: projects, DEFAULT_AGENT: 'agy' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
   });
@@ -498,23 +508,23 @@ test('callback acknowledgement bypasses message rate-limit backoff', async (t) =
     }
     fs.rmSync(home, { recursive: true, force: true });
   });
-  const pending = requestFor(child, 10000);
+  const pending = requestFor(child);
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' },
     from: { id: 123 }, text: '/start', message_id: 1 } } });
   const first = await pending;
   assert.equal(first.method, 'sendMessage');
-  const next = requestFor(child, 10000);
+  const next = requestFor(child);
   child.send({ type: 'response', id: first.id, result: { ok: false, error_code: 429,
     description: 'Too Many Requests', parameters: { retry_after: 1 } } });
   child.send({ type: 'update', update: { callback_query: { id: 'test-callback', from: { id: 123 },
     data: 'ob:free', message: { chat: { id: 123, type: 'private' }, message_id: 2 } } } });
   const acknowledgement = await next;
   assert.equal(acknowledgement.method, 'answerCallbackQuery');
-  const retryPending = requestFor(child, 10000);
+  const retryPending = requestFor(child);
   child.send({ type: 'response', id: acknowledgement.id, result: { ok: true, result: true } });
   let retry = await retryPending;
   while (retry.method !== 'sendMessage') {
-    const following = requestFor(child, 10000);
+    const following = requestFor(child);
     child.send({ type: 'response', id: retry.id, result: { ok: true, result: { message_id: 3 } } });
     retry = await following;
   }
@@ -531,7 +541,7 @@ test('trusted admin worker retains its personal state and forum chat', { skip: p
   fs.writeFileSync(path.join(data, 'state.json'), JSON.stringify({ currentProject: '_root', currentAgent: 'claude' }), { mode: 0o600 });
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: path.join(home, '.env'), AGY_BOT_DATA_DIR: data,
       OWNER_ID: '123', PROJECTS_DIR: projects, DEFAULT_AGENT: 'claude' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -582,7 +592,7 @@ test('closing and deleting topics clean only their owned worktrees', { skip: pro
   fs.writeFileSync(path.join(home, '.env'), 'DEFAULT_AGENT=claude\n');
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: path.join(home, '.env'), AGY_BOT_DATA_DIR: data, OWNER_ID: '123',
       PROJECTS_DIR: projects, DEFAULT_PROJECT: 'demo', DEFAULT_AGENT: 'claude' },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -617,15 +627,7 @@ test('closing and deleting topics clean only their owned worktrees', { skip: pro
     message: { message_id: 100, chat: { id: -987, type: 'supergroup', is_forum: true },
       is_topic_message: true, message_thread_id: thread },
   } } });
-  const until = (condition) => new Promise((resolve, reject) => {
-    const deadline = Date.now() + 5000;
-    const tick = () => {
-      try { if (condition()) { resolve(); return; } } catch (err) { reject(err); return; }
-      if (Date.now() > deadline) { reject(new Error(`Timed out: ${stderr} Requests: ${requests.join(',')}`)); return; }
-      setTimeout(tick, 20);
-    };
-    tick();
-  });
+  const until = (condition) => waitUntil(child, condition, () => `${stderr} Requests: ${requests.join(',')}`);
   await until(() => fs.existsSync(stateFile));
   child.send(message('/parallel first'));
   await until(() => context(20)?.ownedWorktrees?.length === 1);
@@ -664,8 +666,7 @@ test('topic worktree removal preserves local files and removes only clean regist
   fs.writeFileSync(path.join(repo, 'tracked.txt'), 'initial\n');
   git(repo, 'add', '.gitignore', 'tracked.txt');
   git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial');
-  process.env.AGY_WORKTREES_DIR = path.join(home, 'wt');
-  t.after(() => { delete process.env.AGY_WORKTREES_DIR; });
+  useWorktreesRoot(t, path.join(home, 'wt'));
   const dir = createTopicWorktree(repo, projects, 'demo');
   assert.ok(dir.startsWith(path.join(fs.realpathSync(home), 'wt')));
   assert.ok(worktreeList(repo).some((tree) => tree.dir === dir));
@@ -718,7 +719,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'cc-test-session', resu
     fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeClaude}\n`);
     const child = spawn(process.execPath, [botPath], {
       cwd: home,
-      env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+      env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
         AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
         DEFAULT_AGENT: 'claude', AGY_TEST_ARGS: captured },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -737,11 +738,8 @@ console.log(JSON.stringify({ type: 'result', session_id: 'cc-test-session', resu
       if (request.type === 'request') child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 10 } } });
     });
     child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'check', message_id: 1 } } });
-    for (let i = 0; i < 150 && !fs.existsSync(captured) && child.exitCode === null; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.ok(fs.existsSync(captured), stderr || 'fake claude was not invoked');
-    return JSON.parse(fs.readFileSync(captured, 'utf8'));
+    await waitUntil(child, () => readJson(captured), () => stderr || 'fake claude was not invoked');
+    return readJson(captured);
   };
 
   const proxiedArgs = await runOnce(true);
@@ -795,7 +793,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'proxy-test-session', r
     ].join('\n') + '\n');
     const child = spawn(process.execPath, [botPath], {
       cwd: home,
-      env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+      env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
         AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
         DEFAULT_AGENT: defaultAgent, AGY_TEST_CAPTURE: captured },
       stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -814,11 +812,8 @@ console.log(JSON.stringify({ type: 'result', session_id: 'proxy-test-session', r
       if (request.type === 'request') child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 10 } } });
     });
     child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'hello', message_id: 1 } } });
-    for (let i = 0; i < 150 && !fs.existsSync(captured) && child.exitCode === null; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.ok(fs.existsSync(captured), stderr || 'fake claude was not invoked');
-    return JSON.parse(fs.readFileSync(captured, 'utf8'));
+    await waitUntil(child, () => readJson(captured), () => stderr || 'fake claude was not invoked');
+    return readJson(captured);
   };
 
   const codexRun = await runAgent('codex');
@@ -858,7 +853,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'drain-session', result
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeClaude}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_STARTED_FLAG: startedFlag, AGY_RELEASE_FLAG: releaseFlag,
       AGY_BG_CEILING_FILE: bgCeilingFile, AGY_DRAIN_TIMEOUT_MS: '600000' },
@@ -884,10 +879,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'drain-session', result
     child.send({ type: 'response', id: message.id, result: { ok: true, result: { message_id: 10 } } });
   });
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'long task', message_id: 1 } } });
-  for (let i = 0; i < 150 && !fs.existsSync(startedFlag) && child.exitCode === null; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(fs.existsSync(startedFlag), stderr || 'fake claude never started');
+  await waitUntil(child, () => fs.existsSync(startedFlag), () => stderr || 'fake claude never started');
   assert.equal(fs.readFileSync(bgCeilingFile, 'utf8'), '0');
   // Trigger graceful drain while the job is still running.
   child.send({ type: 'drain' });
@@ -895,6 +887,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'drain-session', result
   assert.equal(child.exitCode, null, 'Worker must NOT exit while job is active');
   // A follow-up message arriving during drain should be persisted in state.json without killing or launching yet.
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'after restart', message_id: 2 } } });
+  await waitUntil(child, () => sentTexts.some((t) => t.includes('The bot is restarting')), () => `Missing drain notice: ${JSON.stringify(sentTexts)}`);
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(child.exitCode, null, 'Worker must still wait for active job');
   // Allow the active job to finish and verify final reply + clean drain exit.
@@ -928,7 +921,7 @@ setInterval(() => {}, 1000);
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeClaude}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_STARTED_FLAG: startedFlag },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -943,21 +936,27 @@ setInterval(() => {}, 1000);
   });
   let stderr = '';
   const sentTexts = [];
+  const events = [];
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   child.on('message', (message) => {
+    if (message?.type === 'drainSummary') events.push('interrupt');
     if (message?.type !== 'request') return;
     if (message.payload?.text) sentTexts.push(message.payload.text);
+    if (message.payload?.text?.includes('The bot is restarting')) events.push('queued-notice');
     child.send({ type: 'response', id: message.id, result: { ok: true, result: { message_id: 10 } } });
   });
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'endless task', message_id: 1 } } });
-  for (let i = 0; i < 150 && !fs.existsSync(startedFlag) && child.exitCode === null; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-  }
-  assert.ok(fs.existsSync(startedFlag), stderr || 'fake claude never started');
+  await waitUntil(child, () => fs.existsSync(startedFlag), () => stderr || 'fake claude never started');
   const exited = new Promise((resolve) => child.once('exit', resolve));
   child.send({ type: 'drain' });
-  const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r('timeout'), 5000))]);
+  // "Immediately" is checked by order, not by a stopwatch: with no drain timeout the interrupt is reported while the
+  // drain message itself is handled, so it comes before anything the worker says about the next update.
+  child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'too late', message_id: 2 } } });
+  const hung = setTimeout(() => child.kill('SIGKILL'), HANG_GUARD_MS);
+  const code = await exited;
+  clearTimeout(hung);
   assert.equal(code, 0, `Worker did not exit after drain timeout: ${stderr}`);
+  assert.equal(events[0], 'interrupt', `Worker waited instead of interrupting: ${JSON.stringify(events)}`);
   assert.ok(sentTexts.some((t) => t.includes('Bot restart')), `Missing interrupt notice: ${JSON.stringify(sentTexts)}`);
   const saved = JSON.parse(fs.readFileSync(path.join(data, 'state.json'), 'utf8'));
   const active = Object.values(saved.jobs || {}).map((j) => j.active).filter(Boolean);
@@ -1018,7 +1017,7 @@ rl.on('close', () => {
   fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fakeClaude}\n`);
   const child = spawn(process.execPath, [botPath], {
     cwd: home,
-    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
+    env: { HOME: home, TMPDIR: privateTmp(home), PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1',
       AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: projects,
       DEFAULT_AGENT: 'claude', AGY_LIVE_LOG: logFile, AGY_FINISH_BG: finishBgFlag },
     stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
@@ -1045,11 +1044,8 @@ rl.on('close', () => {
   const readEvents = () => fs.existsSync(logFile)
     ? fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l))
     : [];
-  const waitFor = async (cond, label, timeout = 8000) => {
-    const deadline = Date.now() + timeout;
-    while (!cond() && Date.now() < deadline && child.exitCode === null) await new Promise((r) => setTimeout(r, 25));
-    assert.ok(cond(), `${label}; stderr=${stderr}; events=${JSON.stringify(readEvents())}; texts=${JSON.stringify(sentTexts)}`);
-  };
+  const waitFor = (cond, label) => waitUntil(child, cond,
+    () => `${label}; stderr=${stderr}; events=${JSON.stringify(readEvents())}; texts=${JSON.stringify(sentTexts)}`);
 
   // Turn 1: starts background frontend subagent and waits for it.
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text: 'build site', message_id: 1 } } });

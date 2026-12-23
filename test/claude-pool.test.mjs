@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applySubscription, createClaudePool, parsePriority, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parseDisabled, parsePriority, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
 import { configErrors } from '../src/config.mjs';
 
 const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
@@ -271,9 +271,38 @@ test('CLAUDE_SUB_PRIORITY is validated against the configured accounts', () => {
 test('priority is wired: the gateway passes the variable to the worker, /usage has the buttons', async () => {
   const { readFileSync } = await import('node:fs');
   const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
-  assert.match(read('../src/gateway/gateway.mjs'), /'CLAUDE_SUB_PRIORITY'\]\.filter\(k=>process\.env\[k\]\)/);
+  assert.match(read('../src/gateway/gateway.mjs'), /'CLAUDE_SUB_PRIORITY'[^\]]*\]\.filter\(k=>process\.env\[k\]\)/);
   const bot = read('../src/bot/bot.mjs');
   assert.match(bot, /priority: claudePriority\.priority/);
   assert.match(bot, /usageButtons = \(\) => \(\{ inline_keyboard: \[\.\.\.priorityButtons\(\)/);
   assert.match(bot, /data\.startsWith\('subprio:'\)[\s\S]{0,160}claudePool\.prefer\(id\)/);
+});
+
+test('a disabled account never gets a new session, also when every other account is exhausted', () => {
+  const { pool } = make(['a', 'b'], { opts: { disabled: ['b'] }, state: { claudePool: { pins: { old: 'b' }, exhausted: {}, cursor: 1, priority: ['b', 'a'] } } });
+  assert.deepEqual(pool.priority(), ['a'], 'a saved priority cannot bring it back');
+  assert.equal(pool.prefer('b'), false);
+  assert.deepEqual(Array.from({ length: 4 }, () => pool.acquire().sub.id), ['a', 'a', 'a', 'a']);
+  pool.markExhausted('a', T0 + H);
+  const l = pool.acquire();
+  assert.deepEqual([l.sub.id, l.allExhausted], ['a', true]);
+  assert.deepEqual(pool.limitFor({}), { subId: 'a', until: T0 + H }, 'the task waits for the reset');
+  const old = pool.acquire({ convId: 'old' });
+  assert.deepEqual([old.sub.id, old.how], ['b', 'pinned'], 'a session already on it stays');
+  assert.deepEqual(pool.snapshot().map(s => s.disabled), [false, true]);
+  assert.equal(pool.accountFor({ only: ['b'] }), null, 'nor on another host');
+  assert.equal(pool.acquire({ only: ['b'] }).sub.id, 'a');
+});
+
+test('CLAUDE_SUB_DISABLED: validated, case-insensitive, never disables everything; wired into bot and gateway', async () => {
+  const env = { CLAUDE_SUBSCRIPTIONS: 'default,second', CLAUDE_SUB_DISABLED: 'Second,other' };
+  assert.deepEqual(parseDisabled(env), { disabled: ['second'], errors: ['CLAUDE_SUB_DISABLED: unknown id other'] });
+  assert.deepEqual(parseDisabled({ ...env, CLAUDE_SUB_DISABLED: 'default,second' }).disabled, []);
+  assert.ok(configErrors({ BOT_TOKEN: 'x', ...env }, { getExact: () => ({}) }).includes('CLAUDE_SUB_DISABLED: unknown id other'));
+  const { readFileSync } = await import('node:fs');
+  const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+  assert.match(read('../src/gateway/gateway.mjs'), /'CLAUDE_SUB_DISABLED'\]\.filter/);
+  const bot = read('../src/bot/bot.mjs');
+  assert.match(bot, /disabled: claudeOff\.disabled/);
+  assert.match(bot, /subs: claudePool\.enabled, homeDir/);
 });

@@ -20,6 +20,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Worker metrics (`ui.latency`, `ui.slow`, `tg.rate`) are written to stderr, the only worker stream the gateway forwards to the journal; they were lost on stdout.
 
 ### Added
+- `CLAUDE_SUB_DISABLED`: an account that never gets a new session, even when the others are exhausted; sessions already on it stay there.
 - Priority of Claude accounts: `CLAUDE_SUB_PRIORITY=second,default` or the buttons under `/usage` (no restart, saved) send new sessions to the first account that is not exhausted instead of the least busy one. Existing sessions keep their account.
 - Inbox (`/inbox`, first button of the menu with a counter): all sessions on one screen, sorted by what needs the owner (approvals, replies that end with a question, failures, limit pauses), then running work and results without a reaction. A row opens the original answer or a link to its topic, a reply to it continues that session; the private-chat copy updates itself and can be pinned; a group sees only its own sessions.
 - Prompts as buttons: a question (`AskUserQuestion`) or a permission request of Claude Code and other agents on its framework becomes a Telegram card, and the same run waits for the answer: options, *Allow once*, *Until the task ends*, *Deny*, or a reply in your own words. Only the owner, one answer per card; a timeout (60 minutes), a restart or a failed delivery denies. Open cards are listed first in `/inbox`. Background, delegated, voice and loop runs do not ask.

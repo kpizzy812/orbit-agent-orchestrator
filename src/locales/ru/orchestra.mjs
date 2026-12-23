@@ -1,4 +1,5 @@
 import memoryText from './memory-text.mjs';
+import projectCard from './project-card.mjs';
 
 export default {
   'See metrics outcomes for comparison details.': 'Подробности сравнения — в метриках по запускам.',
@@ -26,6 +27,7 @@ export default {
   '{project}: sharp 24h net outflow of {amount} {currency}': '{project}: резкий чистый отток за сутки — {amount} {currency}',
   'Core anomaly signal (as of {at} UTC):': 'Аномалия Core на {at} (UTC):',
   ...memoryText, // memory.text.stem / memory.text.stopwords: Russian stemmer for src/orchestra/memory-text.mjs
+  ...projectCard, // project card and owner decision log (src/orchestra/project-card.mjs, owner-rulings.mjs)
   "Reply in the user's language, warmly and plainly, without corporate filler. Separate facts from guesses, argue disagreement, protect privacy.": "Говори на «ты», по-русски, без канцелярита. Отделяй факты от догадок, аргументируй несогласие, береги приватность.",
   "Chill (chill): relaxed talk as equals about ideas, music and life. Do not push tasks or statuses.": "Чилл (chill): живой разговор на равных про идеи, музыку и жизнь. Не навязывай задачи и статусы.",
   "Cofounder (work): to the point, about product, decisions, risks and verifying results.": "Кофаундер (work): по делу, о продукте, решениях, рисках и проверке результата.",

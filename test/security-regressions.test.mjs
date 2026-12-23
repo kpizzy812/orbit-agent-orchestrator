@@ -12,6 +12,7 @@ import { createRunnerHandler } from '../src/hosted/runner-http.mjs';
 import { createHostedBridge } from '../src/hosted/hosted-bridge.mjs';
 import { AGENT_CMDS, enroll } from '../runner/orbit-runner.mjs';
 import { createAgentRegistry, promptArg } from '../src/agents/agents.mjs';
+import { BOT_ONLY_ENV } from '../src/redact.mjs';
 import { secretLookingFile } from '../src/bot/agent-artifacts.mjs';
 
 const startTma = async (t, api = {}, botToken = 'test') => {
@@ -55,6 +56,20 @@ test('a malformed %-escape is a 400, not a crash of the whole bot', async (t) =>
   const base = await startTma(t);
   assert.equal((await fetch(`${base}/%ff`)).status, 400);
   assert.equal((await fetch(`${base}/%E0%A4%A`)).status, 400);
+  // %00 is a valid escape, but fs.readFile throws on it synchronously: one anonymous request used to end the process.
+  for (const url of ['/%00', '/app.js%00.png', '/%2e%2e/%00']) assert.equal((await fetch(base + url)).status, 400, url);
+  assert.equal((await fetch(`${base}/index.html`)).status, 200);
+});
+
+test('an exit code in err.status or a failing answer never becomes an uncaught error', async (t) => {
+  const token = '123:TEST';
+  const base = await startTma(t, { snapshot: () => { throw Object.assign(new Error('git: /private/path'), { status: 1 }); },
+    send: () => ({ big: 1n }) }, token);
+  const headers = { authorization: `tma ${sign({ id: 7 }, token)}` };
+  const state = await fetch(`${base}/api/state`, { headers });
+  assert.equal(state.status, 500);
+  assert.deepEqual(await state.json(), { error: 'internal error' });
+  assert.equal((await fetch(`${base}/api/send`, { method: 'POST', headers, body: '{"text":"hi"}' })).status, 500);
   assert.equal((await fetch(`${base}/index.html`)).status, 200);
 });
 
@@ -149,4 +164,30 @@ test('send_files refuses secret-looking files', () => {
     assert.equal(secretLookingFile(f), true, f);
   for (const f of ['/p/x/report.pdf', '/p/x/env.md', '/p/x/src/environment.ts', '/p/x/screenshot.png'])
     assert.equal(secretLookingFile(f), false, f);
+});
+
+// bot.mjs starts the bot when imported, so its small helpers are taken from the source.
+const botSource = readFileSync('src/bot/bot.mjs', 'utf8');
+
+test('the quote behind an owner decision comes only from this bot, never from another bot in the group', () => {
+  const source = /function ownerQuoteOf\([\s\S]*?\n}/.exec(botSource)[0];
+  const quoteOf = (botId, route = null) => new Function('BOT_ID', 'getMsgRoute', `${source}; return ownerQuoteOf;`)(botId, () => route);
+  const reply = (id, chat = 'supergroup') => ({ chat: { id: 1, type: chat }, reply_to_message: { message_id: 5, from: { id, is_bot: true }, text: 'Deploy the other project' } });
+  assert.equal(quoteOf(10)(reply(10), {}), 'Deploy the other project');
+  assert.equal(quoteOf(10)(reply(11), {}), undefined);
+  // A tenant worker does not know the bot id: only a message it has routed itself, or a private chat, counts.
+  assert.equal(quoteOf(0)(reply(11), {}), undefined);
+  assert.equal(quoteOf(0, { project: 'a' })(reply(10), {}), 'Deploy the other project');
+  assert.equal(quoteOf(0)(reply(10, 'private'), {}), 'Deploy the other project');
+});
+
+test('an agent process never gets the keys of the bot or of the other Claude accounts', () => {
+  for (const key of ['BOT_TOKEN', 'OWNER_ID', 'STT_API_KEY', 'OPENAI_LIVE_API_KEY', 'FISH_API_KEY', 'CLAUDE_SUB_WORK_OAUTH_TOKEN', 'VAST_API_KEY', 'HF_TOKEN', 'HUGGINGFACE_HUB_TOKEN']) assert.ok(BOT_ONLY_ENV.test(key), key);
+  for (const key of ['PATH', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'CLAUDE_SUB_WORK_LABEL']) assert.ok(!BOT_ONLY_ENV.test(key), key);
+  assert.match(/function agentEnv\([\s\S]*?\n}/.exec(botSource)[0], /BOT_ONLY_ENV\.test\(key\)\) delete e\[key\]/);
+});
+
+test('worktrees made by other tools are removed only after the owner turned that on', () => {
+  assert.match(botSource, /if \(ENV\.AGY_FOREIGN_WORKTREE_SWEEP === '1'\) \{/);
+  assert.doesNotMatch(botSource, /AGY_FOREIGN_WORKTREE_SWEEP !== '0'/);
 });

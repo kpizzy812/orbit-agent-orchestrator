@@ -174,3 +174,20 @@ test('open-model slips are coerced and every refusal names a correct example cal
   assert.match(text[2], /Unknown argument: reasn\. Allowed: minutes, reason, repeatMinutes, event, target\..*Correct call: orchestra_schedule/);
   assert.equal(requests.length, 2);
 });
+
+test('a private agent reaches a cloud agent only while the owner allows it, whatever tool it uses', async t => {
+  let allowed = false;
+  const asked = [];
+  const env = await route(t, request => { asked.push(request); return {ok:true, allowed}; });
+  const calls = ['ask_agent','generate_image','youtube_analyze'].map(name => ({method:'tools/call', params:{name,
+    arguments: name === 'ask_agent' ? {agent:'agy', prompt:'private code', workdir:'/nonexistent'} : name === 'generate_image' ? {prompt:'private code', workdir:os.tmpdir(), output:'x.png'} : {url:'https://youtu.be/dQw4w9WgXcQ'}}}));
+  const texts = async extra => (await run({...env, AGY_CODEX_BRIDGE_ENABLED:'1', AGY_CLOUD_CONTRACT:'1', ...extra}, calls)).map(reply => reply.result.content[0].text);
+  for (const text of await texts()) assert.match(text, /off for the private agent/);
+  assert.deepEqual(asked.map(request => request.cloudCheck), [true, true, true]);
+  for (const text of await texts({AGY_FILE_SOCKET:''})) assert.match(text, /off for the private agent/, 'no bot to ask means no');
+  allowed = true;
+  assert.doesNotMatch((await run({...env, AGY_CLOUD_CONTRACT:'1'}, [calls[0]]))[0].result.content[0].text, /off for the private agent/);
+  asked.length = 0;
+  assert.doesNotMatch((await run(env, [calls[0]]))[0].result.content[0].text, /off for the private agent/);
+  assert.deepEqual(asked, [], 'ordinary agents are not asked');
+});

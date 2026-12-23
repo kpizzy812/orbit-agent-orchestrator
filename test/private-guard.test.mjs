@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { evaluate, readDirs } from '../scripts/private-guard.mjs';
@@ -28,6 +28,28 @@ test('ordinary work in other folders and look-alike names is not blocked', () =>
     { file_path: '/p/vaultx/a' }, { command: 'echo vault' }, { command: 'ls /p' }, { pattern: 'vault' },
   ]) assert.equal(call(input).allow, true, JSON.stringify(input));
   assert.equal(evaluate({ cwd: '/p/app', tool_input: { command: 'cat /p/vault/a' } }, []).allow, true, 'nothing sealed, nothing blocked');
+});
+
+test('names with spaces, symlinks and searches that start above a sealed folder are refused too', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'guard-roots-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of ['real/app/src', 'real/My Vault/src', 'real/My Vaults']) mkdirSync(join(root, dir), { recursive: true });
+  symlinkSync(join(root, 'real'), join(root, 'projects'));           // PROJECTS_DIR itself is a link
+  symlinkSync(join(root, 'real/My Vault'), join(root, 'real/app/link'));
+  const p = join(root, 'projects'), app = join(p, 'app');
+  const check = (tool_name, tool_input, cwd = app) => evaluate({ tool_name, tool_input, cwd }, [join(p, 'My Vault')]).allow;
+  for (const [tool, input, cwd] of [
+    ['Read', { file_path: `${p}/My Vault/secret.txt` }], ['Read', { file_path: join(root, 'real/My Vault/secret.txt') }], ['Read', { file_path: 'link/secret.txt' }],
+    ['Bash', { command: `cat "${p}/My Vault/a"` }], ['Bash', { command: 'cat ../My\\ Vault/a' }], ['Bash', { command: 'cat link/a' }],
+    ['Grep', { pattern: 'token', path: p }], ['Grep', { pattern: 'token', path: '..' }], ['Grep', { pattern: 'token' }, p],
+    ['Glob', { pattern: '../**/*.env' }], ['Glob', { pattern: '**/*.js' }, p], ['Glob', { pattern: `${p}/*/src/*` }],
+    ['Bash', { command: 'grep -rn KEY ..' }], ['Bash', { command: 'cd .. && rg KEY' }], ['Bash', { command: 'find . -name "*.env"' }, p], ['Bash', { command: 'cp -a .. /tmp/x' }],
+  ]) assert.equal(check(tool, input, cwd), false, `${tool} ${JSON.stringify(input)}`);
+  for (const [tool, input, cwd] of [
+    ['Grep', { pattern: 'token', path: 'src' }], ['Grep', { pattern: '../x', path: '.' }], ['Glob', { pattern: 'src/**' }], ['Glob', { pattern: 'app/**' }, p],
+    ['Bash', { command: 'grep -rn KEY src' }], ['Bash', { command: 'grep -rn KEY app/src' }, p], ['Bash', { command: 'find src -type f' }], ['Bash', { command: 'ls ..' }],
+    ['Bash', { command: `cat "${p}/My Vaults/a"` }], ['Write', { file_path: 'a.md', content: 'see src/a, and/or ../README' }],
+  ]) assert.equal(check(tool, input, cwd), true, `${tool} ${JSON.stringify(input)}`);
 });
 
 test('the hook reads the folder list at call time and fails open on bad input', () => {

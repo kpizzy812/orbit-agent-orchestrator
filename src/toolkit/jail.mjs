@@ -15,7 +15,7 @@ export function scrubEnv(env) {
 }
 
 // ---- (2) policy ------------------------------------------------------------------------------
-const SECRET_BASENAME = /^(?:\.env(?:\..+)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.+\.(?:pem|key|p12|pfx|keystore|jks)|credentials?(?:\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|secrets?(?:\..+)?|authorized_keys|known_hosts)$/i;
+const SECRET_BASENAME = /^(?:\.env(?:\..+)?|.+\.env|id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?|.+\.(?:pem|key|p12|pfx|keystore|jks)|credentials?(?:\..+)?|\.netrc|\.npmrc|\.pypirc|\.git-credentials|\.pgpass|secrets?(?:\..+)?|authorized_keys|known_hosts)$/i;
 const SAFE_BASENAME = /\.(?:example|sample|template|dist)$/i;
 const SECRET_DIR = new Set(['.ssh', '.aws', '.gnupg', '.kube', '.docker', '.password-store']);
 const SYSTEM_READ = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/etc/ssl', '/etc/ca-certificates', '/etc/alternatives', '/etc/localtime',
@@ -32,23 +32,28 @@ const real = (p) => { // resolve symlinks of the longest existing prefix, so a l
   return p;
 };
 
-export function gitCommonDir(cwd) { // for a linked worktree: the main repository's .git
+// For a linked worktree: the main repository's .git. The agent can rewrite the `.git` file of its folder (and files below
+// the shared .git), so a pointer counts only when git's own record in the target points back to this very folder.
+export function gitCommonDir(cwd) {
   try {
     const gitFile = path.join(cwd, '.git');
-    if (!fs.statSync(gitFile).isFile()) return null;
+    if (!fs.lstatSync(gitFile).isFile()) return null;
     const dir = fs.readFileSync(gitFile, 'utf8').match(/^gitdir:\s*(.+)$/m)?.[1];
     if (!dir) return null;
-    const gd = path.resolve(cwd, dir.trim());
-    let common = gd;
-    try { common = path.resolve(gd, fs.readFileSync(path.join(gd, 'commondir'), 'utf8').trim()); } catch { /* not a linked worktree layout */ }
-    return real(common);
+    const own = fs.realpathSync(path.resolve(cwd, dir.trim()));
+    if (path.basename(path.dirname(own)) !== 'worktrees') return null;
+    const back = path.resolve(own, fs.readFileSync(path.join(own, 'gitdir'), 'utf8').trim());
+    if (fs.realpathSync(back) !== fs.realpathSync(gitFile)) return null;
+    const common = path.dirname(path.dirname(own));
+    return ['HEAD', 'objects', 'refs'].every((name) => fs.existsSync(path.join(common, name))) ? common : null;
   } catch { return null; }
 }
 
+const toolkitTasks = (env, home) => env.TOOLKIT_WORKDIR || path.join(home, '.local', 'share', 'agy', 'toolkit', 'tasks');
 export function jailContext(env = process.env, cwd = process.cwd()) {
   const home = env.HOME || os.homedir();
   const c = real(path.resolve(cwd));
-  const allow = [c, gitCommonDir(c), env.TOOLKIT_WORKDIR || path.join(home, '.local', 'share', 'agy', 'toolkit', 'tasks'), os.tmpdir(), '/tmp',
+  const allow = [c, gitCommonDir(c), toolkitTasks(env, home), os.tmpdir(), '/tmp',
     ...(env.VAST_JAIL_ALLOW || '').split(':').filter(Boolean)].filter(Boolean).map((p) => real(path.resolve(p)));
   const deny = ['/opt', '/proc', '/sys', path.join(home, '.claude'), path.join(home, '.config'), path.join(home, '.cache', 'agy'),
     ...(env.BOT_DATA_DIR ? [env.BOT_DATA_DIR] : []), ...(env.VAST_JAIL_DENY || '').split(':').filter(Boolean)].map((p) => real(path.resolve(p)));
@@ -106,7 +111,7 @@ export function evaluate(input, ctx = jailContext(process.env, input?.cwd || pro
     if (/\b(?:eval|source)\b|\|\s*(?:ba|z|da)?sh\b|base64\s+(?:-d|--decode)/.test(cmd)) return deny('indirect command execution is not allowed');
     for (const w of shellWords(cmd)) {
       if (!pathLike(w)) continue;
-      if (/^[\w.-]+$/.test(w) && !SECRET_BASENAME.test(w)) continue; // plain word or "a.b" is not a path
+      if (/^[\w.-]+$/.test(w) && w !== '..' && !SECRET_BASENAME.test(w)) continue; // plain word or "a.b" is not a path
       const why = denyPath(w, ctx);
       if (why) return deny(why);
     }
@@ -114,15 +119,36 @@ export function evaluate(input, ctx = jailContext(process.env, input?.cwd || pro
   return { allow: true };
 }
 
-// ---- (3) sandbox plan: what vast-sandbox.sh keeps visible / hides -------------------------------
-export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsDir, worktreesDir, inboxDir }) {
+// ---- (3) sandbox plan: what vast-sandbox.sh shows. Everything not listed is hidden or read-only -----
+const HOST_PRIVATE = ['/root', '/home', '/opt', '/srv', '/mnt', '/media', '/boot', '/etc/agy-bot', '/etc/orbit', '/etc/ssh', '/etc/letsencrypt', '/etc/ssl/private',
+  '/etc/wireguard', '/etc/docker', '/etc/kubernetes', '/var/lib', '/var/log', '/var/backups', '/var/spool', '/var/www'];
+// Command-line toolchains people install into their home. Folders that also hold logins (.cargo itself, .config) are left out.
+const HOME_TOOLS = ['.local/bin', '.local/lib', '.nvm', '.volta', '.bun/bin', '.deno/bin', '.cargo/bin', '.rustup', '.pyenv', '.npm-global', 'go/bin', '.cache/ms-playwright', '.gitconfig'];
+
+// Folders a program needs next to its binary: the link's folder, the real one, its lib/, and the package it belongs to.
+function programDirs(bin) {
+  let target;
+  try { target = fs.realpathSync(bin); } catch { return []; }
+  const dirs = [path.dirname(bin), path.dirname(target)];
+  if (path.basename(path.dirname(target)) === 'bin') dirs.push(path.join(path.dirname(target), '..', 'lib'));
+  const modules = target.lastIndexOf('/node_modules/');
+  if (modules > 0) dirs.push(target.slice(0, modules + '/node_modules'.length));
+  return dirs.map((d) => path.resolve(d));
+}
+// Claude Code names a project's session folder after its path.
+const sessionFolder = (home, cwd) => path.join(home, '.claude', 'projects', cwd.replace(/[^a-zA-Z0-9]/g, '-'));
+
+// stateDir: the jailed agent's own copy of ~/.claude and /tmp. The real ones hold other projects' sessions, settings whose
+// hooks run outside the jail, and sockets of the owner's programs.
+export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsDir, worktreesDir, inboxDir, stateDir, programs = [process.execPath], socket }) {
   const ctx = jailContext(env, cwd);
-  const keep = [...new Set([ctx.cwd, gitCommonDir(ctx.cwd), env.TOOLKIT_WORKDIR].filter(Boolean))];
-  const hideDirs = ['/opt', path.join(ctx.home, '.ssh'), path.join(ctx.home, '.aws'), path.join(ctx.home, '.gnupg'), path.join(ctx.home, '.kube'),
-    path.join(ctx.home, '.config'), path.join(ctx.home, '.docker'), projectsDir, worktreesDir, dataDir, botDir && path.join(botDir, 'data'),
-    ...(env.VAST_JAIL_DENY || '').split(':')].filter(Boolean);
-  const hideFiles = [path.join(ctx.home, '.netrc'), path.join(ctx.home, '.npmrc'), path.join(ctx.home, '.git-credentials'),
-    path.join(ctx.home, '.claude', '.credentials.json'), botDir && path.join(botDir, '.env')].filter(Boolean);
+  const exists = (p) => { try { fs.statSync(p); return true; } catch { return false; } };
+  const common = gitCommonDir(ctx.cwd);
+  const listed = (value) => (value || '').split(':').filter(Boolean).map((p) => real(path.resolve(p)));
+  const keep = [...new Set([ctx.cwd, common, toolkitTasks(env, ctx.home), ...listed(env.VAST_JAIL_ALLOW)].filter(Boolean))].filter(exists);
+  const hideDirs = [...new Set([...HOST_PRIVATE, ctx.home, '/tmp', projectsDir, worktreesDir, dataDir, botDir && path.join(botDir, 'data'), ...listed(env.VAST_JAIL_DENY)]
+    .filter(Boolean).filter(exists).map(real))];
+  const hideFiles = ['/etc/shadow', '/etc/shadow-', '/etc/gshadow', '/etc/gshadow-', '/etc/sudoers', env.VAST_ENV_FILE, botDir && path.join(botDir, '.env')].filter(Boolean);
   // Secret-named files inside the kept folders (e.g. a project's own .env): shallow scan, no node_modules/.git.
   const stack = keep.map((d) => [d, 0]);
   while (stack.length) {
@@ -135,8 +161,43 @@ export function sandboxPlan({ cwd, env = process.env, botDir, dataDir, projectsD
       else if (SECRET_BASENAME.test(e.name) && !SAFE_BASENAME.test(e.name)) hideFiles.push(full);
     }
   }
-  const exists = (p) => { try { fs.statSync(p); return true; } catch { return false; } };
   // The inbox usually sits inside a hidden folder: bring it back read-only (left as is when the project contains it).
   const readOnly = inboxDir && !keep.some((k) => inside(real(inboxDir), k)) ? [inboxDir].filter(exists) : [];
-  return { keep: keep.filter(exists), readOnly, hideDirs: hideDirs.filter(exists), hideFiles: hideFiles.filter(exists) };
+  const covered = (p) => hideDirs.some((d) => inside(p, d));
+  // The guard hook and the tools bridge run from the bot's code inside the sandbox; without them every tool call is refused.
+  const code = botDir ? ['scripts', 'src', 'package.json'].map((name) => path.join(botDir, name)) : [];
+  const runtime = [...new Set([...code, ...HOME_TOOLS.map((name) => path.join(ctx.home, name)), ...programs.flatMap(programDirs), ...(socket ? [socket] : [])])]
+    .filter((p) => exists(p) && covered(p) && !keep.some((k) => inside(p, k)));
+  const state = stateDir ? [[path.join(stateDir, 'tmp'), '/tmp'], [path.join(stateDir, 'claude'), path.join(ctx.home, '.claude')],
+    [path.join(stateDir, 'claude.json'), path.join(ctx.home, '.claude.json')], [sessionFolder(ctx.home, ctx.cwd), sessionFolder(ctx.home, ctx.cwd)]].filter(([from]) => exists(from)) : [];
+  // Git runs commands named in these files. Another, unsandboxed git (the owner's, another agent's) must not find the
+  // jailed agent's version there; a mount point can be neither rewritten nor swapped for another file.
+  const gitDir = common || path.join(ctx.cwd, '.git');
+  const own = common ? (() => { try { return real(path.resolve(ctx.cwd, fs.readFileSync(path.join(ctx.cwd, '.git'), 'utf8').match(/^gitdir:\s*(.+)$/m)[1].trim())); } catch { return null; } })() : null;
+  const gitFiles = [path.join(gitDir, 'config'), path.join(gitDir, 'config.worktree'), path.join(gitDir, 'hooks'),
+    ...(common ? [path.join(ctx.cwd, '.git')] : []), ...(own ? ['commondir', 'gitdir', 'config.worktree'].map((name) => path.join(own, name)) : [])].filter(exists);
+  const outside = hideDirs.filter((d) => !keep.some((k) => inside(d, k)));
+  const within = hideDirs.filter((d) => keep.some((k) => inside(d, k) && d !== k) && !keep.some((k) => inside(k, d)));
+  const short = (a, b) => a.length - b.length; // a parent before what is inside it
+  const steps = [
+    ...outside.filter((d) => !outside.some((o) => o !== d && inside(d, o))).map((d) => ['hide', d]),
+    ...state.map(([from, to]) => ['rw', from, to]),
+    ...runtime.sort(short).map((p) => ['ro', p]),
+    ...[...keep].sort(short).map((p) => ['rw', p]),
+    ...(!common && exists(gitDir) && fs.statSync(gitDir).isDirectory() ? [['rw', gitDir]] : []),
+    ...within.sort(short).map((d) => ['hide', d]),
+    ...readOnly.map((p) => ['ro', p]),
+    ...gitFiles.map((p) => ['ro', p]),
+    ...[...new Set(hideFiles)].filter((f) => exists(f) && (!covered(f) || keep.some((k) => inside(f, k)))).map((f) => ['mask', f]),
+  ];
+  return { keep, readOnly, hideDirs, hideFiles: hideFiles.filter(exists), steps };
+}
+
+// The jailed agent's own folders, created once with owner-only rights.
+export function prepareSandboxState(stateDir, { env = process.env, cwd }) {
+  const home = env.HOME || os.homedir();
+  for (const dir of [stateDir, toolkitTasks(env, home), path.join(stateDir, 'tmp'), path.join(stateDir, 'claude'), sessionFolder(home, real(path.resolve(cwd)))]) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const config = path.join(stateDir, 'claude.json');
+  if (!fs.existsSync(config)) fs.writeFileSync(config, '{}\n', { mode: 0o600 });
+  return stateDir;
 }

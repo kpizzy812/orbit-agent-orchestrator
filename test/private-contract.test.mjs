@@ -134,7 +134,9 @@ test('secrets named by the owner rule, outside paths, symlinks and bad input are
     fs.mkdirSync(path.join(s.vault, '.git'));
     fs.writeFileSync(path.join(s.vault, '.git', 'config'), 'x');
     fs.writeFileSync(path.join(s.vault, 'big.bin'), Buffer.alloc(3_000_000, 1));
-    for (const [code, files] of [['outside', [path.join(s.base, 'outside.txt')]], ['outside', ['link.txt']], ['bad-input', ['missing.txt']]]) {
+    fs.mkdirSync(path.join(s.vault, '.ssh'));
+    fs.writeFileSync(path.join(s.vault, '.ssh', 'id_ed25519'), 'key');
+    for (const [code, files] of [['secret', ['.env']], ['secret', ['./src/../.env']], ['secret', ['.ssh/id_ed25519']], ['outside', [path.join(s.base, 'outside.txt')]], ['outside', ['link.txt']], ['bad-input', ['missing.txt']]]) {
       await assert.rejects(s.contract.call(s.route, args({ files })), error => error.code === code, `${code}: ${files}`);
     }
     for (const name of ['../escape.js', '/abs.js']) {

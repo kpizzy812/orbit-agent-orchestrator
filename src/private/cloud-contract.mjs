@@ -86,6 +86,7 @@ export function collectInputs({ task, files = [], snippets = [], workdir }) {
     try { real = fs.realpathSync(path.resolve(root, item)); } catch { throw fail('bad-input', t('File not found: {name}', { name: item.slice(0, 80) })); }
     if (!inside(real, root)) throw fail('outside', t('Only files inside the current working folder may be sent: {name}', { name: item.slice(0, 80) }));
     const st = fs.statSync(real);
+    if (secretLooking(real)) throw fail('secret', t('Secret-looking files are never sent to the contractor: {name}', { name: item.slice(0, 80) }));
     if (st.isDirectory()) addTree(real);
     else if (st.isFile()) addFile(cleanName(path.relative(root, real)), real);
     else throw fail('bad-input', t('Not a regular file: {name}', { name: item.slice(0, 80) }));

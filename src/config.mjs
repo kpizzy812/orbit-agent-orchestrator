@@ -1,6 +1,6 @@
 import { validFishVoiceId } from './voice/fish-tts.mjs';
 import { configuredPostChannel } from './bot/telegram-post.mjs';
-import { parseSubscriptions } from './agents/claude-pool.mjs';
+import { parsePriority, parseSubscriptions } from './agents/claude-pool.mjs';
 import fs from 'node:fs';
 import { locale, t } from './i18n.mjs';
 import path from 'node:path';
@@ -43,6 +43,6 @@ export function configErrors(env, registry, lang = locale(env)) {
   if (env.RTC_PIPER_DIR && ![env.RTC_PYTHON, env.RTC_ESPEAK, env.RTC_PIPER_DIR].every(validDirectory)) {
     errors.push(tr('Piper: absolute paths RTC_PYTHON, RTC_ESPEAK and RTC_PIPER_DIR are required'));
   }
-  errors.push(...parseSubscriptions(env).errors);
+  errors.push(...parseSubscriptions(env).errors, ...parsePriority(env).errors);
   return errors;
 }

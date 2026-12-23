@@ -56,7 +56,7 @@ import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parsePriority, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
 import { sandboxPlan } from '../toolkit/jail.mjs';
@@ -445,12 +445,13 @@ const cloudContract = createCloudContract({
 });
 process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console.error('state flush failed:', err.message); } });
 
-// Several Claude subscriptions: sessions are balanced by load and pinned to the account they started on.
+// Several Claude subscriptions: sessions are balanced by load (or follow CLAUDE_SUB_PRIORITY) and pinned to the account they started on.
 // Client workers always use their own single login.
 const claudeSubs = CLIENT ? { subs: parseSubscriptions({}).subs, errors: [] } : parseSubscriptions(ENV);
-for (const error of claudeSubs.errors) console.error(`Claude subscriptions: ${error}`);
+const claudePriority = CLIENT ? { priority: [], errors: [] } : parsePriority(ENV, claudeSubs.subs);
+for (const error of [...claudeSubs.errors, ...claudePriority.errors]) console.error(`Claude subscriptions: ${error}`);
 const claudePool = createClaudePool({
-  subs: claudeSubs.subs, getState: () => state, save: () => saveState(), homeDir: HOME,
+  subs: claudeSubs.subs, priority: claudePriority.priority, getState: () => state, save: () => saveState(), homeDir: HOME,
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
 startAgentFileSocket();
@@ -2485,11 +2486,21 @@ async function subscriptionUsageText() {
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
     const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
     const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
-    return (live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900);
+    const order = claudePool.priority();
+    const accounts = !claudePool.multi ? '' : `\n\n${order.length ? t('🔑 New Claude sessions: {order}', { order: order.join(' → ') }) : t('🔑 New Claude sessions: balanced by load')}`;
+    return `${(live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900 - accounts.length)}${accounts}`;
   }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
 }
-const usageButtons = () => ({ inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
+// Which Claude account new sessions spend first; applies at once and is kept in the state.
+const priorityButtons = () => {
+  if (!claudePool.multi) return [];
+  const first = claudePool.priority()[0] || null;
+  const button = (id, label) => ({ text: `${id === first ? '✅ ' : ''}${label}`, callback_data: `subprio:${id || ''}` });
+  const buttons = [...claudePool.subs.map((s) => button(s.id, t('{id} first', { id: s.id }))), button(null, t('⚖️ By load'))];
+  return Array.from({ length: Math.ceil(buttons.length / 3) }, (_, i) => buttons.slice(i * 3, i * 3 + 3));
+};
+const usageButtons = () => ({ inline_keyboard: [...priorityButtons(), [{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
 
 // GPT-Live minutes and spend for /usage (HTML-escaped lines, empty when GPT-Live was never configured or used).
 function liveUsageHtml() {
@@ -5175,6 +5186,14 @@ async function handleCallback(cq) {
 
   if (data === 'usage') {
     await answer();
+    await editOrSend({ text: await subscriptionUsageText(), reply_markup: usageButtons() });
+    return;
+  }
+
+  if (data.startsWith('subprio:')) {
+    const id = data.slice('subprio:'.length) || null;
+    if (!claudePool.multi || !claudePool.prefer(id)) { await answer(t('This account is no longer configured')); return; }
+    await answer(id ? t('New Claude sessions go to {id} first', { id }) : t('New Claude sessions are balanced by load'));
     await editOrSend({ text: await subscriptionUsageText(), reply_markup: usageButtons() });
     return;
   }

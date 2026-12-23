@@ -122,6 +122,10 @@ When a Claude session ends with "You've hit your 5-hour limit · resets 4:20pm (
 
 If the reset time cannot be read (no time zone in the text), the bot assumes 5 hours plus a margin and the probe corrects it. Variables: `LIMIT_AUTORESUME=0` (off), `LIMIT_WAVE_SIZE`, `LIMIT_WAVE_PAUSE_MIN`, `LIMIT_WAVE_MAX_UTIL`. Other agents (Codex, Gemini) use the same queue and the reset time from their text, but have no probe: they resume on the clock. There is no switch to another agent.
 
+### Which Claude account is spent first
+
+With several `CLAUDE_SUBSCRIPTIONS` new sessions go to the least busy account. `CLAUDE_SUB_PRIORITY=second,default` spends them in order instead: a new session goes to the first account of the list that has not hit its limit, and to the next one only while the previous ones are exhausted; accounts not listed come last. The buttons under `/usage` do the same without a restart; the choice is saved in `state.json` and overrides the variable. Sessions that already run keep their account.
+
 ### Usage accounting and forecast
 
 Every Claude run appends one line to `<data>/usage/ledger.jsonl` (kept 45 days, mode 600): input, output, cache-read and cache-write tokens and the cost per model family, effort, project, session, task id, task type (from the title and project by simple rules, the title itself is not stored), time, and the 5-hour / weekly window readings the CLI reported. The limit probe is recorded as well (type `probe`).

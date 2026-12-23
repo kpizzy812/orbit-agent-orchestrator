@@ -1,10 +1,13 @@
-// A pool of Claude Code subscriptions: new sessions go to the least-loaded account, a session stays on the
-// account it started on, and an account that hit its usage limit is skipped until its reset time.
+// A pool of Claude Code subscriptions: new sessions go to the least-loaded account (or to the first available one of
+// the priority list), a session stays on the account it started on, and an account that hit its usage limit is
+// skipped until its reset time.
 //
 // Configuration (.env, literal KEY=value):
 //   CLAUDE_SUBSCRIPTIONS=work,personal        ids, comma-separated ([a-z0-9_-], up to 24 characters)
 //   CLAUDE_SUB_<ID>_CONFIG_DIR=/abs/path      separate CLAUDE_CONFIG_DIR (log in once with: CLAUDE_CONFIG_DIR=<dir> claude /login)
 //   CLAUDE_SUB_<ID>_OAUTH_TOKEN=...           or a long-lived token from `claude setup-token`
+//   CLAUDE_SUB_PRIORITY=personal,work         optional: spend the accounts in this order, the next one only while the
+//                                             previous ones are exhausted; accounts not listed come last
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -37,6 +40,17 @@ export function parseSubscriptions(env = {}) {
   return { subs, errors };
 }
 
+// CLAUDE_SUB_PRIORITY -> { priority, errors }; unknown and repeated ids are reported and ignored.
+export function parsePriority(env = {}, subs = parseSubscriptions(env).subs) {
+  const priority = [], errors = [];
+  for (const id of String(env.CLAUDE_SUB_PRIORITY || '').split(',').map(s => s.trim()).filter(Boolean)) {
+    if (!subs.some(s => s.id === id)) errors.push(`CLAUDE_SUB_PRIORITY: ${ID.test(id) ? `unknown id ${id}` : 'invalid id'}`);
+    else if (priority.includes(id)) errors.push(`CLAUDE_SUB_PRIORITY: duplicate id ${id}`);
+    else priority.push(id);
+  }
+  return { priority, errors };
+}
+
 // Environment for one CLI process on the given subscription. `base` already holds the ambient credentials.
 export function applySubscription(base, sub) {
   const e = { ...base };
@@ -58,8 +72,9 @@ export function sessionFileExists(configDir, convId, fsApi = fs) {
   } catch { return false; }
 }
 
-// state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n } lives in the bot state.
-export function createClaudePool({ subs, getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
+// state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n, priority?: [subId] } lives in the bot
+// state. A stored priority (set with the /usage buttons) overrides the configured one; [] means balance by load.
+export function createClaudePool({ subs, priority = [], getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
   const list = subs.length ? subs : [{ id: DEFAULT_ID, configDir: null, token: null }];
   const byId = new Map(list.map(s => [s.id, s]));
   const leases = new Map(); // lease -> sub id; in-flight processes (in memory only, they die with the bot)
@@ -88,9 +103,16 @@ export function createClaudePool({ subs, getState, save = () => {}, now = Date.n
     return (hits.find(s => s.id === DEFAULT_ID) || hits[0] || null)?.id || null;
   }
 
+  const priorityOrder = () => {
+    const saved = store().priority;
+    return [...new Set(Array.isArray(saved) ? saved : priority)].filter(id => byId.has(id));
+  };
+
   function pickNew() {
     const s = store();
     const open = list.filter(x => !exhaustedUntil(x.id));
+    const preferred = priorityOrder().find(id => open.some(x => x.id === id));
+    if (preferred) return { sub: byId.get(preferred), allExhausted: false };
     const pool = open.length ? open : [...list].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id)).slice(0, 1);
     const min = Math.min(...pool.map(x => loadOf(x.id)));
     const tied = pool.filter(x => loadOf(x.id) === min);
@@ -174,6 +196,16 @@ export function createClaudePool({ subs, getState, save = () => {}, now = Date.n
       return true;
     },
     exhaustedUntil,
+
+    // Order in which new sessions spend the accounts; [] = balance by load. Existing sessions keep their account.
+    priority: priorityOrder,
+    // Put one account first (the others keep their order behind it); null = balance by load. Saved in the state.
+    prefer(id) {
+      if (id !== null && !byId.has(id)) return false;
+      store().priority = id === null ? [] : [...new Set([id, ...priorityOrder(), ...list.map(x => x.id)])];
+      save();
+      return true;
+    },
 
     // Status view. Never includes tokens or folders.
     snapshot() {

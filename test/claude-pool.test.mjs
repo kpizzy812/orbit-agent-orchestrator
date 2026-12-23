@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applySubscription, createClaudePool, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parsePriority, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
 import { configErrors } from '../src/config.mjs';
 
 const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
@@ -220,4 +220,60 @@ test('limitFor: read-only view of the account a session would use and its limit'
   assert.deepEqual(pool.limitFor({ convId: null }), { subId: 'b', until: T0 + H }); // frees up first
   assert.equal(state.claudePool.cursor, cursor, 'a peek does not move the round robin');
   assert.equal(Object.keys(state.claudePool.pins).length, 1);
+});
+
+test('priority: new sessions go to the first available account, the next one only while it is exhausted', () => {
+  const { pool, tick } = make(['a', 'b', 'c'], { opts: { priority: ['b', 'a'] } });
+  const held = Array.from({ length: 5 }, () => pool.acquire());
+  assert.deepEqual(held.map(l => l.sub.id), ['b', 'b', 'b', 'b', 'b'], 'load does not matter');
+  pool.markExhausted('b', T0 + 2 * H);
+  assert.equal(pool.acquire().sub.id, 'a');
+  pool.markExhausted('a', T0 + 3 * H);
+  const last = pool.acquire();
+  assert.equal(last.sub.id, 'c', 'an account outside the list comes last');
+  assert.equal(last.allExhausted, false);
+  pool.markExhausted('c', T0 + 4 * H);
+  assert.equal(pool.acquire().allExhausted, true);
+  tick(2 * H + 1);
+  assert.equal(pool.acquire().sub.id, 'b', 'back to the first one after its reset');
+});
+
+test('priority does not move pinned sessions', () => {
+  const { pool } = make(['a', 'b'], { opts: { priority: ['b'] }, state: { claudePool: { pins: { 'c-1': 'a' }, exhausted: {}, cursor: 0 } } });
+  const l = pool.acquire({ convId: 'c-1' });
+  assert.deepEqual([l.sub.id, l.how], ['a', 'pinned']);
+  assert.equal(pool.pinnedTo('c-1'), 'a');
+});
+
+test('priority set by a button is saved, survives a restart, overrides the configuration and can be turned off', () => {
+  const first = make(['a', 'b', 'c'], { opts: { priority: ['b', 'a'] } });
+  assert.deepEqual(first.pool.priority(), ['b', 'a']);
+  assert.equal(first.pool.prefer('nope'), false);
+  assert.equal(first.pool.prefer('c'), true);
+  assert.deepEqual(first.pool.priority(), ['c', 'b', 'a']);
+  assert.ok(first.saves.n > 0);
+  const again = make(['a', 'b', 'c'], { opts: { priority: ['b', 'a'] }, state: JSON.parse(JSON.stringify(first.state)) });
+  assert.equal(again.pool.acquire().sub.id, 'c');
+  assert.equal(again.pool.prefer(null), true);
+  assert.deepEqual(again.pool.priority(), []);
+  assert.deepEqual([0, 1].map(() => again.pool.acquire().sub.id).sort(), ['a', 'b'], 'balanced by load again');
+  const gone = make(['a', 'b'], { state: { claudePool: { pins: {}, exhausted: {}, cursor: 0, priority: ['c', 'b'] } } });
+  assert.deepEqual(gone.pool.priority(), ['b'], 'a removed account is ignored');
+});
+
+test('CLAUDE_SUB_PRIORITY is validated against the configured accounts', () => {
+  const env = { CLAUDE_SUBSCRIPTIONS: 'default,second', CLAUDE_SUB_PRIORITY: ' second,default,other,second,Bad Id' };
+  assert.deepEqual(parsePriority(env), { priority: ['second', 'default'], errors: ['CLAUDE_SUB_PRIORITY: unknown id other', 'CLAUDE_SUB_PRIORITY: duplicate id second', 'CLAUDE_SUB_PRIORITY: invalid id'] });
+  assert.deepEqual(parsePriority({}), { priority: [], errors: [] });
+  assert.ok(configErrors({ BOT_TOKEN: 'x', ...env }, { getExact: () => ({}) }).includes('CLAUDE_SUB_PRIORITY: unknown id other'));
+});
+
+test('priority is wired: the gateway passes the variable to the worker, /usage has the buttons', async () => {
+  const { readFileSync } = await import('node:fs');
+  const read = p => readFileSync(new URL(p, import.meta.url), 'utf8');
+  assert.match(read('../src/gateway/gateway.mjs'), /'CLAUDE_SUB_PRIORITY'\]\.filter\(k=>process\.env\[k\]\)/);
+  const bot = read('../src/bot/bot.mjs');
+  assert.match(bot, /priority: claudePriority\.priority/);
+  assert.match(bot, /usageButtons = \(\) => \(\{ inline_keyboard: \[\.\.\.priorityButtons\(\)/);
+  assert.match(bot, /data\.startsWith\('subprio:'\)[\s\S]{0,160}claudePool\.prefer\(id\)/);
 });

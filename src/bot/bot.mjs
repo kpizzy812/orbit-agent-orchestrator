@@ -77,6 +77,7 @@ import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs'
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
+import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, sweepWorktrees, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir } from '../agents/git-workspaces.mjs';
@@ -6510,6 +6511,22 @@ const updateChecker = createUpdateChecker({
   },
 });
 updateChecker.start();
+// Claude Code CLI: daily version check, update at service start with rollback; off with ORBIT_CLI_UPDATE=off.
+const cliUpdateMode = String(ENV.ORBIT_CLI_UPDATE || '').trim().toLowerCase();
+createCliUpdater({
+  bin: findBinary(ENV.CLAUDE_BIN || 'claude'), env: { ...ENV, PATH: SEARCH_PATH },
+  enabled: cliUpdateMode !== 'off' && (!WORKER_MODE || ADMIN_MODE), install: cliUpdateMode !== 'notify',
+  store: (state.cliUpdate ||= {}), save: saveState,
+  notify: async ({ installed, latest, models, kind, failed }) => {
+    const sent = await tgSend(OWNER_ID, 0, [
+      t('⚙️ Claude Code {latest} is available (installed: {installed}).', { latest, installed }),
+      models.length && t('New models: {models}.', { models: models.join(', ') }),
+      failed ? t('The automatic update failed, the previous version keeps working.')
+        : kind === 'native' ? t('It will be installed at the next service restart.') : t('Update it on the server the way it was installed.'),
+    ].filter(Boolean).join('\n'));
+    if (!sent) throw new Error('not delivered');
+  },
+}).start();
 function startTma() {
   if (!TMA_URL) return;
   const refreshProfile = () => tg('getMe').then(me => { botProfile = me; }).catch(() => {});

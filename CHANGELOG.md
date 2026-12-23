@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Fixed
+- The `opus` and `sonnet` aliases point to Claude Opus 5.6 and Sonnet 5.6.
+- A Claude Code CLI that falls behind no longer goes unnoticed: a daily version check sends the owner one message when a release brings new models or the CLI stays behind for over a week, and a native install is updated at service start, with rollback to the previous version if the new one does not start (`ORBIT_CLI_UPDATE=notify|off`).
 - Worker metrics (`ui.latency`, `ui.slow`, `tg.rate`) are written to stderr, the only worker stream the gateway forwards to the journal; they were lost on stdout.
 
 ### Added

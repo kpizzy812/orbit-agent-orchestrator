@@ -189,6 +189,7 @@ Everything lives in `.env` (see the commented [`.env.example`](.env.example)); `
 | `CLAUDE_EXTRA_ARGS`, `GEMINI_EXTRA_ARGS`, `CODEX_EXTRA_ARGS` | extra CLI flags, e.g. permission modes |
 | `TMA_URL`, `TMA_HOST`, `TMA_PORT` | optional Mini App (binds `127.0.0.1` by default) |
 | `ORBIT_UPDATE_CHECK` | `off` disables the update check (default: on) |
+| `ORBIT_CLI_UPDATE` | Claude Code CLI: a native install is updated at service start (rolled back if the new version does not start); `notify` only tells you, `off` disables the check |
 | `ORBIT_UPDATE_REPO` | `owner/name` of the repository to check for releases (default: upstream Orbit) |
 
 **Update notices.** At start and once a day the bot reads the latest GitHub Release of the upstream repository and, if it is newer than your `package.json` version, sends you one Telegram message per version (what's new, link, how to update) and shows a banner in the Mini App. It is one anonymous `GET` to the public API: nothing about your installation is sent, failures are ignored. To update: `git pull --ff-only && npm ci`, then restart the service (or `docker compose up -d --build`). Turn it off with `ORBIT_UPDATE_CHECK=off`. Maintainers: [docs/releasing.md](docs/releasing.md).

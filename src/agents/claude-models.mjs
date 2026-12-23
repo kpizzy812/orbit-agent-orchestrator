@@ -2,8 +2,8 @@
 // (and move the alias in CLAUDE_ALIASES when an alias starts pointing to it).
 export const CLAUDE_ALIASES = {
   fable: 'claude-fable-5-2',
-  opus: 'claude-opus-5-5',
-  sonnet: 'claude-sonnet-5-5',
+  opus: 'claude-opus-5-6',
+  sonnet: 'claude-sonnet-5-6',
   haiku: 'claude-haiku-5-5',
 };
 

@@ -103,6 +103,18 @@ test('doctor verifies selected CLI and Telegram without sending messages or logg
   assert.doesNotMatch(logs.join(''),/secret/);
 });
 
+test('doctor says when an agent would run without any permission checks', async t => {
+  const { env, dir, logs, log } = fixture(t);
+  const cli = path.join(dir,'claude');
+  fs.writeFileSync(cli,'#!/bin/sh\nexit 1\n',{mode:0o700});
+  Object.assign(env,{CLAUDE_BIN:cli, BOT_TOKEN:''});
+  await doctor({...env, CLAUDE_EXTRA_ARGS:' '},{log,auth:()=>true});
+  assert.match(logs.join('\n'),/^! CLAUDE_EXTRA_ARGS is empty: claude runs every command without asking \(--dangerously-skip-permissions\)/m);
+  logs.length = 0;
+  await doctor({...env, CLAUDE_EXTRA_ARGS:'--permission-mode acceptEdits'},{log,auth:()=>true});
+  assert.doesNotMatch(logs.join('\n'),/CLAUDE_EXTRA_ARGS/);
+});
+
 function copyApp(dir) {
   fs.mkdirSync(path.join(dir,'scripts'));
   for (const name of ['package.json', 'scripts/setup.mjs', 'scripts/doctor.mjs']) {

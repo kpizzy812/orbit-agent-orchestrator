@@ -2,6 +2,7 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, writeFi
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { data, locale, t } from '../i18n.mjs';
+import { redact } from '../redact.mjs';
 
 export const SOUL_MODES = Object.freeze(['work', 'chill']);
 export const DEFAULT_SOUL_MODE = 'work';
@@ -24,7 +25,6 @@ const modeDirective = (mode, env) => (mode === 'chill'
   ? t('Chill (chill): relaxed talk as equals about ideas, music and life. Do not push tasks or statuses.', undefined, env)
   : t('Cofounder (work): to the point, about product, decisions, risks and verifying results.', undefined, env));
 
-const SECRET_RE = /(?:Bearer\s+|(?:token|secret|password|passwd|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s]+)|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA)[^\s]+|\b\d{6,12}:[\w-]{30,}/gi;
 const voiceForbidden = env => data('soul.voiceForbidden', /(?:lesson|memory|reflection)\p{L}*/giu, env);
 
 export function isSoulMode(value) {
@@ -59,11 +59,10 @@ export function truncateSafe(text, limit) {
 export function sanitizeSoulText(raw) {
   if (typeof raw !== 'string' || !raw) return '';
   if (raw.includes('\u0000') || /-----BEGIN [^\n]*KEY-----/.test(raw)) return '';
-  const cleaned = raw
+  const cleaned = redact(raw
     .replace(/^\uFEFF/, '')
     .replace(/\r\n?/g, '\n')
-    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
-    .replace(SECRET_RE, '[hidden]')
+    .replace(/[\u0001-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, ''))
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

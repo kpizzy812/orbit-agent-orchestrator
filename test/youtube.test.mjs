@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { parseVideoId, vttToText, friendlyError, youtubeSearch, youtubeFetch } from '../src/agents/youtube.mjs';
 
 test('parseVideoId accepts only single YouTube videos', () => {
@@ -21,4 +24,14 @@ test('bot-check errors explain what the owner must provide', () => {
 test('inputs are validated before any process starts', async () => {
   await assert.rejects(youtubeSearch({ query: '' }));
   await assert.rejects(youtubeFetch({ url: 'https://example.com/x' }));
+});
+
+test('a yt-dlp.conf in the project folder is not read', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'yt-'));
+  t.after(() => { delete process.env.YT_DLP_BIN; fs.rmSync(dir, { recursive: true, force: true }); });
+  const bin = path.join(dir, 'yt-dlp');
+  fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s\\n' "$@" > ${dir}/args\nexit 1\n`, { mode: 0o755 });
+  process.env.YT_DLP_BIN = bin;
+  await assert.rejects(youtubeSearch({ query: 'x' }));
+  assert.equal(fs.readFileSync(path.join(dir, 'args'), 'utf8').split('\n')[0], '--ignore-config');
 });

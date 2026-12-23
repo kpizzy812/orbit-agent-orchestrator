@@ -8,7 +8,7 @@ import { validateArgs } from '../src/toolkit/mcp-lite.mjs';
 import { htmlToMarkdown } from '../src/toolkit/html2md.mjs';
 import { sliceAt, hardCap } from '../src/toolkit/limits.mjs';
 import { createWorkspace } from '../src/toolkit/workspace.mjs';
-import { loadProxies, createProxyPool, redactProxy } from '../src/toolkit/net.mjs';
+import { httpGet, loadProxies, createProxyPool, redactProxy } from '../src/toolkit/net.mjs';
 import { webSearch, pickProvider } from '../src/toolkit/search.mjs';
 import { toolkitMcpServers } from '../src/toolkit/config.mjs';
 
@@ -68,6 +68,12 @@ test('proxy list: env + file, rotation, cooldown, credentials redacted', () => {
   assert.equal(pool.next(), 'http://b:2');
   assert.equal(redactProxy('socks5://u:p@h:1'), 'socks5://***@h:1');
   assert.equal(createProxyPool({}).next(), null);
+});
+
+test('with proxies configured a request never goes out directly', async () => {
+  const pool = createProxyPool({ TOOLKIT_PROXIES: 'http://127.0.0.1:9' });
+  pool.markBad('http://127.0.0.1:9');
+  await assert.rejects(httpGet('http://127.0.0.1:9/direct', { pool }), /No working proxy/);
 });
 
 test('search: provider choice and normalized results (mocked backends)', async () => {

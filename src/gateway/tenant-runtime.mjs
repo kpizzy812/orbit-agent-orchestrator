@@ -34,6 +34,15 @@ export function needsRecovery(user, run = execFileSync) {
   } catch { return false; }
 }
 
+// Send one IPC message. A client can stop its own worker process (same Unix user): the pipe fills up and the send
+// callback never comes. timeout 0: wait (the trusted admin worker may be busy for long).
+export function deliver(child, message, timeout) {
+  return new Promise((resolve, reject) => {
+    const timer = timeout ? setTimeout(() => reject(Object.assign(Error('Worker does not read its messages'), { stalled: true })), timeout) : null;
+    child.send(message, error => { clearTimeout(timer); if (error) reject(error); else resolve(); });
+  });
+}
+
 // Keep at most one outstanding readiness request per process. Never dispatch by a
 // tenant-supplied ID, and never accept messages from an earlier process incarnation.
 export function requestStatus(child, timeout = 4000) {

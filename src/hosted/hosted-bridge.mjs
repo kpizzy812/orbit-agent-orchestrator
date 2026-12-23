@@ -52,7 +52,7 @@ export function createHostedBridge({ hub, telegram, download, tenants, publicUrl
     try { enrollment = hub.createEnrollment(String(id)); }
     catch (e) { return say(id, e.code === 'limit' ? t('The server limit was reached. Run /disconnect first.') : t('Could not create a connection code.')); }
     // The code is shown once and never logged. A new /connect invalidates it; the message is deleted on expiry.
-    const line = `curl -fsSL ${publicUrl}/install.sh | sh -s -- ${enrollment.code}`;
+    const line = `curl -fsSL ${publicUrl}/install.sh | ORBIT_ENROLL_CODE=${enrollment.code} sh`;
     const sent = await say(id, [
       t('<b>Connecting your server</b>'),
       t('Run this on the VPS as a regular user (Node.js 22+):'),

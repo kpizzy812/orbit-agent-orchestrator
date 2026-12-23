@@ -6,6 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { t } from '../i18n.mjs';
+import { git as safeGit } from './safe-git.mjs';
 import { AUTO_TOPIC_BRANCH } from '../brand.mjs';
 import {
   assertDiskRoom, isMergedIntoDefault, isRegenerable, nameList, registeredWorktree, usedByProcess, worktreeIdleMs, worktreeList, worktreesRoot,
@@ -15,9 +16,8 @@ const run = promisify(execFile);
 const fsp = fs.promises;
 const MIN = 60_000;
 // --no-optional-locks: a status check must not rewrite the index, its mtime is what "idle" is measured by.
-async function git(cwd, args, timeout = MIN) {
-  const { stdout } = await run('git', ['--no-optional-locks', '-C', cwd, ...args], { encoding: 'utf8', timeout, maxBuffer: 64 * 1024 * 1024 });
-  return stdout;
+function git(cwd, args, timeout = MIN) {
+  return safeGit(cwd, args, { timeout, maxBuffer: 64 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } });
 }
 const gitError = (err) => String(err.stderr || err.message).trim().slice(-300);
 const lstat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
@@ -89,6 +89,10 @@ export async function inspectWorktree(base, dir) {
       if (lstat(path.join(dir, name))?.isSymbolicLink() || (main && await sameAsMain(dir, main, rel))) continue;
       local.push(rel);
     }
+    // Submodule contents are not inspected (that would run git with the submodule's own config), so they block removal.
+    const submodule = (await git(dir, ['ls-files', '--stage', '-z'])).split('\0').filter((l) => l.startsWith('160000 '))
+      .map((l) => l.slice(l.indexOf('\t') + 1)).find((p) => fs.existsSync(path.join(dir, p, '.git')));
+    if (submodule) return { state: 'local', reason: t('there is a checked-out submodule: {name}', { name: submodule }) };
     if (local.length) return { state: 'local', reason: t('there are ignored files that cannot be restored automatically: {names}', { names: nameList(local) }) };
     if (!fs.readFileSync(path.join(admin, 'HEAD'), 'utf8').startsWith('ref: ') &&
         !(await git(dir, ['for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/heads', 'refs/remotes', 'refs/tags'])).trim()) {

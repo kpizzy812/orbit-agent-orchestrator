@@ -1,12 +1,12 @@
 import { voiceApprovals } from '../voice/voice-approval.mjs';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
+import { redact } from '../redact.mjs';
 
 const DAY = 86400000;
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 // A short owner-facing reason without tokens, paths' secrets or stack traces.
-const clip = value => String(value)
-  .replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi,'[hidden]')
+const clip = value => redact(value)
   .replace(/[\p{Cc}\p{Cf}]+/gu,' ').trim().slice(0,200);
 const pick = read => { try { const v = read(); return typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint' ? clip(v) : ''; } catch { return ''; } };
 // Never empty: a missing, blank, non-string or "undefined"/"[object Object]" message becomes 'Unknown error'.

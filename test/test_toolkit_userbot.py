@@ -1,6 +1,13 @@
+import http.client
+import json
 import os
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -168,6 +175,57 @@ class MultiAccountTests(unittest.TestCase):
         self.assertFalse(mod.token_ok('Bearer wrong', 'x' * 30))
         self.assertFalse(mod.token_ok(None, 'x' * 30))
         self.assertFalse(mod.token_ok('Bearer ', ''))
+
+
+class HttpServerTests(unittest.TestCase):
+    TOKEN = 'x' * 30
+
+    def serve(self, **env):
+        sys.modules.pop('tg_mcp', None)
+        mod = __import__('tg_mcp')
+        srv = mod.http_server({'TG_MCP_TOKEN': self.TOKEN, 'TG_MCP_PORT': '0', **env}, call=lambda msg: {'echo': msg})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        return srv.server_address[1]
+
+    def raw(self, port, head):
+        """Send only the headers and wait for the answer: a server that wants the body first would time out here."""
+        with socket.create_connection(('127.0.0.1', port), timeout=5) as conn:
+            conn.sendall(('\r\n'.join(['POST /mcp HTTP/1.1', 'Host: x', *head]) + '\r\n\r\n').encode())
+            data = b''
+            while chunk := conn.recv(4096):  # the server must also close: the unread body is not a next request
+                data += chunk
+        return data.split(b'\r\n')[0].decode()
+
+    def test_a_stranger_cannot_make_the_server_wait_for_a_body(self):
+        port = self.serve()
+        self.assertIn(' 401 ', self.raw(port, [f'Content-Length: {10 ** 6}']))
+        self.assertIn(' 401 ', self.raw(port, ['Content-Length: -1', 'Authorization: Bearer wrong']))
+        auth = f'Authorization: Bearer {self.TOKEN}'
+        self.assertIn(' 400 ', self.raw(port, [auth, 'Content-Length: -1']))
+        self.assertIn(' 413 ', self.raw(port, [auth, f'Content-Length: {10 ** 8}']))
+
+    def test_the_owner_token_works_and_the_connection_is_reused(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.serve(), timeout=5)
+        self.addCleanup(conn.close)
+        for i in range(2):
+            conn.request('POST', '/mcp', json.dumps({'id': i}), {'Authorization': f'Bearer {self.TOKEN}'})
+            res = conn.getresponse()
+            self.assertEqual((res.status, json.loads(res.read())), (200, {'echo': {'id': i}}))
+
+    @unittest.skipUnless(shutil.which('openssl'), 'openssl makes the test certificate')
+    def test_a_silent_client_does_not_block_the_tls_server(self):
+        with tempfile.TemporaryDirectory() as d:
+            cert, key = os.path.join(d, 'c.pem'), os.path.join(d, 'k.pem')
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=localhost',
+                            '-keyout', key, '-out', cert], check=True, capture_output=True)
+            port = self.serve(TG_MCP_CERT=cert, TG_MCP_KEY=key)
+            with socket.create_connection(('127.0.0.1', port), timeout=5):  # connects and says nothing
+                conn = http.client.HTTPSConnection('127.0.0.1', port, timeout=5, context=ssl._create_unverified_context())
+                self.addCleanup(conn.close)
+                conn.request('GET', '/mcp')
+                self.assertEqual(conn.getresponse().status, 401)
 
 
 class RichMessageTests(unittest.TestCase):

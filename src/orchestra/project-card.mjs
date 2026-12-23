@@ -1,9 +1,9 @@
 // Project card and owner decision log. One JSON file per orchestrator data dir (tenant), never state.json.
 // Spec: docs/specs/project-card.md. Everything here is data for prompts, never a permission.
 import { createHash } from 'node:crypto';
-import { execFile } from 'node:child_process';
 import { chmodSync, closeSync, existsSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { git as safeGit } from '../agents/safe-git.mjs';
 import { t } from '../i18n.mjs';
 import { needsApproval } from './approval-filter.mjs';
 import { termSet } from './memory-text.mjs';
@@ -63,11 +63,8 @@ export function parseCardLine(answer) {
 }
 export const stripCardLines = text => String(text ?? '').replace(/^CARD \{.*\}$/gm, '');
 
-function run(cmd, args, cwd) {
-  return new Promise(resolve => {
-    execFile(cmd, args, { cwd, timeout: GIT_TIMEOUT, maxBuffer: 256 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } },
-      (error, stdout) => resolve(error ? null : String(stdout)));
-  });
+function run(_git, args, cwd) {
+  return safeGit(cwd, args, { timeout: GIT_TIMEOUT, maxBuffer: 256 * 1024, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0' } }).catch(() => null);
 }
 // Read-only git snapshot of a project folder: current branch and commit, version, local branches ahead of main.
 export async function gitSnapshot(dir, { exec = run, readFile = readFileSync } = {}) {

@@ -76,7 +76,8 @@ function run(cmd, args, { timeoutMs = 120000, cwd, maxOut = 20 * 1024 * 1024 } =
 }
 
 function ytArgs() {
-  const a = ['--js-runtimes', 'node', '--no-playlist', '--no-warnings', '--no-progress', '--socket-timeout', '20', '--retries', '2'];
+  // First: a yt-dlp.conf in the working folder (someone's repository) can load plugins, i.e. run code.
+  const a = ['--ignore-config', '--js-runtimes', 'node', '--no-playlist', '--no-warnings', '--no-progress', '--socket-timeout', '20', '--retries', '2'];
   if (process.env.YT_COOKIES_FILE) a.push('--cookies', process.env.YT_COOKIES_FILE);
   if (process.env.YT_PROXY) a.push('--proxy', process.env.YT_PROXY);
   return a;

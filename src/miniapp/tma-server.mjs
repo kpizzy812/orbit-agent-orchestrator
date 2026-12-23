@@ -303,7 +303,8 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
     } catch (err) {
       // Only deliberate API errors carry a status; anything else may contain paths or git output.
       if (!err.status) console.error('Mini App API error:', err?.message || err);
-      return json(res, err.status || 500, { error: err.status ? err.message || 'error' : 'internal error' });
+      const status = Number.isInteger(err.status) && err.status >= 400 && err.status <= 599 ? err.status : 500; // execFileSync errors carry an exit code here
+      return json(res, status, { error: status !== 500 || err.status === 500 ? err.message || 'error' : 'internal error' });
     }
   }
 
@@ -315,6 +316,7 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
     let rel;
     try { rel = url.pathname === '/' ? '/index.html' : decodeURIComponent(url.pathname); }
     catch { res.writeHead(400).end(); return; }   // malformed %-escape: must not crash the whole bot
+    if (rel.includes('\0')) { res.writeHead(400).end(); return; }   // fs calls throw synchronously on NUL
     const file = path.resolve(root, '.' + rel);
     if (file !== root && !file.startsWith(root + path.sep)) {
       res.writeHead(403).end();
@@ -346,10 +348,15 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
       res.writeHead(400).end();
       return;
     }
+    // The server lives in the bot process: no request may end in an uncaught error.
+    const failed = (err) => {
+      console.error('Mini App request error:', err?.message || err);
+      if (res.headersSent) res.destroy(); else res.writeHead(500).end();
+    };
     if (url.pathname.startsWith('/api/')) {
-      handleApi(req, res, url);
+      handleApi(req, res, url).catch(failed);
     } else {
-      serveStatic(req, res, url);
+      try { serveStatic(req, res, url); } catch (err) { failed(err); }
     }
   });
   return server;

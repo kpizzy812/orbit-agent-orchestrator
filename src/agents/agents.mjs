@@ -609,7 +609,9 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
       // The served models are text-only: an image tool result makes vLLM answer 400 and kills the turn. Page text comes from browser_snapshot.
       const blind = browser ? [`mcp__${TOOLKIT_SERVERS.browser}__browser_take_screenshot`] : [];
       // One web fetcher (the toolkit's web_fetch) and no second copy of the bridge the host's user config may also define.
-      const disallowedTools = [...new Set([...(Array.isArray(opts.disallowedTools) ? opts.disallowedTools : []), ...blind, 'WebFetch', ...duplicateBridgeServers(env).map((name) => `mcp__${name}`)])];
+      // Publishing goes through the bot's owner button (channel.mjs), never through a model that has just read untrusted pages.
+      const publish = extraMcpServers[TOOLKIT_SERVERS.telegram] ? [`mcp__${TOOLKIT_SERVERS.telegram}__tg_publish`] : [];
+      const disallowedTools = [...new Set([...(Array.isArray(opts.disallowedTools) ? opts.disallowedTools : []), ...blind, ...publish, 'WebFetch', ...duplicateBridgeServers(env).map((name) => `mcp__${name}`)])];
       let settings = opts.settings;
       if (browser) {
         const guard = { matcher: `mcp__${TOOLKIT_SERVERS.browser}__.*`, hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'vast-browser-guard.mjs'))}` }] };

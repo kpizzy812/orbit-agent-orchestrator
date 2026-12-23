@@ -1,5 +1,6 @@
 import { data, t } from '../i18n.mjs';
 import { sameSeat } from './leader-account.mjs';
+import { redact } from '../redact.mjs';
 import { createSoul, isSoulMode, normalizeSoulMode } from './soul.mjs';
 import { CODEX_VISUAL_MODEL, validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
 import { sentenceEnd, speechText } from '../miniapp/web/speech.js';
@@ -30,7 +31,6 @@ const LEAD = 'orchestrator';
 // Depth ceiling for worker-to-worker send chains (leader hops start a fresh chain, see tool()).
 const MAX_WORKER_CHAIN = 16;
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
-const redact = text => String(text || '').replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]');
 const clean = text => redact(text).slice(0, 3200);
 // Results to the leader are retried this long / this often before the owner is told they were lost.
 const OUTBOX_MAX_ATTEMPTS = 12;

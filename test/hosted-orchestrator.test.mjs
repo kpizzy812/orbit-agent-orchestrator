@@ -236,11 +236,11 @@ test('/connect, /doctor and /disconnect are handled by the gateway and never for
   t.after(() => Object.assign(console, orig));
   await w.msg(A, '/connect');
   const first = w.textOf(w.to(A).at(-1));
-  const code1 = /sh -s -- ([\w-]+)/.exec(first)[1];
-  assert.match(first, /curl -fsSL https:\/\/gw\.test\/install\.sh \| sh -s -- /);
+  const code1 = /ORBIT_ENROLL_CODE=([\w-]+) sh/.exec(first)[1];
+  assert.match(first, /curl -fsSL https:\/\/gw\.test\/install\.sh \| ORBIT_ENROLL_CODE=/);
   assert.equal(w.scheduled.length, 1, 'connect message is deleted when the code expires');
   await w.msg(A, '/connect');
-  const code2 = /sh -s -- ([\w-]+)/.exec(w.textOf(w.to(A).at(-1)))[1];
+  const code2 = /ORBIT_ENROLL_CODE=([\w-]+) sh/.exec(w.textOf(w.to(A).at(-1)))[1];
   assert.notEqual(code1, code2);
   await assert.rejects(enroll(url, code1, { agents: ['claude'], save() {} }), /Invalid or expired/);   // superseded
   const cfg = await enroll(url, code2, { agents: ['claude'], save() {} });

@@ -20,6 +20,8 @@ import tg_core  # noqa: E402
 READ_CAP = int(os.environ.get("TG_MAX_MESSAGES", "200"))        # per read/search call
 STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/export call
 MAX_OUT = 12000
+MAX_BODY = 1 << 20
+CLIENT_TIMEOUT = 60  # seconds a silent HTTP client may hold its thread
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
 PUBLISH_ALLOW = tg_core.publish_allow()   # channels the account may post to (TG_PUBLISH_CHATS); independent of TG_ALLOW_WRITE
 JSON_TOOLS = {"tg_folders", "tg_feed", "tg_publish", "tg_photo", "tg_post"}  # machine-readable replies: never truncated (they cap themselves)
@@ -406,7 +408,8 @@ def token_ok(header, token) -> bool:
     return bool(token) and hmac.compare_digest((header or "").encode(), f"Bearer {token}".encode())
 
 
-def serve_http(env=os.environ):
+def http_server(env=os.environ, call=None, client_timeout=CLIENT_TIMEOUT):
+    """The token-protected server. Nothing a client without the token sends may hold or stop it for the others."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     token = env.get("TG_MCP_TOKEN", "")
     if len(token) < 24:
@@ -415,12 +418,21 @@ def serve_http(env=os.environ):
     cert, key = env.get("TG_MCP_CERT"), env.get("TG_MCP_KEY")
     if host not in ("127.0.0.1", "::1", "localhost") and not cert and env.get("TG_MCP_INSECURE") != "1":
         sys.exit("Refusing to listen on a non-loopback address without TLS (set TG_MCP_CERT/TG_MCP_KEY, or terminate TLS in front and set TG_MCP_INSECURE=1).")
-    loop = asyncio.new_event_loop()
-    threading.Thread(target=loop.run_forever, daemon=True).start()
+    ctx = None
+    if cert:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+    if call is None:
+        loop = asyncio.new_event_loop()
+        threading.Thread(target=loop.run_forever, daemon=True).start()
+
+        def call(msg):
+            return asyncio.run_coroutine_threadsafe(handle(msg), loop).result(timeout=900)
     gate = threading.Lock()  # one Telegram request at a time: keeps per-account pacing honest
 
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = client_timeout
 
         def log_message(self, *a):  # no access log: nothing sensitive on disk
             pass
@@ -429,38 +441,71 @@ def serve_http(env=os.environ):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
 
+        def _refuse(self, status, error):  # the body stays unread, so the connection cannot be reused
+            self.close_connection = True
+            self._send(status, json.dumps({"error": error}).encode())
+
+        def _allowed(self):  # before the body: a stranger must not make the server wait for or store anything
+            if token_ok(self.headers.get("Authorization"), token):
+                return True
+            self._refuse(401, "unauthorized")
+            return False
+
         def do_POST(self):
-            n = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(min(n, 1 << 20))
-            if not token_ok(self.headers.get("Authorization"), token):
-                return self._send(401, b'{"error":"unauthorized"}')
+            if not self._allowed():
+                return None
             if self.path.split("?")[0] != "/mcp":
-                return self._send(404, b'{"error":"not found"}')
+                return self._refuse(404, "not found")
+            length = self.headers.get("Content-Length") or "0"
+            if not (length.isascii() and length.isdigit()):  # read(-1) would wait for the end of the connection
+                return self._refuse(400, "bad length")
+            if int(length) > MAX_BODY:
+                return self._refuse(413, "too large")
             try:
-                msg = json.loads(raw)
+                msg = json.loads(self.rfile.read(int(length)))
             except ValueError:
-                return self._send(400, b'{"error":"bad json"}')
+                return self._refuse(400, "bad json")
             with gate:
-                resp = asyncio.run_coroutine_threadsafe(handle(msg), loop).result(timeout=900)
+                resp = call(msg)
             if resp is None:
                 return self._send(202)
-            self._send(200, json.dumps(resp).encode())
+            return self._send(200, json.dumps(resp).encode())
 
         def do_GET(self):  # no server-initiated stream
-            self._send(405 if token_ok(self.headers.get("Authorization"), token) else 401)
+            if self._allowed():
+                self._send(405)
 
         def do_DELETE(self):
-            self._send(200 if token_ok(self.headers.get("Authorization"), token) else 401)
+            if self._allowed():
+                self._send(200)
 
-    srv = ThreadingHTTPServer((host, port), H)
-    if cert:
-        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        ctx.load_cert_chain(cert, key)
-        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
-    print(f"userbot MCP listening on {host}:{port} ({'TLS' if cert else 'plain'})", file=sys.stderr)
+    class Server(ThreadingHTTPServer):
+        def finish_request(self, request, client_address):  # in the thread of this connection
+            if ctx is None:
+                return super().finish_request(request, client_address)
+            # The handshake belongs here: in the accept loop one silent client would block everybody else.
+            request.settimeout(client_timeout)
+            try:
+                request = ctx.wrap_socket(request, server_side=True)
+            except OSError:
+                return None
+            try:
+                return super().finish_request(request, client_address)
+            finally:
+                self.shutdown_request(request)
+
+    return Server((host, port), H)
+
+
+def serve_http(env=os.environ):
+    srv = http_server(env)
+    host, port = srv.server_address[:2]
+    print(f"userbot MCP listening on {host}:{port} ({'TLS' if env.get('TG_MCP_CERT') else 'plain'})", file=sys.stderr)
     srv.serve_forever()
 
 

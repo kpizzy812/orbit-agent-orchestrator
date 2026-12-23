@@ -1,8 +1,39 @@
-# Build context for deploy/Dockerfile.gateway. The bundle stage also excludes these when packing.
-.git
-**/.env*
+# Build context for deploy/Dockerfile.gateway. Everything that gets in is packed into /app.tar.gz, which anyone can
+# download: an allowlist of the published tree first, then the private files of .gitignore wherever they are.
+**
+!.env.example
+!bot.mjs
+!gateway.mjs
+!notify-hook.mjs
+!package.json
+!package-lock.json
+!docker-compose*.yml
+!*.md
+!LICENSE
+!deploy/
+!docs/
+!runner/
+!scripts/
+!src/
+!test/
+**/.env
+**/.env.*
+!.env.example
 **/*.env
-data
-tmp
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/credentials.json
+**/users.json
+**/agents.custom.json
+**/data
+**/tmp
 **/node_modules
+**/.claude
 **/__pycache__
+**/.venv*
+**/*.onnx
+**/*.onnx.json
+**/*.wav
+**/*.mp3

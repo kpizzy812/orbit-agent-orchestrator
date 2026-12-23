@@ -66,6 +66,8 @@ test('Vast buildArgs: role picks the prompt, bot rules are kept, WebFetch is off
   assert.deepEqual(arg(plain, '--disallowedTools').split(','), ['WebSearch', 'WebFetch', 'mcp__legacy-bridge', 'mcp__agy-bot']);
   assert.equal(JSON.parse(arg(plain, '--settings')).hooks.PreToolUse.length, 1);
   assert.match(arg(vast.buildArgs({ prompt: 'p', role: 'worker' }), '--append-system-prompt'), /project worker/);
+  const withTelegram = createAgentRegistry({ HOME: home, TG_MCP_URL: 'https://tg.example.com:8765/mcp', TG_MCP_TOKEN: 'fake-remote-token-value' }).getExact('vast').buildArgs({ prompt: 'p' });
+  assert.match(arg(withTelegram, '--disallowedTools'), /(^|,)mcp__orbit-telegram__tg_publish(,|$)/, 'posting needs the owner button, even when the remote account may publish');
   const withBrowser = createAgentRegistry({ HOME: home, BROWSER_MCP_URL: 'http://127.0.0.1:4000/browser/mcp' }).getExact('vast')
     .buildArgs({ prompt: 'p', settings: JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } }) });
   const hooks = JSON.parse(arg(withBrowser, '--settings')).hooks.PreToolUse;

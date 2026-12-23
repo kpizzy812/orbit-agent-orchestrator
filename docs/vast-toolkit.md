@@ -134,7 +134,18 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
 
 ## Optional isolation (OFF by default)
 
-`VAST_JAIL=1` in the bot `.env` turns on, for the `vast` agent only: environment scrub of secret-looking variables, a fail-closed PreToolUse
-hook (`scripts/vast-jail.mjs`, policy in `src/toolkit/jail.mjs`) and a mount sandbox (`scripts/vast-sandbox.sh`: unshare + setpriv, hides `/opt`,
-`~/.ssh`, `~/.config`, other projects, the bot's data and `.env`, drops CAP_SYS_ADMIN). Default: none of it, vast has the orchestrator's rights.
+`VAST_JAIL=1` in the bot `.env` turns on, for the `vast` agent only:
+
+- An environment scrub of secret-looking variables and a PreToolUse hook (`scripts/vast-jail.mjs`, policy in `src/toolkit/jail.mjs`). A hook that cannot start blocks the call.
+- A file system view of its own (`scripts/vast-sandbox.sh`, needs root, `unshare`, `setpriv`, `pivot_root`). Everything not listed here is hidden or read-only: the
+  system is read-only; `/root`, `/home`, `/opt`, `/srv`, other projects, the bot's data and `.env`, `/run` with its service sockets and the disks in `/dev` are not there; the home folder is empty
+  except for the agent's own Claude settings and sessions, kept in `<bot data>/vast-jail`. Writable: the project folder, the toolkit folder and its own `/tmp`. The process
+  has no right to mount, load modules or trace others and cannot gain any.
+- `.git/config`, hooks and worktree links of the project are read-only for the agent. The bot's own git calls ignore commands planted in a repository's config (`src/agents/safe-git.mjs`), so Git LFS and
+  other filters do not run in them.
+- `VAST_JAIL_ALLOW=/a:/b` adds folders, `VAST_JAIL_DENY=/c` hides more.
+
+Default: none of it, vast has the orchestrator's rights. Not covered: the network (the agent can reach services on localhost), processor and memory use, and what you do with the result. Files the
+agent wrote in the project (scripts, `.claude/settings.json`, git attributes) are untrusted: review the diff before running them or opening the folder with an agent that is not in the sandbox.
+
 Also fixed regardless: `sealedDirs` covers `<worktrees>/<project>` for private projects.

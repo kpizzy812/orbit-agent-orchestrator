@@ -1,6 +1,6 @@
 // HTTP face of the runner hub. Bind to loopback and put TLS in front of it.
 import { appPath } from '../paths.mjs';
-import { readFileSync } from 'node:fs';
+import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const STATUS = { unauthorized: 401, revoked: 401, not_found: 404, invalid: 400, limit: 429, no_runner: 409, forbidden: 403 };
@@ -25,7 +25,12 @@ export function createRunnerHandler(hub, { publicUrl = '', appBundle = '' } = {}
       // Optional: the orchestrator app (public export as .tar.gz) for runners without a git checkout.
       if (req.method === 'GET' && url.pathname === '/app.tar.gz') {
         if (!appBundle) return send(404, { error: 'not found' });
-        return send(200, readFileSync(appBundle), 'application/gzip');
+        // Streamed: this download is anonymous, and slow readers must not each hold a copy of the bundle in memory.
+        const stream = createReadStream(appBundle);
+        res.writeHead(200, { 'content-type': 'application/gzip', 'cache-control': 'no-store', 'content-length': statSync(appBundle).size });
+        res.on('close', () => stream.destroy());
+        stream.on('error', () => res.destroy()).pipe(res);
+        return;
       }
       if (req.method !== 'POST' || !url.pathname.startsWith('/v1/runner/')) return send(404, { error: 'not found' });
       const op = url.pathname.slice('/v1/runner/'.length);

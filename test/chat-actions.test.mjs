@@ -69,6 +69,16 @@ test('a decision is bound to the text the owner saw; a changed request needs a n
   assert.equal(f.s.approvals[0].status, 'pending');
 });
 
+test('a channel post card shows the whole post and its cover, and the decision covers all of it', () => {
+  const text = 'a'.repeat(2400) + ' the tail with a link';
+  const cardOf = extra => approvalProvider({ approvals: { list: () => [{ id: 'p1', kind: 'post', status: 'pending', summary: 'Post to the channel', channel: '@demo_channel', text, ...extra }] }, decide() {} }).cards()[0];
+  const card = cardOf({ coverHash: 'h1' });
+  assert.ok(card.detail.endsWith('the tail with a link'));
+  assert.match(card.summary, /with photo/);
+  assert.doesNotMatch(cardOf().summary, /with photo/);
+  assert.equal(new Set([card, cardOf(), cardOf({ coverHash: 'h2' }), cardOf({ coverHash: 'h1', text: text + '!' }), cardOf({ coverHash: 'h1', format: 'markdown' })].map(c => c.revision)).size, 5);
+});
+
 test('only buttons the card offers can run: no navigation kinds, unknown buttons, cards or missing fields', async () => {
   const f = fixture();
   await f.ask();

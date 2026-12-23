@@ -1,12 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { redact } from '../redact.mjs';
 
 const KEEP = 16;
-const hide = text => String(text || '')
-  .replace(/\b(?:[a-f0-9]{32}|gsk_[\w-]+)\b/gi, '[hidden]') // Fish reference IDs and Groq keys
-  .replace(/(?:Bearer\s+|(?:token|secret|password|api[_-]?key)\s*[:=]\s*)[^\s]+/gi, '[hidden]')
-  .replace(/\b\d{6,}:[A-Za-z0-9_-]{30,}\b/g, '[hidden]')
-  .replace(/\b(?:sk|ghp|gho|xox[abp])[-_][A-Za-z0-9_-]{16,}\b/g, '[hidden]');
+const hide = text => redact(text || '')
+  .replace(/\b(?:[a-f0-9]{32}|gsk_[\w-]+)\b/gi, '[hidden]'); // Fish reference IDs and Groq keys
 const html = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 // Short dialog window for the fast voice brain plus a quiet Telegram mirror of

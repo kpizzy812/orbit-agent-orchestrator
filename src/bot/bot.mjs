@@ -66,7 +66,7 @@ import { looksHeavy } from '../orchestra/heavy.mjs';
 import { createRemoteHosts } from '../remote/remote-hosts.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
 import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
-import { sandboxPlan } from '../toolkit/jail.mjs';
+import { prepareSandboxState, sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint, vastSettingsEnv } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
 import { createCloudContract } from '../private/cloud-contract.mjs';
@@ -96,6 +96,8 @@ import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBat
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
+import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
+import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
 import {
   listExternalAgyChats,
   loadTranscript,
@@ -126,6 +128,10 @@ fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
 const personalEnv = applyEnvAliases(ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
   WORKER_MODE ? {} : loadEnv(path.join(BOT_DIR, '.env')));
 const ENV = { ...personalEnv, ...process.env };
+// The jailed agent can rewrite a repository's .git/config: the bot's own git calls must not run commands from it.
+strictRepoConfig(ENV.VAST_JAIL === '1');
+// Every outgoing Telegram text passes through this: an agent that printed .env must not post its values into a chat.
+const maskSecrets = createSecretMask(ENV);
 // Pass neither the credential path nor the Core origin to spawned processes.
 for (const key of ['ORBIT_CORE_METRICS_URL', 'ORBIT_CORE_METRICS_TOKEN_FILE']) delete process.env[key];
 // The default SOUL locale is read from process.env when the orchestrator starts.
@@ -178,9 +184,12 @@ function remoteNotice({ kind, host, branch }) {
 }
 
 // Mount-namespace sandbox for the Vast agent: secrets and other projects are invisible to every process it starts.
-function vastSandboxCommand(cwd) {
+function vastSandboxCommand(cwd, bin) {
   const script = path.join(BOT_DIR, 'scripts', 'vast-sandbox.sh');
-  const plan = sandboxPlan({ cwd, env: { ...process.env, HOME, BOT_DIR }, botDir: BOT_DIR, dataDir: DATA_DIR, projectsDir: PROJECTS_DIR, worktreesDir: worktreesRoot(), inboxDir: TMP_DIR });
+  const env = { ...process.env, ...Object.fromEntries(['VAST_JAIL_ALLOW', 'VAST_JAIL_DENY', 'VAST_ENV_FILE', 'TOOLKIT_WORKDIR'].filter(key => ENV[key]).map(key => [key, ENV[key]])), HOME, BOT_DIR };
+  const stateDir = prepareSandboxState(path.join(DATA_DIR, 'vast-jail'), { env, cwd });
+  const plan = sandboxPlan({ cwd, env, botDir: BOT_DIR, dataDir: DATA_DIR, projectsDir: PROJECTS_DIR, worktreesDir: worktreesRoot(), inboxDir: TMP_DIR,
+    stateDir, programs: [process.execPath, bin], socket: AGENT_FILE_SOCKET });
   const file = path.join(TMP_DIR, `vast-plan-${process.pid}-${Date.now()}.json`);
   fs.writeFileSync(file, JSON.stringify(plan), { mode: 0o600 });
   setTimeout(() => fs.rmSync(file, { force: true }), 30000).unref();
@@ -191,12 +200,7 @@ function agentEnv(extra = {}, agentId = '', claudeSub = null) {
   const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ORBIT_WORKTREES_DIR: worktreesRoot(), ...extra };
   for (const key of ['CODEX_BIN','CLAUDE_BIN','AGY_BIN']) if (ENV[key]) e[key] = ENV[key];
   if (ENV.TELEGRAM_POST_CHANNEL) e.TELEGRAM_POST_CHANNEL = ENV.TELEGRAM_POST_CHANNEL;
-  delete e.BOT_TOKEN;
-  delete e.STT_API_KEY;
-  delete e.OPENAI_LIVE_API_KEY;
-  delete e.OWNER_ID;
-  // The GPU rental key and weights token stay with the gateway service: no agent process ever sees them.
-  for (const key of Object.keys(e)) if (/^VAST_|^HF_TOKEN$|^HUGGING_?FACE/i.test(key)) delete e[key];
+  for (const key of Object.keys(e)) if (BOT_ONLY_ENV.test(key)) delete e[key];
   e.ORBIT_PRIVATE_DIRS_FILE = PRIVATE_DIRS_FILE;
   const codexProxyUrl = (ENV.CODEX_CLAUDE_PROXY_URL || '').trim();
   if (agentId === 'codex' && codexProxyUrl) {
@@ -248,6 +252,7 @@ if ((!WORKER_MODE && !validToken(BOT_TOKEN)) || !validOwner(ENV.OWNER_ID)) {
 const registry = createAgentRegistry(ENV, BOT_DIR);
 setTimeout(() => prewarmModels(registry).catch(() => {}), 20_000).unref(); // off the startup path
 const API_BASE = `https://api.telegram.org/bot${BOT_TOKEN}`;
+const BOT_ID = Number(String(BOT_TOKEN || '').split(':')[0]) || null; // a gateway worker has no token
 const FILE_BASE = `https://api.telegram.org/file/bot${BOT_TOKEN}`;
 const AGENT_FILE_SOCKET = path.join(DATA_DIR, 'agent-files.sock');
 const agentFileRoutes = new Map();
@@ -256,6 +261,7 @@ process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
 async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, caption }) {
+  caption = maskSecrets(caption);
   const method = voice ? 'sendVoice' : photo ? 'sendPhoto' : 'sendDocument';
   const send = async (method) => {
     if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
@@ -274,6 +280,7 @@ async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice,
 
 // One Telegram voice message (ogg/opus). Goes through the rate scheduler like every other call.
 async function tgSendVoice(chatId, threadId, bytes, { seconds, replyTo, caption } = {}) {
+  caption = maskSecrets(caption);
   const exec = async () => {
     const reply = replyTo ? { reply_parameters: { message_id: replyTo, allow_sending_without_reply: true } } : {};
     if (WORKER_MODE) {
@@ -320,6 +327,10 @@ function startAgentFileSocket() {
         if (req.orchestra) {
           const result = await orchestra.tool(route, req.orchestra);
           conn.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
+        if (req.cloudCheck) {
+          conn.end(JSON.stringify({ ok: true, allowed: !privacy.isPrivateAgent(route.agentId) || privacy.cloudWorkers() }));
           return;
         }
         if (req.cloudContract) {
@@ -770,6 +781,7 @@ const uiLatency = createLatencyMeter({ log: metricSink() });
 // Inside an owner interaction (a tap or a message being handled, see ui-latency.mjs) normal and typing calls are 'high':
 // the owner's own reaction goes ahead of the status edits of running sessions in the same chat budget.
 async function tg(method, body = {}, opts = {}) {
+  body = maskSecrets(body);
   const raw = async () => {
     if (WORKER_MODE) return gatewayCall(method, body);
     const res = await fetch(`${API_BASE}/${method}`, {
@@ -811,6 +823,8 @@ async function tgSend(chatId, threadId, text, extra = {}) {
 }
 
 async function tgSendDocument(chatId, threadId, filename, content, caption = '') {
+  content = maskSecrets(content);
+  caption = maskSecrets(caption);
   const form = new FormData();
   form.append('chat_id', String(chatId));
   if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
@@ -1476,10 +1490,13 @@ function getMsgRoute(chatId, msgId) {
 }
 
 // The bot message the owner replied to (or the part they quoted): the most precise subject of a short owner
-// decision such as "don't touch it" (src/orchestra/project-card.mjs). Only bot messages, never the topic root.
+// decision such as "don't touch it" (src/orchestra/project-card.mjs). Only this bot's messages, never the topic root.
 function ownerQuoteOf(msg, ctx) {
   const reply = msg?.reply_to_message;
   if (!reply?.from?.is_bot || (ctx.isTopic && reply.message_id === ctx.threadId)) return undefined;
+  // Another bot in the group must not write the subject of the owner's decision.
+  const ours = BOT_ID ? reply.from.id === BOT_ID : msg.chat.type === 'private' || Boolean(getMsgRoute(msg.chat.id, reply.message_id));
+  if (!ours) return undefined;
   const text = msg.quote?.text || reply.text || reply.caption;
   return typeof text === 'string' && text.trim() ? text.slice(-600) : undefined;
 }
@@ -1603,6 +1620,7 @@ let runningJobs = 0;
 let drainingForRestart = false;
 const voiceQueue = createVoiceQueue({jobs:()=>state.jobs,queue:getQueue,persist:persistJob});
 async function sendRichPost(method,body) {
+  body = maskSecrets(body);
   if (WORKER_MODE || !body.cover) return tg(method,body);
   const response = await withRetry(async () => (await fetch(`${API_BASE}/${method}`,{
     method:'POST',body:richForm(body),signal:AbortSignal.timeout(60000),
@@ -2271,7 +2289,8 @@ async function sweepManagedWorktrees() {
       const { removed, skipped } = await sweepWorktrees(base, { keep, idleMs: WORKTREE_IDLE_MS });
       for (const r of removed) { rememberReclaimed(r.dir, r); console.log(`Worktree removed (idle): ${r.dir}`); }
       for (const sk of skipped) console.log(`Worktree kept: ${sk.dir}: ${sk.reason}`);
-      if (ENV.AGY_FOREIGN_WORKTREE_SWEEP !== '0') {
+      // Opt-in: these folders were created by someone else, so an install without the setting never deletes them.
+      if (ENV.AGY_FOREIGN_WORKTREE_SWEEP === '1') {
         // Safety net for worktrees agents create on their own (e.g. PROJECTS_DIR/<name>-x, .claude/worktrees).
         const foreign = await sweepWorktrees(base, { keep, idleMs: WORKTREE_FOREIGN_IDLE_MS, scope: 'foreign' });
         for (const r of foreign.removed) console.log(`Foreign worktree removed (clean, pushed, idle): ${r.dir}`);
@@ -2775,7 +2794,7 @@ function usageText(ctx) {
 }
 
 async function getDiffSummary(cwd) {
-  const git = async (args) => (await execFileAsync('git', args, { cwd, encoding: 'utf8', timeout: 5000, maxBuffer: 5 * 1024 * 1024 })).stdout;
+  const git = (args) => safeGit(cwd, args, { timeout: 5000, maxBuffer: 5 * 1024 * 1024 });
   try { await git(['rev-parse', '--is-inside-work-tree']); } catch { return { isRepo: false }; }
   const [branch, unstaged, staged, fullDiff] = await Promise.all([
     git(['status', '-sb']), git(['diff', '--stat']), git(['diff', '--cached', '--stat']),
@@ -3945,7 +3964,8 @@ async function runTaskBody(task) {
     command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'private-guard.mjs'))}` }] });
   // Opt-in (VAST_JAIL=1): the Vast agent also gets the strict jail (fails closed). Off by default.
   if (agent.id === 'vast' && ENV.VAST_JAIL === '1') guardHooks.push({ matcher: '.*', hooks: [{ type: 'command',
-    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'vast-jail.mjs'))}` }] });
+    // Claude Code blocks a call only on exit code 2: a guard that cannot start (exit 1, 127) must block too.
+    command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'vast-jail.mjs'))} || exit 2` }] });
   // Incoming Telegram files live in TMP_DIR, outside the working folder: without the rule a non-bypass run cannot open them.
   const guardSettings = usesClaudeFramework ? { hooks: { PreToolUse: guardHooks }, permissions: { allow: readAllowRules(TMP_DIR) } } : null;
   if (guardSettings && agent.id === 'vast') guardSettings.env = vastSettingsEnv(VAST_ENDPOINT);
@@ -4025,7 +4045,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
-  const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd) : null;
+  const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
   let child = warm?.child;
@@ -4450,7 +4470,7 @@ async function runTaskBody(task) {
     saveState(state);
     await tgSend(chatId, threadId, quotaMessage(pause, QUOTA_TZ), { reply_markup: quotaButtons(pause) }).catch(() => null);
   } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim()) {
-    const errSnippet = stderrBuf.trim().slice(-800) || t('Exit code: {exitCode}', { exitCode });
+    const errSnippet = redact(stderrBuf.trim()).slice(-800) || t('Exit code: {exitCode}', { exitCode });
     const failure = WORKER_MODE && !ADMIN_MODE
       ? clientLaunchFailure(stderrBuf)
       : t('❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
@@ -5164,7 +5184,7 @@ async function handleCallback(cq) {
       if (fs.existsSync(targetDir)) {
         // The folder is already there: attach it instead of failing, as long as it is a checkout of the same repository.
         let origin = '';
-        try { origin = (await execFileAsync('git', ['-C', targetDir, 'remote', 'get-url', 'origin'], { timeout: 5000 })).stdout.trim(); } catch {}
+        try { origin = (await safeGit(targetDir, ['remote', 'get-url', 'origin'], { timeout: 5000 })).trim(); } catch {}
         const same = origin && origin.toLowerCase().replace(/\.git$/, '').endsWith(repo.toLowerCase());
         if (!same) {
           await answer(t('The folder is taken by another project'));

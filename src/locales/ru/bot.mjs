@@ -588,4 +588,5 @@ export default {
   "Voice: {list}. Set it up: /settings → Voice.": "Голос: {list}. Настроить: /settings → Голос.",
   "Send keys only when the bot itself asks for one (/settings), never the bot token. /menu - all actions.": "Ключи отправляй, только когда их просит сам бот (/settings), а токен бота — никогда. /menu — все действия.",
   "🎙 Set up voice": "🎙 Настроить голос",
+  "[{kind}, not transcribed: speech recognition is off for private work. File: {file}]": "[{kind}, не расшифровано: для приватной работы распознавание речи выключено. Файл: {file}]",
 };

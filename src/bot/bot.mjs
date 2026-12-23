@@ -4091,7 +4091,7 @@ async function runTaskBody(task) {
     const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
-    if (voiceTask && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
+    if (voiceTask && !privacy.isPrivateAgent(agent.id) && !privacy.sealed(projectKey) && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
       speakInto(chatId, threadId, body, sentIds[0]);
     }
@@ -5276,7 +5276,18 @@ function richBlocksPlain(blocks) {
 let transcribeAudioFile = async () => null; // wired once the STT client exists (below)
 const batches = new Map(); // ctx.key -> { msgs, timer, manual, replyOpts, isForumChat, chatId, threadId }
 
-async function describeBatchMessage(m) {
+// May the audio of this batch go to cloud speech services? The same rule as for a direct voice message, applied to the
+// route the batch will really take (reply target, orchestrator topic).
+function batchVoiceAllowed(ctx, replyOpts) {
+  try {
+    const route = orchestra.prepare(ctx, { prompt: '', ...replyOpts });
+    const project = route.projectKeyOverride || ctx.projectKey;
+    const agent = route.agentIdOverride || ctx.agentId;
+    return !privacy.isPrivateAgent(agent) && privacy.check({ project, agent }).ok;
+  } catch { return false; }
+}
+
+async function describeBatchMessage(m, voiceAllowed) {
   let untranscribed = false;
   const forwarded = isForwarded(m);
   const parts = [];
@@ -5298,7 +5309,8 @@ async function describeBatchMessage(m) {
     let file;
     try { file = await downloadTelegramFile(media.file_id, ext); }
     catch (err) { parts.push(t('[{kind}: download failed - {error}]', { kind, error: err.message })); return; }
-    const transcript = await transcribeAudioFile(file);
+    const transcript = await transcribeAudioFile(file, { allowed: voiceAllowed });
+    if (!voiceAllowed()) { parts.push(t('[{kind}, not transcribed: speech recognition is off for private work. File: {file}]', { kind, file })); return; }
     if (!transcript) untranscribed = true;
     parts.push(transcript ? t('[{kind}, transcript: {transcript}]', { kind, transcript }) : t('[{kind}, could not transcribe, listen to it: {file}]', { kind, file }));
   };
@@ -5321,13 +5333,18 @@ async function flushBatch(key) {
   batches.delete(key);
   const msgs = [...b.msgs].sort((x, y) => x.message_id - y.message_id);
   try {
+    // Taken before the audio is touched: the batch goes where its privacy was checked, even if the owner switches meanwhile.
+    const ctx = getCtx(b.chatId, b.threadId);
+    const voiceAllowed = () => !b.voiceSealed && batchVoiceAllowed(ctx, b.replyOpts);
+    const hasAudio = msgs.some((m) => m.voice || m.audio);
     const items = [];
-    items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m))));
+    items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m, voiceAllowed))));
     const { prompt, count, instruction } = buildBatchPrompt(items);
     if (count === 0 && !instruction) return;
     const images = items.flatMap((i) => i.photoPaths);
-    const ctx = getCtx(b.chatId, b.threadId);
-    const deaf = items.some((i) => i.untranscribed) && !privacy.isPrivate(ctx.projectKey) && !voiceKeys.get('STT_API_KEY') && !registry.get(b.replyOpts?.agentIdOverride || ctx.agentId)?.supportsAudio;
+    const sealedAudio = hasAudio && !voiceAllowed();
+    if (sealedAudio) await tgSend(b.chatId, b.threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
+    const deaf = !sealedAudio && items.some((i) => i.untranscribed) && !voiceKeys.get('STT_API_KEY') && !registry.get(b.replyOpts?.agentIdOverride || ctx.agentId)?.supportsAudio;
     if (deaf) await sendVoiceSetupNotice(b.chatId, b.threadId, { batch: true });
     await enqueueTask(ctx, {
       prompt,
@@ -5335,7 +5352,7 @@ async function flushBatch(key) {
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
-      ...(msgs.some((m) => m.voice || m.audio) ? { hasVoice: true } : {}),
+      ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });
   } catch (err) {
@@ -5350,6 +5367,8 @@ function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
     batches.set(ctx.key, b);
   }
   b.msgs.push(msg);
+  // Audio that arrived in a private context stays sealed even if the owner switches projects before the batch is sent.
+  if ((msg.voice || msg.audio) && !batchVoiceAllowed(ctx, b.replyOpts)) b.voiceSealed = true;
   clearTimeout(b.timer);
   if (b.manual) return b;
   if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);

@@ -306,3 +306,8 @@ test('CLAUDE_SUB_DISABLED: validated, case-insensitive, never disables everythin
   assert.match(bot, /disabled: claudeOff\.disabled/);
   assert.match(bot, /subs: claudePool\.enabled, homeDir/);
 });
+
+test('a session on a disabled account is recognised', () => {
+  const { pool } = make(['a', 'b'], { opts: { disabled: ['b'] }, state: { claudePool: { pins: { old: 'b', live: 'a' }, exhausted: {}, cursor: 0 } } });
+  assert.deepEqual([pool.disabledFor('old'), pool.disabledFor('live'), pool.disabledFor('unknown')], [true, false, false]);
+});

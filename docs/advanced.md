@@ -128,7 +128,7 @@ With several `CLAUDE_SUBSCRIPTIONS` new sessions go to the least busy account. `
 
 The orchestrator leader is the exception: when its account hits the limit and another one is free, it starts a new session on that account with the recent lines of the dialog. `🔑 Claude account` in the orchestrator menu moves it by hand. When every account is limited, its messages are queued until the reset. Chat titles, the channel assistant and the cloud contractor use the first free account of the same order.
 
-`CLAUDE_SUB_DISABLED=second` takes an account out: new sessions never get it, also when every other account is exhausted (they wait for the reset), it has no button, and it is not asked for usage readings. The leader is never moved to it either, and chat titles, the channel assistant and the cloud contractor do not use it. Sessions that are already pinned to it stay on it, including when they are resumed later. Restart needed.
+`CLAUDE_SUB_DISABLED=second` takes an account out: new sessions never get it, also when every other account is exhausted (they wait for the reset), it has no button, and it is not asked for usage readings. The leader is never moved to it either, and chat titles, the channel assistant and the cloud contractor do not use it. Nothing runs on it any more: a session that started on it continues as a new session on another account with the recent lines of the dialog (the old session file stays), and work that was waiting for its reset is removed from the queue with a message. Restart needed.
 
 ### Usage accounting and forecast
 

@@ -549,6 +549,7 @@ export default {
   'limit reached, {reset}': 'лимит исчерпан, {reset}',
   'available': 'доступна',
   'off for new sessions': 'отключена для новых сессий',
+  '⏹ Not started: this task was waiting for the Claude account {account}, which is switched off. It is removed from the queue; the session dialog is kept. Send the request again if it is still needed.': '⏹ Не запущено: задача ждала аккаунт Claude {account}, а он отключён. Из очереди она снята, диалог сессии сохранён. Если задача ещё нужна, отправь запрос заново.',
   '  • <code>{id}</code>: {active} running, {sessions} sessions · {state}': '  • <code>{id}</code>: запущено {active}, сессий {sessions} · {state}',
   '  Current chat is on <code>{id}</code>': '  Текущий чат на подписке <code>{id}</code>',
   '🆕 Orbit {version} is available (installed: {current}).': '🆕 Вышла версия Orbit {version} (установлена: {current}).',

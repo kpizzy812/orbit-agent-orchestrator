@@ -19,6 +19,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { createDrainLedger, formatRestartSummary } from '../bot/restart-summary.mjs';
 import { authorizeWorkerRequest, collectFileIds, recoveryEntries, recoveredOwnerVoiceIds } from './gateway-policy.mjs';
 import { enforceWorkerFirewall } from './network-policy.mjs';
+import { createAckGuard } from './callback-ack.mjs';
 
 const dir = APP_ROOT;
 function loadBotToken() {
@@ -121,6 +122,10 @@ function checkDrainExit() {
   if (draining && workers.size === 0 && ledger.settling() === 0) exitAfterDrain();
 }
 const idReplyAt = new Map();
+const ackGuard = createAckGuard({
+  send: (id) => telegram('answerCallbackQuery', { callback_query_id: id }),
+  onLate: () => console.info('Callback was not answered by the worker in time; the gateway answered it'),
+});
 function remember(set, value) {
   set.add(value);
   if (set.size > 2000) set.delete(set.values().next().value);
@@ -274,6 +279,7 @@ function startWorker(user, pending = []) {
     if (message?.type !== 'request' || !Number.isSafeInteger(message.id)) return;
     if (lookup(user.telegramId) !== user || workers.get(user.telegramId) !== worker) return;
     const { method, payload, id } = message;
+    if (method === 'answerCallbackQuery') ackGuard.answered(payload?.callback_query_id);
     try {
       // No channel addresses or publication bodies accepted from IPC. Require
       // a fresh owner callback or signed voice decision, plus the consumed approval.
@@ -391,6 +397,7 @@ async function dispatch(update, receivedAt = Date.now()) {
   if (user.admin) remember(worker.chats, source.chat.id);
   if (message) for (const fileId of collectFileIds(message)) remember(worker.files, fileId);
   if (callback?.id) remember(worker.callbacks, callback.id);
+  if (callback?.id) ackGuard.expect(callback.id);
   const vote = user.admin && callback?.id && /^orch:yes:([a-f0-9]{20})(?::\d{1,2})?$/.exec(callback.data);
   const channelVote = user.admin && callback?.id && /^ch:pub:([a-f0-9]{6})$/.exec(callback.data);   // channel assistant: "Publish"
   if (vote || channelVote) {

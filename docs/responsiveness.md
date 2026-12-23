@@ -78,3 +78,19 @@ The worker logs one JSON line every 5 minutes when there was owner activity:
 `{"event":"ui.latency","window_s":300,"ack":{n,p50,p95,max},"reply":{n,p50,p95,max},"slow":k,"loop_ms":{"p99","max"}}`
 (`ack` = update → `answerCallbackQuery` done, `reply` = update → first visible call done, both include Telegram RTT),
 and `{"event":"ui.slow",...}` immediately for any interaction slower than 1.5 s. `journalctl -u <gateway unit> | grep ui.`
+
+### Taps taking minutes with many agents (live check, 2026-12-23)
+Live process at the time: gateway + one admin worker on `main` (no scheduler, no `ui.*` metric), 3 active sessions in one
+forum group, 5 queued, ~45 users' worth of other processes on the host.
+- Worker event loop is **not** the cause: worker CPU 0.2 s over a 5 s sample (~4%), 71 s CPU in 31 h; state is 1.5 MB, a
+  serialization is ~10 ms and debounced. Gateway journal: message → "sent to worker" in the same second.
+- The old `tg()` logs nothing on 429, so the live journal cannot show it. Arithmetic: 3 sessions × status edit every 2 s
+  + typing every 4.5 s ≈ 130 calls/min into one group; Telegram allows ~20 messages/min per group → permanent 429 with
+  `retry_after` of tens to hundreds of seconds. The old code kept one global pause (≤180 s, up to 6 attempts) in front of
+  *every* call except `answerCallbackQuery`, so the button stopped spinning but the result (screen edit, approval card,
+  next message) arrived after the pause: minutes. This is the same root cause as above.
+- Split: Telegram's per-group limit is the trigger (unavoidable); the minutes-long delay is ours (global pause, no
+  priority for the owner, status edits every 2 s per session). Fixed by per-chat pause, owner priority + reserved budget,
+  coalesced statuses.
+- Added `src/gateway/callback-ack.mjs`: if the worker has not answered a tap within 500 ms (stalled loop, restart, crash),
+  the gateway answers it, so the spinner never depends on worker load.

@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Changed
 - Rebrand of visible names to ORBIT (`docs/rebrand-plan.md`, names in `src/brand.mjs`): the agent bridge MCP server is now `orbit` (tools `mcp__orbit__orchestra_*`; `ORBIT_MCP_NAME=agy-bot` restores the old name for a while), toolkit servers are `orbit-toolkit`/`orbit-browser`/`orbit-telegram`, new topic branches are `orbit/topic-<id>` and new installs keep worktrees in `~/.local/share/orbit/worktrees`. Operator settings are documented as `ORBIT_*` (for example `ORBIT_INVITER_ID`, `ORBIT_WORKTREES_DIR`, `ORBIT_SYNC_EXCLUDE`); the old `AGY_*` names keep working, and existing `agy/topic-*` branches and `~/.local/share/agy/worktrees` are still recognized. The Vast unit is found as `orbit-vast@` or, on older hosts, `agy-vast@` (`ORBIT_VAST_UNIT` overrides). "agy" now means only the Antigravity provider.
 
+### Fixed
+- The bot no longer freezes while many sessions run: a Telegram 429 in the busy forum group used to stop every outgoing call of the bot (the owner's private chat, menu screens, replies) for `retry_after` seconds. Backoff is per chat now, the owner's taps and messages go ahead of session status edits with a reserved share of the group budget, and the status screen and task start no longer run synchronous `git`/`tmux`/`df`. Under 8 parallel sessions tap → screen went from ~7.9 s p50 to ~60 ms, message → first reply from ~12.8 s to ~1 ms (`docs/responsiveness.md`, `scripts/bench-latency.mjs`). The worker logs `ui.latency` (p50/p95 of ack and first reply every 5 minutes) and `ui.slow` lines.
+
 ## [1.3.0] - 2026-12-16
 
 ### Added

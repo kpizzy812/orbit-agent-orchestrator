@@ -20,6 +20,7 @@ import { createDrainLedger, formatRestartSummary } from '../bot/restart-summary.
 import { authorizeWorkerRequest, collectFileIds, recoveryEntries, recoveredOwnerVoiceIds } from './gateway-policy.mjs';
 import { enforceWorkerFirewall } from './network-policy.mjs';
 import { applyEnvAliases } from '../brand.mjs';
+import { createAckGuard } from './callback-ack.mjs';
 
 const dir = APP_ROOT;
 applyEnvAliases(process.env);
@@ -123,6 +124,10 @@ function checkDrainExit() {
   if (draining && workers.size === 0 && ledger.settling() === 0) exitAfterDrain();
 }
 const idReplyAt = new Map();
+const ackGuard = createAckGuard({
+  send: (id) => telegram('answerCallbackQuery', { callback_query_id: id }),
+  onLate: () => console.info('Callback was not answered by the worker in time; the gateway answered it'),
+});
 function remember(set, value) {
   set.add(value);
   if (set.size > 2000) set.delete(set.values().next().value);
@@ -276,6 +281,7 @@ function startWorker(user, pending = []) {
     if (message?.type !== 'request' || !Number.isSafeInteger(message.id)) return;
     if (lookup(user.telegramId) !== user || workers.get(user.telegramId) !== worker) return;
     const { method, payload, id } = message;
+    if (method === 'answerCallbackQuery') ackGuard.answered(payload?.callback_query_id);
     try {
       // No channel addresses or publication bodies accepted from IPC. Require
       // a fresh owner callback or signed voice decision, plus the consumed approval.
@@ -330,7 +336,7 @@ function startWorker(user, pending = []) {
   return worker;
 }
 
-async function dispatch(update) {
+async function dispatch(update, receivedAt = Date.now()) {
   const message = update.message;
   const callback = update.callback_query;
   const source = message || callback?.message;
@@ -393,6 +399,7 @@ async function dispatch(update) {
   if (user.admin) remember(worker.chats, source.chat.id);
   if (message) for (const fileId of collectFileIds(message)) remember(worker.files, fileId);
   if (callback?.id) remember(worker.callbacks, callback.id);
+  if (callback?.id) ackGuard.expect(callback.id);
   const vote = user.admin && callback?.id && /^orch:yes:([a-f0-9]{20})(?::\d{1,2})?$/.exec(callback.data);
   const channelVote = user.admin && callback?.id && /^ch:pub:([a-f0-9]{6})$/.exec(callback.data);   // channel assistant: "Publish"
   if (vote || channelVote) {
@@ -400,7 +407,8 @@ async function dispatch(update) {
     worker.postVotes.set(vote ? vote[1] : `ch:${channelVote[1]}`,Date.now());
   }
   // Telegram delivers updates serially; worker may handle several tasks concurrently.
-  await new Promise((resolve, reject) => worker.child.send({ type: 'update', update }, (err) => err ? reject(err) : resolve()));
+  // `at`: when the update was pulled from Telegram, so the worker's ui.latency includes the time spent here.
+  await new Promise((resolve, reject) => worker.child.send({ type: 'update', update, at: receivedAt }, (err) => err ? reject(err) : resolve()));
   if (draining && !existingWorker && worker.child.connected) worker.child.send({ type: 'drain' });
   if (message && user.admin) console.info('Inbound sent to worker', update.update_id, message.message_id);
 }
@@ -426,8 +434,9 @@ async function poll() {
     try {
       const response = await telegram('getUpdates', { offset, timeout: 30, allowed_updates: ['message', 'callback_query'] });
       if (!response.ok) throw new Error(response.description || 'getUpdates failed');
+      const receivedAt = Date.now();
       for (const update of response.result) {
-        await dispatch(update);
+        await dispatch(update, receivedAt);
         offset = update.update_id + 1;
         saveOffset(offset);
       }

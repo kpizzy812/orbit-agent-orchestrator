@@ -51,7 +51,7 @@ import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { spawn, execSync, execFileSync, execFile } from 'node:child_process';
+import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { applySubscription, createClaudePool, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
@@ -67,6 +67,7 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
+import { createLatencyMeter, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
@@ -672,11 +673,17 @@ function threadExtra(threadId) {
   return isTopicCtx(threadId) ? { message_thread_id: threadId } : {};
 }
 
-let telegramBackoffUntil = 0;
+// 429 backoff is per chat: a flooded forum group must not freeze the owner's private chat (or other groups).
+// Calls without a chat (getMe, setMyCommands...) share the '*' key. answerCallbackQuery never waits.
+const telegramBackoffUntil = new Map();
+const backoffKey = (body) => (body?.chat_id != null ? String(body.chat_id) : '*');
 
 const tgScheduler = createScheduler({ log: (entry) => console.log(JSON.stringify(entry)) });
+const uiLatency = createLatencyMeter({ log: (entry) => console.log(JSON.stringify(entry)) });
 
 // opts.priority: 'high' | 'normal' (default) | 'status' (coalesced edits) | 'typing' (dropped without spare budget); opts.key names a status message.
+// Inside an owner interaction (a tap or a message being handled, see ui-latency.mjs) normal and typing calls are 'high':
+// the owner's own reaction goes ahead of the status edits of running sessions in the same chat budget.
 async function tg(method, body = {}, opts = {}) {
   const raw = async () => {
     if (WORKER_MODE) return gatewayCall(method, body);
@@ -687,13 +694,22 @@ async function tg(method, body = {}, opts = {}) {
     });
     return res.json();
   };
+  const live = currentInteraction();
+  const runOpts = live && (!opts.priority || opts.priority === 'normal' || opts.priority === 'typing') ? { ...opts, priority: 'high' } : opts;
+  const key = backoffKey(body);
   const data = await withRetry(async () => {
-    const delay = telegramBackoffUntil - Date.now();
+    const delay = (telegramBackoffUntil.get(key) || 0) - Date.now();
     if (method !== 'answerCallbackQuery' && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    const out = await tgScheduler.run(method, body, opts, raw);
-    if (out && !out.ok && out.error_code === 429 && body.chat_id != null) tgScheduler.limited(body.chat_id, Number(out.parameters?.retry_after) || 5);
+    const out = await tgScheduler.run(method, body, runOpts, raw);
+    // A chat action is best effort: its 429 must not hold back the chat's real messages.
+    if (out && !out.ok && out.error_code === 429 && body.chat_id != null && method !== 'sendChatAction') tgScheduler.limited(body.chat_id, Number(out.parameters?.retry_after) || 5);
     return out;
-  }, { attempts: 5, onWait: (ms) => { telegramBackoffUntil = Math.max(telegramBackoffUntil, Date.now() + ms); } });
+  }, { attempts: method === 'sendChatAction' ? 1 : 5, onWait: (ms) => {
+    if (method === 'answerCallbackQuery') return;
+    telegramBackoffUntil.set(key, Math.max(telegramBackoffUntil.get(key) || 0, Date.now() + ms));
+    if (telegramBackoffUntil.size > 500) for (const [k, until] of telegramBackoffUntil) if (until < Date.now()) telegramBackoffUntil.delete(k);
+  } });
+  uiLatency.completed(method, Boolean(data?.ok));
   if (data.ok) return data.result;
   const err = new Error(`TG ${method} failed: ${data.description || 'unknown error'}`);
   err.tgData = data;
@@ -2748,13 +2764,26 @@ function claudeSubscriptionLines(ctx) {
     ...(current ? [t('  Current chat is on <code>{id}</code>', { id: escapeHtml(current) })] : [])];
 }
 
-function statusPayload(ctx) {
+// Human size like `free -h` / `df -h`: 3.1Gi, 512Mi.
+function humanBytes(n) {
+  const units = ['B', 'Ki', 'Mi', 'Gi', 'Ti'];
+  let v = n, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v >= 10 || i === 0 ? Math.round(v) : v.toFixed(1)}${units[i]}`;
+}
+
+// Off the event loop: tmux runs as an async child, RAM and disk come from the kernel directly (no fork).
+async function statusPayload(ctx) {
   let tmuxOut = t('(none)');
-  try { tmuxOut = execSync('tmux ls 2>/dev/null || true', { encoding: 'utf8' }).trim() || t('(none)'); } catch {}
+  try { tmuxOut = (await execFileAsync('tmux', ['ls'], { encoding: 'utf8', timeout: 3000 })).stdout.trim() || t('(none)'); } catch {}
   let memOut = '';
-  try { memOut = execSync("free -h | awk '/Mem:/ {print $3 \"/\" $2}'", { encoding: 'utf8' }).trim(); } catch {}
+  try { const total = os.totalmem(); memOut = `${humanBytes(total - os.freemem())}/${humanBytes(total)}`; } catch {}
   let diskOut = '';
-  try { diskOut = execSync("df -h / | awk 'NR==2 {print $3 \"/\" $2 \" (\" $5 \")\"}'", { encoding: 'utf8' }).trim(); } catch {}
+  try {
+    const fsStat = fs.statfsSync('/');
+    const size = fsStat.blocks * fsStat.bsize, avail = fsStat.bavail * fsStat.bsize, used = size - fsStat.bfree * fsStat.bsize;
+    diskOut = `${humanBytes(used)}/${humanBytes(size)} (${Math.ceil((used / (used + avail)) * 100)}%)`;
+  } catch {}
 
   const agentsSummary = registry.list()
     .map((a) => `${a.resolvedBin ? '🟢' : '⚪'} ${a.shortName}`)
@@ -4949,7 +4978,7 @@ async function handleCallback(cq) {
 
   if (data === 'status') {
     await answer();
-    await editOrSend(statusPayload(ctx));
+    await editOrSend(await statusPayload(ctx));
     return;
   }
 
@@ -5718,7 +5747,7 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/status') {
-    const p = statusPayload(ctx);
+    const p = await statusPayload(ctx);
     await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
   }
@@ -6434,6 +6463,22 @@ async function setupCommands() {
   }
 }
 
+// Each update is its own interaction (ui-latency.mjs): updates are never awaited one after another, so a slow handler
+// (STT, git, an agent start) cannot hold back the next tap; the interaction context gives its Telegram calls priority.
+function onCallbackUpdate(cq, at) {
+  runInteraction({ kind: 'callback', at, chatId: cq.message?.chat?.id },
+    () => inLanguage(cq.from, () => handleCallback(cq))).catch((e) => console.error('callback err:', e));
+}
+function onMessageUpdate(msg, at) {
+  runInteraction({ kind: 'message', at, chatId: msg.chat?.id },
+    () => inLanguage(msg.from, () => handleMessage(msg))).catch((e) => console.error('message err:', e));
+}
+// The gateway stamps when it pulled the update from Telegram; accept only a sane, same-host timestamp.
+function arrivedAt(stamp) {
+  const now = Date.now();
+  return Number.isFinite(stamp) && stamp <= now && now - stamp < 60_000 ? stamp : now;
+}
+
 async function pollLoop() {
   await setupCommands();
   const avail = registry.list().filter((a) => a.resolvedBin).map((a) => a.id).join(',');
@@ -6447,13 +6492,11 @@ async function pollLoop() {
         timeout: 30,
         allowed_updates: ['message', 'callback_query'],
       });
+      const receivedAt = Date.now();
       for (const u of updates) {
         offset = u.update_id + 1;
-        if (u.callback_query) {
-          inLanguage(u.callback_query.from, () => handleCallback(u.callback_query)).catch((e) => console.error('callback err:', e));
-        } else if (u.message) {
-          inLanguage(u.message.from, () => handleMessage(u.message)).catch((e) => console.error('message err:', e));
-        }
+        if (u.callback_query) onCallbackUpdate(u.callback_query, receivedAt);
+        else if (u.message) onMessageUpdate(u.message, receivedAt);
       }
     } catch (err) {
       console.error('poll error:', err.message);
@@ -6553,11 +6596,11 @@ if (WORKER_MODE) {
     const update = message.update;
     if (update?.message?.from?.id === OWNER_ID && update.message.chat?.id != null &&
         (ADMIN_MODE || (update.message.chat?.type === 'private' && update.message.chat.id === OWNER_ID))) {
-      inLanguage(update.message.from, () => handleMessage(update.message)).catch((e) => console.error('message err:', e));
+      onMessageUpdate(update.message, arrivedAt(message.at));
     } else if (update?.callback_query?.from?.id === OWNER_ID &&
         update.callback_query.message?.chat?.id != null &&
         (ADMIN_MODE || (update.callback_query.message.chat.type === 'private' && update.callback_query.message.chat.id === OWNER_ID))) {
-      inLanguage(update.callback_query.from, () => handleCallback(update.callback_query)).catch((e) => console.error('callback err:', e));
+      onCallbackUpdate(update.callback_query, arrivedAt(message.at));
     }
   });
   recoverJobs();

@@ -6,6 +6,7 @@ import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
 import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
+import { deliverCard } from './approval-card.mjs';
 import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
@@ -32,7 +33,7 @@ async function defaultFormatOwnerReset(epochMs) {
 
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
-  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
+  registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   const memory = createMemory(dir);
@@ -796,11 +797,18 @@ Applies to the leader's next text run (including /o and timers); a reply already
     view.reply_markup.inline_keyboard.push(row);
     return view;
   }
-  async function updateCard(a) {
+  // One copy of a card: edit with retries; a decided card that cannot be edited at least loses its buttons.
+  function deliverCopy(a, chatId, id, card) {
+    return deliverCard({ edit:() => editApproval(chatId,id,card),
+      strip: stripApproval && a.status !== 'pending' ? () => stripApproval(chatId,id) : null,
+      sleep: cardSleep, tag:{ id:a.id, status:a.status } });
+  }
+  async function updateCard(a, skip = null) {
     if (!editApproval) return;
     const card = approvalCard(a);
-    const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
-    await Promise.allSettled(copies.filter(v=>v.id).map(v=>editApproval(v.chatId,v.id,card)));
+    const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}]
+      .filter(v => v.id && !(skip && v.chatId === skip.chatId && v.id === skip.id));
+    await Promise.all(copies.map(v => deliverCopy(a,v.chatId,v.id,card)));
   }
   // The Mini App buttons go through the very same decide() as the Telegram ones; the Telegram cards are updated too.
   async function decideApproval(id, approve) {
@@ -818,7 +826,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
     }
     return tgSend(a.chatId,a.threadId,view.text,{parse_mode:'HTML',reply_markup:view.reply_markup});
   }
-  async function callback(ctx, data, editOrSend, actor, messageId) {
+  async function callback(ctx, data, editOrSend, actor, messageId, answer = null) {
     if (!data?.startsWith('orch:')) return false;
     // The footer belongs to a transcript message, never an editable menu.
     if (data === 'orch:open') {
@@ -849,18 +857,23 @@ Applies to the leader's next text run (including /o and timers); a reply already
       }
       const {record:a,changed} = decided;
       if (!a) return editOrSend(payload(t('The request is unavailable.')));
-      const card = approvalCard(a);
-      if (changed && editApproval) {
-        const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}];
-        await Promise.allSettled(copies.filter(v=>v.id && !(v.chatId===ctx.chatId && v.id===messageId))
-          .map(v=>editApproval(v.chatId,v.id,card)));
+      // A repeated press never runs the action again (decide() consumed the status before any await);
+      // it only says so and redraws the card, which may have missed its earlier update.
+      if (!changed && a.status !== 'pending') {
+        void answer?.(['publishing','reviewing'].includes(a.status) ? t('Already in progress.') : t('Already decided.'));
       }
+      const card = approvalCard(a);
+      const others = changed ? updateCard(a, message) : null;
       if (vote[3] && changed && a.status !== 'pending' && bus.approvals.pending().length) {
         const next = approvalList(Number(vote[3]),message);
         next.text = `${card.text.split('\n')[0]}\n\n${next.text}`;
-        return editOrSend(next);
-      }
-      return editOrSend(card);
+        await editOrSend(next);
+      } else if (!vote[3] && editApproval && messageId) {
+        // The pressed message is the card itself: deliver its final state with retries, not a silent one-shot edit.
+        if (await deliverCopy(a, ctx.chatId, messageId, card) === 'failed') await editOrSend(card);
+      } else await editOrSend(card);
+      await others;
+      return true;
     }
     if (actor !== undefined && actor !== owner) return false;
     const token = data.split(':')[1];

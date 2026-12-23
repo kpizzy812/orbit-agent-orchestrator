@@ -1494,7 +1494,9 @@ const orchestra = connectOrchestra({
   activeJobs, enqueueTask, stopJob, handoffLeader, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
-  editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}) });
+  editApproval:(chat_id,message_id,view) => tg('editMessageText',{chat_id,message_id,...view,parse_mode:'HTML'}),
+  // Last resort for a decided card whose text cannot be replaced: drop the Confirm/Reject buttons.
+  stripApproval:(chat_id,message_id) => tg('editMessageReplyMarkup',{chat_id,message_id,reply_markup:{inline_keyboard:[]}}) });
 if (coreMetrics && orchestra.enabled()) void coreMetrics.refresh().catch(() => {});
 // Channel assistant (/channel): candidate news from chosen source channels -> card -> rewrite in the author's voice -> publish on a button.
 // Owner-only and never automatic. Off until /channel on; CHANNEL_ASSISTANT=0 removes it entirely.
@@ -4108,7 +4110,8 @@ async function handleCallback(cq) {
       text: payload.text,
       parse_mode: 'HTML',
       reply_markup: payload.reply_markup,
-    }).catch(async () => {
+    }).catch(async (err) => {
+      console.error(JSON.stringify({ event: 'callback.edit_failed', error: String(err?.message || err).slice(0, 200) }));
       await tgSend(chatId, threadId, payload.text, { parse_mode: 'HTML', reply_markup: payload.reply_markup });
     });
   };
@@ -4270,8 +4273,9 @@ async function handleCallback(cq) {
     return;
   }
   if (data.startsWith('orch:')) {
-    await answer();
-    return orchestra.callback(ctx, data, editOrSend, cq.from.id, msgId);
+    // A vote may answer with its own toast ("already decided"); the short ack timer covers the rest.
+    if (!/^orch:(?:yes|no):/.test(data)) await answer();
+    try { return await orchestra.callback(ctx, data, editOrSend, cq.from.id, msgId, answer); } finally { void answer(); }
   }
 
   if (data.startsWith('git:')) {

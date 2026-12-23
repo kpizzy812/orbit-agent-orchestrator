@@ -38,6 +38,8 @@ export function parseHosts(env = {}) {
       if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n))) errors.push(`${hostKey(id, suffix)}: ${min}-${max} expected`);
       host[field] = n;
     }
+    // Accounts whose token may be sent to this host; the others stay on this machine.
+    host.accounts = list(env[hostKey(id, 'ACCOUNTS')] || 'default');
     host.hide = list(env[hostKey(id, 'HIDE')] ?? '/root,/home,/data,/srv,/opt,/mnt,/media');
     if (host.hide.some(d => !/^(?:\/[\w.-]+)+$/.test(d))) errors.push(`${hostKey(id, 'HIDE')}: absolute folders expected`);
     if (host.runAs && (host.runAs < 1000 || !host.root.startsWith('/') || host.hide.some(d => `${host.root}/`.startsWith(`${d}/`)))) {

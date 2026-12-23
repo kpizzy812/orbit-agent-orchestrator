@@ -39,6 +39,21 @@ test('registry: a run-as uid needs a folder the session can still see', () => {
   for (const extra of [{}, { ORBIT_HOST_A_ROOT: '/data/runner' }, { ORBIT_HOST_A_ROOT: '/var/lib/r', ORBIT_HOST_A_RUN_AS: '5' }]) assert.equal(parseHosts(env(extra)).hosts.length, 0);
 });
 
+test('only allowed accounts go to a host', async () => {
+  const { createClaudePool } = await import('../src/agents/claude-pool.mjs');
+  const state = {};
+  const pool = createClaudePool({ subs: [{ id: 'default' }, { id: 'other', token: 't' }], priority: ['other', 'default'], getState: () => state });
+  const [host] = parseHosts({ ORBIT_HOSTS: 'a' }).hosts;
+  assert.deepEqual(host.accounts, ['default']);
+  assert.equal(pool.acquire({}).sub.id, 'other');
+  assert.equal(pool.accountFor({ only: host.accounts }), 'default');
+  assert.equal(pool.acquire({ only: host.accounts }).sub.id, 'default');
+  pool.acquire({}).bind('session-of-other');
+  assert.equal(pool.accountFor({ convId: 'session-of-other', only: host.accounts }), null);
+  pool.markExhausted('default');
+  assert.equal(pool.accountFor({ only: host.accounts }), null);
+});
+
 test('scheduler: limits, headroom for heavy tasks, least loaded host, the master as fallback', () => {
   const [a, b] = parseHosts({ ORBIT_HOSTS: 'a,b' }).hosts;
   const free = { uid: 1000, cores: 16, load: 2, memMb: 32000, diskPct: 40, missing: '' };

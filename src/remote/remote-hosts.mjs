@@ -190,7 +190,8 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
    * Called before every run in a worktree, also for tasks that must stay here: leftover work of an earlier remote run is
    * brought in first. Returns { placement|null, notice }; notice is { kind, host, branch? } for the owner.
    */
-  async function place({ cwd, project, repo, convId = null, eligible = false, heavy = false, busyHere = false }) {
+  // `accountFor(allowed)`: the subscription a run would get on a host that allows these accounts, or null.
+  async function place({ cwd, project, repo, convId = null, eligible = false, heavy = false, busyHere = false, accountFor = () => 'default' }) {
     const s = store(), key = sync.nameFor(cwd), notices = [];
     const live = [...leases.values()].filter(l => l.key === key);
     let ws = s.workspaces[key];
@@ -212,7 +213,8 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     if (convId && !hosts.has(pinned)) return stay();
     const forced = live[0]?.host || pinned;
     if (live.length && pinned && live[0].host !== pinned) return stay('the folder is in use on another host');
-    const pool = forced ? [hosts.get(forced)] : config.hosts;
+    const pool = (forced ? [hosts.get(forced)] : config.hosts).filter(host => accountFor(host.accounts));
+    if (!pool.length) return stay('no allowed account');
     const measured = await Promise.all(pool.map(async host => ({ host, probe: await probe(host) })));
     let host;
     if (forced) {
@@ -256,15 +258,15 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       log(`Remote host ${host.id}: the session stays here: ${error.brief || error.message}`);
       return stay({ [host.id]: 'start failed' });
     }
-    return { notices, placement: createPlacement({ host, job, key, cwd, project, root, release, cores: heavy && host.heavyCpus || host.cpus }) };
+    return { notices, placement: createPlacement({ host, job, key, cwd, project, root, release, accounts: host.accounts, cores: heavy && host.heavyCpus || host.cpus }) };
   }
 
-  function createPlacement({ host, job, key, cwd, root, release, cores }) {
+  function createPlacement({ host, job, key, cwd, root, release, cores, accounts }) {
     const remoteCwd = `${root}/work/${key}`, remoteSocket = host.runAs ? `${root}/sock/${job}.sock` : `${root}/run/${job}/b.sock`;
     let bridgeServer = null, socketDir = null, started = false;
     const cleanup = () => { bridgeServer?.close(); bridgeServer = null; if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true }); socketDir = null; };
     return {
-      host: host.id, cwd: remoteCwd, job,
+      host: host.id, cwd: remoteCwd, job, accounts,
       toRemote: text => typeof text === 'string' ? text.replaceAll(cwd, remoteCwd) : text,
       mcpServer: { command: 'python3', args: ['-c', RELAY, remoteSocket] },
       release() { cleanup(); release(); },

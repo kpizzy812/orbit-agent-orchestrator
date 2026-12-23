@@ -3904,7 +3904,8 @@ async function runTaskBody(task) {
     const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || privateRun || quietAutonomy ||
       imagePath || audioPath || prompt.includes(TMP_DIR) || hasCcSwitchRoute();
     const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
-      eligible: agent.id === 'claude' && !local, heavy: Boolean(meta?.heavy) || looksHeavy(task.prompt) })
+      eligible: agent.id === 'claude' && !local, heavy: Boolean(meta?.heavy) || looksHeavy(task.prompt),
+      accountFor: only => claudePool.accountFor({ convId, only }) })
       .catch(error => { console.error('Remote hosts:', error.message); return { placement: null, notices: [] }; });
     placement = placed.placement;
     remoteNotices.push(...placed.notices);
@@ -3941,7 +3942,7 @@ async function runTaskBody(task) {
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) return abandon();
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
-  const subLease = agent.id === 'claude' ? claudePool.acquire({ convId }) : null;
+  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts }) : null;
   const launchOptions = token => ({
     cwd,
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
@@ -3968,6 +3969,10 @@ async function runTaskBody(task) {
     // Only a long-lived token may leave this machine; a login folder has a rotating key and stays here.
     if (env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_BASE_URL) child = await placement.launch({ args: buildArgs(placement), env, detached: processGroup });
     else placement.release();
+    if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
+      subLease.release();
+      subLease = claudePool.acquire({ convId });
+    }
     if (!ownsStart()) { // stopped while the host was answering
       const abandoned = placement;
       if (child) { child.once('close', () => abandoned.finish({}).catch(() => {})); child.kill('SIGTERM'); }

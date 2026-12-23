@@ -3,6 +3,12 @@
 ORBIT can run Claude sessions on other Linux machines when its own server is busy. The design and its limits are in
 [specs/multi-host.md](specs/multi-host.md). The feature is off until `ORBIT_HOSTS` and `ORBIT_REMOTE_PROJECTS` are set.
 
+## Which accounts leave this server
+
+Only the accounts in `ORBIT_HOST_<ID>_ACCOUNTS` (default: `default`) are ever sent to a host, whatever
+`CLAUDE_SUB_PRIORITY` says. A session pinned to another account, or a moment when the allowed ones are at their limit,
+keeps the task on this server.
+
 ## Root ssh login without a new account
 
 If the server already reaches the host as root, set `ORBIT_HOST_<ID>_RUN_AS` to a free uid and `_ROOT` to a new absolute

@@ -9,7 +9,7 @@ import { fetchSourcePage } from './sourcepage.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
 import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
-import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
+import { addExample, clearExamples, editPrompt, lengthBudget, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
   canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
@@ -562,6 +562,12 @@ export function createChannel({
     if (body && !sourced(body)) body = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact.`));
     if (!body) throw new Error(t('The model returned an empty post.'));
     if (!sourced(body)) throw new Error(t('The draft has no source link. Try again.'));
+    // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
+    const budget = !instruction && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
+    if (budget && visibleLength(body) > budget * 1.2) {
+      const short = clean(await run(shortenPrompt(body, budget)));
+      if (short && sourced(short)) body = short;
+    }
     if (visibleLength(body) > footerLimit()) {
       body = clean(await run(shortenPrompt(body, footerLimit())));
       if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));

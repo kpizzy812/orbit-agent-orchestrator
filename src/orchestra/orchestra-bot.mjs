@@ -36,7 +36,7 @@ async function defaultFormatOwnerReset(epochMs) {
 }
 
 // Translate a stable session address back into the bot's existing job/queue model.
-export function connectOrchestra({ state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
+export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, limitCooldownMs = 5 * 60_000,
   isolate = (base, project) => createTopicWorktree(base, null, project), privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
@@ -102,7 +102,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     return ticketConfig;
   };
   const tickets = createTickets({ s, owner, now: now ?? Date.now, save, dispatch: (dest, text, meta) => bus.dispatch(dest, text, meta), scopes: bus.scopes,
-    send: tgSend, edit: editApproval, enabled: () => !client && bus.enabled() && connected(), agents, config: ticketSources, log });
+    send: tgSend, edit: editApproval, enabled: () => !client && bus.enabled() && connected(), agents, config: ticketSources, env: ticketEnv, log });
   bus.setTicketSink(result => tickets.finished(result));
   // The orchestrator tick plus the approval lifecycle: expired cards lose their buttons, the digest goes out on time.
   async function tick(running) {

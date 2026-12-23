@@ -204,3 +204,11 @@ test('orchestra.finish hands a ticket run to the sink: no memory, no leader even
   assert.equal(sunk[0].meta.runId, 'r1');
   assert.match(sunk[0].answer, /ORBIT_TICKET/);
 });
+
+test('ticket tokens come from the worker settings (ENV), not only process.env', async () => {
+  const { readFileSync } = await import('node:fs');
+  const bot = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+  const orch = readFileSync(new URL('../src/orchestra/orchestra-bot.mjs', import.meta.url), 'utf8');
+  assert.match(bot, /connectOrchestra\(\{\s*ticketEnv: ENV/);
+  assert.match(orch, /env: ticketEnv/);
+});

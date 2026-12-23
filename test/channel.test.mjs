@@ -1121,3 +1121,18 @@ test('examples mode still collects forwards as examples, and replies to a draft 
   assert.match(h.prompts.at(-1), /<owner_note>\nmake it shorter/);
   assert.equal(candidates(h).length, 1);
 });
+
+test('restart: a draft whose preview never arrived is sent once, with no duplicate afterwards', async () => {
+  const h = harness();
+  await started(h);
+  const S = h.channel.state;
+  S.candidates.aa11 = { id: 'aa11', key: '11', srcTitle: 'News One', url: 'https://t.me/one_channel/9', msgId: 9, text: NEWS(), links: [], status: 'carded', at: h.clock, updatedAt: h.clock, draft: { body: '<h1>Hook</h1>\n<p>x</p>', n: 2, history: [] } };
+  await h.channel.tick();
+  assert.equal(h.rich.length, 1);
+  assert.equal(S.candidates.aa11.status, 'draft');
+  assert.equal(S.candidates.aa11.previewResent, true);
+  assert.ok(S.candidates.aa11.draftMsg.messageId);
+  h.tick(60_000);
+  await h.channel.tick();
+  assert.equal(h.rich.length, 1);
+});

@@ -11,7 +11,7 @@ test('Vast appears as a separate Claude-compatible agent with independent conver
   const vastArgs = vast.buildArgs({ prompt: 'Create a project', convId: 'abc' });
   const cfg = vastArgs.indexOf('--mcp-config');
   assert.ok(cfg > 0);
-  assert.ok(JSON.parse(vastArgs[cfg + 1]).mcpServers['agy-toolkit']);
+  assert.ok(JSON.parse(vastArgs[cfg + 1]).mcpServers['orbit-toolkit']);
   // Beyond the toolkit config Vast adds its rules (system prompt) and one web fetcher; everything else is Claude's own arguments.
   const strip = (args) => args.filter((_, i) => !['--mcp-config', '--disallowedTools', '--append-system-prompt'].includes(args[i - 1]) && !['--mcp-config', '--disallowedTools', '--append-system-prompt'].includes(args[i]));
   assert.deepEqual(strip(vastArgs), strip(claude.buildArgs({ prompt: 'Create a project', convId: 'abc' })));
@@ -53,22 +53,24 @@ test('Vast prompt: code goes to the contractor, browser repeats are forbidden, e
 test('Vast buildArgs: role picks the prompt, bot rules are kept, WebFetch is off, the browser guard hook rides only with a browser', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'vast-home-'));
   fs.writeFileSync(path.join(home, '.claude.json'), JSON.stringify({ mcpServers: {
-    'legacy-bridge': { command: 'node', args: ['/opt/x/scripts/agent-bridge.mjs'] }, other: { command: 'node', args: ['/opt/x/other.mjs'] }, 'agy-bot': { command: 'node', args: ['/opt/x/scripts/agent-bridge.mjs'] } } }));
-  assert.deepEqual(duplicateBridgeServers({ HOME: home }), ['legacy-bridge']);
+    'legacy-bridge': { command: 'node', args: ['/opt/x/scripts/agent-bridge.mjs'] }, other: { command: 'node', args: ['/opt/x/other.mjs'] }, 'agy-bot': { command: 'node', args: ['/opt/x/scripts/agent-bridge.mjs'] }, orbit: { command: 'node', args: ['/opt/x/scripts/agent-bridge.mjs'] } } }));
+  // The bot's own copy is "orbit"; the old "agy-bot" name in a host config is now a duplicate like any custom name.
+  assert.deepEqual(duplicateBridgeServers({ HOME: home }), ['legacy-bridge', 'agy-bot']);
+  assert.deepEqual(duplicateBridgeServers({ HOME: home, ORBIT_MCP_NAME: 'agy-bot' }), ['legacy-bridge', 'orbit']);
   assert.deepEqual(duplicateBridgeServers({ HOME: path.join(home, 'none') }), []);
   const vast = createAgentRegistry({ HOME: home }).getExact('vast');
   const plain = vast.buildArgs({ prompt: 'p', role: 'leader', appendSystemPrompt: 'Workspace rules.', disallowedTools: ['WebSearch'], settings: { hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } } });
   const system = arg(plain, '--append-system-prompt');
   assert.match(system, /^Workspace rules\./);
   assert.match(system, /orchestrator leader/);
-  assert.deepEqual(arg(plain, '--disallowedTools').split(','), ['WebSearch', 'WebFetch', 'mcp__legacy-bridge']);
+  assert.deepEqual(arg(plain, '--disallowedTools').split(','), ['WebSearch', 'WebFetch', 'mcp__legacy-bridge', 'mcp__agy-bot']);
   assert.equal(JSON.parse(arg(plain, '--settings')).hooks.PreToolUse.length, 1);
   assert.match(arg(vast.buildArgs({ prompt: 'p', role: 'worker' }), '--append-system-prompt'), /project worker/);
   const withBrowser = createAgentRegistry({ HOME: home, BROWSER_MCP_URL: 'http://127.0.0.1:4000/browser/mcp' }).getExact('vast')
     .buildArgs({ prompt: 'p', settings: JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'Bash', hooks: [] }] } }) });
   const hooks = JSON.parse(arg(withBrowser, '--settings')).hooks.PreToolUse;
   assert.equal(hooks.length, 2);
-  assert.equal(hooks[1].matcher, 'mcp__agy-browser__.*');
+  assert.equal(hooks[1].matcher, 'mcp__orbit-browser__.*');
   assert.match(hooks[1].hooks[0].command, /vast-browser-guard\.mjs/);
   assert.match(arg(withBrowser, '--disallowedTools'), /browser_take_screenshot/);
 });

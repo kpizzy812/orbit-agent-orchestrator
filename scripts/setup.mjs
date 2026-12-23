@@ -57,7 +57,7 @@ export async function setup({ dir = root, ask, signIn, log = console.log, regist
     BOT_TOKEN: await input(tr('1. Bot token from @BotFather'), validToken, '', true),
     OWNER_ID: await input(tr('2. Your numeric Telegram user ID (not a group ID)'), validOwner),
     PROJECTS_DIR: await input(tr('3. Absolute path to your projects'), validDirectory, path.join(os.homedir(), 'projects')),
-    AGY_FOREIGN_WORKTREE_SWEEP: '0',
+    ORBIT_FOREIGN_WORKTREE_SWEEP: '0',
     CLAUDE_EXTRA_ARGS: '--permission-mode acceptEdits',
     GEMINI_EXTRA_ARGS: '--approval-mode default',
   };

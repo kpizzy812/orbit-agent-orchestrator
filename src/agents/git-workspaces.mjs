@@ -1,9 +1,9 @@
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
+import { AUTO_TOPIC_BRANCH, TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
 
 function git(cwd, args, timeout = 10000) {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -54,7 +54,7 @@ function validBranch(base, name) {
 
 // Managed worktrees live outside the projects directory so they never show up as projects.
 export function worktreesRoot() {
-  return process.env.AGY_WORKTREES_DIR || path.join(process.env.HOME || os.homedir(), '.local', 'share', 'agy', 'worktrees');
+  return defaultWorktreesRoot(process.env);
 }
 
 /** True for a directory that is a linked git worktree (its .git is a file pointing into .git/worktrees). */
@@ -76,7 +76,7 @@ function worktreeDestination(projectKey, branch) {
 
 export function createTopicWorktree(base, _projectsDir, projectKey) {
   if (!worktreeList(base).length) return null;
-  const branch = `agy/topic-${randomBytes(8).toString('hex')}`;
+  const branch = `${TOPIC_BRANCH_PREFIX}${randomBytes(8).toString('hex')}`;
   const target = worktreeDestination(projectKey, branch);
   try {
     git(base, ['worktree', 'add', '-b', branch, target, 'HEAD'], 30000);
@@ -171,7 +171,7 @@ export function worktreeIdleMs(dir, now = Date.now()) {
   return newest ? now - newest : Infinity;
 }
 
-const AUTO_BRANCH = /^agy\/topic-[0-9a-f]{16}$/;
+const AUTO_BRANCH = AUTO_TOPIC_BRANCH;
 
 /**
  * Remove idle managed worktrees (under worktreesRoot) that nothing references and that hold no work.

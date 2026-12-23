@@ -8,9 +8,9 @@ No npm dependencies. Secrets only via env or an encrypted file outside the repos
 
 | Server | Tools | Needs |
 |---|---|---|
-| `agy-toolkit` (always) | `web_search`, `web_fetch` (markdown, paged), `task_file_save/read/list` | `curl`; a search backend (below) |
-| `agy-browser` (optional) | Playwright MCP: navigate, click, type, screenshot, page text | `BROWSER_MCP_URL` |
-| `agy-telegram` (optional) | `tg_dialogs`, `tg_read`, `tg_search`, `tg_stats`, `tg_export_csv` (+ `tg_send`, `tg_join` only with `TG_ALLOW_WRITE=1`) | Telethon session |
+| `orbit-toolkit` (always) | `web_search`, `web_fetch` (markdown, paged), `task_file_save/read/list` | `curl`; a search backend (below) |
+| `orbit-browser` (optional) | Playwright MCP: navigate, click, type, screenshot, page text | `BROWSER_MCP_URL` |
+| `orbit-telegram` (optional) | `tg_dialogs`, `tg_read`, `tg_search`, `tg_stats`, `tg_export_csv` (+ `tg_send`, `tg_join` only with `TG_ALLOW_WRITE=1`) | Telethon session |
 
 ## Search
 
@@ -84,12 +84,12 @@ the allowed names. Every result is capped (`TOOLKIT_MAX_TOOL_CHARS`, 12000); pag
 code is written by a contractor via `cloud_contract` (Vast writes the brief, applies the patch with `git apply`, runs the tests), browser repeat rules and
 a 10-call budget, and short examples of correct calls. In code:
 
-- `scripts/vast-browser-guard.mjs` (PreToolUse hook on `mcp__agy-browser__*`, added by the Vast agent itself, so bot and harness are identical) refuses
+- `scripts/vast-browser-guard.mjs` (PreToolUse hook on `mcp__orbit-browser__*`, added by the Vast agent itself, so bot and harness are identical) refuses
   navigating to the URL you are already on and repeating a full `browser_snapshot` with nothing changed in between, and caps browser calls
   (`VAST_BROWSER_MAX_CALLS`, default 30 per 10 minutes). The refusal text tells the model to answer from what it has.
 - Validation errors of the bridge and toolkit tools coerce harmless slips (`"2"` → 2, a single path → list) and end with `Correct call: tool {...}` built from the schema.
 - Name collisions: toolkit file tools are `task_file_save/read/list` (were `workspace_*`); Claude's own `WebFetch` is off for Vast (use `web_fetch`);
-  another copy of the bridge in the host's user config (for example `legacy-bridge`) is switched off, `agy-bot` stays.
+  another copy of the bridge in the host's user config (for example `legacy-bridge` or the old `agy-bot`) is switched off, `orbit` stays.
 
 ### Live comparison (same 8 scenarios, harness `scripts/vast-live-harness.mjs`, host MCP servers connected)
 
@@ -122,7 +122,7 @@ Budget per task: `TOOLKIT_MAX_CALLS` (300), `TOOLKIT_MAX_BYTES` (200 MB), `TOOLK
 
 ## Vast as the orchestrator leader (from the code; live run still pending)
 
-- Same rights as the Claude orchestrator: no jail, no env scrub; the `agy-bot` MCP bridge (`orchestra_*`, `ask_agent`, `generate_image`,
+- Same rights as the Claude orchestrator: no jail, no env scrub; the `orbit` MCP bridge (`orchestra_*`, `ask_agent`, `generate_image`,
   `send_files`, `youtube_*`, `watch_deployment`) is now given to `vast` too (`VAST_BRIDGE=0` restores the old CLI-only `orchestra-call.mjs` mode).
   `generate_image` and `youtube_analyze` still need Codex logged in (`codexEnabled`); `ask_agent` works for agy/claude/codex.
 - `vast` is a *private* agent (`PRIVATE_AGENT_IDS`), so a vast leader is a "private orchestrator": `privacy.checkDispatch` refuses

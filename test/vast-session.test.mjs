@@ -1,10 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVastSession, VALID_PRESETS, vastAgentEnv } from '../src/vast/vast-session.mjs';
+import { createVastSession, VALID_PRESETS, vastAgentEnv, vastUnitBase } from '../src/vast/vast-session.mjs';
 
 test('Vast session starts only a named preset and waits for a model answer', async () => {
   const calls = [];
   const session = createVastSession({
+    unit: 'orbit-vast',
     exec: async (cmd, args) => { calls.push([cmd, ...args]); return { stdout: '' }; },
     status: async () => ({ ready: true, failed: null, exhausted: false, gpu: 'RTX', dph_now: 1.5 }),
     warmup: async () => { calls.push(['warmup']); },
@@ -25,6 +26,7 @@ test('Vast session starts only a named preset and waits for a model answer', asy
 test('Vast session reports startup failure and stops the unit', async () => {
   const calls = [];
   const session = createVastSession({
+    unit: 'orbit-vast',
     exec: async (cmd, args) => { calls.push([cmd, ...args]); return { stdout: '' }; },
     status: async () => ({ ready: false, failed: 'vLLM crashed', exhausted: false }),
     warmup: async () => { throw new Error('must not warm up'); },
@@ -46,4 +48,13 @@ test('Vast CLI gets only local proxy credentials, never paid Claude credentials'
   assert.equal(env.ANTHROPIC_API_KEY, undefined);
   assert.equal(env.CLAUDE_CODE_OAUTH_TOKEN, undefined);
   assert.equal(env.ANTHROPIC_MODEL, 'workbench-model');
+});
+
+test('Vast unit template: orbit-vast by default, agy-vast only where just the old unit is installed, env override', () => {
+  const has = (...files) => (p) => files.includes(p);
+  assert.equal(vastUnitBase({}, has()), 'orbit-vast');
+  assert.equal(vastUnitBase({}, has('/etc/systemd/system/agy-vast@.service')), 'agy-vast');
+  assert.equal(vastUnitBase({}, has('/etc/systemd/system/agy-vast@.service', '/etc/systemd/system/orbit-vast@.service')), 'orbit-vast');
+  assert.equal(vastUnitBase({ ORBIT_VAST_UNIT: 'my-vast' }, has()), 'my-vast');
+  assert.equal(vastUnitBase({ ORBIT_VAST_UNIT: 'bad;unit' }, has()), 'orbit-vast');
 });

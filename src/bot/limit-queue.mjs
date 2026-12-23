@@ -203,7 +203,7 @@ export function usageLine(usage, now = Date.now()) {
   return usage ? t('Claude usage (percent used): 5 hours {five}, week {week}.', { five: fmt(usage.fiveHour), week: fmt(usage.week) }) : '';
 }
 
-const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'agy', vast: 'Vast' };
+const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', vast: 'Vast' };
 export const agentTitle = (id) => AGENT_NAMES[id] || (id ? String(id) : 'Claude');
 
 export function summaryText(state, tz, now = Date.now()) {

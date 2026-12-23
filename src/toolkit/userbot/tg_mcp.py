@@ -367,7 +367,7 @@ async def handle(m):
     ok = lambda r: {"jsonrpc": "2.0", "id": i, "result": r}  # noqa: E731
     if method == "initialize":
         return ok({"protocolVersion": (m.get("params") or {}).get("protocolVersion", "2024-11-05"),
-                   "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "agy-telegram-userbot", "version": "1.1.0"}})
+                   "capabilities": {"tools": {"listChanged": False}}, "serverInfo": {"name": "orbit-telegram-userbot", "version": "1.1.0"}})
     if method == "ping":
         return ok({})
     if method == "tools/list":

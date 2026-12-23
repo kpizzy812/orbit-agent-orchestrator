@@ -7,6 +7,7 @@ import { claudeModelList } from './claude-models.mjs';
 import { fileURLToPath } from 'node:url';
 import { toolkitMcpServers } from '../toolkit/config.mjs';
 import { withVastPrompt } from '../vast/vast-prompt.mjs';
+import { TOOLKIT_SERVERS, bridgeServerName } from '../brand.mjs';
 
 export const CODEX_CODE_MODEL = 'gpt-6.2-sol';
 export const CODEX_VISUAL_MODEL = 'gpt-6.3-astra';
@@ -212,16 +213,18 @@ export async function prewarmModels(registry) {
   await Promise.all(modelRefreshes.values());
 }
 
-// The host's user-level Claude config can declare the same agent bridge under another name (the bot's own copy is "agy-bot").
+// The host's user-level Claude config can declare the same agent bridge under another name (the bot's own copy is "orbit",
+// see bridgeServerName; older hosts may still register it as "agy-bot" or under a custom name such as "legacy-bridge").
 // Two copies give the model two identical tool sets and it mixes them up, so every other copy is switched off for Vast.
 export function duplicateBridgeServers(env = process.env) {
   const files = [env.CLAUDE_CONFIG_DIR && path.join(env.CLAUDE_CONFIG_DIR, '.claude.json'), path.join(env.HOME || os.homedir(), '.claude.json')].filter(Boolean);
   const names = new Set();
+  const own = bridgeServerName(env);
   for (const file of files) {
     try {
       const servers = JSON.parse(fs.readFileSync(file, 'utf8'))?.mcpServers || {};
       for (const [name, def] of Object.entries(servers)) {
-        if (name !== 'agy-bot' && /^[\w-]+$/.test(name) && (def?.args || []).some((a) => /agent-bridge\.mjs$/.test(String(a)))) names.add(name);
+        if (name !== own && /^[\w-]+$/.test(name) && (def?.args || []).some((a) => /agent-bridge\.mjs$/.test(String(a)))) names.add(name);
       }
     } catch { /* no user config */ }
   }
@@ -233,8 +236,8 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     {
       id: 'agy',
       streamsDeltas: true,
-      name: 'Antigravity (agy)',
-      shortName: 'agy',
+      name: 'Antigravity',
+      shortName: 'Antigravity',
       bin: env.AGY_BIN || 'agy',
       installHint: t('Install the Antigravity CLI and run agy'),
       tmuxCmd: 'agy -c || agy',
@@ -309,7 +312,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
         const args = liveStdin
           ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages', '--verbose', '--forward-subagent-text']
           : ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--forward-subagent-text'];
-        const mcpServers = { ...(bridgePath ? { 'agy-bot': { command: process.execPath, args: [bridgePath] } } : {}), ...(extraMcpServers || {}) };
+        const mcpServers = { ...(bridgePath ? { [bridgeServerName(env)]: { command: process.execPath, args: [bridgePath] } } : {}), ...(extraMcpServers || {}) };
         if (Object.keys(mcpServers).length) args.push('--mcp-config', JSON.stringify({ mcpServers }));
         if (convId) args.push('--resume', convId);
         // A background leader turn reads the session but writes a new one (the leader history does not grow).
@@ -593,18 +596,18 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
     // Open models get the ready toolkit (search, fetch, workspace, optional browser/userbot) without extra setup.
     buildArgs(opts) {
       const extraMcpServers = toolkitMcpServers(env);
-      const browser = Boolean(extraMcpServers['agy-browser']);
+      const browser = Boolean(extraMcpServers[TOOLKIT_SERVERS.browser]);
       // The served models are text-only: an image tool result makes vLLM answer 400 and kills the turn. Page text comes from browser_snapshot.
-      const blind = browser ? ['mcp__agy-browser__browser_take_screenshot'] : [];
+      const blind = browser ? [`mcp__${TOOLKIT_SERVERS.browser}__browser_take_screenshot`] : [];
       // One web fetcher (the toolkit's web_fetch) and no second copy of the bridge the host's user config may also define.
       const disallowedTools = [...new Set([...(Array.isArray(opts.disallowedTools) ? opts.disallowedTools : []), ...blind, 'WebFetch', ...duplicateBridgeServers(env).map((name) => `mcp__${name}`)])];
       let settings = opts.settings;
       if (browser) {
-        const guard = { matcher: 'mcp__agy-browser__.*', hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'vast-browser-guard.mjs'))}` }] };
+        const guard = { matcher: `mcp__${TOOLKIT_SERVERS.browser}__.*`, hooks: [{ type: 'command', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(path.join(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'scripts', 'vast-browser-guard.mjs'))}` }] };
         const base = typeof settings === 'string' ? JSON.parse(settings) : (settings || {});
         settings = { ...base, hooks: { ...(base.hooks || {}), PreToolUse: [...(base.hooks?.PreToolUse || []), guard] } };
       }
-      return claudeAgent.buildArgs({ ...opts, extraMcpServers, settings, disallowedTools, appendSystemPrompt: withVastPrompt(opts.appendSystemPrompt, { role: opts.role, codeMode: opts.codeMode }) });
+      return claudeAgent.buildArgs({ ...opts, extraMcpServers, settings, disallowedTools, appendSystemPrompt: withVastPrompt(opts.appendSystemPrompt, { role: opts.role, codeMode: opts.codeMode, bridge: bridgeServerName(env) }) });
     },
     listModels() { return [{ id: 'workbench-model', label: t('Model of the current Vast session') }]; },
   });

@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { t } from '../i18n.mjs';
+import { HIDDEN_BRANCH } from '../brand.mjs';
 import { CLAUDE_ALIASES } from '../agents/claude-models.mjs';
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -61,7 +62,7 @@ export function resolveEffort({ agent, effort }) {
 // Branch only when a person chose it; auto topic ids and detached heads are hidden.
 export function visibleBranch(branch) {
   const b = String(branch || '');
-  if (!b || b === '—' || b.startsWith('detached ') || /^agy\/(?:topic|task)-[0-9a-f]{8,}/i.test(b) || /^agy\/[0-9a-f]{12,}/i.test(b)) return '';
+  if (!b || b === '—' || b.startsWith('detached ') || HIDDEN_BRANCH.test(b)) return '';
   return oneLine(b, 32);
 }
 

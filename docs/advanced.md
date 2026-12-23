@@ -50,9 +50,9 @@ One bot and one Telegram token: each regular user gets a separate process under 
 **Network protection:** before starting workers, the gateway applies per-UID `nftables` rules (blocking loopback, private and link-local ranges, and the host's own addresses; the exception is DNS at `127.0.0.53:53`). If the rules cannot be installed, the gateway does not start. Root and `nft` are required. The rules persist after the gateway stops: this is deliberate fail-closed behavior, and the UID of a deleted user stays on the block list until an administrator cleans it up manually. This is **not** a full network sandbox: publicly reachable internal services, new host addresses, unix sockets and other networks must be checked separately. If a CLI uses a local proxy for authorization, the blocked localhost will require a different sign-in method. Check access under each UID before onboarding colleagues.
 
 1. Place a clean copy of the repository in `/opt/orbit` (the directory and files are readable by regular Linux users; **do not copy your personal `.env`, `data/` or keys there**). Adjust the path in `deploy/orbit-gateway.service` if the location differs.
-2. Create `/etc/agy-bot` with mode `0700` and the file `/etc/agy-bot/users.json` containing `[]` with mode `0600` (owned by root). Create `/etc/agy-bot/gateway.env` with `BOT_TOKEN`, `AGY_INVITER_ID` and, if needed, the checklist address (see the [example](../deploy/gateway.env.example)), with mode `0600`. Do not forward CLI keys in Telegram and do not add them to the gateway config.
+2. Create `/etc/agy-bot` with mode `0700` and the file `/etc/agy-bot/users.json` containing `[]` with mode `0600` (owned by root). Create `/etc/agy-bot/gateway.env` with `BOT_TOKEN`, `ORBIT_INVITER_ID` and, if needed, the checklist address (see the [example](../deploy/gateway.env.example)), with mode `0600`. Do not forward CLI keys in Telegram and do not add them to the gateway config.
 3. First stop the personal instance that uses the same token; then install `deploy/orbit-gateway.service` as `/etc/systemd/system/orbit-gateway.service`, run `systemctl daemon-reload` and `systemctl enable --now orbit-gateway`. At this stage the gateway only answers `/id`, `/setup` and `/start` from clients that have not been added yet, and runs no tasks for anyone.
-4. Invitations can be sent by the owner of the ID in `AGY_INVITER_ID` (without creating a root worker) or by a trusted root administrator. Each person gets their Telegram ID by sending `/id` to the bot in a private chat. The trusted administrator sends `/invite <Telegram-ID>` to the bot **in a private chat**: the gateway creates a separate Linux user with a private `HOME` and `HOME/projects`, applies network protection for that UID and grants access without a restart. Do not give these system users `sudo`, Docker access or access to other privileged services.
+4. Invitations can be sent by the owner of the ID in `ORBIT_INVITER_ID` (without creating a root worker) or by a trusted root administrator. Each person gets their Telegram ID by sending `/id` to the bot in a private chat. The trusted administrator sends `/invite <Telegram-ID>` to the bot **in a private chat**: the gateway creates a separate Linux user with a private `HOME` and `HOME/projects`, applies network protection for that UID and grants access without a restart. Do not give these system users `sudo`, Docker access or access to other privileged services.
 5. Install the CLI agents users may use (in the shared PATH, not only in the administrator's home folder) and the GitHub CLI `gh`. The invited person sends `/start` in a private chat, chooses a subscription and signs in to the CLI through the bot. For private repositories they open `/git`, enter a one-time code on the GitHub site and use their own GitHub account; no password or token is sent in Telegram. Start with 2-3 trusted colleagues and check access under each UID.
 
 ### Keep the administrator's current root session when migrating
@@ -60,14 +60,14 @@ One bot and one Telegram token: each regular user gets a separate process under 
 This is an optional mode for an existing privileged account, not for clients. **Before starting the gateway**, prepare private (0700) system HOME for UID 0 and a `projects/` directory inside it. Create a private data directory (0700) and a settings file (0600) inside that HOME, or use the ones you already have. Add to `gateway.env`:
 
 ```text
-AGY_ADMIN_ID=<administrator's personal Telegram ID>
-AGY_ADMIN_DATA_DIR=<absolute path to the data directory>
-AGY_ADMIN_ENV_FILE=<absolute path to the administrator's settings file>
+ORBIT_ADMIN_ID=<administrator's personal Telegram ID>
+ORBIT_ADMIN_DATA_DIR=<absolute path to the data directory>
+ORBIT_ADMIN_ENV_FILE=<absolute path to the administrator's settings file>
 ```
 
 For publishing, set `TELEGRAM_POST_CHANNEL` in `gateway.env` itself. Publishing is disabled by default.
 
-In `users.json` add the entry `{ "telegramId": <the same ID>, "uid": 0, "gid": 0, "home": "<system HOME of UID 0>", "admin": true }`. This exception is available only for the ID in `AGY_ADMIN_ID`, and only for the root account with the system home directory of UID 0; the previous projects, `state.json`, history, CLI context and topics stay in place. Do not add colleagues this way: the root worker is a trusted administrator and is **not isolated** from their data. The gateway token and the old `.env` must stay inaccessible to regular UIDs. When switching over, do not run the old and new pollers at the same time.
+In `users.json` add the entry `{ "telegramId": <the same ID>, "uid": 0, "gid": 0, "home": "<system HOME of UID 0>", "admin": true }`. This exception is available only for the ID in `ORBIT_ADMIN_ID`, and only for the root account with the system home directory of UID 0; the previous projects, `state.json`, history, CLI context and topics stay in place. Do not add colleagues this way: the root worker is a trusted administrator and is **not isolated** from their data. The gateway token and the old `.env` must stay inaccessible to regular UIDs. When switching over, do not run the old and new pollers at the same time.
 
 The gateway keeps the Telegram offset in `/var/lib/agy-bot-gateway/offset.json` across restarts. This is not a transactional queue: if a crash happens in the middle of a run, a task may run twice or fail to finish. Do not entrust the pilot bot with irreversible operations without manual review.
 
@@ -139,10 +139,29 @@ For the browser smoke test, set `TMA_TEST_PLAYWRIGHT` to the Playwright module p
 three local Piper variables above. `node --test test/orbit.test.mjs` uses signed test data and a
 simulated Telegram host. Set `ORBIT_PREVIEW_DIR` to an existing directory to save the screenshots.
 
+## Agent bridge (MCP server `orbit`)
+
+`scripts/agent-bridge.mjs` gives agents the ORBIT tools (`orchestra_*`, `ask_agent`, `send_files`, `generate_image`,
+`youtube_*`, `watch_deployment`). Claude Code sessions started by the bot get it automatically under the MCP name
+`orbit`, so the tools appear as `mcp__orbit__orchestra_send` and so on (the name was `agy-bot` before;
+`ORBIT_MCP_NAME=agy-bot` restores it temporarily if your hooks or permissions match on the old prefix).
+To give the same tools to agents started outside the bot, register it once under the same name:
+
+```bash
+claude mcp add -s user orbit -- node /path/to/orbit/scripts/agent-bridge.mjs
+codex mcp add orbit -- node /path/to/orbit/scripts/agent-bridge.mjs
+gemini mcp add -s user orbit node /path/to/orbit/scripts/agent-bridge.mjs
+```
+
+Use one name per host. A second registration of the same bridge under another name (for example an older
+`agy-bot` or a custom one) gives the model two identical tool sets; the Vast agent switches such copies off.
+
 ## Worktrees
 
-Branch workspaces created by the bot live in `~/.local/share/agy/worktrees/<project>/` (override with
-`AGY_WORKTREES_DIR` in the service environment), not in `PROJECTS_DIR`. Linked worktrees and `*-archive-*` folders inside `PROJECTS_DIR`
+Branch workspaces created by the bot live in `~/.local/share/orbit/worktrees/<project>/` (override with
+`ORBIT_WORKTREES_DIR`, legacy `AGY_WORKTREES_DIR`, in the service environment), not in `PROJECTS_DIR`. An install that already
+has `~/.local/share/agy/worktrees` keeps using it until it is migrated (`docs/rebrand-plan.md`). Topic branches are
+named `orbit/topic-<id>`; older `agy/topic-<id>` branches are still recognized. Linked worktrees and `*-archive-*` folders inside `PROJECTS_DIR`
 are hidden from the project and session lists. A background janitor (at start, then every 30 min) removes a
 managed worktree when it is unreferenced and idle for 6 h, or when its branch is merged into `origin`'s default
 branch and idle for 24 h. Removal is refused if there are uncommitted or untracked files, or ignored files that are
@@ -153,7 +172,7 @@ In the Mini App, tap the branch chip in the chat header to switch or create a br
 
 - Claude-based agents get a system-prompt rule (other agents get it on the first prompt of a new chat), the native
   `EnterWorktree` tool is disabled, and a `PreToolUse` hook (`scripts/worktree-guard.mjs`) rejects `git worktree add`
-  outside `AGY_WORKTREES_DIR` (exported to agents).
+  outside `ORBIT_WORKTREES_DIR` (exported to agents).
 - As a safety net the janitor also removes worktrees agents made on their own (e.g. `PROJECTS_DIR/<name>-x`,
   `.claude/worktrees`) when they are clean, every commit is already on a remote, no process runs inside them and they
-  have been idle for 48 h. New wizard installations disable this last step (`AGY_FOREIGN_WORKTREE_SWEEP=0`).
+  have been idle for 48 h. New wizard installations disable this last step (`ORBIT_FOREIGN_WORKTREE_SWEEP=0`).

@@ -236,7 +236,7 @@ export default {
   '⏳ The agent is still busy - message queued (#{length}).\nRun in parallel right here{topicHint}, interrupt the current step or wait?': '⏳ Агент ещё занят — сообщение в очереди (#{length}).\nЗапустить параллельно прямо здесь{topicHint}, перебить текущий шаг или подождать?',
   'The approval expired or does not match the task. A new request is needed.': 'Согласование истекло или не соответствует задаче. Нужна новая заявка.',
   'Continuation cancelled: the original dialog, agent or directory is unavailable.': 'Продолжение отменено: исходный диалог, агент или каталог недоступен.',
-  'The voice task was not started: the selected agent uses Claude. Pick AGY.': 'Голосовая задача не запущена: выбранный агент использует Claude. Выбери AGY.',
+  'The voice task was not started: the selected agent uses Claude. Pick Antigravity.': 'Голосовая задача не запущена: выбранный агент использует Claude. Выбери Antigravity.',
   'Vast is not ready right now. Run /vast coder, /vast eco or /vast max.': 'Vast сейчас не готов. Запусти /vast coder, /vast eco или /vast max.',
   '⚠️ Agent <b>{name}</b> is not installed on the VPS.\n\nInstall:\n<pre>{installHint}</pre>\nOr switch the agent in /agent.': '⚠️ Агент <b>{name}</b> не установлен на VPS.\n\nУстановить:\n<pre>{installHint}</pre>\nИли переключи агента в /agent.',
   '🧠 Pick an agent': '🧠 Выбрать агента',

@@ -6,6 +6,15 @@ import { t } from '../i18n.mjs';
 
 export const DEFAULT_ENDPOINT = 'http://127.0.0.1:4000';
 
+// systemd template of the Vast gateway: orbit-vast@ (deploy/orbit-vast@.service). Hosts installed before the rename have
+// only agy-vast@ and keep it until migrated (docs/rebrand-plan.md); ORBIT_VAST_UNIT overrides the template name.
+export function vastUnitBase(env = process.env, exists = fs.existsSync) {
+  if (/^[a-z][\w-]{0,40}$/.test(env.ORBIT_VAST_UNIT || '')) return env.ORBIT_VAST_UNIT;
+  const dirs = ['/etc/systemd/system', '/lib/systemd/system', '/usr/lib/systemd/system'];
+  const installed = (base) => dirs.some((d) => exists(`${d}/${base}@.service`));
+  return !installed('orbit-vast') && installed('agy-vast') ? 'agy-vast' : 'orbit-vast';
+}
+
 // Address of the local gateway in front of the GPU (VAST_ENDPOINT, default 127.0.0.1:4000). It must be a loopback
 // address: the agent's prompts go there in plain HTTP, and the gateway alone talks to the rented machine over TLS.
 export function vastEndpoint(raw) {
@@ -89,10 +98,10 @@ async function defaultWarmup(endpoint = DEFAULT_ENDPOINT) {
   }
 }
 
-async function defaultActiveUnit() {
+async function defaultActiveUnit(unit = vastUnitBase()) {
   for (const preset of VALID_PRESETS) {
     try {
-      await execFileAsync('systemctl', ['is-active', '--quiet', `orbit-vast@${preset}.service`]);
+      await execFileAsync('systemctl', ['is-active', '--quiet', `${unit}@${preset}.service`]);
       return preset;
     } catch {}
   }
@@ -105,7 +114,8 @@ export function createVastSession({
   status = () => defaultStatus(endpoint),
   warmup = () => defaultWarmup(endpoint),
   configureBudget = defaultConfigureBudget,
-  activeUnit = defaultActiveUnit,
+  unit = vastUnitBase(),
+  activeUnit = () => defaultActiveUnit(unit),
   sleep = delay,
   timeoutMs = 3 * 60 * 60 * 1000,
 } = {}) {
@@ -114,7 +124,7 @@ export function createVastSession({
   }
   async function stop(preset) {
     validate(preset);
-    await exec('systemctl', ['stop', `orbit-vast@${preset}.service`]);
+    await exec('systemctl', ['stop', `${unit}@${preset}.service`]);
   }
   async function start(preset, { signal, budgetUsd = 10 } = {}) {
     validate(preset);
@@ -123,7 +133,7 @@ export function createVastSession({
     if (active && active !== preset) throw new Error(t('Vast {active} is already running. Stop it first.', { active }));
     if (!active) {
       await configureBudget(budgetUsd);
-      await exec('systemctl', ['start', `orbit-vast@${preset}.service`]);
+      await exec('systemctl', ['start', `${unit}@${preset}.service`]);
     }
     const deadline = Date.now() + timeoutMs;
     try {

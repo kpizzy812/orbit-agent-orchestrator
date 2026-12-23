@@ -109,7 +109,7 @@ export default {
   "No sender address, or the chain limit was reached.": "Нет адреса отправителя или достигнут лимит цепочки.",
   "Delegation is only possible from the orchestrator into an existing project.": "Делегировать можно только из оркестратора в существующий проект.",
   "Circular delivery is not allowed.": "Циклическая доставка запрещена.",
-  "For voice, pick AGY or Codex.": "Для голоса выбери AGY или Codex.",
+  "For voice, pick Antigravity or Codex.": "Для голоса выбери Antigravity или Codex.",
   "Siri: {project} — the operation needs confirmation": "Siri: {project} — операция требует подтверждения",
   "Orchestrator only.": "Только оркестратор.",
   "Stopping requires an operator request.": "Остановка требует запроса оператора.",

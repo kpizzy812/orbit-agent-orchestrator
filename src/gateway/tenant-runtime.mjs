@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { defaultWorktreesRoot } from '../brand.mjs';
 
 // Construct the worker environment from scratch. Never spread a gateway or registry object.
 export function tenantEnv(user, setupDomain) {
@@ -13,7 +14,7 @@ export function tenantEnv(user, setupDomain) {
     XDG_CONFIG_HOME: path.join(home, '.config'), XDG_CACHE_HOME: path.join(home, '.cache'),
     XDG_DATA_HOME: path.join(home, '.local/share'),
     CODEX_HOME: path.join(home, '.codex'), CLAUDE_CONFIG_DIR: path.join(home, '.claude'),
-    AGY_WORKTREES_DIR: path.join(home, '.local/share/agy/worktrees'),
+    AGY_WORKTREES_DIR: defaultWorktreesRoot({ HOME: home }),
     AGY_FOREIGN_WORKTREE_SWEEP: '0', CLAUDE_EXTRA_ARGS: '--permission-mode acceptEdits',
     GEMINI_EXTRA_ARGS: '--approval-mode default',
     ...(setupDomain ? { AGY_SETUP_URL: `https://${setupDomain}` } : {}),

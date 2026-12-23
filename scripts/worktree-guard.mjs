@@ -1,10 +1,11 @@
 #!/usr/bin/env node
-// Claude Code PreToolUse hook (matcher: Bash). Blocks `git worktree add` outside AGY_WORKTREES_DIR so agents
+// Claude Code PreToolUse hook (matcher: Bash). Blocks `git worktree add` outside the managed worktrees root (ORBIT_WORKTREES_DIR) so agents
 // cannot litter the projects directory with worktrees; the bot's janitor only manages the dedicated directory.
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { t } from '../src/i18n.mjs';
+import { defaultWorktreesRoot } from '../src/brand.mjs';
 
 export function worktreeAddTarget(command) {
   for (const segment of String(command).split(/&&|\|\||;|\n|\|/)) {
@@ -49,7 +50,7 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new 
     try {
       const input = JSON.parse(raw);
       const command = input?.tool_input?.command || '';
-      const root = process.env.AGY_WORKTREES_DIR || path.join(process.env.HOME || os.homedir(), '.local', 'share', 'agy', 'worktrees');
+      const root = defaultWorktreesRoot(process.env);
       const verdict = evaluate(command, input?.cwd || process.cwd(), root);
       if (!verdict.allow) { process.stderr.write(verdict.message + '\n'); process.exit(2); }
     } catch {}

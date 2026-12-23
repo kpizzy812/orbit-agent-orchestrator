@@ -1,5 +1,5 @@
 [Unit]
-Description=Telegram Coding Agent Gateway (isolated private users)
+Description=ORBIT Telegram gateway (isolated private users)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,7 +8,7 @@ Type=simple
 User=root
 WorkingDirectory=/opt/orbit
 EnvironmentFile=/etc/agy-bot/gateway.env
-Environment=AGY_USERS_FILE=/etc/agy-bot/users.json
+Environment=ORBIT_USERS_FILE=/etc/agy-bot/users.json
 ExecStart=/usr/bin/node /opt/orbit/src/gateway/gateway.mjs
 ExecReload=/bin/kill -USR1 $MAINPID
 Restart=always

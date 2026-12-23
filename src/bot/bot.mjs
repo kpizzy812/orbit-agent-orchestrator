@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { APP_ROOT, WEB_DIR } from '../paths.mjs';
+import { AUTO_TOPIC_BRANCH, applyEnvAliases } from '../brand.mjs';
 import { loadEnv, validOwner, validToken } from '../config.mjs';
 import { LOCALES, t, data as langData, localeFromTelegram, setDefaultLocale, withLocale } from '../i18n.mjs';
 import fs from 'node:fs';
@@ -86,6 +87,7 @@ import {
 } from './history.mjs';
 
 const BOT_DIR = APP_ROOT;
+applyEnvAliases(process.env);
 const WORKER_MODE = process.env.AGY_WORKER_MODE === '1';
 const ADMIN_MODE = WORKER_MODE && process.env.AGY_ADMIN_MODE === '1' && process.getuid?.() === 0;
 const CLIENT = WORKER_MODE && !ADMIN_MODE;
@@ -103,8 +105,8 @@ fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
 fs.mkdirSync(TMP_DIR, { recursive: true, mode: 0o700 });
 
 // Only the trusted root admin worker may reuse the personal bot's credentials.
-const personalEnv = ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
-  WORKER_MODE ? {} : loadEnv(path.join(BOT_DIR, '.env'));
+const personalEnv = applyEnvAliases(ADMIN_MODE ? loadEnv(process.env.AGY_ADMIN_ENV_FILE) :
+  WORKER_MODE ? {} : loadEnv(path.join(BOT_DIR, '.env')));
 const ENV = { ...personalEnv, ...process.env };
 // Pass neither the credential path nor the Core origin to spawned processes.
 for (const key of ['ORBIT_CORE_METRICS_URL', 'ORBIT_CORE_METRICS_TOKEN_FILE']) delete process.env[key];
@@ -155,7 +157,7 @@ function vastSandboxCommand(cwd) {
 }
 
 function agentEnv(extra = {}, agentId = '', claudeSub = null) {
-  const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ...extra };
+  const e = { ...process.env, HOME, PROJECTS_DIR, PATH: SEARCH_PATH, LANG: 'en_US.UTF-8', AGY_WORKTREES_DIR: worktreesRoot(), ORBIT_WORKTREES_DIR: worktreesRoot(), ...extra };
   for (const key of ['CODEX_BIN','CLAUDE_BIN','AGY_BIN']) if (ENV[key]) e[key] = ENV[key];
   if (ENV.TELEGRAM_POST_CHANNEL) e.TELEGRAM_POST_CHANNEL = ENV.TELEGRAM_POST_CHANNEL;
   delete e.BOT_TOKEN;
@@ -3223,7 +3225,7 @@ async function runTaskBody(task) {
   if (task.orchestra?.voiceWorker && (agent.id==='claude' || agent.claudeFramework ||
       /claude|sonnet|haiku|opus|fable/i.test(task.orchestra.model || ctx.models[agent.id] || ''))) {
     skipUnstartedTask(jobKey);
-    await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick AGY.'));
+    await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick Antigravity.'));
     return;
   }
   // Queued and restored tasks must not inherit getProjectDir's root fallback.
@@ -6262,7 +6264,7 @@ const tmaApi = {
     const selected = registeredWorktree(base, saved) || base;
     const current = branchName(selected);
     const open = new Set(trees.map((t) => t.branch));
-    const auto = /^agy\/topic-[0-9a-f]{16}$/;
+    const auto = AUTO_TOPIC_BRANCH;
     const branches = localBranches(base).filter((name) => name === current || !auto.test(name)).slice(0, 100)
       .map((name) => ({ name, current: name === current, open: open.has(name) }));
     if (!branches.some((b) => b.current) && current && !current.startsWith('detached')) branches.unshift({ name: current, current: true, open: true });
@@ -6486,7 +6488,7 @@ function maybeFinishDrain() {
 
 // Restart does not wait for agents by default: active jobs stay persisted in state.jobs and resume
 // in the same conversation right after restart (see recoverJobs), so waiting only delays everyone's
-// replies. AGY_DRAIN_TIMEOUT_MS > 0 lets jobs finish naturally for up to that long first.
+// replies. ORBIT_DRAIN_TIMEOUT_MS (legacy AGY_DRAIN_TIMEOUT_MS) > 0 lets jobs finish naturally for up to that long first.
 const DRAIN_TIMEOUT_MS = (() => {
   const raw = Number(ENV.AGY_DRAIN_TIMEOUT_MS);
   return Number.isFinite(raw) && raw >= 0 ? raw : 0;

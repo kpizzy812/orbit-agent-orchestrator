@@ -27,6 +27,18 @@ function parts(at, tz) {
   return { date: `${p.year}-${p.month}-${p.day}`, minutes: Number(p.hour) % 24 * 60 + Number(p.minute) };
 }
 
+// The next moment at which the clock of this zone shows HH:MM (never the current minute).
+export function nextTime(value, tz, at) {
+  const target = hm(value);
+  if (target === null) return null;
+  const zone = validZone(tz) ? tz : 'UTC', minute = Math.floor(at / 60_000) * 60_000;
+  let result = minute + ((target - parts(at, zone).minutes + 1440) % 1440 || 1440) * 60_000;
+  // The clocks changed in between: correct by the difference, at most an hour or two.
+  const off = target - parts(result, zone).minutes;
+  if (off && Math.abs(off) <= 180) result += off * 60_000;
+  return result;
+}
+
 // Normalizes a policy from the installation file or the owner's command; invalid fields fall back to defaults.
 export function normalizeNight(input = {}, env = process.env) {
   const src = input && typeof input === 'object' ? input : {};

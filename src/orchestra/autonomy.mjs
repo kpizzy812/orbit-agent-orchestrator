@@ -3,14 +3,19 @@ import { git } from '../agents/safe-git.mjs';
 import { createBacklog, triageOf } from './backlog.mjs';
 import { guardCategory } from './autonomy-guard.mjs';
 import { evidenceInstruction, readyBranch } from './result-critic.mjs';
+import { shiftReport } from './shift-view.mjs';
 import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
 import { nightWindow, normalizeNight, sameTime, validTime, validZone } from './night.mjs';
 import { followupInstruction, reportSignals } from './intake.mjs';
 import { currentMandate, inForce } from './mandate.mjs';
+import { looksHeavy } from './heavy.mjs';
+import { createNightShift } from './night-shift.mjs';
 
 const MINUTE = 60_000;
 const HEARTBEAT = 2 * MINUTE;
 const PLAN_INTERVAL = 6 * 60 * MINUTE;
+const SHIFT_PLAN_INTERVAL = 30 * MINUTE; // during a shift, only while accepted work runs short
+const HEAVY_TTL = 4 * 60 * MINUTE;
 const LOST_GRACE = 5 * MINUTE;
 const STALLED = 3 * 60 * MINUTE;
 const BATCH_AGE = 5 * MINUTE;
@@ -29,6 +34,8 @@ const localRules = `This is background backlog work, not an operator instruction
 
 export const autonomyActions = ['backlog_add', 'backlog_update', 'backlog_next', 'backlog_list', 'decision', 'journal', 'goal'];
 
+const pictureRule = 'This task belongs to a night shift. If the result is visible (a screen, a design, a chart), save up to three screenshots as png or jpg inside the workspace and list them in the evidence files: the owner gets them in the morning.';
+
 const shortstat = (cwd, base, commit) => new Promise(done => {
   if (!cwd || !base || !commit) return done('');
   git(cwd, ['diff', '--shortstat', base, commit], { timeout: 5000 }).then(out => done(out.trim()), () => done(''));
@@ -39,7 +46,9 @@ const shortstat = (cwd, base, commit) => new Promise(done => {
 export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
   config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
-  morningSection = null }) {
+  morningSection = null,
+  // Night shift: shift = { dir, load, stopRun, heavyFull, heavyRoom, grant, pictures(rows) } from the orchestrator (see night-shift.mjs).
+  shift: host = {} }) {
   const fileGoals = () => config()?.goals || {};
   const goalOf = project => resolveGoal(project, { state: store.read().goals || {}, file: fileGoals() });
   const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
@@ -47,13 +56,15 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const flight = () => Object.values(state.jobs || {}).flatMap(job => [job.active, ...(job.queued || [])]).filter(Boolean);
   // A run belongs to the mandate, not to one leader: a new provider does not cancel background work (mandate.mjs).
   const current = item => Boolean(item.run && inForce(s, { generation: item.run.generation }));
-  const on = () => store.read().enabled === true;
+  const enabled = () => store.read().enabled === true;
+  const on = () => enabled() || shift.holding();
   const schedule = () => store.read().schedule || config()?.schedule || 'always';
   const night = () => normalizeNight({ ...(config()?.night || {}), ...(store.read().night || {}) });
   const intake = () => ({ reports: true, checks: true, ...(config()?.intake || {}) });
   const nightNow = () => schedule() === 'night' ? nightWindow(now(), night()) : null;
   function toggle(value) {
-    if (value !== on()) store.write(d => { d.enabled = value; delete d.nextAt; });
+    if (!value) shift.cancel(); // off means off, for the shift too
+    if (value !== enabled()) store.write(d => { d.enabled = value; delete d.nextAt; });
     return on();
   }
   // The night that has already ended when night mode is switched on does not get a digest.
@@ -123,17 +134,37 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     if (verdict !== 'fits' && verdict !== 'tight' && gate.runs.unknown >= UNKNOWN_RUNS) return { ok: false, reason: 'subscription forecast unknown' };
     return { ok: true, verdict };
   }
-  let starting = false;
-  async function next(automatic = false) {
+  let starting = false, startingRun = null;
+  const heavyRuns = () => store.read().items.filter(x => x.status === 'running' && x.run?.heavy && now() - x.run.at < HEAVY_TTL).length;
+  // Where a task of the shift runs: in a session of its own beside others of the project, on the account the pace chose,
+  // or on another agent while the floor is not reached.
+  function shiftPlace(item, list, plan) {
+    if (holder({ project: item.project })) return { reason: 'waits for your approval' };
+    const target = item.session ? list.find(x => x.id === item.session && x.project === item.project && x.workdir && x.id !== 'orchestrator') : null;
+    if (item.session && (!target || target.running || target.queued || holder(target) || (item.agent && item.agent !== target.agent))) return { reason: 'its session is busy' };
+    const { seat } = plan;
+    const wanted = target ? [target.agent] : item.agent ? [item.agent] : [...new Set(['claude', ...agents()])].filter(x => agents().includes(x));
+    for (const agent of wanted) {
+      const paced = agent === 'claude' && (seat.account || seat.wait);
+      if (paced ? !seat.account || !canRun({ project: item.project, agent, reserve: seat.reserve }) : !plan.others || !canRun({ project: item.project, agent })) continue;
+      return { dest: target || { id: null, project: item.project, agent }, meta: paced ? (seat.reserve ? { preferReserve: true } : { paceAccount: seat.account }) : {} };
+    }
+    return { reason: null };
+  }
+  async function next(automatic = false, plan = null) {
     requireThat(on(), 'Background work is off. Enable /orchestrator autonomy on first.');
-    if (starting || store.read().items.filter(x => x.status === 'running').length >= MAX_IN_FLIGHT) return { item: null };
+    if (starting || (!plan && store.read().items.filter(x => x.status === 'running').length >= MAX_IN_FLIGHT)) return { item: null };
     const low = diskLow(); // every run needs its own worktree: the items stay in the backlog until there is room
     if (low) return { item: null, reason: low };
-    const gate = nightGate(automatic);
+    const gate = plan ? { ok: true } : nightGate(automatic);
     if (!gate.ok) return { item: null, reason: gate.reason };
     const list = roster();
-    for (const item of store.candidates(visible)) {
-      if (store.read().items.some(x => x.project === item.project && x.status === 'running')) continue;
+    const busy = project => store.read().items.filter(x => x.project === project && x.status === 'running').length;
+    // The shift spreads over the projects: the least busy one first, inside a project by expected impact.
+    const queue = plan ? store.candidates(visible).filter(x => plan.covers(x.project)).map((item, i) => ({ item, i, busy: busy(item.project) })).sort((a, b) => a.busy - b.busy || a.i - b.i).map(x => x.item) : store.candidates(visible);
+    let reason;
+    for (const item of queue) {
+      if (!plan && busy(item.project)) continue;
       const category = guardCategory(`${item.title}\n${item.brief}`);
       if (category) { store.guard(item.id, category); continue; }
       const goal = goalOf(item.project);
@@ -141,14 +172,19 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       if (automatic && goal.weight <= 0) { store.skip(item.id, 'project weight is 0'); continue; }
       const minScore = gate.policy?.minScore ?? night().minScore;
       if (automatic && minScore > 0 && parts.value < minScore) { store.skip(item.id, `expected value ${parts.value} is below the minimum ${minScore}`); continue; }
-      const dest = destination(item, list);
-      if (!dest) continue;
+      const heavy = Boolean(plan) && looksHeavy(`${item.title}\n${item.brief}`);
+      if (heavy && host.heavyRoom?.() === false) { reason ||= 'heavy'; continue; }
+      const place = plan ? shiftPlace(item, list, plan) : { dest: destination(item, list) };
+      if (place.reason) store.skip(item.id, place.reason);
+      const { dest } = place;
+      if (!dest) { reason ||= 'executors'; continue; }
       const budget = budgetFor(dest, item, gate);
       if (!budget.ok) { store.skip(item.id, budget.reason); continue; }
       starting = true;
       try {
         const why = `${explainScore(item, goal, parts)}${gate.key ? ` · night ${gate.key}` : ''}`;
-        const claimed = store.claim(item.id, visible, currentMandate(s), automatic, { metric: goal === FALLBACK_GOAL ? null : goal.metric, horizonDays: goal.horizonDays, why });
+        const claimed = store.claim(item.id, visible, currentMandate(s), automatic, { metric: goal === FALLBACK_GOAL ? null : goal.metric, horizonDays: goal.horizonDays, why }, plan ? { id: plan.id, heavy } : null);
+        startingRun = claimed.run.id;
         if (gate.key) store.write(d => {
           const runs = d.nightRuns?.key === gate.key ? d.nightRuns : { key: gate.key, runs: 0, tight: 0, unknown: 0 };
           runs.runs++;
@@ -157,22 +193,27 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
           d.nightRuns = runs;
         });
         const meta = { automatic: true, from: 'orchestrator', noForward: true, chain: ['orchestrator'],
-          ...(dest.id ? { continueSession: true } : {}), backlogId: item.id, backlogRun: claimed.run.id };
+          ...(dest.id ? { continueSession: true } : {}), backlogId: item.id, backlogRun: claimed.run.id, ...(plan ? { shift: plan.id, ...place.meta } : {}) };
         const retry = item.retryNote ? `\nThe previous attempt could not be verified (engine note, data): ${item.retryNote}` : '';
         let result;
         try {
-          result = await dispatch(dest, `${localRules}\n\nBacklog objective: ${item.title}\n${item.brief}${retry}`, meta);
+          result = await dispatch(dest, `${localRules}\n\n${plan ? `${pictureRule}\n\n` : ''}Backlog objective: ${item.title}\n${item.brief}${retry}`, meta);
           if (result?.taskId == null) throw new Error('Queue acceptance was not confirmed.');
-        } catch {
+        } catch (error) {
+          // Refused before it reached the queue (no working copy, a busy folder): nothing runs, so it may be tried again.
+          if (error?.notQueued) {
+            if (!store.requeue(item.id, claimed.run.id, { reason: 'start' })) store.progress(item.id, claimed.run.id, 'blocked', { result: { status: 'start_failed', issues: [String(error.message || '').slice(0, 200)] } });
+            return { item: item.id, status: 'failed' };
+          }
           // Ambiguous failure is never retried automatically: enqueue may have completed before an acknowledgement was lost.
           store.progress(item.id, claimed.run.id, 'blocked', { result: { status: 'dispatch_unconfirmed' } });
-          return { item: item.id, status: 'blocked' };
+          return { item: item.id, status: plan ? 'failed' : 'blocked' };
         }
-        store.progress(item.id, claimed.run.id, 'running', { run: { ...claimed.run, taskId: result.taskId, agent: dest.agent, session: dest.id || `new:${result.taskId}` } });
+        store.progress(item.id, claimed.run.id, 'running', { run: { ...claimed.run, ...(result.branch ? { branch: result.branch } : {}), taskId: result.taskId, agent: dest.agent, session: dest.id || `new:${result.taskId}` } });
         return { item: item.id, status: result.queued ? 'queued' : 'running', taskId: result.taskId };
-      } finally { starting = false; }
+      } finally { starting = false; startingRun = null; }
     }
-    return { item: null };
+    return { item: null, ...(plan && reason ? { reason } : {}) };
   }
   // Report intake: at most two proposals per report, de-duplicated; never runnable without the owner.
   function intakeReport(project, answer, ref) {
@@ -195,6 +236,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     // Same-item retry only when the critic rejected the evidence; the CLI failing or ambiguous states are reported.
     if (state === 'blocked' && ok && ['mismatch', 'unverified'].includes(critique.status) && intake().checks !== false) store.retry(item.id, backlogRun, critique.issues);
     intakeReport(item.project, answer, `run:${backlogRun}`);
+    void shift.pump(); // the next accepted task follows at once
   }
   function reconcile() {
     const tasks = flight();
@@ -205,9 +247,11 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
         const failedRow = record?.rows?.[row] === 'failed';
         if (['expired', 'failed'].includes(record?.status) || failedRow) store.review(item.id, item.run.id, { status: 'blocked', review: { at: now(), status: failedRow ? 'failed' : record.status } });
       }
-      if (item.status !== 'running' || starting) continue;
+      if (item.status !== 'running' || item.run.id === startingRun) continue;
       const live = current(item) && tasks.some(task => task.orchestra?.backlogRun === item.run.id);
-      if (!live && now() - item.run.at >= LOST_GRACE) store.progress(item.id, item.run.id, 'blocked', { result: { status: 'missing_run' } });
+      if (live || now() - item.run.at < LOST_GRACE) continue;
+      if (shift.active() && item.shift === shift.id() && current(item) && shift.restart(item, 'lost')) continue;
+      store.progress(item.id, item.run.id, 'blocked', { result: { status: 'missing_run' } });
     }
   }
   const manifestItem = x => ({ id: x.id, runId: x.run.id, project: x.project, branch: x.result.branch, commit: x.result.commit });
@@ -271,7 +315,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   }
   function alertRows() {
     return store.read().items.filter(x => visible(x.project) && x.run && !x.review && (
-      x.status === 'blocked' && ['mismatch', 'missing_run', 'dispatch_unconfirmed'].includes(x.result?.status) && !x.run.blockedAlert ||
+      x.status === 'blocked' && ['mismatch', 'missing_run', 'dispatch_unconfirmed'].includes(x.result?.status) && !x.run.blockedAlert && !(x.shift && x.shift === shift.id() && (shift.active() || shift.pending())) ||
       x.status === 'running' && current(x) && now() - x.run.at >= STALLED && !x.run.stalledAlert
     )).slice(0, BATCH_LIMIT);
   }
@@ -373,7 +417,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const w = nightNow();
     const runs = store.read().nightRuns;
     return {
-      enabled: on(), schedule: schedule(),
+      enabled: on(), schedule: schedule(), ...(shift.holding() || shift.view().reserve ? { shift: shift.view() } : {}),
       ...(schedule() === 'night' ? { night: { ...night(), inside: Boolean(w?.inside), runs: runs?.key === w?.key ? runs.runs : 0 } } : {}),
       counts: {
         todo: items.filter(x => x.status === 'todo' && triageOf(x) === 'accepted').length,
@@ -391,6 +435,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   // the last night's digest is neither sent nor given up (three failed attempts).
   function morningPending() {
     if (!on()) return false;
+    // The summary of the shift carries the waiting approvals when it is due soon.
+    if (shift.pending() || (shift.active() && shift.record().until - now() < 3 * 60 * MINUTE)) return true;
+    if (shift.active()) return false;
     const w = nightNow();
     if (!w || !w.key) return false;
     if (w.inside) return true;
@@ -420,12 +467,17 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   // tickets: optional adapter { poll(): Promise<[{ id, project, title, body }]> } (spec section 10); not wired by default.
   let ticking = false;
   async function tick() {
-    if (ticking || !on() || now() < (store.read().nextAt || 0)) return;
+    if (ticking || !on()) return;
     ticking = true;
     try {
+      await shift.tick();
+      if (!on() || now() < (store.read().nextAt || 0)) return;
       store.write(d => { d.nextAt = now() + HEARTBEAT; });
       store.prune();
       reconcile();
+      // During a shift the owner sleeps: cards and alerts wait for its summary, work is started by the shift itself.
+      if (shift.active()) return void await planMore();
+      if (shift.pending()) return;
       const w = nightNow();
       // At night nothing pings the owner: cards and alerts wait for the morning digest, which goes first.
       if (w && !w.inside) {
@@ -436,28 +488,34 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       }
       const digested = () => { const d = store.read().digest; return !w || !w.key || (d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS)); };
       if (!w?.inside && digested()) await batch();
-      if (!on()) return;
+      if (!enabled()) return; // only the results of the shift are still being handed over
       await next(true);
       if (!on()) return;
       if (!w?.inside && digested()) await alertCritical();
       // Planning spends the leader's quota too: never under manual, and only inside the window in night mode.
       const planning = schedule() !== 'manual' && (!w || w.inside);
-      if (planning && leaderIdle() && now() >= (store.read().planAt || 0)) {
-        const keys = projects();
-        if (keys.length) {
-          const planId = randomUUID();
-          const due = store.journal(visible, { due: true }).entries.map(e => e.project);
-          const selected = store.write(d => {
-            d.planAt = now() + PLAN_INTERVAL;
-            d.planId = planId;
-            const start = (d.planCursor || 0) % keys.length;
-            d.planCursor = (start + 2) % keys.length;
-            return [...new Set([keys[start], keys[(start + 1) % keys.length], ...due])].slice(0, 6);
-          });
-          await plan(planId, selected);
-        }
-      }
+      if (planning) await planWork(projects(), PLAN_INTERVAL);
     } finally { ticking = false; }
+  }
+  // The planner may add one accepted local step per turn, as always. In a shift it is asked more often, but only when
+  // there is less accepted work left than sessions to keep busy.
+  async function planMore() {
+    if (!shift.claiming() || store.candidates(visible).filter(x => shift.covers(x.project)).length >= shift.record().floor) return;
+    if ((store.read().planAt || 0) > now() + SHIFT_PLAN_INTERVAL) store.write(d => { d.planAt = now(); });
+    await planWork(projects().filter(shift.covers), SHIFT_PLAN_INTERVAL);
+  }
+  async function planWork(keys, interval) {
+    if (!keys.length || !leaderIdle() || now() < (store.read().planAt || 0)) return;
+    const planId = randomUUID();
+    const due = store.journal(visible, { due: true }).entries.map(e => e.project).filter(key => keys.includes(key));
+    const selected = store.write(d => {
+      d.planAt = now() + interval;
+      d.planId = planId;
+      const start = (d.planCursor || 0) % keys.length;
+      d.planCursor = (start + 2) % keys.length;
+      return [...new Set([keys[start], keys[(start + 1) % keys.length], ...due])].slice(0, 6);
+    });
+    await plan(planId, selected);
   }
   // owner: a direct owner turn (not a heartbeat, worker notice or delivery); only it may accept a proposal.
   async function tool(action, args, route) {
@@ -492,7 +550,47 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   }
   // Worktrees whose branch still waits for the owner's review: the review reads the folder.
   const workspaces = () => store.read().items.filter(x => x.status === 'ready').map(x => x.result?.workspace).filter(Boolean);
-  return { on, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  // The summary of a shift: one message with everything, the ready branches with their buttons on the same card.
+  async function shiftSummary(x) {
+    const key = `shift:${x.id}`;
+    const existing = (s.approvals || []).findLast(a => a.kind === 'review_batch' && a.digest?.key === key);
+    const done = async () => {
+      const w = nightNow();
+      store.write(d => { if (w && !w.inside && w.key) d.digest = { key: w.key, attempts: 1, sent: true }; d.digestSince = now(); });
+      markAlerted([...alertRows(), ...shift.items().filter(i => i.status === 'blocked' && i.run)]); // they are in the summary
+      if (x.pictures?.length) await host.pictures?.(x).catch(() => {});
+      return true;
+    };
+    if (existing) return done(); // stored before a restart
+    const generation = s.generation;
+    const rows = openReview() ? [] : await readyRows();
+    if (generation !== s.generation) return false;
+    const items = shift.items().filter(i => visible(i.project));
+    const stats = new Map(await Promise.all(items.filter(i => i.status === 'ready').map(async i => [i.id, await shortstat(i.result.workspace, i.result.baseline, i.result.commit)])));
+    const all = store.read().items.filter(i => visible(i.project));
+    const data = shiftReport({ record: x, items, stats, offered: rows.map(i => i.id), after: shift.readings(), now: now(), tz: shift.tz(),
+      owner: all.filter(i => triageOf(i) === 'owner' && i.status === 'todo'), proposals: all.filter(i => triageOf(i) === 'proposed' && i.status === 'todo').length,
+      left: store.candidates(visible).filter(i => shift.covers(i.project)).length, waiting: pendingApprovals() });
+    let section = null;
+    try { section = morningSection?.open?.() || null; } catch { section = null; }
+    const digest = { key, shift: data, ...(section?.id ? { section: section.id } : {}) };
+    if (section?.id) data.waiting = 0;
+    let ok = false;
+    try {
+      if (rows.length) {
+        const card = await requestBatch(rows.map(manifestItem), { digest });
+        ok = Boolean(card?.id);
+        if (ok && section?.id) { try { await morningSection.bind?.(section.id, { recordId: card.id }); } catch {} }
+      } else ok = Boolean(await sendDigest?.(digest));
+    } catch { ok = false; }
+    if (!ok) { if (section?.id) { try { morningSection.drop?.(section.id); } catch {} } return false; }
+    store.note({ kind: 'digest', project: null, text: `Night shift: ${data.counts.done} done, ${data.counts.ready} ready, ${data.counts.problems} not finished`, why: `${x.starts} start(s)` });
+    return done();
+  }
+  const shift = createNightShift({ s, now, save, dir: host.dir, store, visible, policy: night, load: host.load, stopRun: host.stopRun, heavyFull: host.heavyFull, grant: host.grant,
+    hold: host.hold, cpu: host.cpu, disk: diskLow, launch: options => next(true, options), report: shiftSummary });
+  const titleOf = id => store.read().items.find(x => x.id === id)?.title || '';
+  return { titleOf, on, enabled, shift, heavyRuns, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),

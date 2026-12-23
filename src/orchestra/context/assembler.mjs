@@ -26,7 +26,7 @@ export const contextOptions = (env = process.env) => ({
 
 // Never-changing layers. With a system channel all of them go there as one byte-stable prefix (cache-friendly);
 // without it, `dispatch` and `posts` may be left out by intent.
-export const STABLE = Object.freeze(['memoryRules', 'soul', 'turnOverride', 'posts', 'voiceCode', 'approval', 'routing', 'parallel', 'heavy', 'giveResult', 'personaCore', 'autonomyHelp', 'agentHelp']);
+export const STABLE = Object.freeze(['memoryRules', 'soul', 'turnOverride', 'posts', 'voiceCode', 'approval', 'routing', 'parallel', 'heavy', 'giveResult', 'shift', 'personaCore', 'autonomyHelp', 'agentHelp']);
 const DISPATCH = new Set(['routing', 'parallel', 'heavy', 'autonomyHelp']);
 
 export const fingerprint = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex').slice(0, 16);
@@ -93,7 +93,7 @@ export function autonomyData(info, mode = 'full') {
   const { waiting, ...rest } = info;
   if (mode === 'waiting') return null;
   if (mode === 'compact') {
-    return { enabled: rest.enabled, due: rest.due,
+    return { enabled: rest.enabled, ...(rest.shift ? { shift: rest.shift } : {}), due: rest.due,
       backlog: (rest.backlog || []).slice(0, 6).map(({ id, project, title, status }) => ({ id, project, title: clip(title || '', 80), status })) };
   }
   return rest;

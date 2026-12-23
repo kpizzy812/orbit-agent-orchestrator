@@ -167,12 +167,14 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
   const eligible = (d, item) => item.status === 'todo' && triageOf(item) === 'accepted' && item.dependsOn.every(id => d.items.some(x => x.id === id && x.status === 'done'));
   const candidates = visible => structuredClone(read().items.filter(x => visible(x.project) && eligible(read(), x)).sort(rank));
   // forecast: { metric, horizonDays, why } from the project goal; the decision journal keeps the reason for the pick.
-  function claim(id, visible, generation, automatic = false, forecast = null) {
+  // shift: { id, heavy } of the night shift, where several runs of one project go on side by side in their own worktrees.
+  function claim(id, visible, generation, automatic = false, forecast = null, shift = null) {
     return write(d => {
       const item = get(d, id, visible);
-      check(eligible(d, item) && !d.items.some(x => x.project === item.project && x.status === 'running'), 'Backlog item is not available.');
+      check(eligible(d, item) && (shift || !d.items.some(x => x.project === item.project && x.status === 'running')), 'Backlog item is not available.');
       item.status = 'running';
-      item.run = { id: randomUUID(), generation, at: now(), ...(automatic ? { automatic: true } : {}) };
+      item.run = { id: randomUUID(), generation, at: now(), ...(automatic ? { automatic: true } : {}), ...(shift?.heavy ? { heavy: true } : {}) };
+      if (shift && item.shift !== shift.id) { item.shift = shift.id; delete item.restarts; delete item.startFails; }
       item.updatedAt = now();
       delete item.skip;
       const why = forecast?.why || 'Highest-priority eligible objective with a free project and executor.';
@@ -221,6 +223,22 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       delete row.result;
       row.updatedAt = now();
       note(d, { kind: 'retry', project: row.project, itemId: row.id, text: row.title, why: `Evidence check failed: ${row.retryNote}` });
+      return row;
+    });
+  }
+  // Back to the queue without a result: a silent or lost session once per shift, a task that never started twice.
+  function requeue(id, runId, { reason, note: why = '' }) {
+    return write(d => {
+      const row = d.items.find(x => x.id === id && x.run?.id === runId && x.status === 'running');
+      const field = reason === 'start' ? 'startFails' : 'restarts';
+      if (!row || triageOf(row) !== 'accepted' || (row[field] || 0) >= (reason === 'start' ? 2 : 1)) return null;
+      row[field] = (row[field] || 0) + 1;
+      row.status = 'todo';
+      if (reason !== 'start') { row.retryNote = activityText(why).slice(0, 600); row.previousRun = { id: runId, result: reason }; }
+      delete row.run;
+      delete row.result;
+      row.updatedAt = now();
+      note(d, { kind: 'retry', project: row.project, itemId: row.id, text: row.title, why: why || 'The task could not start.' });
       return row;
     });
   }
@@ -331,5 +349,5 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
     const entries = read().decisions.filter(x => visible(x.project) && (!project || x.project === project) && (!due || x.actual === undefined && !x.expired && x.checkAt <= now())).reverse();
     return structuredClone({ total: entries.length, entries: entries.slice((page - 1) * MAX_LIST, page * MAX_LIST) });
   }
-  return { add, update, list, candidates, claim, skip, guard, retry, ingest, prune, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
+  return { add, update, list, candidates, claim, skip, guard, retry, requeue, ingest, prune, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
 }

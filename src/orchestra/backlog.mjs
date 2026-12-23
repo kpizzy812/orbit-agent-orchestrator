@@ -14,7 +14,7 @@ const OPEN = ['todo', 'running', 'ready', 'blocked'];
 const MAX_ACTIVITY = 200;
 const MAX_IGNORED = 200;
 const IGNORE_FOR = 30 * 86_400_000;
-const PROPOSAL_TTL = 14 * 86_400_000;
+const PROPOSAL_TTL = 7 * 86_400_000;
 const DAY = 86_400_000;
 // Items saved before triage existed are leader-added and runnable.
 export const triageOf = item => item.triage || 'accepted';
@@ -280,7 +280,8 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
     });
   }
   function activity(visible, { project, limit = 15 } = {}) {
-    return structuredClone((read().activity || []).filter(x => visible(x.project) && (!project || x.project === project)).slice(-limit).reverse());
+    // Installation-level entries (schedule, default goal, digest) have no project and are always shown.
+    return structuredClone((read().activity || []).filter(x => (x.project == null ? !project : visible(x.project) && (!project || x.project === project))).slice(-limit).reverse());
   }
   function progress(id, runId, status, fields = {}) {
     const old = read().items.find(x => x.id === id && x.run?.id === runId && x.status === 'running');

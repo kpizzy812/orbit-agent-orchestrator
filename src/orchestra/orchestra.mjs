@@ -176,7 +176,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // Installation goals and policies: <dir>/autonomy.json (or ORBIT_AUTONOMY_CONFIG inside it); reloaded on request.
   let installConfig = {};
   function reloadAutonomyConfig() {
-    const { config, issues } = autonomyConfig ? { config: autonomyConfig, issues: [] } : dir ? readInstallConfig(configPath(dir)) : { config: {}, issues: [] };
+    const { config, issues } = autonomyConfig ? readInstallConfig('inline', { read: () => JSON.stringify(autonomyConfig) })
+      : dir ? readInstallConfig(configPath(dir)) : { config: {}, issues: [] };
     installConfig = { ...config, issues };
     return issues;
   }

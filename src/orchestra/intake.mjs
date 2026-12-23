@@ -29,6 +29,8 @@ function sectionOf(line) {
   return null;
 }
 
+const isNone = value => /^(?:none|nothing|n\/a|-)\.?$/iu.test(value.trim()) || data('orchestra.intakeNone', NEVER).test(value.trim());
+
 // Extracts up to six short signals from a report: lines under "Not done", "Needs decision", "Next steps", "Blocked"
 // headings (or inline "Next step: ..."). Lines of code, evidence and memory lines are ignored.
 export function parseReport(text) {
@@ -40,7 +42,7 @@ export function parseReport(text) {
     if (found) {
       current = found.kind;
       taken = 0;
-      if (found.rest && found.rest.length >= 6) { out.push({ kind: current, text: clean(found.rest).slice(0, 240) }); taken++; }
+      if (found.rest && found.rest.length >= 6 && !isNone(found.rest)) { out.push({ kind: current, text: clean(found.rest).slice(0, 240) }); taken++; }
       continue;
     }
     if (!current) continue;
@@ -49,7 +51,7 @@ export function parseReport(text) {
     if (!item) { current = null; continue; }
     if (taken >= MAX_PER_SECTION) continue;
     const value = clean(item[1]);
-    if (value.length >= 6 && !/^(?:none|nothing|n\/a|-)\.?$/iu.test(value) && !(data('orchestra.intakeNone', NEVER)).test(value)) {
+    if (value.length >= 6 && !isNone(value)) {
       out.push({ kind: current, text: value.slice(0, 240) });
       taken++;
     }

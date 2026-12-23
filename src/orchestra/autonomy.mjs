@@ -391,13 +391,14 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       store.prune();
       reconcile();
       const w = nightNow();
-      // At night nothing pings the owner: cards and alerts wait for the morning digest.
-      if (!w?.inside) await batch();
+      // At night nothing pings the owner: cards and alerts wait for the morning digest, which goes first.
+      if (w && !w.inside) await morning();
+      const digested = () => { const d = store.read().digest; return !w || (d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS)); };
+      if (!w?.inside && digested()) await batch();
       if (!on()) return;
       await next(true);
       if (!on()) return;
-      if (!w?.inside) await alertCritical();
-      if (w && !w.inside) await morning();
+      if (!w?.inside && digested()) await alertCritical();
       if (leaderIdle() && now() >= (store.read().planAt || 0)) {
         const keys = projects();
         if (keys.length) {

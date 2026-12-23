@@ -289,6 +289,12 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
 
   function initLeader(meta, id) {
     if (!bus.enabled() || !meta?.leader || !id || meta.generation !== s.generation) return;
+    // A background turn in a fork of the leader session (bus.forkTurn) must not take over the leader id.
+    if (meta.forkTurn) {
+      s.leaderIds = [...new Set([...(s.leaderIds || []), id])].slice(-100);
+      save();
+      return;
+    }
     if (meta.callLane) {
       if (!endedCalls.has(meta.callId)) {
         callSessions.set(meta.callId, id);

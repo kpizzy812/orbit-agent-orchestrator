@@ -3443,6 +3443,7 @@ async function runTaskBody(task) {
   }
   const usesClaudeFramework = Boolean(agent.claudeFramework);
   const meta = task.orchestra;
+  let leaderSystem = '';
   const warmCall = agent.id === 'agy' && meta?.voice && meta.callId && !meta.meeting &&
     (!meta.automatic || (meta.leader && meta.shortcutId && jarvis.waiting(meta.shortcutId))) &&
     !meta.from && !meta.ownerApproval && !task.resumeAfterRestart &&
@@ -3451,7 +3452,9 @@ async function runTaskBody(task) {
   try {
     const fallback = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0') ? null : `node ${JSON.stringify(path.join(BOT_DIR, 'scripts', 'orchestra-call.mjs'))}${turnNonce ? ' '+turnNonce : ''}`;
     if (meta?.leader && coreMetrics && !meta.voice) await coreMetrics.refresh();
-    prompt = `${orchestra.context(task, prompt, fallback, convId)}\n\n${prompt}`;
+    // Claude-framework leader: the standing rules go once into the system prompt (cached, not repeated in the history).
+    leaderSystem = meta?.leader && usesClaudeFramework ? orchestra.stableContext?.() || '' : '';
+    prompt = `${orchestra.context(task, prompt, fallback, convId, { system: Boolean(leaderSystem) })}\n\n${prompt}`;
     if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
     if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
       const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
@@ -3465,7 +3468,9 @@ async function runTaskBody(task) {
   }
   // The Vast agent gets the same bridge (orchestra_*, ask_agent, generate_image, send_files, youtube_*) as the Claude orchestrator; VAST_BRIDGE=0 returns the old CLI-only mode.
   const usesClaudeBridge = usesClaudeFramework && (agent.id !== 'vast' || ENV.VAST_BRIDGE !== '0');
-  if (usesClaudeBridge && !meta?.shortcutId) prompt = t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt });
+  const agentHelp = text => t('You can delegate independent parts of the task to the built-in Agent, choosing the model and effort for the helper when justified. Track their results before answering; use SendMessage to coordinate with running agents. If you need to continue after a deploy, use the watch_deployment tool: the bot will resume this session after the event completes.\n\n{prompt}', { prompt: text });
+  if (usesClaudeBridge && leaderSystem) leaderSystem = `${leaderSystem}\n${agentHelp('').trim()}`;
+  else if (usesClaudeBridge && !meta?.shortcutId) prompt = agentHelp(prompt);
   const { model, effort } = orchestra.launch(task, agent, ctx, convId);
   const noWebSearch = agent.id === 'vast' || (agent.id === 'claude' && !ENV.CODEX_CLAUDE_PROXY_URL && hasCcSwitchRoute());
   // Agents must not spawn their own worktrees: Claude's native EnterWorktree is disabled and `git worktree add`
@@ -3495,7 +3500,8 @@ async function runTaskBody(task) {
   const args = agent.buildArgs({ prompt, convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
     model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
     disallowedTools: disallowedTools.length ? disallowedTools : null, settings: guardSettings,
-    appendSystemPrompt: usesClaudeFramework ? workspaceRules : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin });
+    appendSystemPrompt: usesClaudeFramework ? (leaderSystem ? `${workspaceRules}\n\n${leaderSystem}` : workspaceRules) : null, role: meta?.leader ? 'leader' : 'worker', liveStdin: useLiveStdin,
+    forkSession: Boolean(usesClaudeFramework && convId && orchestra.forkTurn?.(task, convId)) });
   if (spoken && usesClaudeFramework) args.push('--include-partial-messages');
 
   if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) {

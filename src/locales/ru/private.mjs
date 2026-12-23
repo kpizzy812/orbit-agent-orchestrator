@@ -136,4 +136,10 @@ export default {
   "{label} removed": "Удалён {label}",
   "Could not remove key ({code})": "Не удалось удалить ключ ({code})",
   "Unknown action": "Неизвестное действие",
+  "🎙 <b>Voice</b>": "🎙 <b>Голос</b>",
+  "🎙 Voice": "🎙 Голос",
+  "Voice keys are entered in the private chat with the bot.": "Ключи для голоса вводятся в личном чате с ботом.",
+  "⏱ I stopped waiting for: {label}. Tap \"Try again\" when you have the key.": "⏱ Больше не жду: {label}. Когда ключ будет готов, нажми «Попробовать снова».",
+  "🔄 The bot restarted while waiting for: {label}. Tap \"Try again\" and send it once more.": "🔄 Бот перезапустился, пока ждал: {label}. Нажми «Попробовать снова» и отправь ещё раз.",
+  "🔑 Got it, your message is deleted. Checking the key…": "🔑 Получил, сообщение удалено. Проверяю ключ…",
 };

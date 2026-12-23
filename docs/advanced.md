@@ -5,8 +5,8 @@
 ## Supported agents
 Switch in one tap with `/agent` (or `ag -a <agent>` in the terminal):
 - **Antigravity (`agy`)**: text, voice messages (native), images, files, model and effort selection, and picking up chats and history from `tmux`/your computer
-- **Claude Code (`claude`)**: text, images, voice messages (transcribed automatically via `agy`/`gemini`), model selection
-- **Codex CLI (`codex`)**: text, images (`--image`), voice messages (transcribed automatically via `agy`/`gemini`), model selection
+- **Claude Code (`claude`)**: text, images, voice messages (transcribed with a Groq key from `/settings` → Voice, or via `agy`/`gemini`), model selection
+- **Codex CLI (`codex`)**: text, images (`--image`), voice messages (transcribed with a Groq key from `/settings` → Voice, or via `agy`/`gemini`), model selection
 - **Codex via the Claude Code MCP bridge**: a separate experimental feature. It is off for new users and becomes available only after Claude Code is set up and signed in and the risks are confirmed in a private chat: `/agent` → "Codex in Claude Code". Claude may pass Codex requests and project data to another service, separate charges may apply, and image generation writes PNG files. A trusted root administrator keeps the previous "on" state when Claude Code is configured. Choosing `/agent codex` directly does not depend on this switch.
 - **Gemini CLI (`gemini`)**: text, voice messages (native), images, files, model selection
 - **Any custom CLI**: through the optional `agents.custom.json` file

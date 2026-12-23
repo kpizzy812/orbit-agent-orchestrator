@@ -526,7 +526,7 @@ console.log(JSON.stringify({ event: 'result', result: { response: 'agent answer'
   return { child, requests, sendUpdate, waitFor, stop, get stderr() { return stderr; }, setFailDeleteOnce: v => { failDeleteOnce = v; } };
 }
 
-test('e2e guest worker cannot open /settings or settings:keys', async (t) => {
+test('e2e guest worker sees only voice in /settings, never the server keys', async (t) => {
   const home = tempDir(t, 'pb-keys-guest-');
   const dataDir = path.join(home, '.local/share/agy-bot');
   fs.mkdirSync(dataDir, { recursive: true });
@@ -534,8 +534,13 @@ test('e2e guest worker cannot open /settings or settings:keys', async (t) => {
   const bot = await spawnBot(t, { admin: false, home, dataDir, vastEnvFile: path.join(home, 'vast.env') });
 
   bot.sendUpdate({ message: { message_id: 1, chat: { id: 123, type: 'private' }, from: { id: 123 }, text: '/settings' } });
-  const reply = await bot.waitFor(r => r.method === 'sendMessage' && /administrator only/i.test(r.payload.text || ''));
-  assert.ok(reply);
+  const reply = await bot.waitFor(r => r.method === 'sendMessage' && /Settings/.test(r.payload.text || ''));
+  assert.deepEqual(reply.payload.reply_markup.inline_keyboard.flat().map(b => b.callback_data), ['settings:voice', 'menu']);
+  assert.doesNotMatch(reply.payload.text, /Vast|Hugging/);
+  for (const [i, data] of ['settings:keys', 'settings:keys:set:vast'].entries()) {
+    bot.sendUpdate({ callback_query: { id: `guest${i}`, from: { id: 123 }, data, message: { message_id: 2, chat: { id: 123, type: 'private' } } } });
+    await bot.waitFor(r => r.method === 'answerCallbackQuery' && r.payload.callback_query_id === `guest${i}` && /administrator only/i.test(r.payload.text || ''));
+  }
   assert.equal(fs.existsSync(path.join(home, 'vast.env')), false);
 });
 

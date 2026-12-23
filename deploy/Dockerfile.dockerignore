@@ -10,6 +10,7 @@ scripts/**
 !docs/
 docs/**
 !docs/SOUL.default*.md
+!docs/voice-setup.md
 **/.env*
 **/*.env
 **/node_modules

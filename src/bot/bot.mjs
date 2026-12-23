@@ -44,6 +44,9 @@ import { createLive, liveConfig, liveInstructions, liveUsageLines } from '../voi
 import { createVoiceDialog } from '../voice/voice-dialog.mjs';
 import { voiceTurn, voiceTarget, voiceTiming } from '../voice/voice-turn.mjs';
 import { createStt } from '../voice/voice-stt.mjs';
+import { createVoiceKeyStore } from '../voice/voice-keys.mjs';
+import { createVoiceSetup } from '../voice/voice-setup.mjs';
+import { voiceHelpNote } from '../voice/voice-help.mjs';
 import { transcribeTelegramVoice } from '../voice/voice-telegram.mjs';
 import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
 import { stripEvidence } from '../orchestra/result-critic.mjs';
@@ -502,8 +505,17 @@ const secretGuardMs = (() => {
   const n = Number(ENV.ORBIT_SECRET_GUARD_MS);
   return Number.isFinite(n) && n >= 100 && n <= 3_600_000 ? n : undefined;
 })();
+// Speech keys: saved in the bot (/settings -> Voice) or taken from the server settings. Hosted clients never use the
+// operator's keys, only their own.
+const voiceKeys = createVoiceKeyStore({ filePath: path.join(DATA_DIR, 'voice.env'), env: CLIENT ? {} : ENV });
+const voiceSetup = createVoiceSetup({
+  store: voiceKeys, env: ENV, apply: () => applyVoiceKeys(),
+  hasFfmpeg: () => Boolean(findBinary('ffmpeg')), hasLocalVoice: () => Boolean(shortcutTts),
+  ...(secretTimeoutMs !== undefined ? { timeoutMs: secretTimeoutMs } : {}),
+});
 const secretInput = createSecretInput({
   state,
+  voice: voiceSetup,
   saveNow: saveStateNow,
   store: vastKeyStore,
   ownerId: OWNER_ID,
@@ -1109,7 +1121,7 @@ function setupStatus() {
   return readiness({ agents, selected, personal:!CLIENT,
     authenticated: !CLIENT || (state.onboarding.step === 'done' && state.onboarding.agentId === selected),
     projects:listProjects().length,
-    voice:{piper:!!shortcutTts, fish:!!fish, groq:!!(TMA_URL && ENV.STT_API_KEY)},
+    voice:{piper:!!shortcutTts, fish:!!fish, groq:!!voiceKeys.get('STT_API_KEY')},
   });
 }
 
@@ -2673,10 +2685,10 @@ function mainMenuPayload(ctx, isForumChat = false) {
       { text: t('🎛 Model'), callback_data: 'models' },
       { text: t('🌿 Branch / worktree'), callback_data: 'workspace' },
     ],
-    ...(TRUSTED_OWNER ? [[
-      { text: privacy.isPrivate(ctx.projectKey) ? t('🔒 Private contour · this project is private') : t('🔒 Private contour'), callback_data: 'priv:menu' },
+    [
+      ...(TRUSTED_OWNER ? [{ text: privacy.isPrivate(ctx.projectKey) ? t('🔒 Private contour · this project is private') : t('🔒 Private contour'), callback_data: 'priv:menu' }] : []),
       { text: t('⚙️ Settings'), callback_data: 'settings:menu' },
-    ]] : []),
+    ],
     [
       { text: t('📜 Chat list'), callback_data: 'chats' },
       { text: t('📖 Chat history'), callback_data: 'hist:0' },
@@ -3038,13 +3050,22 @@ async function transcribeAudioViaFallback(audioPath, signal) {
 }
 
 async function recognizeTelegramAudio(task, audioPath, { allowed = () => true, signal } = {}) {
-  const sttAllowed = TRUSTED_OWNER && ENV.STT_API_KEY?.trim() && task.voiceSenderId === OWNER_ID;
+  const sttAllowed = Boolean(voiceKeys.get('STT_API_KEY')) && task.voiceSenderId === OWNER_ID;
   const stt = sttAllowed && allowed() ? await transcribeTelegramVoice(audioPath, (req, opts) => {
     if (!allowed()) throw new Error('Voice no longer available');
     return transcribeVoice(req, { ...opts, signal, allowed });
   }) : { text: null, error: null };
+  // Why nobody can listen: no key at all, or a key the provider refused. The owner gets the setup screen for both.
+  const setup = !voiceKeys.get('STT_API_KEY') ? 'missing' : stt.rejected ? 'rejected' : null;
   const transcript = stt.text || (stt.final || !allowed() ? null : await transcribeAudioViaFallback(audioPath, signal));
-  return { transcript, error: stt.error };
+  return { transcript, error: stt.error, setup };
+}
+
+async function sendVoiceSetupNotice(chatId, threadId, { rejected = false, batch = false } = {}) {
+  const privateChat = chatId === OWNER_ID;
+  const username = privateChat ? '' : (botProfile ||= await tg('getMe').catch(() => null))?.username;
+  const p = voiceSetup.notice({ privateChat, rejected, batch, chatUrl: username ? `https://t.me/${username}?start=voice_setup` : '' });
+  await tgSend(chatId, threadId, p.text, { reply_markup: p.reply_markup, link_preview_options: { is_disabled: true } }).catch(() => {});
 }
 
 const telegramVoicePreparation = new WeakMap(); // serializable media descriptor -> current preparation
@@ -3563,6 +3584,7 @@ async function runTaskBody(task) {
     if (!prepared?.audioPath || (!agent.supportsAudio && !prepared.transcript)) {
       closeStatus();
       skipUnstartedTask(jobKey);
+      if (prepared?.audioPath && prepared.setup) return sendVoiceSetupNotice(chatId, threadId, { rejected: prepared.setup === 'rejected' });
       await tgSend(chatId, threadId, !prepared?.audioPath ? t('❌ Could not process the voice message.') :
         t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: prepared.error ? ` ${prepared.error}` : '' }));
       return;
@@ -3585,7 +3607,7 @@ async function runTaskBody(task) {
     const rawMatch = rawTelegramAudioPromptMatch(task.prompt);
     const sourceAudio = audioPath || rawMatch?.audioPath || null;
     const permitted = () => !privacy.isPrivateAgent(agent.id) && privacy.check({ project: projectKey, agent: agent.id }).ok;
-    const { transcript, error } = sourceAudio && fs.existsSync(sourceAudio)
+    const { transcript, error, setup } = sourceAudio && fs.existsSync(sourceAudio)
       ? await recognizeTelegramAudio(task, sourceAudio, { allowed: permitted })
       : { transcript: null, error: null };
     if (!ownsStart()) { closeStatus(); return; }
@@ -3599,6 +3621,7 @@ async function runTaskBody(task) {
     if (!transcript) {
       closeStatus();
       skipUnstartedTask(jobKey);
+      if (setup) return sendVoiceSetupNotice(chatId, threadId, { rejected: setup === 'rejected' });
       await tgSend(chatId, threadId, t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: error ? ` ${error}` : '' }));
       return;
     }
@@ -3673,6 +3696,8 @@ async function runTaskBody(task) {
   if (!privateRun && privacy.sealedDirs(PROJECTS_DIR, worktreesRoot()).length) {
     prompt = `${t('[PRIVACY NOTE: some folders next to this project are private. Do not open, list, search or copy any project folder other than the current one.]')}\n\n${prompt}`;
   }
+  const voiceNote = privateRun || task.orchestra?.automatic ? '' : voiceHelpNote(task.prompt, voiceKeys.status());
+  if (voiceNote) prompt = `${voiceNote}\n\n${prompt}`;
   const useLiveStdin = Boolean(agent.supportsLiveStdin);
   const timing = meta?.voice && !meta.shortcutId ? voiceTiming(task, entry => console.log(JSON.stringify(entry))) : null;
   const spoken = meta?.shortcutId ? null : voiceTurn(task, event => {
@@ -4164,7 +4189,7 @@ async function runTaskBody(task) {
     if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
       convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
-    if (voiceTask && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
+    if (voiceTask && !privacy.isPrivateAgent(agent.id) && !privacy.sealed(projectKey) && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
       speakInto(chatId, threadId, body, sentIds[0]);
     }
@@ -4293,7 +4318,8 @@ function voiceSettingsPayload(chatId, threadId) {
     text: t('🔊 Voice\nVoice for "Listen" and voice replies: {voice}\nVoice reply in this chat: {state}\n\nWhen it is on, a voice message gets a voice message back (the text stays above it).', { voice: VOICE_NAMES[current], state: on ? t('on') : t('off') }),
     reply_markup: { inline_keyboard: [
       [{ text: on ? t('🎙 Voice reply: on') : t('🎙 Voice reply: off'), callback_data: 'vo:r' }],
-      voices.map(v => ({ text: `${v === current ? '✅ ' : ''}${VOICE_NAMES[v]}`, callback_data: `vo:${v}` })),
+      voices.length ? voices.map(v => ({ text: `${v === current ? '✅ ' : ''}${VOICE_NAMES[v]}`, callback_data: `vo:${v}` }))
+        : [{ text: t('🎙 Set up voice'), callback_data: 'settings:voice' }],
     ] },
   };
 }
@@ -4368,7 +4394,6 @@ async function handleCallback(cq) {
   }
 
   if (data.startsWith('vo:')) {
-    if (!TRUSTED_OWNER) return answer();
     await answer();
     if (data === 'vo:r') {
       state.voiceReply ||= {};
@@ -4729,7 +4754,6 @@ async function handleCallback(cq) {
   }
 
   if (data.startsWith('settings:')) {
-    if (!TRUSTED_OWNER) return answer(t('Settings are available to the administrator only.'));
     try {
       const result = await secretInput.act({ chat: cq.message?.chat, from: cq.from, threadId }, data);
       await answer(result.toast || '');
@@ -5417,7 +5441,19 @@ function richBlocksPlain(blocks) {
 let transcribeAudioFile = async () => null; // wired once the STT client exists (below)
 const batches = new Map(); // ctx.key -> { msgs, timer, manual, replyOpts, isForumChat, chatId, threadId }
 
-async function describeBatchMessage(m) {
+// May the audio of this batch go to cloud speech services? The same rule as for a direct voice message, applied to the
+// route the batch will really take (reply target, orchestrator topic).
+function batchVoiceAllowed(ctx, replyOpts) {
+  try {
+    const route = orchestra.prepare(ctx, { prompt: '', ...replyOpts });
+    const project = route.projectKeyOverride || ctx.projectKey;
+    const agent = route.agentIdOverride || ctx.agentId;
+    return !privacy.isPrivateAgent(agent) && privacy.check({ project, agent }).ok;
+  } catch { return false; }
+}
+
+async function describeBatchMessage(m, voiceAllowed) {
+  let untranscribed = false;
   const forwarded = isForwarded(m);
   const parts = [];
   const body = (m.text || m.caption || '').trim();
@@ -5438,7 +5474,9 @@ async function describeBatchMessage(m) {
     let file;
     try { file = await downloadTelegramFile(media.file_id, ext); }
     catch (err) { parts.push(t('[{kind}: download failed - {error}]', { kind, error: err.message })); return; }
-    const transcript = await transcribeAudioFile(file);
+    const transcript = await transcribeAudioFile(file, { allowed: voiceAllowed });
+    if (!voiceAllowed()) { parts.push(t('[{kind}, not transcribed: speech recognition is off for private work. File: {file}]', { kind, file })); return; }
+    if (!transcript) untranscribed = true;
     parts.push(transcript ? t('[{kind}, transcript: {transcript}]', { kind, transcript }) : t('[{kind}, could not transcribe, listen to it: {file}]', { kind, file }));
   };
   if (m.voice) await grabAudio(m.voice, '.ogg', t('voice message'));
@@ -5450,7 +5488,7 @@ async function describeBatchMessage(m) {
   }
   const other = ['sticker', 'location', 'contact', 'poll'].find((k) => m[k]);
   if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
-  return { forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
+  return { untranscribed, forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
 }
 
 async function flushBatch(key) {
@@ -5460,19 +5498,26 @@ async function flushBatch(key) {
   batches.delete(key);
   const msgs = [...b.msgs].sort((x, y) => x.message_id - y.message_id);
   try {
+    // Taken before the audio is touched: the batch goes where its privacy was checked, even if the owner switches meanwhile.
+    const ctx = getCtx(b.chatId, b.threadId);
+    const voiceAllowed = () => !b.voiceSealed && batchVoiceAllowed(ctx, b.replyOpts);
+    const hasAudio = msgs.some((m) => m.voice || m.audio);
     const items = [];
-    items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m))));
+    items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m, voiceAllowed))));
     const { prompt, count, instruction } = buildBatchPrompt(items);
     if (count === 0 && !instruction) return;
     const images = items.flatMap((i) => i.photoPaths);
-    const ctx = getCtx(b.chatId, b.threadId);
+    const sealedAudio = hasAudio && !voiceAllowed();
+    if (sealedAudio) await tgSend(b.chatId, b.threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
+    const deaf = !sealedAudio && items.some((i) => i.untranscribed) && !voiceKeys.get('STT_API_KEY') && !registry.get(b.replyOpts?.agentIdOverride || ctx.agentId)?.supportsAudio;
+    if (deaf) await sendVoiceSetupNotice(b.chatId, b.threadId, { batch: true });
     await enqueueTask(ctx, {
       prompt,
       ...(images.length ? { imagePath: images.length === 1 ? images[0] : images } : {}),
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
-      ...(msgs.some((m) => m.voice || m.audio) ? { hasVoice: true } : {}),
+      ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });
   } catch (err) {
@@ -5487,6 +5532,8 @@ function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
     batches.set(ctx.key, b);
   }
   b.msgs.push(msg);
+  // Audio that arrived in a private context stays sealed even if the owner switches projects before the batch is sent.
+  if ((msg.voice || msg.audio) && !batchVoiceAllowed(ctx, b.replyOpts)) b.voiceSealed = true;
   clearTimeout(b.timer);
   if (b.manual) return b;
   if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);
@@ -5630,6 +5677,11 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/jarvis') return jarvis.command(msg,cmdArg);
+  if (cmd === '/start' && cmdArg === 'voice_setup' && msg.chat.type === 'private') {
+    const p = secretInput.voiceMenu();
+    await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
+    return;
+  }
   if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
   if (channel && cmd === '/channel') return channel.command({ chatId, threadId, isForum: isForumChat }, cmdArg);
   if (channel && await channel.onMessage(msg, threadId)) return;
@@ -5644,17 +5696,17 @@ async function handleMessage(msg) {
   if (msg.chat.type === 'private' && chatId === OWNER_ID && (!WORKER_MODE || ADMIN_MODE) &&
       (cmd === '/setup' || (cmd === '/start' && !state.setupSeen && !threadId))) {
     const installed = registry.list().filter(a => a.resolvedBin && a.id !== 'vast').map(a => a.id);
-    const voice = [fish && 'Fish', shortcutTts && 'Piper', TMA_URL && ENV.STT_API_KEY && 'Groq'].filter(Boolean);
+    const voice = [voiceKeys.get('STT_API_KEY') && 'Groq', fish && 'Fish', shortcutTts && 'Piper'].filter(Boolean);
     const text = [
       t('🪐 Orbit · personal bot connected'),
       t('CLI: {list}. Check sign-in on the server: npm run doctor.', { list: installed.join(', ') || t('none found') }),
-      t('Mini App voice: {list}.', { list: voice.join(' + ') || t('not configured (optional)') }),
+      t('Voice: {list}. Set it up: /settings → Voice.', { list: voice.join(' + ') || t('not configured (optional)') }),
       '',
       t('1. /projects - pick or create a project.'),
       t('2. /agent - pick the CLI for this chat.'),
       t('3. Write: "What does this project do? Don\'t change any files."'),
       '',
-      t('Do not send keys or the bot token to the chat. /menu - all actions.'),
+      t('Send keys only when the bot itself asks for one (/settings), never the bot token. /menu - all actions.'),
     ].join('\n');
     await tgSend(chatId, threadId, text, { reply_markup: { inline_keyboard: [
       ...(TMA_URL ? [[{text:t('Open checklist'),web_app:{url:TMA_URL}}]] : []), [
@@ -5716,7 +5768,6 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/voice' && listenSvc) {
-    if (!TRUSTED_OWNER) return tgSend(chatId, threadId, t('Settings are available to the administrator only.'));
     const arg = cmdArg.trim().toLowerCase();
     if (/^reply (on|off)$/.test(arg)) {
       state.voiceReply ||= {};
@@ -5731,10 +5782,6 @@ async function handleMessage(msg) {
   }
 
   if (cmd === '/settings') {
-    if (!TRUSTED_OWNER) {
-      await tgSend(chatId, threadId, t('Settings are available to the administrator only.'));
-      return;
-    }
     const p = secretInput.settingsMenu({ chat: msg.chat, from: msg.from, threadId });
     await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
     return;
@@ -6390,16 +6437,25 @@ function tmaSessions() {
 }
 
 const voiceStream = createVoiceStream();
-const transcribeVoice = createStt(ENV.STT_API_KEY, fetch, ENV.STT_MODEL, { concurrency: 2 });
-transcribeAudioFile = createAudioTranscriber({ stt: ENV.STT_API_KEY ? transcribeVoice : null, fallback: transcribeAudioViaFallback });
-const fish = TMA_URL && ENV.FISH_API_KEY ? createFishTts({key:ENV.FISH_API_KEY,model:ENV.FISH_MODEL,voiceId:ENV.FISH_VOICE_ID,streetVoiceId:ENV.FISH_STREET_VOICE_ID,temperature:ENV.FISH_TEMPERATURE,topP:ENV.FISH_TOP_P}) : null;
-const rtc = TMA_URL && ENV.STT_API_KEY && ENV.RTC_PYTHON ? createRtc({
-  handleVoice:orchestra.approvals.handleVoice, fish, python:ENV.RTC_PYTHON, espeak:ENV.RTC_ESPEAK, bind:ENV.RTC_BIND_IP, port:ENV.RTC_PORT, piperDir:ENV.RTC_PIPER_DIR, transcribe:transcribeVoice,
-}) : null;
+const transcribeVoice = createStt(() => voiceKeys.get('STT_API_KEY'), fetch, ENV.STT_MODEL, { concurrency: 2 });
+transcribeAudioFile = createAudioTranscriber({ stt: transcribeVoice, fallback: transcribeAudioViaFallback });
 const shortcutTts = TMA_URL && ENV.RTC_PYTHON ? createShortcutTts({
   python:ENV.RTC_PYTHON,espeak:ENV.RTC_ESPEAK,piperDir:ENV.RTC_PIPER_DIR,
 }) : null;
-listenSvc = createListen({ fish, piper: shortcutTts, log: (entry) => console.log(JSON.stringify(entry)) });
+let fish = null, rtc = null, replay = null, shortcutVoice = null;
+// Rebuilds everything that depends on the speech keys: at start and again when the owner changes a key in the bot.
+function applyVoiceKeys() {
+  fish = createFishTts({ key:voiceKeys.get('FISH_API_KEY'), voiceId:voiceKeys.get('FISH_VOICE_ID'), defaultVoice:voiceKeys.source('FISH_API_KEY') === 'bot',
+    model:ENV.FISH_MODEL, streetVoiceId:ENV.FISH_STREET_VOICE_ID, temperature:ENV.FISH_TEMPERATURE, topP:ENV.FISH_TOP_P });
+  listenSvc = createListen({ fish, piper: shortcutTts, log: (entry) => console.log(JSON.stringify(entry)) });
+  replay = createReplay({ fish, piper: shortcutTts });
+  shortcutVoice = shortcutSpeech(shortcutTts, fish);
+  rtc?.close(); // a running call ends: its worker was started with the old voices
+  rtc = TMA_URL && voiceKeys.get('STT_API_KEY') && ENV.RTC_PYTHON ? createRtc({
+    handleVoice:orchestra.approvals.handleVoice, fish, python:ENV.RTC_PYTHON, espeak:ENV.RTC_ESPEAK, bind:ENV.RTC_BIND_IP, port:ENV.RTC_PORT, piperDir:ENV.RTC_PIPER_DIR, transcribe:transcribeVoice,
+  }) : null;
+}
+applyVoiceKeys();
 // Use the native Codex executable, never the optional Claude Code proxy.
 const fastEnabled = ENV.VOICE_FAST_BRAIN === '1';
 let fastConfig;
@@ -6425,7 +6481,7 @@ autoTitler = titleBin ? createAutoTitler({
   log: entry => console.error(JSON.stringify(entry)),
 }) : null;
 const voiceDialog = createVoiceDialog({ state, dataDir:DATA_DIR, save:() => saveState(state), send:tgSend });
-const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID,url:TMA_URL,orchestra,tts:shortcutSpeech(shortcutTts,fish),send:tgSend,
+const jarvis = createJarvis({endCall:warmAgy.endCall,dir:DATA_DIR,owner:OWNER_ID,url:TMA_URL,orchestra,tts:shortcutTts && { speak:(...args) => shortcutVoice.speak(...args) },send:tgSend,
   onExchange:voiceDialog.record,
   brain:fastEnabled && (async ({text,shortcutId,scope,callId}) => {
     if (!voiceBrain) return {text:t('The voice agent is not configured. Check the model selection in Telegram.')};
@@ -6472,14 +6528,14 @@ const tmaApi = {
   actions: chatActions,
   channel,
   jarvis,
-  replay: createReplay({ fish, piper:shortcutTts }),
+  replay: body => replay(body),
   interruptVoice:voiceQueue.interrupt,
   endCall:id => { warmAgy.endCall(id); orchestra.endCall(id); },
-  rtc,
+  get rtc() { return rtc; },
   live,
   voiceGeneration: () => orchestra.enabled() && state.orchestra.generation,
   voiceStream,
-  orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), live:Boolean(live), serverSpeech: Boolean(ENV.STT_API_KEY) }),
+  orchestra: () => ({ ...orchestra.snapshot(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), rtc:Boolean(rtc), live:Boolean(live), serverSpeech: Boolean(voiceKeys.get('STT_API_KEY')) }),
   setPrivate({ project, private: on, cloud }) {
     if (!TRUSTED_OWNER) throw Object.assign(new Error('administrator only'), { status: 403 });
     if (typeof project !== 'string' || !listProjects().includes(project)) throw Object.assign(new Error('unknown project'), { status: 400 });
@@ -6760,7 +6816,7 @@ async function setupCommands() {
         { command: 'agent', description: t('Switch the CLI agent') },
         { command: 'vast', description: t('Open model on Vast: /vast coder') },
         { command: 'private', description: t('Private projects and the private orchestrator') },
-        { command: 'settings', description: t('Bot settings and Vast / Hugging Face keys') },
+        { command: 'settings', description: t('Settings: voice and keys') },
         { command: 'model', description: t('Pick model and effort') },
         { command: 'chats', description: t('Project chats (including tmux/computer)') },
         { command: 'history', description: t('Message history of the current session') },
@@ -6922,12 +6978,14 @@ if (WORKER_MODE) {
   });
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); secretInput.onBoot(); }
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
+  secretInput.onBoot();
   if (ADMIN_MODE) startTma();
 } else {
   recoverJobs();
   startupTopicCleanup();
-  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); secretInput.onBoot(); }
+  if (TRUSTED_OWNER) { vastCoordinator.resume(); vastIdle.start(); }
+  secretInput.onBoot();
   startTma();
   pollLoop();
 }

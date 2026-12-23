@@ -26,7 +26,7 @@ function worker(step, agentId = 'codex') {
   const screens = [], calls = [], env = {};
   const api = runInNewContext(handlers, {
     orchestra: { autoEnable: async () => false }, DEFAULT_AGENT: 'agy',
-    t: translate, langData, channel: null, inbox: { detach() {} }, promptDesk: { reply: async () => false }, state, randomBytes, isForwarded, CLIENT:true, ENV:{}, shortcutTts:null, fish:null, TMA_URL:null, readiness:x=>x, readinessText:()=>'', escapeHtml:x=>x, OWNER_ID: 1, WORKER_MODE: true, ADMIN_MODE: false,
+    t: translate, langData, channel: null, inbox: { detach() {} }, promptDesk: { reply: async () => false }, state, randomBytes, isForwarded, CLIENT:true, ENV:{}, voiceKeys:{ get: () => '' }, shortcutTts:null, fish:null, TMA_URL:null, readiness:x=>x, readinessText:()=>'', escapeHtml:x=>x, OWNER_ID: 1, WORKER_MODE: true, ADMIN_MODE: false,
     setTimeout, clearTimeout, CALLBACK_ACK_MS: 0, getThreadId: () => 0, getCtx: () => ({}), saveState() {},
     registry: { list:()=>[], getExact: id => ({ id, name: id, resolvedBin: true }) },
     tg: async (method, p) => {

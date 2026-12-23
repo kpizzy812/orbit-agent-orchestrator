@@ -6,8 +6,9 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { useWorktreesRoot } from './worktree-root.mjs';
 import {
-  createTopicWorktree, removeTopicWorktree, sweepWorktrees, worktreeList, isLinkedWorktreeDir, isMergedIntoDefault, worktreesRoot,
+  createTopicWorktree, removeTopicWorktree, worktreeList, isLinkedWorktreeDir, isMergedIntoDefault, worktreesRoot,
 } from '../src/agents/git-workspaces.mjs';
+import { sweepWorktrees } from '../src/agents/worktree-gc.mjs';
 
 function setup(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-wt-'));
@@ -46,7 +47,7 @@ test('regenerable ignored files (node_modules, build info) do not block removal,
   assert.equal(fs.existsSync(dir), false);
 });
 
-test('sweep removes idle unreferenced worktrees, keeps referenced, recent and dirty ones', (t) => {
+test('sweep removes idle unreferenced worktrees, keeps referenced, recent and dirty ones', async (t) => {
   const { home, repo, git } = setup(t);
   const idle = createTopicWorktree(repo, home, 'demo');
   const kept = createTopicWorktree(repo, home, 'demo');
@@ -59,7 +60,7 @@ test('sweep removes idle unreferenced worktrees, keeps referenced, recent and di
     const gitdir = fs.readFileSync(path.join(d, '.git'), 'utf8').match(/^gitdir:\s*(.+)$/m)[1].trim();
     for (const f of ['index', 'HEAD']) if (fs.existsSync(path.join(gitdir, f))) fs.utimesSync(path.join(gitdir, f), old, old);
   }
-  const { removed, skipped } = sweepWorktrees(repo, { keep: new Set([kept]), idleMs: 6 * 3600e3 });
+  const { removed, skipped } = await sweepWorktrees(repo, { keep: new Set([kept]), idleMs: 6 * 3600e3 });
   assert.deepEqual(removed.map((r) => r.dir), [idle]);
   assert.deepEqual(skipped.map((s) => s.dir), [dirty]);
   const left = worktreeList(repo).map((x) => x.dir);

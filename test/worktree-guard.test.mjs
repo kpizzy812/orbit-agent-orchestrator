@@ -6,7 +6,8 @@ import path from 'node:path';
 import { spawnSync, execFileSync } from 'node:child_process';
 import { useWorktreesRoot } from './worktree-root.mjs';
 import { worktreeAddTarget, evaluate } from '../scripts/worktree-guard.mjs';
-import { createTopicWorktree, sweepWorktrees } from '../src/agents/git-workspaces.mjs';
+import { createTopicWorktree } from '../src/agents/git-workspaces.mjs';
+import { sweepWorktrees } from '../src/agents/worktree-gc.mjs';
 
 const ROOT = '/var/wt';
 test('worktreeAddTarget extracts the path from git worktree add variants', () => {
@@ -33,7 +34,7 @@ test('guard hook exits 2 for a blocked command and 0 otherwise', () => {
   assert.equal(run('npm test').status, 0);
 });
 
-test('foreign sweep removes only clean, pushed, idle worktrees outside the managed dir', (t) => {
+test('foreign sweep removes only clean, pushed, idle worktrees outside the managed dir', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fw-'));
   useWorktreesRoot(t, path.join(home, 'wt'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -65,7 +66,7 @@ test('foreign sweep removes only clean, pushed, idle worktrees outside the manag
     const gd = fs.readFileSync(path.join(d, '.git'), 'utf8').match(/^gitdir:\s*(.+)$/m)[1].trim();
     for (const f of ['index', 'HEAD']) if (fs.existsSync(path.join(gd, f))) fs.utimesSync(path.join(gd, f), old, old);
   }
-  const { removed, skipped } = sweepWorktrees(repo, { scope: 'foreign', idleMs: 48 * 3600e3 });
+  const { removed, skipped } = await sweepWorktrees(repo, { scope: 'foreign', idleMs: 48 * 3600e3 });
   assert.deepEqual(removed.map((r) => r.dir), [pushed]);
   assert.deepEqual(skipped.map((s) => s.dir).sort(), [dirty, unpushed].sort());
   assert.ok(fs.existsSync(fresh) && fs.existsSync(repo));

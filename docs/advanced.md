@@ -182,10 +182,30 @@ Branch workspaces created by the bot live in `~/.local/share/orbit/worktrees/<pr
 `ORBIT_WORKTREES_DIR`, legacy `AGY_WORKTREES_DIR`, in the service environment), not in `PROJECTS_DIR`. An install that already
 has `~/.local/share/agy/worktrees` keeps using it until it is migrated (`docs/rebrand-plan.md`). Topic branches are
 named `orbit/topic-<id>`; older `agy/topic-<id>` branches are still recognized. Linked worktrees and `*-archive-*` folders inside `PROJECTS_DIR`
-are hidden from the project and session lists. A background janitor (at start, then every 30 min) removes a
-managed worktree when it is unreferenced and idle for 6 h, or when its branch is merged into `origin`'s default
-branch and idle for 24 h. Removal is refused if there are uncommitted or untracked files, or ignored files that are
-not regenerable caches (e.g. `.env`); `node_modules`, `.next`, `dist`, `*.tsbuildinfo` and similar never block it.
+are hidden from the project and session lists.
+
+**Dependencies.** When a task starts in a new worktree, `node_modules` is hard-linked from the main copy if the lock file is
+the same and the main copy is really installed from it (npm and pnpm state files are compared). Tool caches (`node_modules/.vite` and
+other dot folders) are not taken. It is not a symlink on purpose: `npm ci` in a symlinked `node_modules` empties the main copy, and
+workspace links would lead to the main copy's sources. Otherwise nothing is installed; the agent is told the install command that
+uses the package manager's shared cache. For a worktree made by hand: `node scripts/worktree-deps.mjs <folder>`.
+
+**Scratch.** Every worktree gets a git-ignored `tmp/` (`.orbit-tmp/` when the project tracks its own `tmp/`). Agents are told to put
+builds, profiles and other bulky output there; it is deleted with the worktree.
+
+**Removal.** A worktree that no chat has selected is removed 15 min after its session ends (`ORBIT_WORKTREE_GRACE_MIN`) when nothing
+in it is unsaved; the branch stays. If the session continues later, the worktree is put back at the same path first. Other idle
+managed worktrees are removed after 6 h, and one selected by a chat when its branch is merged into `origin`'s default branch and it has
+been idle for 24 h. Never removed: uncommitted or untracked files, an unfinished merge or rebase, commits outside any branch, a folder
+some process works in, a branch waiting for review, and ignored files that may be data (e.g. `.env`). Regenerable output (`node_modules`, `tmp`,
+`dist`, `build`, caches) and ignored files identical to the main copy do not count. To declare another ignored folder of a project
+disposable: `git config --add orbit.scratch <folder>/` in the project. Worktrees kept for any of these reasons and untouched for 24 h
+(`ORBIT_WORKTREE_REPORT_HOURS`) are listed to the owner in one message, each at most once a week.
+
+**Disk guard.** Below `ORBIT_DISK_MIN_FREE_GB` (default 10 GB, or a tenth of a smaller disk; 0 = off) no worktree is created. Finished
+worktrees are collected at once, a delegated task waits in the queue and says why, backlog items stay in the backlog, and agents'
+own `git worktree add` is refused.
+
 In the Mini App, tap the branch chip in the chat header to switch or create a branch.
 
 ### Keeping agents from littering worktrees

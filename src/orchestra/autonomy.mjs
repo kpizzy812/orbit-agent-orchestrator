@@ -36,7 +36,7 @@ const shortstat = (cwd, base, commit) => new Promise(done => {
 // config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,
 // text, project) -> 'fits' | 'tight' | 'no' | null; digest(text) sends a plain digest when there is no review card.
 export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
-  config = () => ({}), forecast = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
+  config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
   morningSection = null }) {
   const fileGoals = () => config()?.goals || {};
@@ -125,6 +125,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   async function next(automatic = false) {
     requireThat(on(), 'Background work is off. Enable /orchestrator autonomy on first.');
     if (starting || store.read().items.filter(x => x.status === 'running').length >= MAX_IN_FLIGHT) return { item: null };
+    const low = diskLow(); // every run needs its own worktree: the items stay in the backlog until there is room
+    if (low) return { item: null, reason: low };
     const gate = nightGate(automatic);
     if (!gate.ok) return { item: null, reason: gate.reason };
     const list = roster();
@@ -486,7 +488,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     }
     return store.journal(visible, args);
   }
-  return { on, toggle, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  // Worktrees whose branch still waits for the owner's review: the review reads the folder.
+  const workspaces = () => store.read().items.filter(x => x.status === 'ready').map(x => x.result?.workspace).filter(Boolean);
+  return { on, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),

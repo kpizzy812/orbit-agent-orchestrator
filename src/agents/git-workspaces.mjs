@@ -3,7 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
-import { AUTO_TOPIC_BRANCH, TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
+import { TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
 
 function git(cwd, args, timeout = 10000) {
   return execFileSync('git', ['-C', cwd, ...args], {
@@ -133,8 +133,36 @@ function worktreeDestination(projectKey, branch) {
   return path.join(parent, `${slug}-${randomBytes(3).toString('hex')}`);
 }
 
+const GB = 1024 ** 3;
+export const formatGb = (bytes) => `${(bytes / GB).toFixed(bytes < 10 * GB ? 1 : 0)} GB`;
+
+/**
+ * Free space where worktrees live. Below `min` no new worktree is created: ORBIT_DISK_MIN_FREE_GB (0 = off),
+ * by default 10 GB or a tenth of a small disk.
+ */
+export function diskRoom({ env = process.env, dir = worktreesRoot(), statfs = fs.statfsSync } = {}) {
+  try {
+    let probe = path.resolve(dir);
+    while (!fs.existsSync(probe) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+    const s = statfs(probe);
+    const free = s.bavail * s.bsize;
+    const total = s.blocks * s.bsize;
+    const set = String(env.ORBIT_DISK_MIN_FREE_GB ?? '').trim();
+    const min = set && Number(set) >= 0 ? Number(set) * GB : Math.min(10 * GB, total * 0.1);
+    return { ok: free >= min, free, total, min };
+  } catch { return { ok: true, free: 0, total: 0, min: 0 }; } // unknown is not a reason to stop work
+}
+
+export const diskLowText = (room) => t('Low disk space: {free} free, new working copies need at least {min}.', { free: formatGb(room.free), min: formatGb(room.min) });
+
+export function assertDiskRoom(options) {
+  const room = diskRoom(options);
+  if (!room.ok) throw Object.assign(new Error(diskLowText(room)), { code: 'DISK_LOW', room });
+}
+
 export function createTopicWorktree(base, _projectsDir, projectKey) {
   if (!worktreeList(base).length) return null;
+  assertDiskRoom();
   const branch = `${TOPIC_BRANCH_PREFIX}${randomBytes(8).toString('hex')}`;
   const target = worktreeDestination(projectKey, branch);
   try {
@@ -145,29 +173,36 @@ export function createTopicWorktree(base, _projectsDir, projectKey) {
   }
 }
 
-const REGENERABLE = /(^|\/)(node_modules|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vercel|dist|build|out|coverage|target|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.gradle|\.dart_tool)\/?$|\.tsbuildinfo$|(^|\/)next-env\.d\.ts$|\.pyc$|\.log$|(^|\/)\.DS_Store$/;
+// Output that can be produced again. `tmp` is on the list because the brief tells agents to put builds and profiles there.
+const REGENERABLE = /(^|\/)(node_modules|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.vercel|dist|build|out|coverage|target|tmp|\.tmp|\.orbit-tmp|test-results|playwright-report|\.playwright-mcp|\.nyc_output|\.pnpm-store|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.gradle|\.dart_tool|\.godot)\/?$|\.tsbuildinfo$|(^|\/)next-env\.d\.ts$|\.pyc$|\.log$|(^|\/)\.DS_Store$/;
+export const isRegenerable = (file) => REGENERABLE.test(file);
+
+export function usedByProcess(dir) {
+  for (const pid of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(pid)) continue;
+    let cwd;
+    try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch { continue; }
+    if (cwd === dir || cwd.startsWith(`${dir}${path.sep}`)) return true;
+  }
+  return false;
+}
+export const nameList = (list) => list.slice(0, 3).join(', ') + (list.length > 3 ? '…' : '');
 
 export function removeTopicWorktree(base, dir) {
   if (typeof dir === 'string' && path.isAbsolute(dir) && !fs.existsSync(dir)) return null;
   const registered = registeredWorktree(base, dir);
   if (!registered || registered !== dir) return t('the worktree is no longer registered');
   try {
-    for (const pid of fs.readdirSync('/proc')) {
-      if (!/^\d+$/.test(pid)) continue;
-      let cwd;
-      try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch { continue; }
-      if (cwd === registered || cwd.startsWith(`${registered}${path.sep}`)) return t('the directory is in use by a process');
-    }
+    if (usedByProcess(registered)) return t('the directory is in use by a process');
     const lines = git(registered, ['status', '--porcelain=v1', '--untracked-files=normal', '--ignored']).split('\n').filter(Boolean);
     const tracked = lines.filter((l) => !l.startsWith('?? ') && !l.startsWith('!! '));
     const untracked = lines.filter((l) => l.startsWith('?? ')).map((l) => l.slice(3));
-    const precious = lines.filter((l) => l.startsWith('!! ')).map((l) => l.slice(3)).filter((f) => !REGENERABLE.test(f));
-    const names = (list) => list.slice(0, 3).join(', ') + (list.length > 3 ? '…' : '');
+    const precious = lines.filter((l) => l.startsWith('!! ')).map((l) => l.slice(3)).filter((f) => !isRegenerable(f));
     if (tracked.length || untracked.length) {
-      return t('there are uncommitted or untracked files: {names}', { names: names([...tracked.map((l) => l.slice(3)), ...untracked]) });
+      return t('there are uncommitted or untracked files: {names}', { names: nameList([...tracked.map((l) => l.slice(3)), ...untracked]) });
     }
     // Regenerable caches (node_modules, build output) never block removal; other ignored files might be local data.
-    if (precious.length) return t('there are ignored files that cannot be restored automatically: {names}', { names: names(precious) });
+    if (precious.length) return t('there are ignored files that cannot be restored automatically: {names}', { names: nameList(precious) });
     git(base, ['worktree', 'remove', '--force', registered], 30000);
     return null;
   } catch (err) {
@@ -185,6 +220,7 @@ export function selectBranch(base, _projectsDir, projectKey, branch, createNew =
   const exists = localBranches(base).includes(branch);
   if (createNew && exists) throw new Error(t('That branch already exists. Pick it from the list.'));
   if (!createNew && !exists) throw new Error(t('Branch not found. For a new branch choose "New branch + worktree".'));
+  assertDiskRoom();
   const target = worktreeDestination(projectKey, branch);
   try {
     if (createNew) {
@@ -228,40 +264,4 @@ export function worktreeIdleMs(dir, now = Date.now()) {
     if (gitdir) { touch(path.join(gitdir, 'index')); touch(path.join(gitdir, 'HEAD')); }
   } catch {}
   return newest ? now - newest : Infinity;
-}
-
-const AUTO_BRANCH = AUTO_TOPIC_BRANCH;
-
-/**
- * Remove idle managed worktrees (under worktreesRoot) that nothing references and that hold no work.
- * keep: Set of dirs to skip. Returns { removed: [{dir, branch}], skipped: [{dir, reason}] }.
- */
-export function sweepWorktrees(base, { keep = new Set(), idleMs = 6 * 3600e3, now = Date.now(), scope = 'managed' } = {}) {
-  const removed = [];
-  const skipped = [];
-  let root = null;
-  try { root = fs.realpathSync(worktreesRoot()); } catch {}
-  if (scope === 'managed' && !root) return { removed, skipped };
-  let mainDir = null;
-  try { mainDir = fs.realpathSync(base); } catch {}
-  for (const tree of worktreeList(base)) {
-    const managed = Boolean(root) && tree.dir.startsWith(root + path.sep);
-    if (tree.dir === mainDir || keep.has(tree.dir) || (scope === 'managed') !== managed) continue;
-    if (worktreeIdleMs(tree.dir, now) < idleMs) continue;
-    if (scope === 'foreign') {
-      // Worktrees we did not create: only touch them when every commit is already on a remote.
-      let local = 1;
-      try { local = Number(git(base, ['rev-list', '--count', `refs/heads/${tree.branch}`, '--not', '--remotes'])); } catch {}
-      if (tree.branch.startsWith('(') || local !== 0) { skipped.push({ dir: tree.dir, reason: t('there are commits that are not on the remote') }); continue; }
-    }
-    const reason = removeTopicWorktree(base, tree.dir);
-    if (reason) { skipped.push({ dir: tree.dir, reason }); continue; }
-    removed.push({ dir: tree.dir, branch: tree.branch });
-    // Auto-named topic branches that are fully merged carry no information: drop them with the worktree.
-    if (AUTO_BRANCH.test(tree.branch) && isMergedIntoDefault(base, tree.branch)) {
-      try { git(base, ['branch', '-D', tree.branch]); } catch {}
-    }
-  }
-  try { git(base, ['worktree', 'prune']); } catch {}
-  return { removed, skipped };
 }

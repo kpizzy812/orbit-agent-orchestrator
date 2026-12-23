@@ -1,0 +1,103 @@
+// The bot process with a fake CLI: disk guard -> own worktree -> removal after the session -> restore -> report.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawn } from 'node:child_process';
+
+const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
+
+test('a delegated task waits for disk space, gets a worktree, loses it when finished and gets it back', { skip: process.getuid?.() !== 0 }, async (t) => {
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'orbit-life-')));
+  const repo = path.join(home, 'projects/demo'), data = path.join(home, 'data'), runs = path.join(home, 'runs.jsonl');
+  const stateFile = path.join(data, 'state.json'), fake = path.join(home, 'fake.mjs');
+  const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=T', '-c', 'user.email=t@example.invalid', ...args], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(path.join(repo, 'node_modules/dep'), { recursive: true });
+  fs.mkdirSync(data);
+  fs.writeFileSync(path.join(repo, '.gitignore'), 'node_modules/\n');
+  fs.writeFileSync(path.join(repo, 'package.json'), '{}');
+  fs.writeFileSync(path.join(repo, 'package-lock.json'), '{"packages":{"node_modules/dep":{"version":"1.0.0"}}}');
+  fs.writeFileSync(path.join(repo, 'node_modules/dep/index.js'), 'dep');
+  git(repo, 'init', '-q', '-b', 'main');
+  git(repo, 'add', '-A');
+  git(repo, 'commit', '-qm', 'init');
+  // The first run commits its work, the second one leaves an uncommitted file.
+  fs.writeFileSync(fake, `#!/usr/bin/env node
+import fs from 'node:fs';
+import { execSync } from 'node:child_process';
+const args = process.argv.slice(2);
+const again = fs.existsSync('done.txt');
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), again, deps: fs.existsSync('node_modules/dep/index.js'), rules: args[args.indexOf('--append-system-prompt') + 1] }) + '\\n');
+fs.writeFileSync('tmp/profile.bin', 'big');
+fs.writeFileSync(again ? 'draft.txt' : 'done.txt', 'x');
+if (!again) execSync('git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm done');
+console.log(JSON.stringify({ type: 'result', session_id: 'life-session', result: 'ok', is_error: false }));
+`, { mode: 0o700 });
+  const envFile = path.join(home, '.env');
+  fs.writeFileSync(envFile, `DEFAULT_AGENT=claude\nCLAUDE_BIN=${fake}\n`);
+  const state = () => JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+  const log = () => (fs.existsSync(runs) ? fs.readFileSync(runs, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []);
+  const trees = () => git(repo, 'worktree', 'list').split('\n').length - 1;
+  let child, stderr, sent;
+  const stop = async () => {
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    const exited = new Promise((resolve) => child.once('exit', resolve));
+    child.kill('SIGKILL');
+    await exited;
+  };
+  t.after(async () => { await stop(); fs.rmSync(home, { recursive: true, force: true }); });
+  const start = (extra) => {
+    stderr = ''; sent = [];
+    child = spawn(process.execPath, [botPath], { cwd: home, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+      env: { HOME: home, PATH: process.env.PATH, ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data,
+        OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), DEFAULT_AGENT: 'claude', ORBIT_WORKTREE_GRACE_MIN: '0', ...extra } });
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    child.on('message', (request) => {
+      if (request.type !== 'request') return;
+      if (request.payload?.text) sent.push(request.payload.text);
+      child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 100 + sent.length } } });
+    });
+  };
+  const until = async (what, condition, timeout = 12000) => {
+    const end = Date.now() + timeout;
+    for (;;) {
+      try { if (condition()) return; } catch {}
+      if (Date.now() > end || child.exitCode !== null) assert.fail(`${what}\n${stderr.slice(-2000)}\n${JSON.stringify(sent)}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  const job = (fields) => ({ id: 1, jobKey: 'orchestra:demo:claude:wt:1', chatId: 123, threadId: 0, projectKey: 'demo', agentId: 'claude', workdir: repo,
+    prompt: 'work', displayTitle: 'work', explicitConvId: null, preserveMainConv: true, ...fields });
+  const saveJob = (task, rest = {}) => fs.writeFileSync(stateFile, JSON.stringify({ ...rest, jobs: { [task.jobKey]: { active: task, queued: [] } } }));
+
+  // 1. No room: nothing is created or started, the reason is sent once, the task survives a restart.
+  saveJob(job({ needsWorktree: true }));
+  start({ ORBIT_DISK_MIN_FREE_GB: '99999' });
+  await until('low disk notice', () => sent.some((x) => /Low disk space.*queued and will start by itself/.test(x)));
+  assert.deepEqual([log().length, trees()], [0, 0]);
+  await stop();
+  assert.equal(state().jobs['orchestra:demo:claude:wt:1'].active.needsWorktree, true);
+
+  // 2. Room again: its own worktree with linked dependencies; after the session only the branch is left.
+  start({ ORBIT_DISK_MIN_FREE_GB: '0' });
+  await until('first run', () => log().length === 1);
+  const [first] = log();
+  assert.ok(first.cwd.startsWith(path.join(home, '.local/share/orbit/worktrees/demo/')), first.cwd);
+  assert.equal(first.deps, true);
+  assert.match(first.rules, /tmp\/ inside this folder/);
+  await until('removal', () => !fs.existsSync(first.cwd) && state().reclaimedWorktrees?.[first.cwd]);
+  assert.match(git(repo, 'show', '--stat', state().reclaimedWorktrees[first.cwd].branch), /done\.txt/);
+  assert.equal(fs.existsSync(path.join(repo, 'done.txt')), false);
+  await stop();
+
+  // 3. The session continues in the same folder, not in the main copy; unsaved work is kept and reported.
+  saveJob(job({ workdir: first.cwd, explicitConvId: 'life-session' }), { reclaimedWorktrees: state().reclaimedWorktrees });
+  start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_WORKTREE_REPORT_HOURS: '0' });
+  await until('second run', () => log().length === 2);
+  assert.deepEqual([log()[1].cwd, log()[1].again], [first.cwd, true]);
+  await until('report', () => sent.some((x) => /Old working copies[\s\S]*draft\.txt/.test(x)), 25000);
+  assert.ok(fs.existsSync(path.join(first.cwd, 'draft.txt')));
+  assert.equal(fs.existsSync(path.join(repo, 'draft.txt')), false);
+});

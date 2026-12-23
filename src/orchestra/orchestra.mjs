@@ -57,7 +57,7 @@ const AUTONOMY_HELP = 'Autonomy tools: orchestra_backlog_add, backlog_update, ba
 export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, projects, getProjectDir, agents, submit, stop, now = Date.now, maxHeavy = defaultMaxHeavy, privacy = openPrivacy, usage = null, metrics = null, metricsJournal = null, notifyMetrics, inactiveHours = 12,
   // Optional registry hooks: why an agent id cannot run, and short model aliases ("astra" -> newest gpt-*-astra).
   explainAgent = id => t('Agent "{id}" is unavailable. Available: {list}.', { id, list: agents().join(', ') || t('none') }), resolveModel = (agent, model) => model,
-  providerLimited = (id, at) => quotaHeldUntil(state, id, at) > 0, leaderIdle = () => true, notifyAutonomy, notifyRuling = null, projectCards = null, notifyDigest = null, autonomyConfig = null, morningSection = null }) {
+  providerLimited = (id, at) => quotaHeldUntil(state, id, at) > 0, leaderIdle = () => true, notifyAutonomy, notifyRuling = null, projectCards = null, notifyDigest = null, autonomyConfig = null, morningSection = null, diskLow = () => null }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
   const enabled = () => s.enabled && state.onboarding?.step === 'done';
   const soul = createSoul({dir});
@@ -227,7 +227,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     canRun: ({project, agent}) => enabled() && backgroundBudget() && readyProvider(agent) &&
       privacy.checkDispatch({ leaderAgent: s.agent, project, agent }).ok,
     leaderIdle: () => enabled() && leaderIdle() && backgroundBudget() && readyProvider(s.agent),
-    dispatch, holder: dest => approvals.holder(dest), requestBatch: (items, extra) => approvals.requestBatch(items, extra), alert: notifyAutonomy,
+    diskLow, dispatch, holder: dest => approvals.holder(dest), requestBatch: (items, extra) => approvals.requestBatch(items, extra), alert: notifyAutonomy,
     config: () => installConfig, digest: notifyDigest, usageLine: () => usage?.line?.() || '',
     pendingApprovals: () => approvals.pending().filter(a => a.kind !== 'review_batch').length,
     morningSection,

@@ -35,7 +35,7 @@ import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
 import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
-import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
+import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
 import { recordBoot, recordOutcome, recordResume, countWatches, restartReportParts, restartScope, safeProject } from './restart-report.mjs';
 import { createVoiceAgy } from '../voice/voice-agy.mjs';
@@ -70,6 +70,7 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
+import { createInbox } from './inbox.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -1492,6 +1493,38 @@ function resolveReplyTaskOpts(msg, ctx) {
   };
 }
 
+// --- Inbox: one screen of what needs the owner, what runs and what is ready (inbox.mjs) ---
+const inbox = createInbox({
+  state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
+  jobs: () => [...activeJobs.values(), ...startingJobs.values()].map((j) => ({
+    jobKey: j.jobKey, convId: j.convId || j.task?.explicitConvId || null, projectKey: j.projectKey, agentId: j.agentId, chatId: j.chatId, threadId: j.threadId,
+    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', queued: (queues.get(j.jobKey) || []).length,
+    leader: Boolean(j.task?.orchestra?.leader), hidden: Boolean(j.task?.orchestra?.heartbeat),
+  })),
+  approvals: () => (orchestra.enabled() ? orchestra.approvals.pending() : []),
+  limits: () => waitingEntries(state),
+  pauses: () => Object.values(quotaPauses(state)).filter((p) => p.status === 'waiting' && p.autoAt == null),
+  resetText: (list) => { const at = list.map((e) => e.until).filter((x) => x > 0); return at.length ? formatOwnerReset(Math.min(...at), QUOTA_TZ) : ''; },
+  // A topic is named by the owner; a private-chat session gets its (auto) title from the history.
+  title: (x) => {
+    if (x.leader || (x.convId && x.convId === state.orchestra?.convId)) return t('Orchestrator');
+    const topic = isTopicCtx(x.threadId) ? state.contexts[makeCtxKey(x.chatId, x.threadId)]?.title : '';
+    return topic || (x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId)?.title) || x.title;
+  },
+  alive: (x) => !isTopicCtx(x.threadId) || Boolean(state.contexts[makeCtxKey(x.chatId, x.threadId)]),
+});
+// A finished run enters the inbox when its answer is for the owner: a delegated worker reports to the orchestrator instead.
+function noteResult(task, result) {
+  const meta = task.orchestra;
+  if (meta && (meta.replyTo === 'orchestrator' || meta.callId || meta.meeting || meta.voice)) return;
+  if (state.loops[task.jobKey] && result.kind !== 'failed') return; // the loop goes on by itself
+  inbox.record({ jobKey: task.jobKey, chatId: task.chatId, threadId: task.threadId, title: task.displayTitle || task.prompt || '', ...result });
+}
+setInterval(() => {
+  if (!drainingForRestart) inbox.refresh((message_id, p) => tg('editMessageText', { chat_id: OWNER_ID, message_id, text: p.text, parse_mode: 'HTML',
+    disable_web_page_preview: true, reply_markup: p.reply_markup }, { priority: 'status', key: 'inbox' })).catch((err) => console.error('Inbox refresh:', err.message));
+}, 5000).unref();
+
 // --- Parallel Jobs & Queues ---
 let jobSeq = Date.now();
 let taskSeq = Date.now();
@@ -2624,6 +2657,8 @@ function mainMenuPayload(ctx, isForumChat = false) {
     ],
   ];
 
+  const waiting = inbox.badge(ctx.chatId);
+  keyboard.unshift([{ text: waiting ? t('📥 Inbox · needs you: {n}', { n: waiting }) : t('📥 Inbox'), callback_data: 'inbox' }]);
   if (WORKER_MODE && !ADMIN_MODE) keyboard.push([{ text: '🔐 GitHub', callback_data: 'git:check' }]);
   if (TMA_URL && !ctx.isTopic && ctx.chatId === OWNER_ID) keyboard.unshift([{ text: t('✨ Open app'), web_app: { url: TMA_URL } }]);
 
@@ -3141,6 +3176,8 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
   }
   if (task.explicitConvId === undefined) task.explicitConvId = ctx.convId || null;
   orchestra.approvals.bind(task);
+  // The owner answered this session: its earlier question or result no longer waits in the inbox.
+  if (!task.quotaContinuation && (!task.orchestra || ownerTurn(task))) inbox.handled({ jobKey, convId: task.explicitConvId });
 
   if (activeJobs.has(jobKey) || startingJobs.has(jobKey) || limitHeld.has(jobKey)) {
     const activeJob = activeJobs.get(jobKey);
@@ -4045,6 +4082,7 @@ async function runTaskBody(task) {
       reply_markup: footerMarkup,
     }).catch(() => null);
     if (sent?.message_id && acc.convId) recordMsgRoutes(chatId, [sent.message_id], acc.convId, projectKey, agent.id, cwd);
+    if (!staleRetry) noteResult(task, { kind: 'failed', convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sent?.message_id || null, workdir: cwd, text: failure });
   } else {
     const cleaned = (acc.finalText || acc.streamed).replace(/^MEMORY \{.*\}$/gm, '').trim();
     const body = (task.orchestra?.replyTo === 'orchestrator' ? stripEvidence(cleaned) : cleaned) || t('(reply is empty)');
@@ -4065,6 +4103,8 @@ async function runTaskBody(task) {
       : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
     const sentIds = task.orchestra?.automatic && body === '[QUIET]' ? [] : await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
+    if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
+      convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
     if (voiceTask && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
@@ -4217,10 +4257,13 @@ async function handleCallback(cq) {
     if (!acked) acked = tg('answerCallbackQuery', text ? { callback_query_id: cq.id, text } : { callback_query_id: cq.id }).catch(() => {});
     return acked;
   };
-  const ackTimer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status'].includes(data) ? (ack(), null)
+  const ackTimer = ['menu', 'workspace', 'models', 'agents', 'projects', 'chats', 'status', 'inbox'].includes(data) ? (ack(), null)
     : setTimeout(() => ack(), CALLBACK_ACK_MS);
   const answer = (text = '') => { clearTimeout(ackTimer); return ack(text); };
   const ctx = getCtx(chatId, threadId);
+
+  // The self-updating inbox message became another screen: stop editing it.
+  if (data !== 'inbox' && !data.startsWith('ib:')) inbox.detach(chatId, msgId);
 
   if (data.startsWith('ch:') && channel) return channel.callback(cq, answer, threadId);
 
@@ -5084,6 +5127,40 @@ async function handleCallback(cq) {
     return;
   }
 
+  if (data === 'inbox' || data === 'ib:clear') {
+    if (data === 'ib:clear') { await answer(t('Marked as read: {n}', { n: inbox.clear(chatId) })); }
+    else await answer();
+    const p = inbox.render(chatId);
+    // "Refresh" with nothing new: Telegram refuses an identical edit, and that is fine (never a second copy of the screen).
+    await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: p.text, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup }).catch(() => {});
+    inbox.attach(chatId, msgId, p);
+    return;
+  }
+  if (data === 'ib:ap') {
+    const sent = orchestra.enabled() ? await orchestra.digest.sendDigest('manual', { chatId, threadId }) : null;
+    return answer(sent ? '' : t('🔐 No pending approvals.'));
+  }
+  if (/^ib:[ox]:\d{1,15}$/.test(data)) {
+    const item = inbox.get(Number(data.slice(5)));
+    if (!item || (chatId !== OWNER_ID && item.chatId !== chatId)) return answer(t('Already handled'));
+    if (data.startsWith('ib:x:')) {
+      inbox.done(item.id);
+      await answer(t('✓ Done'));
+      return tg('editMessageReplyMarkup', { chat_id: chatId, message_id: msgId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
+    }
+    await answer();
+    const card = inbox.card(item, chatId);
+    const sent = await tgSend(chatId, threadId, card.text, { parse_mode: 'HTML', disable_web_page_preview: true,
+      ...(card.here && item.messageId ? { reply_parameters: { message_id: item.messageId, allow_sending_without_reply: true } } : {}),
+      ...(card.reply_markup ? { reply_markup: card.reply_markup } : {}) }).catch(() => null);
+    // A reply to this card continues that very session, but only from its own chat: elsewhere it would fork the topic's queue.
+    if (sent?.message_id && card.here && (item.threadId || 0) === (threadId || 0) && item.convId) {
+      recordMsgRoutes(chatId, [sent.message_id], item.convId, item.projectKey, item.agentId, item.workdir, item.jobKey);
+    }
+    if (sent && item.kind === 'result') inbox.done(item.id);
+    return;
+  }
+
   if (data === 'status') {
     await answer();
     await editOrSend(await statusPayload(ctx));
@@ -5871,6 +5948,13 @@ async function handleMessage(msg) {
     return;
   }
 
+  if (cmd === '/inbox') {
+    const p = inbox.render(chatId);
+    const sent = await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup });
+    inbox.attach(chatId, sent?.message_id, p);
+    return;
+  }
+
   if (cmd === '/status') {
     const p = await statusPayload(ctx);
     await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', reply_markup: p.reply_markup });
@@ -6568,6 +6652,7 @@ async function setupCommands() {
       commands: [
         { command: 'setup', description: t('First steps and setup in a private chat') },
         { command: 'menu', description: t('Main menu (project, agent, model)') },
+        { command: 'inbox', description: t('Inbox: what needs you, what runs, what is ready') },
         { command: 'jarvis', description: t('Siri and the action button (private chat only)') },
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },

@@ -20,6 +20,11 @@ Switch in one tap with `/agent` (or `ag -a <agent>` in the terminal):
     - A quick parallel run right in the same topic: the **`🔀 Parallel here`** button (while the agent is busy) or the **`/bg <task>`** command. Each session has its own live status and a `#xxxx` tag, and you can continue it with a plain **Reply** to the agent's answer.
     - A longer, separate branch: the **`⚡ Temporary topic`** button (or `/parallel`). At the bottom of replies and in the menu there are **`🔒 Close topic`** and **`🗑 Delete topic`** buttons (`/close`, `/deltopic`); the conversation history stays available in `/chats` and `/history`.
   - If two parallel tasks run in the same folder, the bot warns the user and reminds the agent to use a separate `git worktree`.
+- **📥 Inbox (`/inbox`):** every session on one screen, sorted by what needs you.
+  - 🔴 *Needs you*: approvals, replies that end with a question, failed runs, limit pauses that wait for a button. 🟢 *Working*: running sessions with their age and queue. ⏸ *Paused by a limit*: they continue by themselves. 📬 *New results*: replies you have not reacted to yet.
+  - A numbered button opens the row: in the same chat it quotes the original answer, and a reply to that card continues the session; for a forum topic it gives a link to the exact message. A row closes when you write to its session, open a result, or press *Done* / *Mark results as read*. Telegram does not tell bots what you have read.
+  - In the private chat the latest inbox message edits itself (at most every 20 seconds, only on a change), so you can pin it. A group shows only its own sessions and is refreshed by the button.
+  - Tasks delegated by the orchestrator appear under *Working*; their results go to the orchestrator, not to the inbox. Rows are kept for three days.
 - **📖 Session history (`/history`):** paged view of `👤 You` / `🤖 Agent` messages (including chats started on your computer in `tmux`), plus an export of the full history to a `.md` file
 - **⚡ Interrupt on the fly:** the `⚡ Interrupt now` button (or `/steer <text>` / `>> <text>`) interrupts the current step and immediately sends a new instruction to the same chat
 - **🎛 Model and effort selection (`/model`):** a live list of models from `agy models` plus presets for `claude`/`codex`/`gemini`

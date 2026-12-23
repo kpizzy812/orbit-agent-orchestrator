@@ -64,6 +64,8 @@ import { createVastKeyStore } from '../private/vast-keys.mjs';
 import { createSecretInput } from '../private/secret-input.mjs';
 import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
+import { withRetry } from './tg-retry.mjs';
+import { createScheduler } from './tg-scheduler.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
@@ -670,31 +672,30 @@ function threadExtra(threadId) {
 
 let telegramBackoffUntil = 0;
 
-async function tg(method, body = {}) {
-  for (let attempt = 0; attempt < 6; attempt++) {
+const tgScheduler = createScheduler({ log: (entry) => console.log(JSON.stringify(entry)) });
+
+// opts.priority: 'high' | 'normal' (default) | 'status' (coalesced edits) | 'typing' (dropped without spare budget); opts.key names a status message.
+async function tg(method, body = {}, opts = {}) {
+  const raw = async () => {
+    if (WORKER_MODE) return gatewayCall(method, body);
+    const res = await fetch(`${API_BASE}/${method}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    return res.json();
+  };
+  const data = await withRetry(async () => {
     const delay = telegramBackoffUntil - Date.now();
     if (method !== 'answerCallbackQuery' && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay));
-    let data;
-    if (WORKER_MODE) {
-      data = await gatewayCall(method, body);
-    } else {
-      const res = await fetch(`${API_BASE}/${method}`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      data = await res.json();
-    }
-    if (data.ok) return data.result;
-    const retryAfter = Number(data.parameters?.retry_after);
-    if (data.error_code === 429 && attempt < 5 && retryAfter > 0 && retryAfter <= 180) {
-      telegramBackoffUntil = Math.max(telegramBackoffUntil, Date.now() + retryAfter * 1000 + 300);
-      continue;
-    }
-    const err = new Error(`TG ${method} failed: ${data.description || 'unknown error'}`);
-    err.tgData = data;
-    throw err;
-  }
+    const out = await tgScheduler.run(method, body, opts, raw);
+    if (out && !out.ok && out.error_code === 429 && body.chat_id != null) tgScheduler.limited(body.chat_id, Number(out.parameters?.retry_after) || 5);
+    return out;
+  }, { attempts: 5, onWait: (ms) => { telegramBackoffUntil = Math.max(telegramBackoffUntil, Date.now() + ms); } });
+  if (data.ok) return data.result;
+  const err = new Error(`TG ${method} failed: ${data.description || 'unknown error'}`);
+  err.tgData = data;
+  throw err;
 }
 
 async function tgSend(chatId, threadId, text, extra = {}) {
@@ -1425,9 +1426,9 @@ let drainingForRestart = false;
 const voiceQueue = createVoiceQueue({jobs:()=>state.jobs,queue:getQueue,persist:persistJob});
 async function sendRichPost(method,body) {
   if (WORKER_MODE || !body.cover) return tg(method,body);
-  const response = await (await fetch(`${API_BASE}/${method}`,{
+  const response = await withRetry(async () => (await fetch(`${API_BASE}/${method}`,{
     method:'POST',body:richForm(body),signal:AbortSignal.timeout(60000),
-  })).json();
+  })).json());
   if (!response.ok) throw Error(response.description || t('Rich Message error'));
   return response.result;
 }
@@ -3733,7 +3734,7 @@ async function runTaskBody(task) {
     pendingLive.add(timer);
   };
 
-  const typing = () => tg('sendChatAction', { chat_id:chatId, ...threadExtra(threadId), action:'typing' }).catch(() => {});
+  const typing = () => tg('sendChatAction', { chat_id:chatId, ...threadExtra(threadId), action:'typing' }, { priority: 'typing' }).catch(() => {});
   const typingInterval = quietCheck ? null : setInterval(typing, 4500);
   if (!quietCheck) typing();
 
@@ -3741,7 +3742,7 @@ async function runTaskBody(task) {
     jobObj.latestAction = acc.action;
     if (!statusMsgId) return;
     const now = Date.now();
-    if (!force && now - lastEditAt < 2000) return;
+    if (!force && now - lastEditAt < tgScheduler.statusIntervalMs(chatId)) return;
     const elapsed = Math.max(1, Math.round((now - startedAt) / 1000));
     const lastWords = liveTexts.length ? liveTexts[liveTexts.length - 1] : acc.streamed;
     const helpers = [...jobObj.subagents.values()].map((item) => `${item.name} · ${item.model} · ${item.effort}: ${item.action}`);
@@ -3756,7 +3757,7 @@ async function runTaskBody(task) {
         text: nextText,
         parse_mode: 'HTML',
         reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] },
-      });
+      }, { priority: force ? 'normal' : 'status', key: `st:${chatId}:${statusMsgId}` });
     } catch {}
   }
 

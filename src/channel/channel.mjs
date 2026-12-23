@@ -1262,8 +1262,26 @@ export function createChannel({
 
   // ---- background tick ----------------------------------------------------------------------------------------
   let lastEnsureAt = 0;
+  // A draft that was written but whose preview never reached the owner (e.g. Telegram 429) is shown once after a restart.
+  // previewResent is set after the successful send, so it is never repeated.
+  let redelivered = false;
+  async function redeliverDrafts() {
+    for (const c of Object.values(S.candidates)) {
+      if (!c.draft?.body || c.draftMsg || c.previewResent || !['carded', 'draft'].includes(c.status) || busy.has(c.id)) continue;
+      try {
+        c.status = 'draft';
+        await showDraft(c);
+        c.previewResent = true; store.save();
+      } catch (error) {
+        if (!c.draftMsg) c.status = 'carded';
+        log({ event: 'channel_preview_redeliver_failed', cid: c.id, error: String(error.message || error).slice(0, 160) });
+      }
+    }
+    store.save();
+  }
   async function tick() {
     if (!S.enabled || polling) return null;
+    if (!redelivered) { redelivered = true; await redeliverDrafts(); }
     // Cards must not stay in the private chat: retry the topic every 10 minutes until it exists.
     if ((!S.delivery || S.delivery.fallback) && now() - lastEnsureAt >= 600_000) {
       lastEnsureAt = now();

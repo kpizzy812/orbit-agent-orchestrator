@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { t } from '../i18n.mjs';
+import { spaceParagraphs } from '../channel/text.mjs';
 
 const assert = (ok, reason) => { if (!ok) throw new Error(reason); };
 
@@ -130,7 +131,9 @@ export async function preparePost(args, {root,dir,owner,send,canPublish,route,ch
   }
   if (photo !== undefined) assert(typeof photo === 'string' && photo.trim(), t('Give the photo path.'));
   validatePost(args.text,format);
-  const text = withCover(args.text,format,photo);
+  // Telegram renders consecutive <p> blocks without a gap: give them the same blank line the channel pipeline adds,
+  // so a post written as paragraphs keeps its breaks (the approval stores this text, preview and channel stay identical).
+  const text = withCover(format === 'html' ? spaceParagraphs(args.text) : args.text,format,photo);
   const cover = photo ? banner(root,photo).bytes : null;
   const preview = postPayload(route?.chatId ?? owner,text,format,cover);
   if (route?.threadId > 1) preview.body.message_thread_id = route.threadId;

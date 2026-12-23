@@ -181,3 +181,16 @@ test('channel assistant post: fresh owner vote, configured channel only, never a
   assert.throws(()=>channelAssistantPost(payload,now-1000,'',now),/TELEGRAM_POST_CHANNEL/);
   assert.throws(()=>channelAssistantPost({rich_message:{html:''}},now-1000,channel,now),/Invalid post/);
 });
+
+test('paragraphs keep a visible gap in preview and in the approved channel post, like the channel pipeline',async t=>{
+  const {tool,click,drafts,published}=setup(t);
+  const html='<h1>News</h1>\n<p>One</p>\n<p>Two</p><p>Three</p>\n<ul><li>x</li></ul>\n<p>Four</p>';
+  const spaced='<h1>News</h1>\n<p>One</p><p><br/></p><p>Two</p><p><br/></p><p>Three</p>\n<ul><li>x</li></ul>\n<p>Four</p>';
+  await tool({text:html});
+  assert.equal(drafts[0].body.rich_message.html,spaced);
+  await tool({channel,text:html});
+  await click();
+  assert.equal(published[0].body.rich_message.html,spaced);
+  await tool({format:'markdown',text:'One\n\nTwo'});
+  assert.equal(drafts.at(-1).body.rich_message.markdown,'One\n\nTwo');
+});

@@ -26,11 +26,12 @@ function sampling(value, fallback) {
 // Leave 500 ms for IPC and resampling in the 15 s RTC worker.
 export const RTC_FISH_TIMEOUT = 14500;
 export const SHORTCUT_FISH_TIMEOUT = 15000;
-export function createFishTts({key,model,voiceId,streetVoiceId,temperature,topP,fetcher=fetch,timeout:defaultTimeout=RTC_FISH_TIMEOUT,allowFallback=true}={}) {
+export function createFishTts({key,model,voiceId,streetVoiceId,temperature,topP,fetcher=fetch,timeout:defaultTimeout=RTC_FISH_TIMEOUT,allowFallback=true,defaultVoice=false}={}) {
   const streetVoice = typeof streetVoiceId === 'string' ? streetVoiceId.trim() : '';
-  // A key alone must not opt a self-hosted instance into remote speech.
+  // A key alone in the environment must not opt a self-hosted instance into remote speech. A key the owner saved
+  // in /settings is an explicit choice: without a voice ID the provider's default voice speaks (defaultVoice).
   const referenceId = typeof voiceId === 'string' ? voiceId.trim() : '';
-  if (!key?.trim() || !validFishVoiceId(referenceId)) return null;
+  if (!key?.trim() || !(validFishVoiceId(referenceId) || (defaultVoice && !referenceId))) return null;
   const primary = model?.trim() || 's3-pro';
   const models = allowFallback && primary === 's3-pro' ? [primary,'s3-pro-free'] : [primary];
   const tuning = {temperature:sampling(temperature,.4),top_p:sampling(topP,.7)};
@@ -44,7 +45,7 @@ export function createFishTts({key,model,voiceId,streetVoiceId,temperature,topP,
       const response=await fetcher('https://api.fish.audio/v1/tts',{
         method:'POST',redirect:'error',signal,
         headers:{Authorization:`Bearer ${key.trim()}`,'Content-Type':'application/json',model},
-        body:JSON.stringify({text:safe,reference_id:preset === 'fish-street' ? streetVoice : referenceId,
+        body:JSON.stringify({text:safe,reference_id:(preset === 'fish-street' ? streetVoice : referenceId) || undefined,
           ...(mp3 ? {format:'mp3',mp3_bitrate:128} : {format:'pcm',sample_rate:44100}),
           latency:'low',normalize:true,...tuning,prosody:{speed:rate,volume:0}}),
       });

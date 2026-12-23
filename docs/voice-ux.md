@@ -1,6 +1,6 @@
 # Voice UX in Telegram
 
-Works for any user and any topic. It needs a speech engine on the server: Fish (`FISH_API_KEY` + `FISH_VOICE_ID`) and/or local Piper (`RTC_PYTHON`, `RTC_PIPER_DIR`), both only with `TMA_URL` set. Without an engine the buttons do not appear.
+Works for any user and any topic. It needs a speech engine: Fish (a key pasted in `/settings` → Voice, see [voice-setup.md](voice-setup.md), or `FISH_API_KEY` + `FISH_VOICE_ID`) and/or local Piper (`RTC_PYTHON`, `RTC_PIPER_DIR`, only with `TMA_URL` set). Without an engine the buttons do not appear.
 
 ## 🔊 Listen
 

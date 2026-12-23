@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { t } from '../src/i18n.mjs';
 import { defaultWorktreesRoot } from '../src/brand.mjs';
+import { diskLowText, diskRoom } from '../src/agents/git-workspaces.mjs';
 
 export function worktreeAddTarget(command) {
   for (const segment of String(command).split(/&&|\|\||;|\n|\|/)) {
@@ -29,12 +30,14 @@ export function worktreeAddTarget(command) {
   return null;
 }
 
-export function evaluate(command, cwd, root) {
+export function evaluate(command, cwd, root, room = diskRoom({ dir: root })) {
   const target = worktreeAddTarget(command);
   if (target === null) return { allow: true };
   const resolved = path.resolve(cwd, target.replace(/^~(?=\/|$)/, os.homedir()));
   const rootResolved = path.resolve(root);
-  if (target && (resolved === rootResolved || resolved.startsWith(rootResolved + path.sep))) return { allow: true };
+  if (target && (resolved === rootResolved || resolved.startsWith(rootResolved + path.sep))) {
+    return room.ok ? { allow: true } : { allow: false, message: t('{reason} Do not create a worktree now: work in the current folder, or finish and report that the task waits for disk space.', { reason: diskLowText(room) }) };
+  }
   return {
     allow: false,
     message: t('Do not create a git worktree outside {root}. Work in the current folder: the bot has already chosen the branch and folder. ', { root: rootResolved }) +

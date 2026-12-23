@@ -17,6 +17,7 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      # State, history and the voice keys saved in /settings (voice.env): keep this volume when recreating the container.
       - ./data:/opt/orbit/data
       - ./tmp:/opt/orbit/tmp
       - ${ORBIT_HOME:-./data/container-home}:/home/node

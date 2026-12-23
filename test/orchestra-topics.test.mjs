@@ -525,6 +525,25 @@ test('delegate into a busy git project runs in its own worktree; free or non-git
   assert.equal(tasks.length,2);
 });
 
+test('no disk space for a new worktree: the task is accepted, waits for its own worktree and says why',async t=>{
+  let low=true;
+  const {cmd,tool,tasks,activeJobs,state,dm}=setup(t,undefined,undefined,undefined,{
+    isolate:(base,project)=>{ if(low) throw Object.assign(Error('Low disk space: 1 GB free.'),{code:'DISK_LOW'}); return `/wt/${project}`; }, log(){}});
+  await cmd('on',dm);
+  activeJobs.set('topic:busy',{cwd:'/projects/app',task:{}});
+  const held=await tool({action:'delegate',project:'app',agent:'b',text:'parallel'});
+  assert.deepEqual([held.queued,held.reason],[true,'disk_space']);
+  assert.match(held.note,/Low disk space.*will start by itself/);
+  assert.equal(tasks[0].needsWorktree,true);
+  assert.match(tasks[0].jobKey,/^orchestra:app:b:wt:/);
+  // The waiting task does not occupy the project folder.
+  activeJobs.clear();
+  state.jobs={[tasks[0].jobKey]:{active:{...tasks[0],id:1},queued:[]}};
+  await tool({action:'delegate',project:'app',agent:'a',text:'free folder'});
+  assert.equal(tasks[1].needsWorktree,undefined);
+  assert.equal(tasks[1].workdir,'/projects/app');
+});
+
 test('busy workspace queues a confirmed approval and starts it automatically; other failures are logged and shown',async t=>{
   const {cmd,tool,api,tasks,s,hooks,activeJobs,dm}=setup(t,undefined,undefined,undefined,{isolate:()=>null,log(){}});
   await cmd('on',dm);

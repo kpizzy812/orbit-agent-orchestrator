@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createStt } from '../src/voice/voice-stt.mjs';
+import { createVoiceKeyStore } from '../src/voice/voice-keys.mjs';
 import { t as translate } from '../src/i18n.mjs';
 import { transcribeTelegramVoice } from '../src/voice/voice-telegram.mjs';
 import { voiceTranscriptPrefix } from '../src/bot/telegram-format.mjs';
@@ -49,7 +50,6 @@ function block(start, end) {
   return source.slice(i, j);
 }
 const worker = new vm.Script(`(async () => {
-  ${block('const TRUSTED_OWNER =', ';')};
   ${block('async function downloadTelegramFile', 'function recordUsage')}
   ${block('async function recognizeTelegramAudio', 'function telegramAudioPrompt')}
   await (async () => { ${block('// Voice / audio', '// Photo')} })();
@@ -73,7 +73,8 @@ for (const [label, admin, sender, key, allowed] of [
   let fallbacks = 0;
   const result = await worker.runInNewContext({
     t: translate, queue, fs, path, Buffer, AbortController, randomBytes, TMP_DIR: dir, cleanupOldTmp() {}, voiceTranscriptPrefix,
-    WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42, ENV: { STT_API_KEY: key },
+    WORKER_MODE: true, ADMIN_MODE: admin, OWNER_ID: 42,
+    voiceKeys: createVoiceKeyStore({ filePath: path.join(dir, 'missing', 'voice.env'), env: admin ? { STT_API_KEY: key } : {} }),
     msg: { voice: { file_id: 'id' }, from: { id: sender }, caption: '  details  ' },
     ctx: {}, newCtx: {}, isForumChat: false, agent: { id: 'claude', supportsAudio: false },
     ownsStart: () => true, privacy: { isPrivateAgent: () => false, check: () => ({ ok: true }) },
@@ -105,7 +106,7 @@ test('sealing a project during recognition prevents fallback upload', async () =
     ${block('async function recognizeTelegramAudio', 'const telegramVoicePreparation')}
     return recognizeTelegramAudio({ voiceSenderId: 42 }, 'file.ogg', { allowed });
   })()`, {
-    TRUSTED_OWNER: true, ENV: { STT_API_KEY: 'fixture' }, OWNER_ID: 42, allowed: () => permitted,
+    voiceKeys: { get: () => 'fixture' }, OWNER_ID: 42, allowed: () => permitted,
     transcribeVoice: async () => { throw Error('provider failed'); },
     async transcribeTelegramVoice(_file, transcribe) {
       try { await transcribe({}); } catch { permitted = false; }

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -245,6 +246,54 @@ conn.on('error', (error) => fs.writeFileSync(process.env.AGY_TEST_PROBE, JSON.st
   assert.deepEqual(readJson(probe), {
     ok: true, status: 'delivered', sent: [{ index: 0, name: 'photo.png', messageId: 42 }], failed: [],
   });
+});
+
+test('a client that leaves the agent file socket before the reply does not end the worker', ADMIN_ONLY, async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-epipe-test-'));
+  const data = path.join(home, 'data');
+  fs.mkdirSync(data);
+  const envFile = path.join(home, '.env');
+  fs.writeFileSync(envFile, '');
+  const child = spawn(process.execPath, [botPath], {
+    cwd: home,
+    env: { HOME: home, PATH: process.env.PATH, AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_ADMIN_ENV_FILE: envFile,
+      AGY_BOT_DATA_DIR: data, OWNER_ID: '123', PROJECTS_DIR: home },
+    stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = new Promise((resolve) => child.once('exit', resolve));
+      child.kill('SIGKILL');
+      await exited;
+    }
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  let stderr = '';
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  const socket = path.join(data, 'agent-files.sock');
+  const ask = () => new Promise((resolve, reject) => {
+    let response = '';
+    const conn = net.createConnection(socket, () => conn.end('{"token":"none"}'));
+    conn.on('data', (chunk) => { response += chunk; });
+    conn.on('end', () => resolve(response));
+    conn.on('error', reject);
+  });
+  let first = null;
+  for (let i = 0; i < 500 && first === null && child.exitCode === null; i++) {
+    first = await ask().catch(() => null);
+    if (first === null) await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(first, stderr);
+  // the worker is frozen until the client is gone, so its reply is certain to hit a closed socket
+  child.kill('SIGSTOP');
+  await new Promise((resolve, reject) => {
+    const conn = net.createConnection(socket, () => conn.end('{"token":"none"}', () => { conn.destroy(); resolve(); }));
+    conn.on('error', reject);
+  });
+  child.kill('SIGCONT');
+  for (let i = 0; i < 200 && child.exitCode === null && !stderr.includes('Agent file socket connection: EPIPE'); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(child.exitCode, null, stderr);
+  assert.match(await ask(), /No active Telegram route/, stderr);
 });
 
 test('worker sends both photos in a Telegram album to one Codex task', ADMIN_ONLY, async (t) => {

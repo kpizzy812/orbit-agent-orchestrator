@@ -9,7 +9,7 @@ import { fetchSourcePage } from './sourcepage.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
 import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
-import { addExample, clearExamples, editPrompt, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
+import { addExample, clearExamples, editPrompt, lengthBudget, requiredLink, loadExamples, loadFacts, loadPersona, rewritePrompt, shortenPrompt } from './persona.mjs';
 import {
   canonicalUrl, escapeHtml, hasLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
@@ -541,6 +541,13 @@ export function createChannel({
   }
 
   // ---- drafts -------------------------------------------------------------------------------------------------
+  // The author's own earlier posts on the same theme (shared word stems), newest first: the draft may continue that series.
+  function relatedPosts(c) {
+    const fp = fingerprint(c.text, []);
+    const mine = new Set(fp.w);
+    return S.published.filter((p) => p.url && p.fp?.w?.filter((w) => mine.has(w)).length >= 3)
+      .sort((a, b) => b.at - a.at).slice(0, 3);
+  }
   async function generate(c, { instruction } = {}) {
     const p = persona();
     const facts = loadFacts(dir);
@@ -548,13 +555,14 @@ export function createChannel({
     const source = { title: c.srcTitle, url: publicUrl(c) || '', date: c.date, text: c.text.slice(0, 3500) };
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')) : [];
-    const allowed = allowedLinks(c, [...urlsInNote, ...keep]);
+    const series = relatedPosts(c);
+    const allowed = allowedLinks(c, [...urlsInNote, ...keep, ...series.map((x) => x.url)]);
     const links = [...c.links, ...urlsInNote].slice(0, 12);
     const required = requiredLink(source, c.links || []);
     const sourcePage = required ? await fetchSourcePage(required, { fetchImpl }).catch(() => '') : '';
     const prompt = instruction && c.draft
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
-      : rewritePrompt({ persona: p.text, source, links, recent, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+      : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
     const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
     // No post leaves without its source link: one retry that says so, then a clear failure instead of a linkless draft.
     const sourced = (b) => !required || hasLink(b, instruction && c.draft ? allowed : new Set([canonicalUrl(required)]));
@@ -562,6 +570,12 @@ export function createChannel({
     if (body && !sourced(body)) body = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact.`));
     if (!body) throw new Error(t('The model returned an empty post.'));
     if (!sourced(body)) throw new Error(t('The draft has no source link. Try again.'));
+    // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
+    const budget = !instruction && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
+    if (budget && visibleLength(body) > budget * 1.2) {
+      const short = clean(await run(shortenPrompt(body, budget)));
+      if (short && sourced(short)) body = short;
+    }
     if (visibleLength(body) > footerLimit()) {
       body = clean(await run(shortenPrompt(body, footerLimit())));
       if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));

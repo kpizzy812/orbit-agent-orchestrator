@@ -9,7 +9,7 @@ import { PassThrough } from 'node:stream';
 const { createChannel } = await import('../src/channel/channel.mjs');
 const text = await import('../src/channel/text.mjs');
 const { fingerprint, compare } = await import('../src/channel/dedupe.mjs');
-const { loadPersona, parsePersona, requiredLink, rewritePrompt, editPrompt } = await import('../src/channel/persona.mjs');
+const { loadPersona, parsePersona, requiredLink, rewritePrompt, editPrompt, lengthBudget } = await import('../src/channel/persona.mjs');
 const { createUserbot, parseEnvFile } = await import('../src/channel/userbot.mjs');
 const { claudeTextRunner } = await import('../src/channel/rewriter.mjs');
 
@@ -747,7 +747,7 @@ test('the prompt demands the takeaway first, practical advice and the source lin
   assert.match(prompt, /<required_link>\nhttps:\/\/x\.com\/someone\/status\/42\?s=20\n<\/required_link>/, 'x.com beats a blog and a relay');
   assert.match(prompt, /SOURCE LINK IS MANDATORY/);
   assert.match(prompt, /Open with the takeaway/);
-  assert.match(prompt, /Practical advice and context are welcome/);
+  assert.match(prompt, /Practical advice is welcome only when the reader can act on it/);
   assert.doesNotMatch(prompt, /quality_reference|Quality reference|Allow your assistant to use resets|STRUCTURE only/, 'no post is hardcoded as the template for all posts');
   assert.doesNotMatch(prompt, /one to three plain sentences|without a link|Do not link to the source Telegram post/);
   assert.match(prompt, /NEVER use the long dash/);
@@ -803,6 +803,52 @@ test('prompt carries source_page and the closing-line rule', () => {
   assert.match(withPage, /<source_page>\ntweet text\n<\/source_page>/);
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<source_page>/);
   assert.match(withPage, /closing line must agree/);
+});
+
+test('the prompt writes for a broad audience: no technical padding from the linked page, length follows the source', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'Short hype news about bitcoin and an AI model. '.repeat(8) };
+  const prompt = rewritePrompt({ persona: 'x', source: src, sourcePage: 'Leaf scripts, P-521, SHRINCS signature of 5777 bytes' });
+  assert.match(prompt, /AUDIENCE: a broad crowd of crypto and AI fans/);
+  assert.match(prompt, /Detail for the sake of detail is forbidden/);
+  assert.match(prompt, /Do NOT carry its technical details/);
+  assert.doesNotMatch(prompt, /Take advice, settings and details from it/, 'the linked page is not a quarry for details');
+  assert.match(prompt, new RegExp(`Length: about ${lengthBudget(src.text)} visible characters`));
+  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 500);
+  assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src, ownerNote: 'a long analysis please' }), /Length: about/, 'an owner note may ask for more');
+});
+
+test('the prompt keeps the author stance and irony, forbids unsupported numbers and continues the series of earlier posts', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'news' };
+  const series = [{ url: 'https://t.me/own/7', preview: '<p>Earlier post about the same theme</p>' }];
+  const prompt = rewritePrompt({ persona: 'x', source: src, series });
+  assert.match(prompt, /STANCE: this is the author's own channel with his own view and irony, not a retelling/);
+  assert.match(prompt, /never as a fact and never as an accusation/);
+  assert.match(prompt, /NUMBERS: price moves, percentages and dates only when they stand in the source/);
+  assert.match(prompt, /<earlier_posts_on_this_topic>\n1\. https:\/\/t\.me\/own\/7\nEarlier post about the same theme/);
+  assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src }), /<earlier_posts_on_this_topic>\n/);
+});
+
+test('the permanent tone rule (satire, irony, dark humour, hook plus usefulness) is in every prompt and the default persona', () => {
+  const src = { title: 'T', url: 'https://t.me/a/1', text: 'news' };
+  for (const prompt of [rewritePrompt({ persona: 'x', source: src }), editPrompt({ persona: 'x', draft: '<p>d</p>', instruction: 'shorter', source: src, required: src.url })]) {
+    assert.match(prompt, /TONE \(permanent rule for every post\): satire, irony and a bit of dark humour; never boring/);
+    assert.match(prompt, /engineer and an ordinary ChatGPT user enjoy it equally/);
+    assert.match(prompt, /hook and at the same time be useful/);
+  }
+  const base = loadPersona(join(tmpdir(), 'no-such-channel-dir')).text;
+  assert.match(base, /satire, irony and a bit of dark humour/);
+  assert.doesNotMatch(base, /Technical part|for technical terms and tickers/);
+});
+
+test('an overgrown fresh draft is cut back to the size of its source once', async () => {
+  const fat = `<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news. ${'Technical detail about schemes and byte sizes. '.repeat(40)}</p>`;
+  const h = harness({ feed: [post({ links: ['https://x.com/u/status/9'] })], draft: (p) => (/too long/.test(p) ? '<p>Bitcoin <a href="https://x.com/u/status/9">got</a> news, short.</p>' : fat) });
+  await started(h);
+  await h.channel.poll();
+  const card = lastCard(h);
+  await h.channel.callback(cbq(`ch:tr:${cidOf(card)}`, { chat: { id: -100 }, message_id: card.message_id }), async () => {});
+  assert.match(h.prompts.at(-1), /too long/);
+  assert.match(h.rich.at(-1).rich_message.html, /news, short/);
 });
 
 test('an example the owner attaches to one post shapes that edit only, never the prompts of other posts', () => {

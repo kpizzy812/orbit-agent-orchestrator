@@ -1710,18 +1710,67 @@ function heldLeaderTurn() {
 }
 
 // Move the leader to another account. A running reply finishes where it is; a paused turn starts again right away
-// in a new session, ahead of whatever waits behind it.
+// in a new session, ahead of whatever waits behind it. Moving to the reserve is always the owner's own choice.
 function moveLeader(id) {
   const held = heldLeaderTurn();
   if (!leaderAccount.seat(id)) return false;
+  const reserve = id === claudePool.reserveId?.();
+  claudePool.setManual?.(reserve ? { leader: true, ...primaryMark() } : { leader: false });
+  // What waited for the limit moves with an explicit choice of the reserve, and only then.
+  if (reserve) for (const task of getQueue(LEADER_KEY)) delete task.waited;
   if (held && !drainingForRestart) {
     releaseLimitHold(LEADER_KEY);
     scheduleLimitSummary(500);
     const next = reseatTask(held);
+    if (reserve) delete next.waited;
     persistJob(LEADER_KEY, next);
     runNextTask(next).catch((err) => console.error('Leader move start failed:', err));
   }
   return true;
+}
+
+// The owner's manual switch of new tasks, or back to the ordinary account for both.
+const primaryBusy = () => claudePool.limitFor({}).until > Date.now();
+const primaryMark = () => (claudePool.manual().leader || claudePool.manual().tasks ? {} : { sawBusy: primaryBusy(), reminded: false });
+function setReserveTasks(on) {
+  if (!claudePool.reserveId() || (on && claudePool.exhaustedUntil(claudePool.reserveId()))) return false;
+  return claudePool.setManual(on ? { tasks: true, ...primaryMark() } : { tasks: false });
+}
+function backToPrimary() {
+  claudePool.setManual({ tasks: false });
+  if (claudePool.manual().leader) moveLeader(claudePool.freeSub() || claudePool.limitFor({}).subId);
+}
+// For the menu, /usage and the orchestrator's tool: what is on the reserve now and what is left there.
+function manualAccounts() {
+  const reserve = claudePool.reserveId?.();
+  if (!reserve || hasCcSwitchRoute()) return null;
+  const { leader = false, tasks = false } = claudePool.manual();
+  return { reserve, primary: claudePool.freeSub() || claudePool.limitFor({}).subId, leader, tasks, line: reserveLine() };
+}
+function manualNote() {
+  const m = manualAccounts();
+  if (!m || (!m.leader && !m.tasks)) return '';
+  const what = m.leader && m.tasks ? t('the orchestrator and new tasks') : m.leader ? t('the orchestrator') : t('new tasks');
+  return t('\ud83d\udd11 Switched by hand: {what} on the Claude account {account}.', { what, account: m.reserve });
+}
+// The ordinary account is free again: say so once, never switch by itself.
+function remindPrimaryFree() {
+  const m = claudePool.manual?.() || {};
+  if (!m.leader && !m.tasks) return;
+  if (primaryBusy()) { if (!m.sawBusy) claudePool.setManual({ sawBusy: true }); return; }
+  if (!m.sawBusy || m.reminded) return;
+  claudePool.setManual({ reminded: true });
+  tgSend(OWNER_ID, 0, `${t('\u2705 The ordinary Claude account is free again. Nothing was switched back.')}\n${manualNote()}`,
+    { reply_markup: { inline_keyboard: [[{ text: t('\u21a9\ufe0f Return to the ordinary account'), callback_data: 'lq:primary' }]] } }).catch(() => null);
+}
+// May this run use the reserve because the owner switched to it? Never for work that was already waiting for a limit.
+function manualAllows(task, convId) {
+  const m = claudePool.manual?.() || {};
+  if (task.waited || task.quotaContinuation) return false;
+  if (task.orchestra?.leader) return Boolean(m.leader);
+  if (!m.tasks) return false;
+  const own = task.orchestra ? ownerTurn(task) || task.orchestra.ownerDirected === true : !task.loopRun && !task.quiet;
+  return own && (!convId || claudePool.reservedFor(convId));
 }
 
 function announceLeaderMove(from, to) {
@@ -1747,7 +1796,7 @@ function reseatHeldLeader() {
 
 // Told to the owner when an old session cannot be resumed on its account and goes on as a new one.
 function announceSessionMove(task, account, lines, reserve = false) {
-  const why = reserve ? t('the reserve: it is used only with the button under a waiting task') : t('switched off');
+  const why = reserve ? t('the reserve: it is used only when you say so') : t('switched off');
   const text = lines
     ? t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account with the recent lines of the dialog.', { account, why })
     : t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account; no saved lines of the dialog were found.', { account, why });
@@ -1777,7 +1826,7 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -1881,6 +1930,9 @@ function limitParkable(task) {
 }
 
 function holdForLimit(task, { convId, until, limitKind, source, sub, kind, label, title = null }) {
+  // Neither the held task nor what already queued behind it goes to the reserve by itself.
+  task.waited = true;
+  for (const next of state.jobs?.[task.jobKey]?.queued || []) next.waited = true;
   limitHeld.set(task.jobKey, task);
   startingJobs.delete(task.jobKey);
   persistJob(task.jobKey, task);
@@ -1972,6 +2024,7 @@ async function runOnReserve(taskId, answer) {
   // The topic's next message must know what this run did: it takes the dialog from here, not from the paused session.
   if (head && !task.parallelInTopic) delete task.preserveMainConv;
   task.reserve = account;
+  task.button = true;
   persistJob(task.jobKey, task);
   saveStateNow();
   scheduleLimitSummary(500);
@@ -2052,6 +2105,7 @@ async function limitTick() {
       if (!limitHeld.has(e.jobKey) && !startingJobs.has(e.jobKey) && state.jobs[e.jobKey]?.active?.id !== e.taskId) delete limitStore(state).entries[e.jobKey];
     }
     reseatHeldLeader();
+    remindPrimaryFree();
     for (const e of waitingEntries(state)) { // before the probe: it would already spend the disabled account
       const task = e.agentId === 'claude' && e.sub && claudePool.disabled(e.sub) ? limitHeld.get(e.jobKey) : null;
       if (task && !seatable(task)) await dropDisabledWork(task, e.sub);
@@ -2613,7 +2667,7 @@ function triggerSteer(jobKey, task) {
   const job = activeJobs.get(jobKey);
   const start = startingJobs.get(jobKey);
   if ((!job && !start) || job?.stopped || job?.steered || job?.finishing) return false;
-  if ((job?.task || start?.task)?.reserve) return false; // a new instruction waits and runs on an ordinary account
+  if ((job?.task || start?.task)?.button) return false; // a new instruction waits and runs on an ordinary account
   const q = getQueue(jobKey);
   const idx = q.findIndex((t) => t.id === task.id);
   if (idx !== -1) q.splice(idx, 1);
@@ -2864,7 +2918,9 @@ async function subscriptionUsageText() {
     const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     const order = claudePool.priority();
     const accounts = !claudePool.multi ? '' : `\n\n${order.length ? t('🔑 New Claude sessions: {order}', { order: order.join(' → ') }) : t('🔑 New Claude sessions: balanced by load')}`;
-    return `${(live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900 - accounts.length)}${accounts}`;
+    const spare = manualAccounts();
+    const reserve = spare ? `\n${escapeHtml(t('Main account: {account} (the figures above).', { account: spare.primary }))}\n${escapeHtml(spare.line)}${manualNote() ? `\n${escapeHtml(manualNote())}` : ''}` : '';
+    return `${(live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900 - accounts.length - reserve.length)}${accounts}${reserve}`;
   }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }
 }
@@ -3266,7 +3322,7 @@ function chatsMenuPayload(ctx) {
 function claudeSubscriptionLines(ctx) {
   if (!claudePool.multi) return [];
   const rows = claudePool.snapshot().map((sub) => {
-    const state = sub.reserve ? t('reserve: only on your button') : sub.disabled ? t('off for new sessions') : sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
+    const state = sub.reserve ? t('reserve: manual only') : sub.disabled ? t('off for new sessions') : sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
     return t('  • <code>{id}</code>: {active} running, {sessions} sessions · {state}', { id: escapeHtml(sub.id), active: sub.active, sessions: sub.sessions, state: escapeHtml(state) });
   });
   const current = ctx.convId ? claudePool.pinnedTo(ctx.convId) : null;
@@ -3627,6 +3683,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
       return;
     }
     const q = getQueue(jobKey);
+    if (limitHeld.has(jobKey)) task.waited = true;
     if (ownerTurn(task)) task.queuedAt = Date.now();
     placeVoiceTask(q, task, { onMerge: (t, folded) => console.log(JSON.stringify({ event:'orchestra.owner_merge', task:t.id, merged:folded.length, queue:q.length })) });
     persistJob(jobKey);
@@ -3887,12 +3944,15 @@ async function runTaskBody(task) {
   }
   // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
   if (agent.id === 'claude') {
-    if (task.reserve && (task.reserve !== claudePool.reserveId() || claudePool.exhaustedUntil(task.reserve))) delete task.reserve;
+    // A run is on the reserve for one of two reasons, both the owner's: the button under it, or his manual switch.
+    const spare = claudePool.reserveId();
+    if (!task.button || task.reserve !== spare || claudePool.exhaustedUntil(spare)) { delete task.reserve; delete task.button; }
+    if (!task.reserve && spare && !hasCcSwitchRoute() && !claudePool.exhaustedUntil(spare) && manualAllows(task, convId)) task.reserve = spare;
     const move = Boolean(convId) && (task.reserve ? claudePool.pinnedTo(convId) !== task.reserve : claudePool.reservedFor(convId));
     if (move) {
       const tail = seatable(task) ? [] : loadTranscript(convId, DATA_DIR).slice(-4);
       // The leader gets its recent dialog from context(); a move back also forgets the reserve session.
-      if (seatable(task) && !task.reserve) leaderAccount.seat(claudePool.freeSub() || claudePool.limitFor({}).subId);
+      if (seatable(task)) leaderAccount.seat(task.reserve || claudePool.freeSub() || claudePool.limitFor({}).subId);
       const next = reseatTask(task);
       Object.assign(task, next, { prompt: tail.length ? freshThreadPrompt(next.prompt, tail) : next.prompt, resumeAfterRestart: false });
       ({ prompt } = task);
@@ -4225,7 +4285,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -4731,9 +4791,9 @@ async function runTaskBody(task) {
   }
   // The reserve ran out too: the task goes back to waiting for an ordinary account, it is never resumed on the reserve.
   if (limitHold && task.reserve) {
-    const { reserve: account, ...rest } = task;
-    const retry = reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true });
-    await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit too. The task waits for the ordinary account.', { account })).catch(() => null);
+    const { reserve: account, button: _button, ...rest } = task;
+    const retry = { ...reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true }), waited: true };
+    await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
     persistJob(jobKey, retry);
     await runNextTask(retry);
     return;
@@ -5095,6 +5155,7 @@ async function handleCallback(cq) {
     });
     return;
   }
+  if (data === 'lq:primary') { backToPrimary(); saveStateNow(); return answer(t('New work uses the ordinary account again')); }
   if (data.startsWith('lq:res:')) return runOnReserve(Number(data.slice(7)), answer);
   if (data === 'lq:now' || data === 'lq:drop') {
     if (data === 'lq:now') {

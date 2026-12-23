@@ -11,7 +11,7 @@ process.env.ORBIT_LANG = 'en';
 // Account `first` is the ordinary one, `second` is the reserve.
 
 
-async function boot(t, { seed = () => ({}), limitedAtStart = '' } = {}) {
+async function boot(t, { seed = () => ({}), limitedAtStart = '', env = {} } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-reserve-'));
   const dir = path.join(home, '.local/share/agy-bot');
   fs.mkdirSync(path.join(home, 'projects/app'), { recursive: true });
@@ -43,7 +43,7 @@ process.exit(off ? 1 : 0);
     cwd: home, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
     env: { HOME: home, PATH: process.env.PATH, OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), CLAUDE_BIN: cli,
       DEFAULT_AGENT: 'claude', ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_BOT_DATA_DIR: dir, AGY_ADMIN_ENV_FILE: path.join(home, 'admin.env'), CLAUDE_SUBSCRIPTIONS: 'first,second', CLAUDE_SUB_RESERVE: 'second',
-      CLAUDE_SUB_FIRST_CONFIG_DIR: path.join(home, 'first'), CLAUDE_SUB_SECOND_CONFIG_DIR: path.join(home, 'second') },
+      CLAUDE_SUB_FIRST_CONFIG_DIR: path.join(home, 'first'), CLAUDE_SUB_SECOND_CONFIG_DIR: path.join(home, 'second'), ...env },
   });
   t.after(async () => {
     if (child.exitCode === null) await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
@@ -69,7 +69,11 @@ process.exit(off ? 1 : 0);
   const button = title => sent.map(s => JSON.parse(s)).flatMap(p => p.reply_markup?.inline_keyboard?.flat() || []).filter(b => b.callback_data.startsWith('lq:res:'))
     .find(b => Object.values(read().jobs).some(j => [j.active, ...(j.queued || [])].some(x => x && b.callback_data === 'lq:res:' + x.id && (x.originalPrompt || x.prompt).includes(title))));
 
-  return { sendText, press, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
+  // The newest button with this label, whatever its callback data is.
+  const labelled = label => sent.map(s => JSON.parse(s)).flatMap(p => p.reply_markup?.inline_keyboard?.flat() || []).filter(b => label.test(b.text)).at(-1);
+  const click = async label => { await waitFor(() => labelled(label)); press(labelled(label).callback_data); };
+
+  return { sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
 }
 
 test('the reserve account: nothing goes there by itself; the button sends one task, the next ones stay on the ordinary account', async (t) => {
@@ -104,7 +108,7 @@ test('the reserve hits its limit too: the task waits for the ordinary account an
   await bot.waitFor(() => bot.button('gamma task'));
   assert.match(bot.sent.join('\n'), /Reserve account second: no limit reading yet/);
   bot.press(bot.button('gamma task').callback_data);
-  await bot.waitFor(() => bot.sent.some(s => /reserve account second hit its limit too/.test(s)));
+  await bot.waitFor(() => bot.sent.some(s => /reserve account second hit its limit\. The task goes/.test(s)));
   await bot.waitFor(() => Object.values(bot.read().limitQueue.entries).some(e => e.status === 'waiting' && e.sub === 'first'));
   fs.writeFileSync(bot.limited, '');
   bot.press('lq:now');
@@ -141,4 +145,80 @@ test('after a lone urgent run the next message is back on the ordinary account a
   assert.match(next.input, /epsilon task/);
   assert.match(next.input, /delta task/);
   assert.equal(bot.on('second').length, 1);
+});
+
+test('the owner switches new tasks to the reserve and back from the menu; what was waiting stays, one reminder, no switch of its own', async (t) => {
+  const bot = await boot(t, { limitedAtStart: 'first' });
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.sendText('waiting task', 1);
+  await bot.waitFor(() => bot.button('waiting task'));
+  bot.press('orch:accounts');
+  await bot.waitFor(() => bot.labelled(/New tasks \u2192 second/));
+  assert.match(bot.sent.join('\n'), /Reserve account second/);
+  assert.match(bot.sent.join('\n'), /Now: orchestrator on first, new tasks on first/);
+  assert.match(bot.sent.join('\n'), /Waiting and old sessions stay/);
+  await bot.click(/New tasks \u2192 second/);
+  await bot.waitFor(() => bot.sent.some(s => /Now: orchestrator on first, new tasks on second/.test(s)));
+  await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+  assert.equal(bot.on('second').length, 0, 'the switch starts nothing by itself');
+
+  // The ordinary account is free again: one reminder, nothing moves back.
+  fs.writeFileSync(bot.limited, '');
+  bot.press('lq:now');
+  await bot.waitFor(() => bot.sent.some(s => /answer from first/.test(s)) && !Object.keys(bot.read().jobs || {}).length);
+  assert.equal(bot.on('second').length, 0, 'what was waiting never goes to the reserve');
+  await bot.waitFor(() => bot.sent.some(s => /ordinary Claude account is free again/.test(s)), 40000);
+  await delay(1500);
+  assert.equal(bot.sent.filter(s => /ordinary Claude account is free again/.test(s)).length, 1);
+  await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+
+  bot.sendText('/usage', 30);
+  await bot.waitFor(() => bot.sent.some(s => /Reserve account second/.test(s) && /Switched by hand/.test(s) && /Main account: first/.test(s)));
+
+  await bot.click(/Return to the ordinary account/);
+  await bot.waitFor(() => !bot.read().claudePool?.manual);
+});
+
+test('the leader switched by hand runs on the reserve until the owner returns it', async (t) => {
+  const bot = await boot(t);
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.sendText('/o one', 1);
+  await bot.waitFor(() => bot.sent.some(s => /answer from first/.test(s)));
+  bot.press('orch:accounts');
+  await bot.click(/Orchestrator \u2192 second/);
+  await bot.waitFor(() => bot.read().claudePool?.manual?.leader);
+  bot.sendText('/o two', 2);
+  await bot.waitFor(() => bot.on('second').length === 1 && !Object.keys(bot.read().jobs || {}).length);
+  bot.sendText('/o three', 3);
+  await bot.waitFor(() => bot.on('second').length === 2 && !Object.keys(bot.read().jobs || {}).length);
+  assert.ok(bot.on('second')[1].resume, 'the reserve session goes on');
+  bot.press('orch:accounts');
+  await bot.click(/Orchestrator back to first/);
+  await bot.waitFor(() => !bot.read().claudePool?.manual);
+  bot.sendText('/o four', 4);
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('four')));
+  assert.equal(bot.on('second').length, 2);
+});
+
+test('new tasks switched by hand start on the reserve; after the return the same dialog goes on at the ordinary account', async (t) => {
+  const bot = await boot(t);
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.press('orch:accounts');
+  await bot.click(/New tasks \u2192 second/);
+  await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+  bot.sendText('zeta task', 1);
+  await bot.waitFor(() => bot.on('second').length === 1 && !Object.keys(bot.read().jobs || {}).length);
+  bot.sendText('eta task', 2);
+  await bot.waitFor(() => bot.on('second').length === 2 && !Object.keys(bot.read().jobs || {}).length);
+  assert.ok(bot.on('second')[1].resume, 'the reserve session goes on');
+  bot.press('orch:accounts');
+  await bot.click(/New tasks back to first/);
+  await bot.waitFor(() => !bot.read().claudePool?.manual);
+  bot.sendText('theta task', 3);
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('theta task')));
+  assert.match(bot.on('first').at(-1).input, /eta task/);
+  assert.equal(bot.on('second').length, 2);
 });

@@ -11,8 +11,8 @@
 //   CLAUDE_SUB_DISABLED=work                  optional: never give these accounts to a new session, also when all the
 //                                             others are exhausted; the bot runs nothing on them: an old session continues
 //                                             as a new one elsewhere, work that waited for their reset is dropped
-//   CLAUDE_SUB_RESERVE=personal               optional: one account the bot never picks by itself; it runs only a task the
-//                                             owner sends there with the button under a waiting task
+//   CLAUDE_SUB_RESERVE=personal               optional: one manual-only account. The bot never picks it by itself; the owner
+//                                             sends one waiting task there, or switches the orchestrator / new tasks to it
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -182,6 +182,15 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
     multi: list.length > 1,
     enabled,
     reserveId: () => held,
+    // The owner's own switch to the reserve: { leader, tasks, sawBusy, reminded }. Stays until he switches back.
+    manual: () => (held && store().manual) || {},
+    setManual(patch) {
+      if (!held) return false;
+      const m = { ...store().manual, ...patch };
+      if (m.leader || m.tasks) store().manual = m; else delete store().manual;
+      save();
+      return true;
+    },
     reservedFor: convId => Boolean(held && convId && (store().pins[convId] || locate(convId)) === held),
     // A session continued elsewhere: the old id leads to the newest one the bot may resume, or null.
     recordMove(from, to) {

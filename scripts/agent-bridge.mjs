@@ -72,6 +72,8 @@ const orchestraTools = [
     minutes:number, reason:string, repeatMinutes:number,
     event:{type:'string', enum:['completed','failed','stalled']}, target,
   }, ['reason']),
+  orchestraTool('account', 'Leader only, and only when the owner asks for it in his current message: switch the orchestrator dialog or his new tasks to the reserve Claude account, or back.',
+    {scope:{type:'string',enum:['orchestrator','tasks']},account:{type:'string',enum:['reserve','primary']}}, ['scope','account']),
   orchestraTool('timers', 'List scheduled notifications.'),
   orchestraTool('cancel_timer', 'Cancel a scheduled notification by ID.', {id:string}),
   orchestraTool('status', 'Check the status of a session.', {target}),

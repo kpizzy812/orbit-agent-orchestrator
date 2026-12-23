@@ -76,10 +76,10 @@ test('guard routes money, deletion, credentials, outreach and deploy to the owne
   process.env.ORBIT_LANG = 'ru';
   try {
     // "pay for hosting", "delete the production database"
-    assert.equal(guardCategory('оплатить хостинг'), 'money');
-    assert.equal(guardCategory('удалить продовую базу'), 'deletion');
+    assert.equal(guardCategory('\u043e\u043f\u043b\u0430\u0442\u0438\u0442\u044c \u0445\u043e\u0441\u0442\u0438\u043d\u0433'), 'money');
+    assert.equal(guardCategory('\u0443\u0434\u0430\u043b\u0438\u0442\u044c \u043f\u0440\u043e\u0434\u043e\u0432\u0443\u044e \u0431\u0430\u0437\u0443'), 'deletion');
     // "fix the delete button" stays runnable
-    assert.equal(guardCategory('починить кнопку удаления'), null);
+    assert.equal(guardCategory('\u043f\u043e\u0447\u0438\u043d\u0438\u0442\u044c \u043a\u043d\u043e\u043f\u043a\u0443 \u0443\u0434\u0430\u043b\u0435\u043d\u0438\u044f'), null);
   } finally { process.env.ORBIT_LANG = previous; }
 });
 

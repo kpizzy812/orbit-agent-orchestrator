@@ -62,13 +62,13 @@ export function subjectOf(reply) {
   return cleanLine(tail.replace(/^[-*•\d.)\s]+/, ''), FIELD);
 }
 
-// Stemmed-term overlap of two rulings in the same project: a newer one on the same subject supersedes the older.
+// Stemmed-term overlap of the subjects of two rulings in one project: a newer one on the same subject supersedes the older.
+// Two bare replies without a subject ("don't touch it") say nothing about which thing they cover.
 export function sameSubject(a, b) {
-  const x = termSet(`${a.subject || ''} ${a.text || ''}`, 600), y = termSet(`${b.subject || ''} ${b.text || ''}`, 600);
+  if (!a.subject || !b.subject) return false;
+  const x = termSet(a.subject, 600), y = termSet(b.subject, 600);
   let common = 0;
   for (const term of x) if (y.has(term)) common++;
   const union = x.size + y.size - common;
-  // Two bare replies without a subject ("don't touch it") say nothing about which thing they cover.
-  if (!a.subject || !b.subject) return false;
   return common >= 2 && union > 0 && common / union >= 0.5;
 }

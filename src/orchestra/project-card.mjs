@@ -474,7 +474,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
         if (leaderViews.size > MAX_VIEWS) leaderViews.delete(leaderViews.keys().next().value);
       }
     }
-    rest.push(t('When the owner states a lasting decision that is not listed, propose it in this same turn with orchestra_ruling {"op":"add","project":"<project or *>","text":"<the owner\'s words>","subject":"<what it is about>"}; the owner confirms it with a button.'));
+    rest.push(t('When the owner states a lasting decision that is not listed, propose it in this same turn with orchestra_ruling {"op":"add","project":"<project or *>","text":"<the owner\'s words>","subject":"<what it is about>"}; the owner confirms it with a button (CLI: action "ruling" with the same fields).'));
     return [head, fit(rest, LEADER_CAP - head.length)].filter(Boolean).join('\n');
   }
   function workerBlock(key, { viewerAgent, decisionsOnly = false } = {}) {

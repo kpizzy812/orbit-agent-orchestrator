@@ -30,3 +30,51 @@ Forwarded messages go through the batch (`describeBatchMessage`), which only dow
 path. Now they are transcribed (STT API when configured and the format fits, otherwise the same agent-based fallback used
 for direct voice), concurrently per batch, and the orchestrator receives `[voice message, transcript: …]`. If transcription
 fails, the old "listen to it: <path>" form is kept as a fallback.
+
+## Many parallel sessions: Telegram flood control (2026-12)
+
+Measured with `node scripts/bench-latency.mjs --limit [--state copy-of-state.json]` (run as root: admin worker topology
+against a mock gateway, 60 ms Telegram RTT, 8 fake agent sessions streaming tool calls in one forum group, the group
+answering 429 `retry_after` above 20 messages a minute, the owner tapping every ~2.5 s, one action in four inside the group).
+Numbers are worker-side (add the final RTT to Telegram), copy of a 1.5 MB production state.
+
+| Under load (8 sessions) | before (main) p50 / p95 | after p50 / p95 |
+|---|---|---|
+| tap → ack (`answerCallbackQuery`) | 0 / 1 ms | 0 / 0 ms |
+| tap → screen, private chat | 7868 / ≥10000 ms (8 of 18 never) | 61 / 121 ms |
+| tap → screen, forum topic | 7538 / ≥10000 ms (3 of 6 never) | 61 / 97 ms |
+| message/voice → first reply, private chat | 12824 / 13829 ms | 1 / 5 ms |
+| message/voice → first reply, forum topic | 13025 / ≥20000 ms | 0 / 30 ms |
+| 429 answers during the probe minute | 4891 of 5546 calls | 0 of 79 |
+
+Idle numbers did not change (tap → screen ≈ 61–77 ms, first reply ≤ 13 ms).
+
+### Root cause
+1. **One 429 froze every chat.** `tg()` kept a single global `telegramBackoffUntil`: the forum group, flooded by status
+   edits of the running sessions, got 429 `retry_after` 5–30 s, and every other call of the bot — the owner's private
+   chat, menu edits, "typing", replies — waited behind it. Only `answerCallbackQuery` was exempt, so the spinner stopped
+   but the screen changed seconds later. The retries then went out together and earned the next 429 (4891 of 5546 calls).
+2. **No priority for the owner.** Every call competed for the same group budget: the owner's tap waited behind session
+   status edits and progress messages.
+3. Smaller: synchronous `git` (`branchName` for every session on the status screen and at every task start,
+   `git worktree list` in `getCtxWorkdir`) and `execSync` of `tmux`/`free`/`df` on the status screen: 50–200 ms event-loop
+   stalls with 8 sessions on this box, more on a loaded host (forking a large Node process).
+
+The update path itself was not the bottleneck: updates are dispatched without awaiting each other, the ack is the first
+thing a callback does, and state writes are debounced and async.
+
+### Fixes
+- Backoff after a 429 is per chat (`chat_id`, `'*'` for calls without a chat); a 429 on a chat action never blocks the chat.
+- Owner interactions (`src/bot/ui-latency.mjs`): each update runs in an AsyncLocalStorage context; for 8 s every Telegram
+  call it causes (screen edit, the first status message, typing, the reply) is `high` priority in the outgoing scheduler
+  (`tg-scheduler.mjs`, from `orbit/tg-429-retry`). Background calls (normal/status) leave `LIMITS.reserve` = 6 group slots a
+  minute free for it, re-check the budget after waiting, and the owner's "typing" does not spend the message budget.
+- `branchName` reads `HEAD` from the filesystem (git fallback), `worktreeList` is cached under a fingerprint of the git
+  worktree metadata (any add/remove/checkout invalidates it), the status screen is async and reads RAM/disk from the kernel.
+- The gateway stamps when it pulled each update, so the worker's metric includes the gateway hop.
+
+### Watching it in production
+The worker logs one JSON line every 5 minutes when there was owner activity:
+`{"event":"ui.latency","window_s":300,"ack":{n,p50,p95,max},"reply":{n,p50,p95,max},"slow":k,"loop_ms":{"p99","max"}}`
+(`ack` = update → `answerCallbackQuery` done, `reply` = update → first visible call done, both include Telegram RTT),
+and `{"event":"ui.slow",...}` immediately for any interaction slower than 1.5 s. `journalctl -u <gateway unit> | grep ui.`

@@ -768,7 +768,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       // The paged view can carry only this first line forward to the next card.
       const failure = a.status === 'failed' ? ` · ${html(problem)}` : '';
       const rowLabel = { accepted:t('accepted'), rejected:t('rejected'), failed:t('not accepted') };
-      lines.push(`🔐 <b>${result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`);
+      const mixed = a.rows?.includes('accepted') && a.rows?.some(x => x && x !== 'accepted');
+      lines.push(`🔐 <b>${mixed && a.status !== 'pending' ? t('Review recorded row by row') : result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`);
       const reviewRows = a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
         Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`]))));
       // The digest shares one Telegram message (4096) with the exact review rows, which are never shortened.
@@ -1118,7 +1119,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         const a = bus.autonomy;
         const usage = '/orchestrator autonomy on|off|status|log [project]|goals|goal <project|*> <type> [target] [weight]|night [HH:MM-HH:MM] [Area/City]|always|manual|proposals|accept <id>|dismiss <id>|reload';
         const byPrefix = prefix => {
-          const hits = a.list({ status: 'todo' }).items.concat(a.list({ status: 'blocked' }).items).filter(x => prefix && x.id.startsWith(prefix));
+          const hits = a.find(prefix).filter(x => ['todo', 'blocked'].includes(x.status));
           return hits.length === 1 ? hits[0] : null;
         };
         if (sub === 'on' || sub === 'off') {

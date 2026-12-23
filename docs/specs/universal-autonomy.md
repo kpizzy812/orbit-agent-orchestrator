@@ -210,3 +210,19 @@ An independent reviewer read v1 against the code. Decisions:
 | Minor: optional `depositImpact`, config validation, tz argument, delivery state, digest only in night mode, outreach false positives | Accepted. |
 | Cut for one night | Tickets adapter, approval intake, ignored list, Mini App view. `projectCard` and `onAccepted` kept (tiny, needed for tracks A/D). |
 | Morning-value extras | `git diff --shortstat` per branch, usage line, "Pause nights" button adopted; evening preview left for later. |
+
+## 14. Independent code review (after implementation)
+
+| Finding | Fix |
+| --- | --- |
+| Planner could copy a proposal's text into a new, runnable item | Planner `backlog_add` rejected when it resembles a proposal/owner item; heartbeat context and `backlog_list` show accepted rows only |
+| Accepted proposals (impact 0) never ran; legacy `depositImpact: 0` regressed | Value threshold applies only when `minScore > 0` |
+| Empty night window (`from == to`) stopped cards and alerts forever | Rejected in command and config, normalized to defaults, `digested()` tolerates a null key |
+| DST fall-back night produced two keys (double budget, skipped digest) | Previous day computed by calendar arithmetic |
+| Setting one goal field reset the whole goal to `custom` | Partial updates merge over the current goal |
+| Failed single row left an orphaned ready item | `reconcile()` blocks it, so it shows up under "needs your decision" |
+| Restart between card creation and digest bookkeeping could send a second digest | A `review_batch` with the night's digest key counts as sent |
+| `accept`/`dismiss` searched only the first page | Prefix search over all visible items (>= 4 characters) |
+| Planner turns continued under `manual` and in daytime night mode | Planning gated by the schedule |
+| "Reject all" after an accepted row read "Review approved" | Mixed cards say "Review recorded row by row" |
+| Per-row buttons in the paged approvals list drop paging | Open (minor UI) |

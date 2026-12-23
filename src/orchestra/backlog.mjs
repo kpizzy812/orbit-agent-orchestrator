@@ -279,6 +279,11 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       for (const x of d.decisions || []) if (oldForecast(x)) x.expired = true;
     });
   }
+  function resembles(project, value, kinds) {
+    const fp = fingerprint(value);
+    return read().items.some(x => x.project === project && x.status === 'todo' && kinds.includes(triageOf(x)) &&
+      similarity(x.fingerprint || fingerprint(`${x.title} ${x.brief}`), fp) >= DUPLICATE_AT);
+  }
   function activity(visible, { project, limit = 15 } = {}) {
     // Installation-level entries (schedule, default goal, digest) have no project and are always shown.
     return structuredClone((read().activity || []).filter(x => (x.project == null ? !project : visible(x.project) && (!project || x.project === project))).slice(-limit).reverse());
@@ -325,5 +330,5 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
     const entries = read().decisions.filter(x => visible(x.project) && (!project || x.project === project) && (!due || x.actual === undefined && !x.expired && x.checkAt <= now())).reverse();
     return structuredClone({ total: entries.length, entries: entries.slice((page - 1) * MAX_LIST, page * MAX_LIST) });
   }
-  return { add, update, list, candidates, claim, skip, guard, retry, ingest, prune, activity, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
+  return { add, update, list, candidates, claim, skip, guard, retry, ingest, prune, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
 }

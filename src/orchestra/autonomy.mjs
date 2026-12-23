@@ -4,7 +4,7 @@ import { createBacklog, triageOf } from './backlog.mjs';
 import { guardCategory } from './autonomy-guard.mjs';
 import { evidenceInstruction, readyBranch } from './result-critic.mjs';
 import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
-import { nightWindow, normalizeNight, validTime, validZone } from './night.mjs';
+import { nightWindow, normalizeNight, sameTime, validTime, validZone } from './night.mjs';
 import { followupInstruction, reportSignals } from './intake.mjs';
 
 const MINUTE = 60_000;
@@ -56,7 +56,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   function setSchedule(mode, { from, to, tz } = {}) {
     requireThat(SCHEDULES.includes(mode), 'Expected always, night or manual.');
     requireThat((from === undefined || validTime(from)) && (to === undefined || validTime(to)) && (tz === undefined || validZone(tz)), 'Expected HH:MM-HH:MM and a known time zone such as Europe/Berlin.');
-    requireThat(from === undefined || to === undefined || from !== to, 'The night window must not be empty.');
+    requireThat(from === undefined || to === undefined || !sameTime(from, to), 'The night window must not be empty.');
     store.write(d => {
       d.schedule = mode;
       if (from !== undefined || to !== undefined || tz !== undefined) d.night = { ...(d.night || {}), ...(from ? { from } : {}), ...(to ? { to } : {}), ...(tz ? { tz } : {}) };
@@ -72,7 +72,10 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   }
   function setGoal(project, input) {
     requireThat(validProjectKey(project) && (project === '*' || visible(project)), 'Project not available to the orchestrator.');
-    const { goal } = normalizeGoal(input, { strict: true, source: 'owner', now });
+    // Changing one field (e.g. weight) keeps the rest of the current goal unless a new type is given.
+    const current = input.type === undefined && project !== '*' ? goalOf(project) : input.type === undefined ? resolveGoal('*', { state: store.read().goals || {}, file: fileGoals() }) : null;
+    const base = current && current !== FALLBACK_GOAL ? Object.fromEntries(Object.entries(current).filter(([k]) => !['source', 'updatedAt'].includes(k))) : {};
+    const { goal } = normalizeGoal({ ...base, ...input }, { strict: true, source: 'owner', now });
     store.write(d => { d.goals = { ...(d.goals || {}), [project]: goal }; });
     store.note({ kind: 'goal', project: project === '*' ? null : project, text: `Goal ${goal.type}: ${goal.metric}`, why: `target ${goal.target} in ${goal.horizonDays} days, weight ${goal.weight}` });
     return goal;
@@ -130,7 +133,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       const goal = goalOf(item.project);
       const parts = scoreItem(item, goal);
       if (automatic && goal.weight <= 0) { store.skip(item.id, 'project weight is 0'); continue; }
-      if (automatic && (parts.value <= 0 || parts.value < (gate.policy?.minScore ?? night().minScore))) { store.skip(item.id, `expected value ${parts.value} is below the minimum`); continue; }
+      const minScore = gate.policy?.minScore ?? night().minScore;
+      if (automatic && minScore > 0 && parts.value < minScore) { store.skip(item.id, `expected value ${parts.value} is below the minimum ${minScore}`); continue; }
       const dest = destination(item, list);
       if (!dest) continue;
       const budget = budgetFor(dest, item, gate);
@@ -191,7 +195,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     for (const item of store.read().items) {
       if (item.status === 'ready') {
         const record = (s.approvals || []).findLast(a => a.kind === 'review_batch' && a.items.some(row => row.runId === item.run.id));
-        if (['expired', 'failed'].includes(record?.status)) store.review(item.id, item.run.id, { status: 'blocked', review: { at: now(), status: record.status } });
+        const row = record ? record.items.findIndex(x => x.runId === item.run.id) : -1;
+        const failedRow = record?.rows?.[row] === 'failed';
+        if (['expired', 'failed'].includes(record?.status) || failedRow) store.review(item.id, item.run.id, { status: 'blocked', review: { at: now(), status: failedRow ? 'failed' : record.status } });
       }
       if (item.status !== 'running' || starting) continue;
       const live = current(item) && tasks.some(task => task.orchestra?.backlogRun === item.run.id);
@@ -290,6 +296,12 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     if (sent?.key === w.key && (sent.sent || (sent.attempts || 0) >= DIGEST_ATTEMPTS)) return;
     digesting = true;
     try {
+      // A restart after the card was stored but before the digest was marked: do not send a second one.
+      const existing = (s.approvals || []).findLast(a => a.kind === 'review_batch' && a.digest?.key === w.key && a.generation === s.generation);
+      if (existing) {
+        store.write(d => { d.digest = { key: w.key, attempts: 1, sent: true, recordId: existing.id }; d.digestSince = now(); });
+        return;
+      }
       const generation = s.generation;
       const since = store.read().digestSince || now() - 86_400_000;
       const mine = x => visible(x.project);
@@ -368,8 +380,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const v = view(project);
     return { goal: goalOf(project), counts: v.counts, next: v.next[0] || null, recent: store.activity(visible, { project, limit: 3 }) };
   }
-  function summary() {
-    const items = store.read().items.filter(x => visible(x.project));
+  // planner: a heartbeat turn sees only accepted rows, never proposal or owner-item text.
+  function summary({ planner = false } = {}) {
+    const items = store.read().items.filter(x => visible(x.project) && (!planner || triageOf(x) === 'accepted'));
     const minimal = ({ id, project, title, status, depositImpact, impact, triage, guard, run, result, review }) => ({ id, project, title, status,
       ...(depositImpact !== undefined ? { depositImpact } : {}), ...(impact !== undefined ? { impact } : {}),
       ...(triage && triage !== 'accepted' ? { triage } : {}), ...(guard ? { guard } : {}),
@@ -398,13 +411,15 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
           store.write(d => { d.digest = { key: w.key, attempts: (d.digest?.key === w.key ? d.digest.attempts || 0 : 0) + 1, sent: false }; });
         }
       }
-      const digested = () => { const d = store.read().digest; return !w || (d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS)); };
+      const digested = () => { const d = store.read().digest; return !w || !w.key || (d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS)); };
       if (!w?.inside && digested()) await batch();
       if (!on()) return;
       await next(true);
       if (!on()) return;
       if (!w?.inside && digested()) await alertCritical();
-      if (leaderIdle() && now() >= (store.read().planAt || 0)) {
+      // Planning spends the leader's quota too: never under manual, and only inside the window in night mode.
+      const planning = schedule() !== 'manual' && (!w || w.inside);
+      if (planning && leaderIdle() && now() >= (store.read().planAt || 0)) {
         const keys = projects();
         if (keys.length) {
           const planId = randomUUID();
@@ -432,11 +447,13 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const owner = !route.heartbeat && route.direct === true;
     if (action === 'backlog_add') {
       if (route.heartbeat) requireThat(route.planProjects?.includes(args.project) && route.heartbeatId, 'Project is not assigned to this planning turn.');
+      // A planner cannot launder a proposal (worker text) into a runnable item by re-adding it.
+      if (route.heartbeat) requireThat(!store.resembles(args.project, `${args.title ?? ''} ${args.brief ?? ''}`, ['proposed', 'owner']), 'This matches a proposal or an owner item; only the owner can accept it.');
       requireThat(args.triage === undefined || args.triage === 'accepted', 'New items are accepted; use backlog_update to change triage.');
       return store.add(args, visible, route.heartbeatId);
     }
     if (action === 'backlog_update') return store.update(args, visible, { owner });
-    if (action === 'backlog_list') return store.list(visible, args);
+    if (action === 'backlog_list') return store.list(visible, route.heartbeat ? { ...args, triage: 'accepted' } : args);
     if (action === 'backlog_next') return next();
     if (action === 'decision') return store.decision(args, visible);
     if (action === 'goal') {
@@ -452,6 +469,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   }
   return { on, toggle, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
+    find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),
     configIssues: () => config()?.issues || [] };
 }

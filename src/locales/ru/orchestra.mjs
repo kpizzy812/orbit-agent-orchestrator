@@ -452,4 +452,5 @@ export default {
   "Dismissed: {title}": "Убрано: {title}",
   "Autonomy config reloaded.": "Конфиг автономности перечитан.",
   "{status}\n/o question\n/orchestrator status | topics | on | off\n/orchestrator agent {agents}\n/orchestrator peers off|project|all\n/orchestrator timers | cancel ID | audit | memory list\n/orchestrator autonomy on|off|status|night|log|goals|proposals": "{status}\n/o вопрос\n/orchestrator status | topics | on | off\n/orchestrator agent {agents}\n/orchestrator peers off|project|all\n/orchestrator timers | cancel ID | audit | memory list\n/orchestrator autonomy on|off|status|night|log|goals|proposals",
+  "Review recorded row by row": "Ревью записано по строкам",
 };

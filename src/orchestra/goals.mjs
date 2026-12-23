@@ -3,7 +3,7 @@
 // so a revenue project and a stability project compete only through the owner's weights. No project names here.
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve, isAbsolute } from 'node:path';
-import { normalizeNight, validTime, validZone } from './night.mjs';
+import { normalizeNight, sameTime, validTime, validZone } from './night.mjs';
 
 export const GOAL_TYPES = Object.freeze(['growth', 'revenue', 'deposits', 'stability', 'velocity', 'content', 'custom']);
 export const EFFORT_COST = Object.freeze({ S: 1, M: 2, L: 4 });
@@ -84,6 +84,7 @@ export function readInstallConfig(path, { read = p => readFileSync(p, 'utf8') } 
       const n = parsed.night;
       if (n.from !== undefined && !validTime(n.from)) issues.push('night.from must be HH:MM.');
       if (n.to !== undefined && !validTime(n.to)) issues.push('night.to must be HH:MM.');
+      if (sameTime(n.from, n.to)) issues.push('night.from and night.to must differ.');
       if (n.tz !== undefined && !validZone(n.tz)) issues.push('night.tz is not a known time zone.');
       if (n.maxRuns !== undefined && !(Number.isInteger(n.maxRuns) && n.maxRuns >= 0 && n.maxRuns <= 50)) issues.push('night.maxRuns must be an integer from 0 to 50.');
       config.night = normalizeNight(n);

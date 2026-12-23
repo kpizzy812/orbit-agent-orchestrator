@@ -1,6 +1,5 @@
 // Night window for autonomy: local time in the installation's time zone, windows that cross midnight,
 // and a stable key per night (the local date on which the window started). Pure functions, no state.
-const MINUTE = 60_000;
 export const NIGHT_DEFAULTS = Object.freeze({ from: '23:00', to: '08:00', maxRuns: 6, minScore: 0 });
 
 const hm = value => {
@@ -8,6 +7,9 @@ const hm = value => {
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
 };
 export const validTime = value => hm(value) !== null;
+export const sameTime = (a, b) => hm(a) !== null && hm(a) === hm(b);
+// The previous calendar date, by date arithmetic (a DST repeat or skip cannot shift it).
+const previousDate = date => new Date(Date.parse(`${date}T12:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
 export function validZone(tz) {
   if (typeof tz !== 'string' || !tz.trim() || tz.length > 64) return false;
   try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return true; } catch { return false; }
@@ -29,9 +31,12 @@ function parts(at, tz) {
 export function normalizeNight(input = {}, env = process.env) {
   const src = input && typeof input === 'object' ? input : {};
   const intIn = (v, lo, hi, d) => Number.isInteger(v) && v >= lo && v <= hi ? v : d;
+  let from = validTime(src.from) ? String(src.from).trim().padStart(5, '0') : NIGHT_DEFAULTS.from;
+  let to = validTime(src.to) ? String(src.to).trim().padStart(5, '0') : NIGHT_DEFAULTS.to;
+  // An empty window would never end (no digest, cards held forever): fall back to the defaults.
+  if (sameTime(from, to)) ({ from, to } = NIGHT_DEFAULTS);
   return {
-    from: validTime(src.from) ? String(src.from).trim().padStart(5, '0') : NIGHT_DEFAULTS.from,
-    to: validTime(src.to) ? String(src.to).trim().padStart(5, '0') : NIGHT_DEFAULTS.to,
+    from, to,
     tz: validZone(src.tz) ? src.tz : defaultZone(env),
     maxRuns: intIn(src.maxRuns, 0, 50, NIGHT_DEFAULTS.maxRuns),
     minScore: typeof src.minScore === 'number' && Number.isFinite(src.minScore) && src.minScore >= 0 ? src.minScore : NIGHT_DEFAULTS.minScore,
@@ -44,8 +49,7 @@ export function nightWindow(at, policy) {
   const tz = validZone(policy.tz) ? policy.tz : 'UTC';
   const from = hm(policy.from) ?? hm(NIGHT_DEFAULTS.from), to = hm(policy.to) ?? hm(NIGHT_DEFAULTS.to);
   const now = parts(at, tz);
-  // The local date of the previous day: step back past local midnight (an hour of slack covers DST shifts).
-  const yesterday = () => parts(at - (now.minutes + 60) * MINUTE, tz).date;
+  const yesterday = () => previousDate(now.date);
   const m = now.minutes;
   if (from === to) return { inside: false, key: null, tz };
   if (from < to) {

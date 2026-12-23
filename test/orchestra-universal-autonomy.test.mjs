@@ -315,3 +315,36 @@ test('a full digest is clamped by whole lines and escapes HTML', () => {
   assert.equal(clamped.at(-1), '\u2026');
   assert.ok(clamped.every(line => all.includes(line) || line === '\u2026'));
 });
+
+test('review fixes: DST fall-back keeps one key per night; an empty window falls back to the defaults', () => {
+  const berlin = normalizeNight({ from: '23:00', to: '08:00', tz: 'Europe/Berlin' }, {});
+  const key = ms => nightWindow(ms, berlin).key;
+  assert.equal(key(Date.UTC(2026, 9, 24, 22, 30)), '2026-10-24');
+  assert.equal(key(Date.UTC(2026, 9, 25, 1, 30)), '2026-10-24');
+  assert.equal(key(Date.UTC(2026, 9, 25, 22, 30)), '2026-10-25');
+  const empty = normalizeNight({ from: '8:00', to: '08:00' }, {});
+  assert.deepEqual([empty.from, empty.to], ['23:00', '08:00']);
+  assert.ok(readInstallConfig('/x', { read: () => JSON.stringify({ night: { from: '08:00', to: '8:00' } }) }).issues.some(x => /differ/.test(x)));
+});
+
+test('review fixes: the planner cannot launder a proposal, an accepted proposal runs, a partial goal keeps its type', async t => {
+  const dir = fixture(t);
+  const h = harness(dir);
+  const direct = h.leader();
+  await h.bus.tool(direct, { action: 'goal', project: 'app', type: 'revenue', target: 100 });
+  const goal = await h.bus.tool(direct, { action: 'goal', project: 'app', weight: 4 });
+  assert.deepEqual([goal.type, goal.target, goal.weight], ['revenue', 100, 4]);
+  h.bus.autonomy.toggle(true);
+  const task = { id: 70, projectKey: 'app', agentId: 'agy', workdir: dir, orchestra: { replyTo: 'orchestrator', generation: h.state.orchestra.generation, chain: ['orchestrator'] } };
+  await h.bus.finish(task, 'worker-1', 'Done.\nNext step: Add pagination to the export endpoint', true);
+  const [proposal] = (await h.bus.tool(direct, { action: 'backlog_list', triage: 'proposed' })).items;
+  h.state.orchestra.autonomy.planId = 'plan-1';
+  const planner = { ...direct, automatic: true, heartbeat: true, heartbeatId: 'plan-1', planProjects: ['app'] };
+  await assert.rejects(h.bus.tool(planner, { action: 'backlog_add', project: 'app', title: 'Add pagination to the export endpoint', brief: 'pagination export endpoint', impact: 5 }), /only the owner/);
+  assert.equal((await h.bus.tool(planner, { action: 'backlog_list' })).total, 0, 'the planner sees no proposal text');
+  assert.doesNotMatch(h.bus.context({ agentId: 'agy', projectKey: '_root', orchestra: { leader: true, heartbeat: true, generation: h.state.orchestra.generation } }, 'Heartbeat'), /pagination/);
+  h.bus.autonomy.accept(proposal.id);
+  await h.bus.tick([]);
+  // The first launch is the delegated result going back to the leader.
+  assert.equal(h.launches.filter(x => x.meta.backlogId === proposal.id).length, 1, 'an accepted proposal with impact 0 still runs under the default schedule');
+});

@@ -7,6 +7,7 @@ All notable changes to this project are documented here. The format follows [Kee
 ### Fixed
 - The `opus` and `sonnet` aliases point to Claude Opus 5.6 and Sonnet 5.6.
 - A Claude Code CLI that falls behind no longer goes unnoticed: a daily version check sends the owner one message when a release brings new models or the CLI stays behind for over a week, and a native install is updated at service start, with rollback to the previous version if the new one does not start (`ORBIT_CLI_UPDATE=notify|off`).
+- Files sent from Telegram (photos, voice messages, documents) could not be read by Claude outside bypass mode, because the bot's temporary folder is outside the working folder. Every Claude-framework run now passes a session-only `Read` rule for that folder in `--settings`; the user's own Claude config is not touched. The Vast jail and sandbox keep the folder readable and read-only.
 - Worker metrics (`ui.latency`, `ui.slow`, `tg.rate`) are written to stderr, the only worker stream the gateway forwards to the journal; they were lost on stdout.
 
 ### Added

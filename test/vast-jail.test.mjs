@@ -125,3 +125,24 @@ test('sandbox: secrets, other projects, bot data and /opt are invisible and cann
   assert.equal(fs.readFileSync(path.join(f.cwd, '.env'), 'utf8'), 'TOKEN=1');          // host copy untouched
   assert.equal(fs.readdirSync(f.dirs.proj).length, 2);
 });
+
+test('inbox: incoming chat files are readable inside hidden folders, never writable', () => {
+  const f = fixture();
+  const inbox = path.join(f.dirs.data, 'tmp');
+  fs.mkdirSync(inbox);
+  const photo = path.join(inbox, 'photo.jpg');
+  fs.writeFileSync(photo, 'img');
+  f.ctx = jailContext({ ...f.env, ORBIT_INBOX_DIR: inbox }, f.cwd);
+  assert.equal(call(f, 'Read', { file_path: photo }).allow, true);
+  for (const [tool, input] of [['Write', { file_path: photo }], ['Edit', { file_path: photo }], ['Bash', { command: `rm ${photo}` }],
+    ['Read', { file_path: path.join(f.dirs.data, 'state.json') }], ['Read', { file_path: path.join(inbox, 'key.pem') }]]) assert.equal(call(f, tool, input).allow, false, `${tool} ${JSON.stringify(input)}`);
+  const plan = sandboxPlan({ cwd: f.cwd, env: f.env, botDir: f.dirs.bot, dataDir: f.dirs.data, projectsDir: f.dirs.proj, worktreesDir: f.dirs.wt, inboxDir: inbox });
+  assert.deepEqual(plan.readOnly, [inbox]);
+  if (process.platform !== 'linux' || process.getuid?.() !== 0) return;
+  const planFile = path.join(f.root, 'plan.json');
+  fs.writeFileSync(planFile, JSON.stringify(plan));
+  const script = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'vast-sandbox.sh');
+  const r = spawnSync(script, [planFile, '--', 'bash', '-c', `echo "photo=$(cat ${photo})"; echo "data=$(ls ${f.dirs.data})"; echo x > ${photo} 2>/dev/null || echo READONLY`], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.stdout.trim().split('\n'), ['photo=img', 'data=tmp', 'READONLY']);
+});

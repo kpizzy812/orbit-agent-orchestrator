@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createTopicWorktree, removeTopicWorktree, worktreeList } from '../src/agents/git-workspaces.mjs';
-import { createAgentRegistry, prewarmModels } from '../src/agents/agents.mjs';
+import { createAgentRegistry, prewarmModels, readAllowRules } from '../src/agents/agents.mjs';
 
 const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
 
@@ -1107,4 +1107,15 @@ if (process.argv[2] === 'debug' && process.argv[3] === 'models') {
     { id: 'gpt-6.3-astra', label: 'GPT-6.3-Astra' },
     { id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol' },
   ]);
+});
+
+test('read rules open one folder, keep a symlinked spelling and reach Claude through --settings', () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'rules-')));
+  fs.mkdirSync(path.join(root, 'real'));
+  fs.symlinkSync(path.join(root, 'real'), path.join(root, 'link'));
+  assert.deepEqual(readAllowRules(path.join(root, 'link')), [`Read(/${root}/link/**)`, `Read(/${root}/real/**)`]);
+  assert.deepEqual(readAllowRules('/srv/a [1]/tmp'), ['Read(//srv/a \\[1\\]/tmp/**)']);
+  const source = fs.readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+  assert.match(source, /permissions: \{ allow: readAllowRules\(TMP_DIR\) \}/);
+  fs.rmSync(root, { recursive: true, force: true });
 });

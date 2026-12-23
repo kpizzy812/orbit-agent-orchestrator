@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
 import { prettyModel, aliasTarget } from '../bot/status-view.mjs';
 import { createMemory } from './memory-core.mjs';
@@ -523,9 +523,27 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
 
   // ---------- project card and owner decisions (/card, see src/orchestra/project-card.mjs) ----------
   const cardsOf = () => bus.cards;
+  // The notice about a decision is sent by the bot itself and answered whenever the owner gets to it: after a restart,
+  // under another leader, after other screens. So these buttons carry what they mean (the action and the decision) instead
+  // of pointing at a remembered screen, and the state is checked when they are pressed. A project travels as a short
+  // hash: callback_data is limited to 64 bytes.
+  const CARD_OPS = { card:'p', cardBoard:'b', cardRulings:'l', cardRulingView:'v', cardConfirm:'c', cardReject:'j', cardRevoke:'x', cardRestore:'r' };
+  const projectRef = key => key && key !== '*' ? createHash('sha256').update(String(key)).digest('hex').slice(0, 12) : '';
+  const projectOf = ref => (ref && listProjects().find(key => projectRef(key) === ref)) || null;
+  function cardButton(text, action, value) {
+    const args = action === 'cardBoard' ? [] : ['card', 'cardRulings'].includes(action) ? [projectRef(value)] : [value.id, projectRef(value.project)];
+    return { text, callback_data:['orch', 'k', CARD_OPS[action], ...args].join(':') };
+  }
+  function cardPress(ctx, data) {
+    const [, , op, first = '', second = ''] = data.split(':');
+    const action = Object.keys(CARD_OPS).find(key => CARD_OPS[key] === op);
+    if (!action) return null;
+    if (['card', 'cardBoard', 'cardRulings'].includes(action)) return cardCallback(ctx, action, projectOf(first));
+    return cardCallback(ctx, action, { id:Number(first), project:projectOf(second) });
+  }
   async function notifyRuling(ruling, { chatId, threadId, replaced = [], refined = false } = {}) {
     if (chatId == null || !bus.enabled()) return null;
-    const button = keyboard({ chatId, threadId });
+    const button = cardButton;
     const proposed = ruling.state === 'proposed';
     const head = proposed ? t('📝 The orchestrator proposes decision #{id}. It becomes binding only after you confirm it.', { id: ruling.id })
       : refined ? t('✏️ Decision #{id}: the orchestrator added its reading of it.', { id: ruling.id })
@@ -533,12 +551,12 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const lines = [head, html(cardsOf().describeRuling(ruling, { long: true }))];
     if (replaced.length) lines.push(t('Replaces: {ids}', { ids: replaced.map(id => `#${id}`).join(', ') }));
     lines.push(t('Undo: /card revoke {id}', { id: ruling.id }));
-    const row = [...(proposed ? [button(t('✅ Confirm'), 'cardConfirm', { id: ruling.id })] : []), button(proposed ? t('❌ Reject') : t('❌ Revoke'), 'cardRevoke', { id: ruling.id }),
+    const row = [...(proposed ? [button(t('✅ Confirm'), 'cardConfirm', { id: ruling.id })] : []), button(proposed ? t('❌ Reject') : t('❌ Revoke'), proposed ? 'cardReject' : 'cardRevoke', { id: ruling.id }),
       button(t('📋 Card'), ruling.project === '*' ? 'cardBoard' : 'card', ruling.project)];
     return tgSend(chatId, threadId, lines.join('\n'), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [row] }, disable_notification: true }).catch(() => null);
   }
   function cardPage(ctx, project) {
-    const button = keyboard(ctx);
+    const button = cardButton;
     const view = cardsOf().view(project);
     if (!view) return boardPage(ctx, t('Unknown project.'));
     const body = view.lines.map(l => `${l.changed ? '🆕 ' : ''}${html(l.text)}`).join('\n') || t('Nothing known yet: no results, approvals, decisions or git data for this project.');
@@ -548,7 +566,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       [[button(t('📌 Decisions ({count})', { count: view.rulings }), 'cardRulings', project), button(t('🔄 Refresh'), 'card', project)], [button(t('‹ All projects'), 'cardBoard')]]);
   }
   function boardPage(ctx, notice = '') {
-    const button = keyboard(ctx);
+    const button = cardButton;
     const view = cardsOf().boardView();
     const rows = [];
     for (let i = 0; i < view.rows.length; i += 2) rows.push(view.rows.slice(i, i + 2).map(r => button(`${r.changed ? '🆕 ' : ''}${r.project}`, 'card', r.project)));
@@ -561,7 +579,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   }
   // The list only opens a decision; changing it takes a second, explicitly labelled press on its own page.
   function rulingsPage(ctx, project = null, notice = '') {
-    const button = keyboard(ctx);
+    const button = cardButton;
     const list = cardsOf().rulingsView(project);
     const rows = list.slice(0, 8).map(r => [button(`${r.state === 'proposed' ? '📝' : '📌'} #${r.id} · ${r.label}`, 'cardRulingView', { id: r.id, project })]);
     rows.push([button(project ? t('‹ Card') : t('‹ All projects'), project ? 'card' : 'cardBoard', project)]);
@@ -572,9 +590,9 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   function rulingPage(ctx, id, project = null, notice = '') {
     const ruling = cardsOf().ruling(id);
     if (!ruling) return rulingsPage(ctx, project, notice || t('Decision not found.'));
-    const button = keyboard(ctx);
+    const button = cardButton;
     const value = { id: ruling.id, project };
-    const actions = ruling.state === 'proposed' ? [button(t('✅ Confirm'), 'cardConfirm', value), button(t('❌ Reject'), 'cardRevoke', value)]
+    const actions = ruling.state === 'proposed' ? [button(t('✅ Confirm'), 'cardConfirm', value), button(t('❌ Reject'), 'cardReject', value)]
       : ruling.state === 'active' ? [button(t('❌ Revoke decision'), 'cardRevoke', value)]
       : ruling.state === 'revoked' ? [button(t('↪️ Restore'), 'cardRestore', value)] : [];
     const lines = [t('<b>Decision #{id}</b>', { id: ruling.id }),
@@ -617,9 +635,12 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const id = Number(value?.id);
     const project = value?.project ?? null;
     if (action === 'cardRulingView') return rulingPage(ctx, id, project);
-    const op = { cardRevoke: 'revoke', cardConfirm: 'confirm', cardRestore: 'restore' }[action];
-    const result = op ? cards[op](id, 'owner') : { ok: false, error: t('Unknown operation.') };
-    return rulingPage(ctx, id, project, result.ok ? t('Decision #{id}: {state}.', { id, state: t(result.ruling.state) }) : html(result.error));
+    // A repeated or late press changes nothing and shows where the decision stands. "Reject" belongs to a proposal and
+    // "Revoke" to a decision in force, so an old "Reject" cannot undo a decision confirmed since.
+    const [op, from] = { cardConfirm:['confirm', 'proposed'], cardReject:['revoke', 'proposed'], cardRevoke:['revoke', 'active'], cardRestore:['restore', 'revoked'] }[action] || [];
+    if (op && cards.ruling(id)?.state === from) cards[op](id, 'owner');
+    const ruling = cards.ruling(id);
+    return rulingPage(ctx, id, project, ruling ? t('Decision #{id}: {state}.', { id, state: t(ruling.state) }) : '');
   }
 
   async function notifyAutonomy(rows) {
@@ -1069,14 +1090,29 @@ Applies to the leader's next text run (including /o and timers); a reply already
       bus.autonomy.setSchedule('manual');
       return tgSend(ctx.chatId, ctx.threadId, t('Night runs are paused (schedule: manual). Resume: /orchestrator autonomy night'));
     }
+    const card = /^orch:k:/.test(data);
+    if (card) {
+      if (actor !== owner || !validSource(ctx) || !(ctx.chatId === owner || ctx.chatId === s.chatId)) return false;
+      const view = bus.enabled() ? cardPress(ctx, data) : payload(html(status()));
+      return view ? editOrSend(view) : false;
+    }
+    // A request that closed meanwhile (cancelled by a leader switch, expired, decided) shows its card, also when the
+    // orchestrator has since been switched off or moved.
+    const closedCard = async id => {
+      const a = bus.approvals.get(id);
+      if (actor !== owner || !a || a.owner !== owner || ['pending', 'reviewing'].includes(a.status) ||
+          !(ctx.chatId === owner || ctx.chatId === a.chatId)) return false;
+      await editOrSend(approvalCard(a));
+      return true;
+    };
     const rowVote = /^orch:r(y|n):([a-f0-9]{20}):(\d)$/.exec(data);
     if (rowVote) {
-      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return closedCard(rowVote[2]);
       let decided;
       try { decided = await bus.approvals.decideRow(rowVote[2], Number(rowVote[3]), rowVote[1] === 'y', actor); }
       catch (error) { return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) }))); }
       const {record:a,changed} = decided;
-      if (!a) return editOrSend(payload(t('The request is unavailable.')));
+      if (!a) return await closedCard(rowVote[2]) || editOrSend(payload(t('The request is unavailable.')));
       const card = approvalCard(a);
       // Other copies of the card get the reliable delivery (retries, buttons stripped as a last resort).
       const others = changed ? updateCard(a, { chatId: ctx.chatId, id: messageId }) : null;
@@ -1126,7 +1162,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
     if (requests || vote) {
       if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) ||
-          !(here(ctx) || ctx.chatId === owner)) return false;
+          !(here(ctx) || ctx.chatId === owner)) return vote ? closedCard(vote[2]) : false;
       const message = {chatId:ctx.chatId,id:messageId};
       if (requests?.[1] === 'back') {
         for (const a of bus.approvals.pending()) if (a.views) a.views = a.views.filter(v => v.chatId !== ctx.chatId || v.id !== messageId);
@@ -1141,7 +1177,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
       }
       const {record:a,changed} = decided;
-      if (!a) return editOrSend(payload(t('The request is unavailable.')));
+      if (!a) return await closedCard(vote[2]) || editOrSend(payload(t('The request is unavailable.')));
       // A repeated press never runs the action again (decide() consumed the status before any await);
       // it only says so and redraws the card, which may have missed its earlier update.
       if (!changed && a.status !== 'pending') {
@@ -1164,7 +1200,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const token = data.split(':')[1];
     const screen = screens.get(token);
     const choice = screen?.actions.get(data);
-    const stale = () => tgSend(ctx.chatId,ctx.threadId,t('The button is outdated. Open /orchestrator again.'));
+    // A menu screen that is gone (restart, leader switch, another screen) is replaced by a fresh one; its action is not run.
+    const stale = () => {
+      const view = menu(ctx);
+      return editOrSend({ ...view, text:`${t('That screen was outdated, nothing was done. Here is the current one.')}\n\n${view.text}` });
+    };
     if (!choice || starting || screen.chatId !== ctx.chatId || screen.threadId !== ctx.threadId ||
         screen.generation !== s.generation || screen.agent !== s.agent || screen.peers !== s.peers || screen.connected !== !!connected() || !validSource(ctx)) return stale();
     screens.delete(token);
@@ -1179,7 +1219,6 @@ Applies to the leader's next text run (including /o and timers); a reply already
     }
     if (connected() && (action === 'memory' || action === 'curate')) return editOrSend(memoryPage(ctx, action, value));
     if (connected() && action === 'moderate') return editOrSend(memoryPage(ctx, value.tab, value.page, value));
-    if (action.startsWith('card')) return editOrSend(cardCallback(ctx, action, value));
     const button = keyboard(ctx);
     const show = (text, rows = []) => editOrSend(payload(text, [...rows, [button(t('‹ Back'), 'menu')]]));
     if (action === 'stop') return show(t('Stop the leader, clear its queue and delete all timers? Executors will keep working.'),

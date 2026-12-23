@@ -273,6 +273,8 @@ function startAgentFileSocket() {
   try { fs.rmSync(AGENT_FILE_SOCKET, { force: true }); } catch {}
   const server = net.createServer({ allowHalfOpen: true }, (conn) => {
     let raw = '', overflow = false;
+    // A client may leave before the reply is written (timeout, killed task): without a listener that EPIPE ends the worker.
+    conn.on('error', (err) => console.error('Agent file socket connection:', err.code || err.message));
     conn.setEncoding('utf8');
     conn.on('data', (chunk) => {
       if (overflow) return;

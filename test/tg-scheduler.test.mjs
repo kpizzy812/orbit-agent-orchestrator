@@ -3,7 +3,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createScheduler } from '../src/bot/tg-scheduler.mjs';
 
-const GROUP = -1007000002;
+const GROUP = -1001234567890;
 const pump = async (ms, step = 50) => { for (let i = 0; i < ms / step; i++) { mock.timers.tick(step); for (let j = 0; j < 6; j++) await Promise.resolve(); } };
 
 // Fake Telegram: 429 when the group gets more than 20 calls in a rolling minute or two calls within 1 s.

@@ -55,6 +55,8 @@ import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
 import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
+import { currentMandate, mandateOf } from '../orchestra/mandate.mjs';
+import { safeHtmlBody } from './telegram-html.mjs';
 import { createLeaderAccount, reseatTask, sameSeat, seatable } from '../orchestra/leader-account.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
@@ -781,7 +783,7 @@ const uiLatency = createLatencyMeter({ log: metricSink() });
 // Inside an owner interaction (a tap or a message being handled, see ui-latency.mjs) normal and typing calls are 'high':
 // the owner's own reaction goes ahead of the status edits of running sessions in the same chat budget.
 async function tg(method, body = {}, opts = {}) {
-  body = maskSecrets(body);
+  body = safeHtmlBody(maskSecrets(body));
   const raw = async () => {
     if (WORKER_MODE) return gatewayCall(method, body);
     const res = await fetch(`${API_BASE}/${method}`, {
@@ -2111,6 +2113,20 @@ function persistJob(jobKey, active = state.jobs[jobKey]?.active || null) {
   saveState(state);
 }
 
+// A task that will not run: whoever delegated it gets "cancelled" with the reason instead of silence (mandate.mjs).
+function reportDropped(tasks, reason) {
+  for (const task of tasks) {
+    if (!task?.orchestra || task.orchestra.leader) continue;
+    console.log(JSON.stringify({ event: 'orchestra.task.dropped', task: task.id, project: task.projectKey, reason: reason || 'ended' }));
+    recordOutcome(state.restartLog, task, 'stopped');
+    orchestra.dropped(task, reason).catch((err) => console.error('Orchestra drop:', err.message));
+  }
+}
+function dropTask(task, reason) {
+  reportDropped([task], reason);
+  skipUnstartedTask(task.jobKey);
+}
+
 function skipUnstartedTask(jobKey) {
   startingJobs.delete(jobKey);
   stopLoop(jobKey);
@@ -2394,7 +2410,7 @@ function clearQueuedTasksInContext(chatId, threadId) {
   for (const [key, q] of queues) {
     const remaining = q.filter(task => {
       const keep = task.chatId !== chatId || (task.threadId || 0) !== (threadId || 0);
-      if (!keep) cancelTelegramVoice(task);
+      if (!keep) { cancelTelegramVoice(task); reportDropped([task], 'topic'); }
       return keep;
     });
     if (remaining.length) queues.set(key, remaining);
@@ -2429,11 +2445,13 @@ function findOtherJobInSameCwd(jobKey, cwd) {
 function stopJob(jobKey, clearQueue = true) {
   if (clearQueue) {
     for (const task of queues.get(jobKey) || []) cancelTelegramVoice(task);
+    reportDropped(queues.get(jobKey) || [], 'stopped');
     queues.delete(jobKey);
     stopLoop(jobKey);
   }
   const job = activeJobs.get(jobKey);
   if (!job && clearQueue && limitHeld.has(jobKey)) { // an explicit stop also ends a pause for the limit
+    reportDropped([limitHeld.get(jobKey)], 'stopped');
     releaseLimitHold(jobKey);
     persistJob(jobKey, null);
     scheduleLimitSummary(500);
@@ -2444,7 +2462,7 @@ function stopJob(jobKey, clearQueue = true) {
     if (!start) return false;
     cancelTelegramVoice(start.task);
     start.closeStatus?.();
-    skipUnstartedTask(jobKey);
+    dropTask(start.task, 'stopped');
     return true;
   }
   job.stopped = true;
@@ -2460,7 +2478,7 @@ function stopJob(jobKey, clearQueue = true) {
 
 function stopAllJobs() {
   for (const key of Object.keys(state.loops)) stopLoop(key);
-  for (const q of queues.values()) for (const task of q) cancelTelegramVoice(task);
+  for (const q of queues.values()) { for (const task of q) cancelTelegramVoice(task); reportDropped(q, 'stopped'); }
   queues.clear();
   let count = 0;
   for (const k of [...activeJobs.keys(), ...startingJobs.keys()]) {
@@ -2490,6 +2508,7 @@ function triggerSteer(jobKey, task) {
   if (idx !== -1) q.splice(idx, 1);
   if (start) {
     cancelTelegramVoice(start.task);
+    if (start.task.orchestra?.watchId !== task.orchestra?.watchId) reportDropped([start.task], 'replaced');
     start.closeStatus?.();
     startingJobs.delete(jobKey);
     task.fastSteer = true;
@@ -3609,19 +3628,21 @@ async function runTaskBody(task) {
     preserveMainConv,
     replyToMsgId,
   } = task;
-  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
-    skipUnstartedTask(jobKey);
+  if (!orchestra.allows(task)) {
+    dropTask(task, task.orchestra.dropReason);
+    // The chat of the task has seen "will continue after the restart": say there too that it will not.
+    if (!task.orchestra.leader && !task.orchestra.backlogRun) await tgSend(chatId, threadId, t('⏹ The delegated task was cancelled: {reason}.', { reason: orchestra.dropText(task) })).catch(() => null);
     return;
   }
   if (task.orchestra?.shortcutId && !jarvis.waiting(task.orchestra.shortcutId)) return skipUnstartedTask(jobKey);
   if (task.orchestra?.superseded) return skipUnstartedTask(jobKey);
   if (task.orchestra?.ownerApproval && !orchestra.approvals.verify(task)) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'approval');
     await tgSend(chatId, threadId, t('The approval expired or does not match the task. A new request is needed.'));
     return;
   }
   if (task.quotaContinuation && !quotaRouteAvailable(task)) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'route');
     await tgSend(chatId, threadId, t('Continuation cancelled: the original dialog, agent or directory is unavailable.'));
     return;
   }
@@ -3635,32 +3656,32 @@ async function runTaskBody(task) {
   startingJobs.set(jobKey, starting);
   persistJob(jobKey, task);
   let { prompt, audioPath } = task;
-  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return skipUnstartedTask(jobKey);
+  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return dropTask(task, 'topic');
   const ctx = getCtx(chatId, threadId);
   const agent = registry.get(agentId);
   // Last line of defence for every path (chat, Mini App, orchestrator, timers, restored jobs): a cloud agent never
   // starts in a sealed private project, and a private run never goes through cloud speech services.
   const sealedVerdict = privacy.check({ project: projectKey, agent: agent.id });
   if (!sealedVerdict.ok) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'privacy');
     const notice = sealedNotice(projectKey);
     await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
     return;
   }
   const privateRun = privacy.isPrivateAgent(agent.id) || privacy.sealed(projectKey);
   if (privateRun && (audioPath || task.telegramVoice || task.orchestra?.voice || rawTelegramAudioPromptMatch(task.prompt))) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'media');
     await tgSend(chatId, threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
     return;
   }
   if (task.orchestra?.voiceWorker && (agent.id==='claude' || agent.claudeFramework ||
       /claude|sonnet|haiku|opus|fable/i.test(task.orchestra.model || ctx.models[agent.id] || ''))) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'agent');
     await tgSend(chatId,threadId,t('The voice task was not started: the selected agent uses Claude. Pick Antigravity.'));
     return;
   }
   // Queued and restored tasks must not inherit getProjectDir's root fallback.
-  if (clientNeedsProject(projectKey)) return skipUnstartedTask(jobKey);
+  if (clientNeedsProject(projectKey)) return dropTask(task, 'route');
   const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
   let cwd;
   try { cwd = await taskWorkspace(task, base, starting, ownsStart); }
@@ -3675,7 +3696,7 @@ async function runTaskBody(task) {
     return;
   }
   if (!cwd) return; // stopped while waiting, or the bot restarts and resumes the saved task
-  if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return skipUnstartedTask(jobKey);
+  if (clientMode() && cwd === fs.realpathSync(PROJECTS_DIR)) return dropTask(task, 'route');
   starting.cwd = cwd;
   let worktreeInfo = '';
   if (cwd !== base) {
@@ -3690,9 +3711,7 @@ async function runTaskBody(task) {
     const active = TRUSTED_OWNER ? await vastService.activeUnit() : null;
     const snapshot = active ? await vastService.status().catch(() => null) : null;
     if (!ownsStart()) return;
-    if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation)) {
-      return skipUnstartedTask(jobKey);
-    }
+    if (!orchestra.allows(task)) return dropTask(task);
     if (state.vastSession?.phase !== 'ready' || state.vastSession.preset !== active ||
         !snapshot?.ready || snapshot.failed || snapshot.exhausted) {
       await tgSend(chatId, threadId, vastDownNotice({ unit: active, session: state.vastSession }), TRUSTED_OWNER && !active ? {
@@ -3719,7 +3738,7 @@ async function runTaskBody(task) {
         reply_markup: { inline_keyboard: [[{ text: t('🧠 Pick an agent'), callback_data: 'agents' }]] },
       }
     );
-    if (ownsStart()) skipUnstartedTask(jobKey);
+    if (ownsStart()) dropTask(task, 'agent');
     return;
   }
 
@@ -3853,14 +3872,14 @@ async function runTaskBody(task) {
     if (!ownsStart()) { closeStatus(); return; }
     if (!privacy.check({ project: projectKey, agent: agent.id }).ok) {
       closeStatus();
-      skipUnstartedTask(jobKey);
+      dropTask(task, 'privacy');
       const notice = sealedNotice(projectKey);
       await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
       return;
     }
     if (!prepared?.audioPath || (!agent.supportsAudio && !prepared.transcript)) {
       closeStatus();
-      skipUnstartedTask(jobKey);
+      dropTask(task, 'media');
       if (prepared?.audioPath && prepared.setup) return sendVoiceSetupNotice(chatId, threadId, { rejected: prepared.setup === 'rejected' });
       await tgSend(chatId, threadId, !prepared?.audioPath ? t('❌ Could not process the voice message.') :
         t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: prepared.error ? ` ${prepared.error}` : '' }));
@@ -3890,14 +3909,14 @@ async function runTaskBody(task) {
     if (!ownsStart()) { closeStatus(); return; }
     if (!permitted()) {
       closeStatus();
-      skipUnstartedTask(jobKey);
+      dropTask(task, 'privacy');
       const notice = sealedNotice(projectKey);
       await tgSend(chatId, threadId, notice.text, { parse_mode: 'HTML', reply_markup: notice.reply_markup }).catch(() => {});
       return;
     }
     if (!transcript) {
       closeStatus();
-      skipUnstartedTask(jobKey);
+      dropTask(task, 'media');
       if (setup) return sendVoiceSetupNotice(chatId, threadId, { rejected: setup === 'rejected' });
       await tgSend(chatId, threadId, t('⚠️ {name} cannot read audio directly, and the voice message could not be transcribed.{reason}', { name: agent.name, reason: error ? ` ${error}` : '' }));
       return;
@@ -3943,7 +3962,7 @@ async function runTaskBody(task) {
         isRepoVisible: repo => !hidden.has(repo.split('/').at(-1).toLowerCase()) });
     }
   } catch (error) {
-    skipUnstartedTask(jobKey);
+    dropTask(task, 'memory');
     await tgSend(chatId, threadId, t('Memory read error: {message}', { message: error.message }));
     return;
   }
@@ -4017,14 +4036,14 @@ async function runTaskBody(task) {
     if (spoken && usesClaudeFramework) list.push('--include-partial-messages');
     return asks ? [...list, ...promptArgs(list)] : list;
   };
-  const abandon = () => { placement?.release(); closeStatus(); return skipUnstartedTask(jobKey); };
+  const abandon = (reason) => { placement?.release(); closeStatus(); return dropTask(task, reason); };
 
-  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return abandon();
-  if (task.orchestra && (!orchestra.enabled() || task.orchestra.generation !== state.orchestra.generation || (quietAutonomy && !orchestra.autonomy.on()))) return abandon();
+  if (isTopicCtx(threadId) && (!state.contexts[makeCtxKey(chatId, threadId)] || state.contexts[makeCtxKey(chatId, threadId)].closed)) return abandon('topic');
+  if (!orchestra.allows(task) || (quietAutonomy && !orchestra.autonomy.on())) return abandon();
   const proof = wantsProof(task) && !quietAutonomy ? { before: snapshot(cwd), run: createRunEvidence() } : null; // not awaited: the agent needs seconds before its first edit
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
-  if (clientNeedsProject(projectKey)) return abandon();
+  if (clientNeedsProject(projectKey)) return abandon('route');
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
   const seatOnly = seatable(task) && !convId ? leaderAccount.only() : undefined; // a new leader session
   let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly }) : null;
@@ -4044,7 +4063,8 @@ async function runTaskBody(task) {
   const secret = warm?.token || randomBytes(32).toString('hex');
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
+  // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -4404,6 +4424,7 @@ async function runTaskBody(task) {
     await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
+  if (wasSteered && !wasStopped && nextSteerTask && task.orchestra?.watchId !== nextSteerTask.orchestra?.watchId) reportDropped([task], 'replaced');
   activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
   if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
@@ -4905,7 +4926,12 @@ async function handleCallback(cq) {
       limitTick().catch(() => {});
     } else {
       const dropped = dropWaiting(state);
-      for (const e of dropped) { limitHeld.delete(e.jobKey); queues.delete(e.jobKey); persistJob(e.jobKey, null); }
+      for (const e of dropped) {
+        reportDropped([limitHeld.get(e.jobKey), ...(queues.get(e.jobKey) || [])], 'stopped');
+        limitHeld.delete(e.jobKey);
+        queues.delete(e.jobKey);
+        persistJob(e.jobKey, null);
+      }
       saveStateNow();
       await answer(t('Dropped: {n}', { n: dropped.length }));
       scheduleLimitSummary(200);
@@ -5729,6 +5755,7 @@ async function handleCallback(cq) {
     if (found) {
       found.q.splice(found.idx, 1);
       cancelTelegramVoice(found.task);
+      reportDropped([found.task], 'unqueued');
       persistJob(found.jobKey);
       await answer(t('Removed from the queue'));
       await tg('editMessageText', { chat_id: chatId, message_id: msgId, text: t('❌ Message cancelled.') }).catch(() => {});
@@ -7028,6 +7055,7 @@ const tmaApi = {
     if (action === 'cancel') {
       found.q.splice(found.idx, 1);
       cancelTelegramVoice(found.task);
+      reportDropped([found.task], 'unqueued');
       persistJob(found.jobKey);
       return { ok: true, result: 'cancelled' };
     }

@@ -41,7 +41,7 @@ test('commands planted in a repository config never run in the bot\'s own git ca
   assert.match(await git(repo, ['diff', 'HEAD']), /\+2/);
   assert.match(gitSync(repo, ['diff', '--stat']), /a\.txt/);
   assert.equal((await gitSnapshot(repo)).branch, 'main');
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   assert.equal(removeTopicWorktree(repo, dir), null);
   assert.deepEqual(ran(), []);
 });
@@ -52,7 +52,7 @@ test('a planted submodule config does not run, and a checked-out submodule keeps
   fs.mkdirSync(lib);
   raw(lib, 'init', '-q', '-b', 'main'); fs.writeFileSync(path.join(lib, 'l.txt'), '1\n'); raw(lib, 'add', '-A'); raw(lib, 'commit', '-qm', 'lib');
   raw(repo, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', lib, 'lib'); raw(repo, 'commit', '-qm', 'sub');
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   raw(dir, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '-q');
   raw(path.join(dir, 'lib'), 'config', 'core.fsmonitor', mark('submodule'));
   clear();
@@ -71,7 +71,7 @@ test('strict mode (sandboxed agent) also ignores repository filters and transpor
   clear();
   strictRepoConfig(true);
   await git(repo, ['diff', '--stat']);
-  removeTopicWorktree(repo, createTopicWorktree(repo, null, 'demo'));
+  removeTopicWorktree(repo, await createTopicWorktree(repo, null, 'demo'));
   await assert.rejects(git(repo, ['fetch', 'origin', 'main'], { timeout: 10000 }));
   assert.deepEqual(ran(), []);
   strictRepoConfig(false); // ordinary installs keep git-crypt, git-lfs and deploy keys working

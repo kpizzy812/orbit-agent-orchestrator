@@ -10,7 +10,7 @@ import { deliverCard } from './approval-card.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
 import { join } from 'node:path';
-import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree } from '../agents/git-workspaces.mjs';
+import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree, worktreeList } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
@@ -42,7 +42,11 @@ async function defaultFormatOwnerReset(epochMs) {
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000,
-  isolate = (base, project) => createTopicWorktree(base, null, project), restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  isolate = null, restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  // A large project takes minutes to copy, and the leader must not wait for it (nor for the copies of other tasks before it):
+  // the task is accepted at once and makes its own worktree when it starts. Background and ticket runs need the folder first.
+  const laterWorktree = isolate ? () => false : base => worktreeList(base).length > 0;
+  isolate ||= (base, project) => createTopicWorktree(base, null, project);
   const memory = createMemory(dir);
   const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
   const scheduler = createScheduler(dir);
@@ -282,7 +286,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     // operations bound to a concrete session id keep the queue; an approved delegate (no id) goes parallel.
     const boundApproval = meta.ownerApproval && dest.id && !dest.id.startsWith('new:');
     const parallel = meta.automatic && !meta.leader && !meta.continueSession && !boundApproval && jobBusy(key);
-    let target = dest.id, parallelSession = false, diskWait = null;
+    let target = dest.id, parallelSession = false, diskWait = null, later = false;
     if (meta.backlogRun) {
       if (!current({orchestra:meta}) || !bus.autonomy.on()) throw Error('Background work was paused or reconfigured.');
       const base = getProjectDir(dest.project);
@@ -292,7 +296,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
           throw Error('Backlog continuation needs an idle session in its own worktree.');
         }
       } else {
-        workdir = isolate(base, dest.project);
+        workdir = await isolate(base, dest.project);
         if (!workdir) throw Error('Backlog execution requires an isolated Git worktree.');
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       }
@@ -303,7 +307,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
     } else if (meta.ticket) {
       // Ticket triage always runs in a fresh worktree: a fix lands on its own branch, never in the project folder.
-      workdir = isolate(getProjectDir(dest.project), dest.project);
+      workdir = await isolate(getProjectDir(dest.project), dest.project);
       if (!workdir) throw Error('Ticket triage requires an isolated Git worktree.');
       key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       conv = null;
@@ -315,21 +319,26 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       // The new task may run beside the busy one in its own git worktree.
       let isolated = null;
       if (parallel || (!conv && !dest.jobKey && !dest.ctx && !dest.workdir)) {
-        try { isolated = isolate(parallel ? getProjectDir(dest.project) : workdir, dest.project); }
-        catch (error) {
+        const source = parallel ? getProjectDir(dest.project) : workdir;
+        try {
+          later = laterWorktree(source);
+          const room = later ? workspaceRoom() : null;
+          if (room && !room.ok) diskWait = diskLowText(room);
+          if (!later) isolated = await isolate(source, dest.project);
+        } catch (error) {
           log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)});
           // No room for a new worktree: the task is accepted and creates its worktree itself once space is freed.
           if (error?.code === 'DISK_LOW') diskWait = error.message;
         }
       }
-      if (isolated || diskWait) {
+      if (isolated || diskWait || later) {
         workdir = isolated || (parallel ? getProjectDir(dest.project) : workdir);
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
         // A fresh session in its own folder, not a continuation of the busy one.
         conv = null;
         target = null;
         parallelSession = parallel;
-        log({event:'orchestra.worktree', project:dest.project, workdir, parallel});
+        log({event:'orchestra.worktree', project:dest.project, workdir, parallel, ...(later ? { later } : {})});
       } else if (!parallel || workspaceBusy(key, workdir)) {
         throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
       }
@@ -338,7 +347,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
-      workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait ? { needsWorktree:true } : {}),
+      workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait || later ? { needsWorktree:true } : {}),
       orchestra:{ ...meta, target, delivery },
     });
     // Tell the leader the task went to a new parallel session, not the busy one it addressed.

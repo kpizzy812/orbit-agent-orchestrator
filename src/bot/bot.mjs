@@ -96,7 +96,7 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
 import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
@@ -2403,6 +2403,13 @@ const DISK_POLL_MS = 5000;
 
 const managedWorktree = (dir) => { try { return dir.startsWith(fs.realpathSync(worktreesRoot()) + path.sep); } catch { return false; } };
 
+// The folder of a branch the owner picked. Git may need minutes for it: the chat must not switch if it has moved on meanwhile.
+async function openBranch(ctx, branch, createNew = false) {
+  const dir = await selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, branch, createNew);
+  if (getCtx(ctx.chatId, ctx.threadId).projectKey !== ctx.projectKey) throw new Error(t('⚠️ The project changed. Open /branch again.'));
+  return dir;
+}
+
 // Folders some running, waiting or paused work will come back to.
 function worktreesInUse() {
   const inUse = new Set([...(orchestra.workspaces?.() || []), ...remoteHosts.pendingDirs()]); // pending: work still on another host
@@ -2550,7 +2557,16 @@ async function taskWorkspace(task, base, starting, ownsStart) {
         delete state.reclaimedWorktrees?.[task.workdir];
         console.log(`Worktree restored: ${dir}`);
       } else {
-        task.workdir = createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey) || task.workdir;
+        const dir = await createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey, {
+          cancelled: () => !ownsStart() || drainingForRestart,
+          onProgress: (percent) => { starting.latestAction = t('Preparing a working copy: {percent}%', { percent }); },
+        });
+        if (!ownsStart() || (!dir && drainingForRestart)) { // stopped or restarting while git worked
+          if (dir) noteFinishedWorktree(task.projectKey, dir);
+          else if (ownsStart()) startingJobs.delete(task.jobKey); // state.jobs keeps the task
+          return null;
+        }
+        task.workdir = dir || task.workdir;
         delete task.needsWorktree;
       }
     } catch (err) { if (err.code === 'DISK_LOW') continue; throw err; }
@@ -2563,6 +2579,9 @@ async function taskWorkspace(task, base, starting, ownsStart) {
 }
 
 const sweepSafely = () => sweepManagedWorktrees().catch((err) => console.error('Worktree sweep failed:', err.message));
+// Copies a crash or a restart left half-made: they look like worktrees with every file deleted, so the sweep would keep them.
+discardUnfinishedWorktrees().then((dirs) => { for (const dir of dirs) console.log(`Unfinished worktree removed: ${dir}`); })
+  .catch((err) => console.error('Unfinished worktrees:', err.message));
 setTimeout(sweepSafely, 15000).unref();
 setInterval(sweepSafely, 30 * 60e3).unref();
 setInterval(collectWorktrees, 2 * 60e3).unref();
@@ -2734,7 +2753,7 @@ async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {
   let worktreeError = null;
   if (opts.isTemp) {
     try {
-      ownedWorktree = createTopicWorktree(
+      ownedWorktree = await createTopicWorktree(
         registeredWorktree(getProjectDir(projectKey), opts.workdir) || getProjectDir(projectKey),
         PROJECTS_DIR, projectKey
       );
@@ -5283,7 +5302,7 @@ async function handleCallback(cq) {
     try {
       const before = isBranch ? new Set(worktreeList(base).map((tree) => tree.dir)) : null;
       const dir = isBranch
-        ? selectBranch(base, PROJECTS_DIR, ctx.projectKey, choices[index], false)
+        ? await openBranch(ctx, choices[index])
         : choices[index].dir;
       setCtxWorkdir(ctx, dir, isBranch && !before.has(dir));
       setCtxConv(ctx, null);
@@ -6364,7 +6383,7 @@ async function handleMessage(msg) {
       return;
     }
     try {
-      const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, cmdArg, cmd === '/worktree');
+      const dir = await openBranch(ctx, cmdArg, cmd === '/worktree');
       setCtxWorkdir(ctx, dir, cmd === '/worktree');
       setCtxConv(ctx, null);
       await tgSend(chatId, threadId, t('🌿 Selected <code>{branch}</code>\n📁 <code>{folder}</code>\n💬 New chat for this working folder.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
@@ -6726,7 +6745,7 @@ async function handleMessage(msg) {
         return;
       }
       try {
-        const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, rawText, true);
+        const dir = await openBranch(ctx, rawText, true);
         setCtxWorkdir(ctx, dir, true);
         setCtxConv(ctx, null);
         await tgSend(chatId, threadId, t('✅ Branch <code>{branch}</code> created in a separate worktree:\n<code>{folder}</code>\nThe new chat will work here.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
@@ -7262,14 +7281,14 @@ const tmaApi = {
     if (!branches.some((b) => b.current) && current && !current.startsWith('detached')) branches.unshift({ name: current, current: true, open: true });
     return { git: true, project, current, branches };
   },
-  checkout({ project, branch, create }) {
+  async checkout({ project, branch, create }) {
     if (typeof branch !== 'string' || !branch) throw Object.assign(new Error('branch required'), { status: 400 });
     if (project !== undefined) tmaApi.select({ project });
     const ctx = getCtx(OWNER_ID, 0);
     const base = getProjectDir(ctx.projectKey);
     try {
       const before = new Set(worktreeList(base).map((tree) => tree.dir));
-      const dir = selectBranch(base, PROJECTS_DIR, ctx.projectKey, branch, Boolean(create));
+      const dir = await openBranch(ctx, branch, Boolean(create));
       setCtxWorkdir(ctx, dir, !before.has(dir));
       setCtxConv(getCtx(OWNER_ID, 0), null); // agent sessions are bound to the working directory
     } catch (err) {

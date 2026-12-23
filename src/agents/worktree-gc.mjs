@@ -9,7 +9,7 @@ import { t } from '../i18n.mjs';
 import { git as safeGit } from './safe-git.mjs';
 import { AUTO_TOPIC_BRANCH } from '../brand.mjs';
 import {
-  assertDiskRoom, branchSlug, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
+  assertDiskRoom, branchSlug, inWorktreeLine, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
   worktreeList, worktreesRoot,
 } from './git-workspaces.mjs';
 
@@ -133,11 +133,11 @@ export function restoreWorktree(base, dir, { branch = null, head = null }) {
     assertDiskRoom();
     const named = Boolean(branch) && !branch.startsWith('(');
     const exists = named && await git(base, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`]).then(() => true, () => false);
-    const add = async (...args) => {
+    const add = (...args) => inWorktreeLine(async () => {
       const [first, ...inside] = worktreeAddPlan(base, args);
       await git(base, first, 10 * MIN);
       for (const command of inside) await git(dir, command, 10 * MIN);
-    };
+    });
     try {
       await fsp.mkdir(path.dirname(dir), { recursive: true, mode: 0o700 });
       await git(base, ['worktree', 'prune']);

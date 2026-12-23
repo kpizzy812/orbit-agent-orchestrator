@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
-import { gitSync } from './safe-git.mjs';
+import { git as gitAsync, gitProgress, gitSync } from './safe-git.mjs';
 import { sparseExcludes } from '../bot/project-config.mjs';
 import { TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
 
@@ -136,17 +136,95 @@ export const branchSlug = (branch) => branch.replace(/[^a-zA-Z0-9._-]/g, '-').sl
  * `git worktree add` honouring the project's sparse list: [add arguments, ...commands to run inside the new folder].
  * The config is read from the main copy, never from the branch being checked out. The main copy keeps all its files.
  */
-export function worktreeAddPlan(base, args) {
+export function worktreeAddPlan(base, args, progress = false) {
   const excludes = sparseExcludes(worktreeList(base)[0]?.dir);
-  if (!excludes.length) return [['worktree', 'add', ...args]];
+  const fill = progress ? ['checkout', '--force', '--progress'] : ['reset', '--hard', '--quiet'];
+  if (!excludes.length && !progress) return [['worktree', 'add', ...args]];
   return [['worktree', 'add', '--no-checkout', ...args],
-    ['sparse-checkout', 'set', '--no-cone', '/*', ...excludes.map((p) => `!/${p}`)], ['reset', '--hard', '--quiet']];
+    ...(excludes.length ? [['sparse-checkout', 'set', '--no-cone', '/*', ...excludes.map((p) => `!/${p}`)]] : []), fill];
 }
-function addWorktree(base, target, args) {
-  const [add, ...inside] = worktreeAddPlan(base, args);
-  git(base, add, 30000);
-  for (const command of inside) git(target, command, 120000);
+
+// ---- making a worktree ----
+// A project of thousands of files takes minutes on a busy disk, and several sessions ask at once. So: one at a time, off the
+// bot's event loop, for as long as git makes progress; a failed or stalled attempt is cleaned up and made once more.
+const MAKE_ATTEMPTS = 2;
+let line = Promise.resolve();
+/** Heavy disk work on worktrees runs one after another. */
+export function inWorktreeLine(work) {
+  const job = line.then(work);
+  line = job.catch(() => {});
+  return job;
 }
+
+// A note about every worktree in the making, written before git starts: after a crash it tells an unfinished copy
+// (which looks like one with every file deleted) from a copy with work in it.
+const notesDir = () => path.join(worktreesRoot(), '.creating');
+const noteFile = (target) => path.join(notesDir(), `${path.basename(path.dirname(target))}--${path.basename(target)}.json`);
+
+/** Removes a copy that was never finished: folder, git's record, and the new branch if nothing was committed to it. */
+async function discardWorktree({ base, target, branch = null, head = null }) {
+  const root = path.resolve(worktreesRoot());
+  if (!path.resolve(target).startsWith(root + path.sep)) return;
+  await gitAsync(base, ['worktree', 'remove', '--force', '--force', target], { timeout: 10 * 60_000 }).catch(() => {});
+  await fs.promises.rm(target, { recursive: true, force: true });
+  await gitAsync(base, ['worktree', 'prune'], { timeout: 60_000 }).catch(() => {});
+  if (branch && head) await gitAsync(base, ['update-ref', '-d', `refs/heads/${branch}`, head], { timeout: 60_000 }).catch(() => {});
+}
+
+const alivePid = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
+/** Copies left unfinished by a process that is gone. Called once at startup, before any task runs. */
+export async function discardUnfinishedWorktrees() {
+  const removed = [];
+  let names = [];
+  try { names = fs.readdirSync(notesDir()); } catch {}
+  for (const name of names.filter((n) => n.endsWith('.json'))) {
+    const file = path.join(notesDir(), name);
+    let note = null;
+    try { note = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    if (note?.pid && note.pid !== process.pid && alivePid(note.pid)) continue; // another bot of this user is making it
+    if (note?.pid === process.pid && making.has(note.target)) continue;
+    if (note?.base && note.target) { await inWorktreeLine(() => discardWorktree(note)); removed.push(note.target); }
+    await fs.promises.rm(file, { force: true });
+  }
+  return removed;
+}
+
+const making = new Set();
+// branch: the new branch to create at `start`; without it `start` is an existing branch to check out.
+async function makeWorktree(base, projectKey, { branch = null, start, cancelled = () => false, onProgress = () => {}, stallMs = 120_000, gitBin } = {}) {
+  let failure;
+  for (let attempt = 1; attempt <= MAKE_ATTEMPTS; attempt++) {
+    if (cancelled()) return null;
+    assertDiskRoom();
+    const target = worktreeDestination(projectKey, branch || start);
+    const head = (await gitAsync(base, ['rev-parse', '--verify', `${branch ? start : `refs/heads/${start}`}^{commit}`], { timeout: 60_000 })).trim();
+    const note = { pid: process.pid, base, target, ...(branch ? { branch, head } : {}) };
+    making.add(target);
+    try {
+      fs.mkdirSync(notesDir(), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(noteFile(target), JSON.stringify(note), { mode: 0o600 });
+      const watch = { stallMs: stallMs * attempt, onProgress, ...(gitBin ? { bin: gitBin } : {}) };
+      const [add, ...inside] = worktreeAddPlan(base, branch ? ['-b', branch, target, head] : [target, start], true);
+      await gitProgress(base, add, watch);
+      for (const command of inside) await gitProgress(target, command, watch);
+      fs.rmSync(noteFile(target), { force: true });
+      return fs.realpathSync(target);
+    } catch (err) {
+      failure = err;
+      console.error(JSON.stringify({ event: 'worktree.make_failed', project: projectKey, attempt, stalled: Boolean(err.stalled), error: gitReason(err) }));
+      await discardWorktree(note);
+      fs.rmSync(noteFile(target), { force: true });
+    } finally { making.delete(target); }
+  }
+  assertDiskRoom(); // the disk filled up while files were written: the task waits for room instead of failing
+  throw failure;
+}
+// Git redraws its progress in one line: real messages are shown, a percentage only when there is nothing else.
+const gitReason = (err) => {
+  const lines = String(err.stderr || err.message).split(/[\r\n]+/).map((l) => l.trim()).filter(Boolean);
+  const said = lines.filter((l) => !/\d%/.test(l) && !/^Preparing worktree/.test(l));
+  return [...said.slice(-3), ...(err.stalled || !said.length ? [lines.filter((l) => /\d%/.test(l)).at(-1), err.message] : [])].filter(Boolean).join(' · ').slice(-500);
+};
 
 export function headCommit(dir) {
   try { return git(dir, ['rev-parse', '--verify', 'HEAD']); } catch { return null; }
@@ -179,16 +257,15 @@ export function assertDiskRoom(options) {
   if (!room.ok) throw Object.assign(new Error(diskLowText(room)), { code: 'DISK_LOW', room });
 }
 
-export function createTopicWorktree(base, _projectsDir, projectKey) {
+/** A new branch in its own worktree. Null when the project is not a git repository or the caller gave up while waiting in line. */
+export async function createTopicWorktree(base, _projectsDir, projectKey, options = {}) {
   if (!worktreeList(base).length) return null;
   assertDiskRoom();
   const branch = `${TOPIC_BRANCH_PREFIX}${randomBytes(8).toString('hex')}`;
-  const target = worktreeDestination(projectKey, branch);
-  try {
-    addWorktree(base, target, ['-b', branch, target, 'HEAD']);
-    return fs.realpathSync(target);
-  } catch (err) {
-    throw new Error(t('Could not create the topic worktree: {error}', { error: String(err.stderr || err.message).trim().slice(-500) }));
+  try { return await inWorktreeLine(() => makeWorktree(base, projectKey, { ...options, branch, start: 'HEAD' })); }
+  catch (err) {
+    if (err.code === 'DISK_LOW') throw err;
+    throw new Error(t('Could not create the topic worktree: {error}', { error: gitReason(err) }));
   }
 }
 
@@ -233,7 +310,7 @@ export function removeTopicWorktree(base, dir) {
   }
 }
 
-export function selectBranch(base, _projectsDir, projectKey, branch, createNew = false) {
+export async function selectBranch(base, _projectsDir, projectKey, branch, createNew = false) {
   validBranch(base, branch);
   const listed = worktreeList(base).find((item) => item.branch === branch);
   if (listed) {
@@ -244,17 +321,12 @@ export function selectBranch(base, _projectsDir, projectKey, branch, createNew =
   if (createNew && exists) throw new Error(t('That branch already exists. Pick it from the list.'));
   if (!createNew && !exists) throw new Error(t('Branch not found. For a new branch choose "New branch + worktree".'));
   assertDiskRoom();
-  const target = worktreeDestination(projectKey, branch);
   try {
-    if (createNew) {
-      git(base, ['fetch', 'origin', 'main'], 30000);
-      addWorktree(base, target, ['-b', branch, target, 'origin/main']);
-    } else {
-      addWorktree(base, target, [target, branch]);
-    }
-    return fs.realpathSync(target);
+    if (createNew) await gitAsync(base, ['fetch', 'origin', 'main'], { timeout: 60_000 });
+    return await inWorktreeLine(() => makeWorktree(base, projectKey, createNew ? { branch, start: 'origin/main' } : { start: branch }));
   } catch (err) {
-    throw new Error(t('Could not create the worktree: {error}', { error: String(err.stderr || err.message).trim().slice(-500) }));
+    if (err.code === 'DISK_LOW') throw err;
+    throw new Error(t('Could not create the worktree: {error}', { error: gitReason(err) }));
   }
 }
 

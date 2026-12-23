@@ -3,6 +3,19 @@
 ORBIT can run Claude sessions on other Linux machines when its own server is busy. The design and its limits are in
 [specs/multi-host.md](specs/multi-host.md). The feature is off until `ORBIT_HOSTS` and `ORBIT_REMOTE_PROJECTS` are set.
 
+## Root ssh login without a new account
+
+If the server already reaches the host as root, set `ORBIT_HOST_<ID>_RUN_AS` to a free uid and `_ROOT` to a new absolute
+folder. No account is created. Every operation runs under that uid in its own mount namespace, where the folders of
+`_HIDE` (default `/root,/home,/data,/srv,/opt,/mnt,/media`) are empty; other processes of the host see no change. Network
+services of the host, including those on localhost, stay reachable.
+
+```bash
+ORBIT_HOST_ALPHA_ROOT=/var/lib/orbit-runner
+ORBIT_HOST_ALPHA_RUN_AS=61234
+ORBIT_HOST_ALPHA_HEAVY_CPUS=4           # cores of one heavy session (default: CPUS)
+```
+
 ## Prepare a host
 
 Do this once per host, as its administrator. Everything lives in the home folder of a separate user; no service is installed.
@@ -50,7 +63,7 @@ CLAUDE_CODE_OAUTH_TOKEN=...             # from `claude setup-token`; accounts wi
 
 ```bash
 node scripts/hosts.mjs check            # read-only
-node scripts/hosts.mjs install alpha    # copies this server's claude binary into the runner folder
+node scripts/hosts.mjs install alpha    # claude and node into the runner folder
 ```
 
 Restart the bot. `/status` lists the hosts with their load and the reason when one takes no work; a running session shows

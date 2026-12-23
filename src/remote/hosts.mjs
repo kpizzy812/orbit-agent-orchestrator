@@ -16,6 +16,8 @@ const NUMBERS = { // suffix: [field, default, min, max, integer]
   MAX_LOAD: ['maxLoad', 0.7, 0.05, 8, false],
   MIN_FREE_MB: ['minFreeMb', 4096, 256, 4_194_304, true],
   MAX_HOURS: ['maxHours', 12, 1, 168, true],
+  HEAVY_CPUS: ['heavyCpus', 0, 0, 512, true], // 0 = the same as CPUS
+  RUN_AS: ['runAs', 0, 0, 999_999_999, true],  // uid for sessions when the ssh user is root; 0 = as the ssh user
 };
 
 // Returns { hosts, projects, errors }. A host with a wrong value is left out instead of running with a guess.
@@ -35,6 +37,11 @@ export function parseHosts(env = {}) {
       const n = raw ? Number(raw) : fallback;
       if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n))) errors.push(`${hostKey(id, suffix)}: ${min}-${max} expected`);
       host[field] = n;
+    }
+    host.hide = list(env[hostKey(id, 'HIDE')] ?? '/root,/home,/data,/srv,/opt,/mnt,/media');
+    if (host.hide.some(d => !/^(?:\/[\w.-]+)+$/.test(d))) errors.push(`${hostKey(id, 'HIDE')}: absolute folders expected`);
+    if (host.runAs && (host.runAs < 1000 || !host.root.startsWith('/') || host.hide.some(d => `${host.root}/`.startsWith(`${d}/`)))) {
+      errors.push(`${hostKey(id, 'RUN_AS')}: needs a uid from 1000 and an absolute ROOT outside HIDE`);
     }
     if (errors.length === before) hosts.push(host);
   }

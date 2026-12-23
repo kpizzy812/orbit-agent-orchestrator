@@ -18,7 +18,8 @@ work fits, although other machines of the owner stand idle.
 3. **Nothing resident on a host.** `runner/session-host.sh` is sent with every SSH call (no version drift, no daemon).
    The host needs `bash`, `git`, `python3`, coreutils/util-linux and the `claude` binary in the runner folder. No Node.
 4. **Local is always the fallback.** Any failure before the agent starts means the task runs on the master.
-5. **Never as root.** A host whose SSH user is uid 0 is refused: agents run without permission prompts.
+5. **Never as root.** A root SSH login is refused unless `RUN_AS` names a uid: then every operation drops to it, with the
+   folders of `HIDE` mounted empty in a private mount namespace.
 
 ## 3. Registry (`.env`)
 

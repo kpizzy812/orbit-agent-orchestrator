@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Extra machines for agent sessions (docs/specs/multi-host.md).
 //   node scripts/hosts.mjs [check]          read-only: load, disk, what is missing
-//   node scripts/hosts.mjs install <id>     copy this machine's claude binary into the runner folder of the host
+//   node scripts/hosts.mjs install <id>     claude (a copy of this machine's binary) and node into the runner folder
 // Nothing else is written there, and no token is copied: it is sent with each run.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -30,6 +30,7 @@ async function check(only) {
 if (cmd === 'check') await check();
 else if (cmd === 'install' && config.hosts.some(h => h.id === id)) {
   const host = config.hosts.find(h => h.id === id), probe = await service.probe(host);
+  // A new folder has no claude yet; with RUN_AS the probe already reports the session uid.
   if (!probe || !(probe.uid > 0)) { console.error(`${id}: ${probe ? 'the ssh user is root; use a separate user' : 'unreachable'}`); process.exit(1); }
   const bin = findBinary(env.CLAUDE_BIN || 'claude');
   if (!bin) { console.error('claude is not installed on this machine'); process.exit(1); }
@@ -38,6 +39,8 @@ else if (cmd === 'install' && config.hosts.some(h => h.id === id)) {
   fs.createReadStream(fs.realpathSync(bin)).pipe(child.stdin);
   const code = await new Promise(done => { child.once('close', done); child.once('error', () => done(1)); });
   if (code) process.exit(code);
+  const node = spawn(sshBin, [...sshArgs(host), remoteCommand(host, 'node', [process.version])], { stdio: ['ignore', 'inherit', 'inherit'] });
+  if (await new Promise(done => { node.once('close', done); node.once('error', () => done(1)); })) process.exit(1);
   await service.probe(host, { fresh: true });
   await check(id);
 } else { console.error('usage: hosts.mjs [check] | install <id>'); process.exitCode = 2; }

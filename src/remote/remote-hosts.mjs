@@ -42,7 +42,8 @@ export function sshArgs(host, extra = []) {
     '-o', 'ForwardAgent=no', '-o', 'ForwardX11=no', '-o', 'PermitLocalCommand=no', '-o', 'ControlMaster=no', '-o', 'ControlPath=none', ...extra, host.ssh];
 }
 export function remoteCommand(host, op, args = [], script = fs.readFileSync(appPath('runner', 'session-host.sh'), 'utf8')) {
-  return ['bash', '-c', script, 'orbit-host', op, host.root, ...args].map(quote).join(' ');
+  const drop = host.runAs ? ['env', `ORBIT_RUN_AS=${host.runAs}`, `ORBIT_HIDE=${host.hide.join(':')}`] : [];
+  return [...drop, 'bash', '-c', script, 'orbit-host', op, host.root, ...args].map(quote).join(' ');
 }
 
 // stdin of the CLI, one JSON message per line, framed so that "end of input" differs from "the link is gone".
@@ -126,7 +127,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     if (!answer.snapshot) return null;
     const host = hosts.get(ws.host);
     const result = await sync.receive({ cwd: ws.cwd, key, url: urlOf(host, `${ws.root}/work/${key}`), env: gitEnv,
-      sent: ws.sent, sentBranch: ws.branch, snap: answer.snapshot, branch: answer.branch || '' });
+      pack: remoteCommand(host, 'git', ['git-upload-pack']), sent: ws.sent, sentBranch: ws.branch, snap: answer.snapshot, branch: answer.branch || '' });
     ws.sent = answer.snapshot;
     if (answer.branch) ws.branch = answer.branch;
     return result;
@@ -245,7 +246,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
         }
         const [snap, branch, name, email] = await Promise.all([sync.snapshot(cwd), sync.currentBranch(cwd),
           sync.git(cwd, ['config', 'user.name']).catch(() => ''), sync.git(cwd, ['config', 'user.email']).catch(() => '')]);
-        await sync.send({ cwd, key, snap, url: urlOf(host, `${root}/repos/${repoName}.git`), env: gitEnv });
+        await sync.send({ cwd, key, snap, url: urlOf(host, `${root}/repos/${repoName}.git`), env: gitEnv, pack: remoteCommand(host, 'git', ['git-receive-pack']) });
         await call(host, 'prepare', [repoName, key, branch, snap, name, email], { timeout: 300_000 });
         ws = s.workspaces[key] = { host: host.id, cwd, repo, project, root, branch, sent: snap, pending: false };
         save();
@@ -255,11 +256,11 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       log(`Remote host ${host.id}: the session stays here: ${error.brief || error.message}`);
       return stay({ [host.id]: 'start failed' });
     }
-    return { notices, placement: createPlacement({ host, job, key, cwd, project, root, release }) };
+    return { notices, placement: createPlacement({ host, job, key, cwd, project, root, release, cores: heavy && host.heavyCpus || host.cpus }) };
   }
 
-  function createPlacement({ host, job, key, cwd, root, release }) {
-    const remoteCwd = `${root}/work/${key}`, remoteSocket = `${root}/run/${job}/b.sock`;
+  function createPlacement({ host, job, key, cwd, root, release, cores }) {
+    const remoteCwd = `${root}/work/${key}`, remoteSocket = host.runAs ? `${root}/sock/${job}.sock` : `${root}/run/${job}/b.sock`;
     let bridgeServer = null, socketDir = null, started = false;
     const cleanup = () => { bridgeServer?.close(); bridgeServer = null; if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true }); socketDir = null; };
     return {
@@ -277,7 +278,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
           bridgeServer = serveBridge(socket, env, cwd);
           await bridgeServer.listening;
           child = spawnImpl(sshBin, [...sshArgs(host, ['-o', 'ExitOnForwardFailure=yes', '-R', `${remoteSocket}:${socket}`]),
-            remoteCommand(host, 'run', [key, job, String(host.cpus), String(host.maxHours)])], { detached, stdio: ['pipe', 'pipe', 'pipe'], cwd: dataDir });
+            remoteCommand(host, 'run', [key, job, String(cores), String(host.maxHours)])], { detached, stdio: ['pipe', 'pipe', 'pipe'], cwd: dataDir });
           const errors = [];
           const keepError = d => { if (errors.length < 20) errors.push(d); };
           child.stderr.on('data', keepError);

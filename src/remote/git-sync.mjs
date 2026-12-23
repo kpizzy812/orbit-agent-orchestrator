@@ -61,20 +61,20 @@ export async function blocker(cwd) {
 
 const refs = key => ({ sync: `refs/orbit/sync/${key}`, out: `refs/orbit/out/${key}`, heads: `refs/orbit/heads/${key}/` });
 
-export async function send({ cwd, key, url, env, snap }) {
+export async function send({ cwd, key, url, env, snap, pack }) {
   await git(cwd, ['update-ref', refs(key).sync, snap]); // keeps the sent state from being garbage-collected
   const main = (await quiet(cwd, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'])) ||
     (await quiet(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/remotes/origin/main', 'refs/remotes/origin/master']));
-  await git(cwd, ['push', '-q', '--no-verify', url, `+${snap}:refs/orbit/in/${key}`, ...(main ? [`+${main}:${main}`] : [])], { env, timeout: 10 * 60_000 });
+  await git(cwd, ['push', '-q', '--no-verify', ...(pack ? [`--receive-pack=${pack}`] : []), url, `+${snap}:refs/orbit/in/${key}`, ...(main ? [`+${main}:${main}`] : [])], { env, timeout: 10 * 60_000 });
 }
 
 // Brings the state `snap` (on `branch`) from the host into the worktree. `sent` is what the host started from.
 // Returns { changed, conflict, skipped }: conflict is the branch that keeps a result which could not be applied.
-export async function receive({ cwd, key, url, env, sent, sentBranch, snap, branch }) {
+export async function receive({ cwd, key, url, env, sent, sentBranch, snap, branch, pack }) {
   if (!SHA.test(snap) || (branch && !BRANCH.test(branch))) throw new Error('unexpected answer of the host');
   const ref = refs(key);
   for (const old of (await quiet(cwd, ['for-each-ref', '--format=%(refname)', ref.heads])).split('\n').filter(Boolean)) await git(cwd, ['update-ref', '-d', old]);
-  await git(cwd, ['-c', 'transfer.fsckObjects=true', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', url,
+  await git(cwd, ['-c', 'transfer.fsckObjects=true', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', 'fetch', '-q', '--no-tags', '--no-write-fetch-head', ...(pack ? [`--upload-pack=${pack}`] : []), url,
     `+refs/orbit/out/state:${ref.out}`, `+refs/heads/*:${ref.heads}*`], { env, timeout: 10 * 60_000 });
   if (await git(cwd, ['rev-parse', ref.out]) !== snap) throw new Error('the host state changed during the transfer');
   const head = await git(cwd, ['rev-parse', `${snap}^`]);

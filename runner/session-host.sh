@@ -9,6 +9,29 @@ op=${1:-} root=${2:-}
 shift 2 || exit 64
 case $root in /*) ;; *) root=$HOME/$root ;; esac
 
+# ssh login is root and the registry names a uid: everything runs under that uid (no account is needed), in a mount
+# namespace of its own where the folders of ORBIT_HIDE are empty. Nothing on the host changes for other processes.
+uid=${ORBIT_RUN_AS:-}
+if [ -n "$uid" ] && [ "$(id -u)" = 0 ]; then
+  [[ $uid =~ ^[1-9][0-9]{3,8}$ ]] || { echo "orbit-host: bad uid" >&2; exit 64; }
+  cd / || exit 70
+  if [ "$op" = install ] || [ "$op" = open ]; then
+    mkdir -p "$root" && chmod 755 "$root" && install -d -m 700 -o "$uid" -g "$uid" "$root"/{repos,work,run,locks,claude,bin,home} \
+      && install -d -m 711 "$root/sock" || exit 70
+    find "$root/sock" -mindepth 1 -mtime +2 -delete
+  fi
+  if [ "$op" = run ] && [[ ${2:-} =~ ^[A-Za-z0-9]+$ ]]; then # sshd made the forwarded socket for root
+    for _ in 1 2 3 4 5 6 7 8 9 10; do [ -S "$root/sock/$2.sock" ] && break; sleep 0.3; done
+    chown -h "$uid" "$root/sock/$2.sock" || exit 70
+  fi
+  exec env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C unshare -m --propagation private bash -c '
+    uid=$1 home=$2 hide=$3; shift 3
+    IFS=: read -ra dirs <<<"$hide"
+    for d in "${dirs[@]}"; do [ ! -d "$d" ] || mount -t tmpfs -o ro,mode=755,size=4k none "$d" || exit 70; done
+    exec setpriv --reuid="$uid" --regid="$uid" --clear-groups env HOME="$home" bash -c "$@"
+  ' orbit-drop "$uid" "$root/home" "${ORBIT_HIDE:-}" "$BASH_EXECUTION_STRING" orbit-host "$op" "$root" "$@"
+fi
+
 die() { printf 'orbit-host: %s\n' "$1" >&2; exit "${2:-70}"; }
 name_ok() { [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,63}$ ]] || die "bad name" 64; }
 
@@ -49,7 +72,7 @@ probe)
   # Read-only: creates nothing.
   printf 'uid=%s\ncores=%s\nload=%s\n' "$(id -u)" "$(nproc)" "$(cut -d' ' -f1 /proc/loadavg)"
   awk '/^MemAvailable:/ {printf "memMb=%d\n", $2/1024}' /proc/meminfo
-  at=$root; [ -d "$at" ] || at=$HOME
+  at=$root; [ -d "$at" ] || at=/
   df -Pk "$at" | awk 'NR==2 {printf "diskPct=%d\ndiskFreeMb=%d\n", $5, $4/1024}'
   missing=
   for c in git python3 flock taskset timeout setsid mkfifo base64; do command -v "$c" >/dev/null || missing="$missing $c"; done
@@ -155,6 +178,21 @@ file) # <key> <path inside the checkout>
   case $f in "$wt"/*) ;; *) exit 77 ;; esac
   [ -f "$f" ] && [ "$(stat -c %s "$f")" -le $((45 * 1024 * 1024)) ] || exit 77
   cat -- "$f" ;;
+
+git) # <git-receive-pack|git-upload-pack> <repository>: transport of the master, under the same restrictions
+  case $1 in git-receive-pack|git-upload-pack) exec "$1" "$2" ;; esac
+  die "unknown operation" 64 ;;
+
+node) # <version>: official build into the runner folder, checked against the published sha256
+  [[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "bad version" 64
+  [ "$("$root/bin/node" -v 2>/dev/null)" = "$1" ] && { echo "node $1"; exit 0; }
+  dist=https://nodejs.org/dist/$1 file=node-$1-linux-x64.tar.xz
+  tmp=$(mktemp -d "$root/home/node.XXXXXX") && cd "$tmp" || die "cannot write to the runner folder"
+  curl -fsS -O "$dist/$file" -O "$dist/SHASUMS256.txt" && grep " $file\$" SHASUMS256.txt | sha256sum -c --quiet \
+    && mkdir node && tar -xJf "$file" -C node --strip-components=1 || die "node was not downloaded"
+  mkdir -p "$root/bin" && rm -rf -- "${root:?}/bin/node-dist" && mv node "$root/bin/node-dist" && cd / && rm -rf -- "$tmp"
+  for t in node npm npx corepack; do ln -sfn "node-dist/bin/$t" "$root/bin/$t"; done
+  echo "node $("$root/bin/node" -v)" ;;
 
 install) # stdin: the claude binary
   mkdir -p "$root/bin" && tmp=$(mktemp "$root/bin/.claude.XXXXXX") || die "cannot write to the runner folder"

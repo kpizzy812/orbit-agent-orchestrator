@@ -30,6 +30,15 @@ test('registry: defaults, limits and refusal of unsafe values', () => {
   }
 });
 
+test('registry: a run-as uid needs a folder the session can still see', () => {
+  const env = extra => ({ ORBIT_HOSTS: 'a', ORBIT_HOST_A_RUN_AS: '61234', ...extra });
+  const ok = parseHosts(env({ ORBIT_HOST_A_ROOT: '/var/lib/orbit-runner', ORBIT_HOST_A_HEAVY_CPUS: '4' }));
+  assert.deepEqual(ok.errors, []);
+  assert.equal(ok.hosts[0].heavyCpus, 4);
+  assert.ok(ok.hosts[0].hide.includes('/data'));
+  for (const extra of [{}, { ORBIT_HOST_A_ROOT: '/data/runner' }, { ORBIT_HOST_A_ROOT: '/var/lib/r', ORBIT_HOST_A_RUN_AS: '5' }]) assert.equal(parseHosts(env(extra)).hosts.length, 0);
+});
+
 test('scheduler: limits, headroom for heavy tasks, least loaded host, the master as fallback', () => {
   const [a, b] = parseHosts({ ORBIT_HOSTS: 'a,b' }).hosts;
   const free = { uid: 1000, cores: 16, load: 2, memMb: 32000, diskPct: 40, missing: '' };

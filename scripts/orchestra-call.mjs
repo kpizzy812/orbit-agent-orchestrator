@@ -12,6 +12,7 @@ const orchestra = JSON.parse(input);
 if (input.length > 16000 && orchestra.action !== 'publish_post') throw Error('Input too long');
 if (Object.hasOwn(orchestra,'approval') && (!['send','delegate'].includes(orchestra.action) ||
     typeof orchestra.approval !== 'string' || !orchestra.approval.trim() || orchestra.approval.length > 240)) throw Error('Invalid approval');
+if (Object.hasOwn(orchestra,'scope') && (!['send','delegate'].includes(orchestra.action) || !['logs','db-copy','backups'].includes(orchestra.scope))) throw Error('Invalid scope');
 if (Object.hasOwn(orchestra,'effort')) {
   if (orchestra.action !== 'delegate') throw Error('effort requires delegate');
   validateDelegateEffort(orchestra.agent,orchestra.effort);

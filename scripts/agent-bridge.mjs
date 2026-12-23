@@ -23,6 +23,7 @@ function orchestraTool(action, description, properties = {}, required = Object.k
     inputSchema:{type:'object', properties, required, additionalProperties:false}};
 }
 const approval = {...string, maxLength:240, description:'Leader only. Exact operation to confirm in Telegram before dispatch.'};
+const scope = {type:'string', enum:['logs','db-copy','backups'], description:'Leader only. An owner-granted read-only scope for the destination project instead of approval for reading; never for writes, push, merge or deploy.'};
 const postChannel = configuredPostChannel();
 const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000}, depositImpact:{...number,minimum:0},
   agent:string, session:target, dependsOn:{type:'array',items:string,maxItems:12} };
@@ -40,15 +41,16 @@ const orchestraTools = [
     photo:{...string,description:'Absolute path to JPEG or PNG inside a project, up to 10 MB.'},
   }, ['text']),
   orchestraTool('approval', 'Verify Telegram owner approval for this task only; null means none.'),
+  orchestraTool('scope', 'Verify an owner-granted read-only scope for this task; null means none. A scope is never an approval for writes, push, merge, deploy or messages.'),
   orchestraTool('metrics', 'Read-only, leader only: Core portfolio or detailed money, funnel, retention and anomaly metrics for one project.', {project:{...string,maxLength:63}}, []),
   orchestraTool('metrics_journal', 'Read-only, leader only: up to three feature-launch before/after comparisons (24h and 7d). Use offset for the next page.', {project:{...string,maxLength:63},decisionId:number,offset:number}, []),
   orchestraTool('sessions', 'List available sessions and their IDs.'),
   orchestraTool('send', 'Send a message to another session or the orchestrator. A send to a session id always goes to that session: if it is busy, the message waits in its queue. For a new independent task use delegate; newSession:true is only for the rare case of a new branch (own git worktree) forked from this session.', {
-    target, text:string, approval, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
+    target, text:string, approval, scope, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
     newSession:{type:'boolean', description:'Rare: true starts a NEW parallel session in its own git worktree instead of queueing in the addressed busy session. Default false: the message always goes to that session. New tasks should use delegate.'},
   }, ['target','text']),
   orchestraTool('delegate', 'Delegate a new task in a project. Omit agent for quota-aware automatic executor selection.', {
-    project:string, agent:{...string, description:'Explicit provider, or omit (or use auto) to let ORBIT choose.'}, text:string, approval,
+    project:string, agent:{...string, description:'Explicit provider, or omit (or use auto) to let ORBIT choose.'}, text:string, approval, scope,
     effort:{type:'string', enum:delegateEfforts, description:'Requires an explicit agent. Per task: low/medium/high/xhigh. Claude and agy also accept max, agy also none.'},
     model:{...string, maxLength:80, description:'Optional model id for the new session (see /model). Requires an explicit agent.'},
     visual:{type:'boolean', description:'Set true only when the task needs to reason about actual images, screenshots or video frames; not for ordinary UI code.'},

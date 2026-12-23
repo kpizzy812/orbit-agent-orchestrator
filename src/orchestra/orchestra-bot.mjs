@@ -1085,6 +1085,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
         }
         return;
       }
+      if (arg === 'scope' || arg.startsWith('scope ')) {
+        if (!here(ctx) && !privateChat) return send(t('Open scopes in the orchestrator topic or in the private chat.'));
+        return send(bus.scopes.command(arg.slice(5), owner));
+      }
       if (arg === 'topics') {
         for (const page of topicPages()) await send(page);
         return;
@@ -1129,7 +1133,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator agent {agents}
 /orchestrator peers off|project|all
 /orchestrator timers | cancel ID | audit | memory list
-/orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
+/orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }) + '\n' +
+        t('/orchestrator approvals | approvals digest | scope list | scope grant <kind> <project|*> [hours] | scope revoke <id|all>'));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
   return { ...bus, tick, digest, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };

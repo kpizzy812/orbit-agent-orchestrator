@@ -63,6 +63,10 @@ function readArtifact(scope, file) {
   } finally { fs.closeSync(fd); }
 }
 
+export function isOggOpus(bytes) {
+  return bytes.length > 64 && bytes.toString('latin1', 0, 4) === 'OggS' && bytes.subarray(0, 120).includes('OpusHead');
+}
+
 export function artifactTracker() {
   return { confirmed: new Set(), unconfirmed: 0, pending: 0 };
 }
@@ -83,9 +87,11 @@ export async function deliverArtifacts(files, scope, tracker, upload) {
     catch (error) { fail(index, 'rejected', error.code ? 'Could not open the file.' : error.message); continue; }
     const caption = typeof item.caption === 'string' ? item.caption.slice(0, 900) : '';
     const photo = /\.(png|jpe?g|webp)$/i.test(file.name) && file.bytes.length <= 9 * 1024 * 1024;
+    // A real Opus-in-Ogg file is a voice message (bubble), not an audio attachment.
+    const voice = /\.(?:ogg|oga|opus)$/i.test(file.name) && isOggOpus(file.bytes);
     let data;
     tracker.pending++;
-    try { data = await upload({ ...file, caption, photo }); }
+    try { data = await upload({ ...file, caption, photo, voice }); }
     catch { fail(index, 'unconfirmed', 'No Telegram acknowledgement; do not assume the file was delivered.', file.name); continue; }
     finally { tracker.pending--; }
     if (data?.ok === false) { fail(index, 'rejected', 'Telegram rejected the upload.', file.name); continue; }

@@ -83,11 +83,15 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   };
   const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, getProjectDir, submit, privacy, usage,
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
+    // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
+    morningSection: { open: () => digest.openSection(), bind: (id, host) => digest.bindSection(id, host), drop: id => digest.dropSection(id) },
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const digest = createApprovalDigest({ s, owner, approvals: bus.approvals, now: now ?? Date.now, save, send: tgSend, edit: editApproval,
     updateCard, enabled: () => bus.enabled() && connected(), log,
+    morningPending: () => bus.autonomy.morningPending(),
+    hostCard: id => { const a = bus.approvals.get(id); return a ? updateCard(a) : null; },
     extra: () => { const n = tickets.pending().length; return n ? [t('🎫 Ticket replies waiting: {count}. Each has its own card; they are never sent in a batch.', { count: n })] : []; } });
   // Ticket sources live outside the repo (data/tickets.json or ORBIT_TICKETS_FILE); re-read at most once a minute.
   const ticketFile = process.env.ORBIT_TICKETS_FILE || join(dir || 'data', 'tickets.json');
@@ -594,10 +598,15 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
   }
 
   // A morning digest without ready branches (with branches it rides on the review card, see approvalCard).
-  async function notifyDigest(digest) {
+  // With a track D section (night.section) the waiting approvals are part of this one message.
+  async function notifyDigest(night) {
     if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
-    const sent = await tgSend(s.chatId, s.threadId, clampLines(digestLines(digest), 3900).join('\n'),
-      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]] } }).catch(() => null);
+    const section = night.section ? digest.sectionView(night.section) : null;
+    const head = clampLines(digestLines(night), 3900 - (section ? section.text.length + 2 : 0)).join('\n');
+    const headButtons = [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]];
+    const sent = await tgSend(s.chatId, s.threadId, [head, section?.text].filter(Boolean).join('\n\n'),
+      { parse_mode: 'HTML', reply_markup: { inline_keyboard: [...(section?.buttons || []), ...headButtons] } }).catch(() => null);
+    if (sent?.message_id && section) await digest.bindSection(night.section, { chatId: s.chatId, threadId: s.threadId, messageId: sent.message_id, head, headButtons });
     return Boolean(sent?.message_id);
   }
 
@@ -879,6 +888,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
   function approvalCard(a, page = null) {
     const labels = {pending:t('Awaiting a decision'), approved:t('Confirmed'), queued:t('Confirmed, queued - it will start by itself when the folder is free'), rejected:t('Rejected'), failed:t('Not sent. Create a new request.'), expired:t('Expired'),cancelled:t('Cancelled')};
     const batch = a.kind === 'review_batch';
+    // One morning message: track D's approvals list rides on this review card; its "accept all" covers both.
+    const pendingRows = batch && a.status === 'pending' ? a.items.filter((_, i) => !a.rows?.[i]).length : 0;
+    const morning = batch && a.digest?.section ? digest.sectionView(a.digest.section, { extraReady: pendingRows }) : null;
     const problem = a.error || (a.status === 'failed' ? t('Unknown error') : '');
     const lines = batch ? [] : [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
       t('Project: <code>{project}</code> · {agent}', { project: html(a.project), agent: html(a.agent) }),
@@ -905,8 +917,9 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const reviewRows = a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
         Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`]))));
       // The digest shares one Telegram message (4096) with the exact review rows, which are never shortened.
-      if (a.digest) lines.push(...clampLines(digestLines(a.digest), Math.max(500, 3700 - reviewRows.join('\n').length)), '');
+      if (a.digest) lines.push(...clampLines(digestLines(a.digest), Math.max(500, 3700 - reviewRows.join('\n').length - (morning ? morning.text.length + 2 : 0))), '');
       lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'), ...reviewRows);
+      if (morning) lines.push('', morning.text);
     }
     if (a.status === 'expired') lines.push(t('The buttons expired. Ask the orchestrator to request it again if it is still needed.'));
     if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
@@ -915,8 +928,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       lines.push(t('Until {date}', { date: new Date(a.expiresAt).toISOString() }));
       const suffix = page == null ? '' : `:${page}`;
       const undecided = batch ? a.items.map((_, i) => i).filter(i => !a.rows?.[i]) : [];
-      rows.push([{text:batch ? (a.digest ? t('✅ Accept all ready ({count})', { count: undecided.length }) : t('✅ Approve review')) : t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`},
-        {text:batch && a.digest ? t('❌ Reject all') : t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
+      const accept = morning?.buttons?.[0]?.[0] || {text:batch ? (a.digest ? t('✅ Accept all ready ({count})', { count: undecided.length }) : t('✅ Approve review')) : t('✅ Confirm'),callback_data:`orch:yes:${a.id}${suffix}`};
+      rows.push([accept, {text:batch && a.digest ? t('❌ Reject all') : t('❌ Reject'),callback_data:`orch:no:${a.id}${suffix}`}]);
       // Per-row decisions go through the same engine; only shown when there is a choice to make.
       if (batch && a.items.length > 1) {
         for (let i = 0; i < undecided.length; i += 2) {
@@ -1019,8 +1032,12 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return editOrSend(payload(t('⏰ Fine, I will remind you with the next morning list. The cards stay valid until they expire.')));
       }
       try {
+        const hosted = Boolean(digest.state().digests.find(x => x.id === batch[2])?.hosted);
         const decided = await digest.decideAll(batch[2], actor, 'telegram');
-        if (!decided.changed) return editOrSend(payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        // A list riding on the morning message was redrawn in place (with the rest of that message).
+        if (!decided.changed) return hosted ? (await answer?.(t('This list was already decided or is outdated. Open /orchestrator approvals.')), true)
+          : editOrSend(payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        if (decided.hosted) return true;
         return editOrSend(decided.card);
       } catch (error) {
         return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));

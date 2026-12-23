@@ -161,6 +161,7 @@ Leader tools: `orchestra_goal` (get/set, direct owner turn only), `backlog_add` 
 - Track A (project card): `autonomy.projectCard(project) -> { goal, counts: { todo, proposed, owner, running, ready, done7d }, next: { id, title, score } | null, recent: Activity[3] }`. Pure read, filtered by `visible()`.
   Connected (integration): `createProjectCards({ backlog })` reads it lazily; the owner's `/card` shows a `Backlog:` line (goal unless it is the built-in preset, running/to do/ready/proposed counts, next item title), and the §4 provider of dynamic context puts the goal first in `goals`. The leader prompt does not repeat it (it already has the autonomy summary).
 - Track D (approvals): the digest uses the `review_batch` record plus the additive `decideRow(id, index, approve, actor)`; `onAccepted(rows)` (createAutonomy option, default no-op) is called with accepted manifest rows so track D can offer a merge card. Guarded `owner` items are where track D's "do it with approval" button would attach.
+  Connected (integration): `createAutonomy({ morningSection })` takes track D's approvals list as a section of the one morning message (review card or plain digest; `digest.section` carries its id and `waiting` drops to 0 because the section lists them); `morningPending()` tells track D to wait for it. See docs/specs/frictionless-approvals.md.
 - Tickets: `tickets = { poll(): Promise<Array<{ id, project, title, body, url? }>> }`; not wired in v1.
 
 ## 11. Test plan

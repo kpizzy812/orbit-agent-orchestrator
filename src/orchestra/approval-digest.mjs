@@ -10,7 +10,8 @@ import { analyzeApproval } from './intent.mjs';
 const HOUR = 3_600_000;
 const MAX_READY = 8;
 const TEXT_LIMIT = 3800;
-const VOLATILE = new Set(['status', 'views', 'cardId', 'cardDirty', 'error', 'approvedAt', 'approvalMethod', 'delivery', 'queuedAt', 'taskId', 'boundKey', 'publishedId']);
+// rows (per-row review decisions) and digest (the morning text riding on a review card) are state and display, not content.
+const VOLATILE = new Set(['status', 'views', 'cardId', 'cardDirty', 'error', 'approvedAt', 'approvalMethod', 'delivery', 'queuedAt', 'taskId', 'boundKey', 'publishedId', 'rows', 'digest']);
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
 export const recordHash = a => createHash('sha256')
@@ -39,8 +40,13 @@ export function describe(a) {
   return { actions: inText.length ? inText : [...inSummary], ready: hidden.length === 0, ...(hidden.length ? { why: 'hidden', hidden } : {}) };
 }
 
+// One morning message (integration of tracks C and D): when autonomy sends its morning digest, this list rides on it
+// as a section (openSection -> the host sends -> bindSection, which also claims the morning) instead of a second
+// message. morningPending(): the host's morning message is still due, so the own morning list waits for it.
+// hostCard(recordId): re-render a hosting review card (the bot's approvalCard shows sectionView()).
 export function createApprovalDigest({ s, owner, approvals, now, save, send, edit, updateCard, enabled = () => true,
-  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => [] }) {
+  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => [],
+  morningPending = () => false, hostCard = null }) {
   const state = () => (s.approvalDigest ||= { digests: [], remindersDay: '', reminders: 0, morningDay: '', lastSentAt: 0, snoozeUntil: 0 });
   // A restart during a batch decision: never replay it, show it as interrupted.
   for (const d of state().digests) if (d.status === 'deciding') { d.status = 'failed'; d.error = 'interrupted'; }
@@ -54,7 +60,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
   }
 
   // Text and manifest together: only records fully rendered on the card can be in the batch.
-  function render(record) {
+  function listLines(record, limit = TEXT_LIMIT) {
     const at = now();
     const rows = view();
     const byId = new Map(rows.map(r => [r.id, r]));
@@ -68,13 +74,17 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
       const mark = r.ready ? '' : r.why === 'post' ? t('  ⚠️ a post: open its card to see the preview') : r.why === 'hidden'
         ? t('  ⚠️ the task text also asks for: {actions}. Open it separately.', { actions: r.hidden.join(', ') }) : t('  ⚠️ open it separately');
       const block = [head, ...body, ...(mark ? [mark] : [])].join('\n');
-      if (lines.join('\n').length + block.length + 200 > TEXT_LIMIT) { lines.push(t('…and {count} more in the list.', { count: rows.length - index })); break; }
+      if (lines.join('\n').length + block.length + 200 > limit) { lines.push(t('…and {count} more in the list.', { count: rows.length - index })); break; }
       lines.push(block);
       if (r.ready && manifest.length < MAX_READY && a) manifest.push({ id: a.id, hash: recordHash(a) });
     }
     if (record) record.items = manifest;
     // Other owner cards (ticket replies) are listed for context only: never accepted from here.
     try { for (const line of extra() || []) lines.push(html(line)); } catch {}
+    return { lines, manifest, byId };
+  }
+  function render(record) {
+    const { lines, manifest, byId } = listLines(record);
     const buttons = [];
     if (record && manifest.length) buttons.push([{ text: t('✅ Accept all ready ({count})', { count: manifest.length }), callback_data: `orch:dg:all:${record.id}` }]);
     buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, ...(record ? [{ text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }] : [])]);
@@ -90,12 +100,87 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     return { text: lines.join('\n'), reply_markup: { inline_keyboard: [] } };
   }
 
+  const outdated = () => ({ text: t('🔐 This list is outdated: a newer one was sent.'), reply_markup: { inline_keyboard: [] } });
+  // Show a list's current state: its own message, or the morning message it rides on (which keeps its other text).
+  async function refresh(d, card) {
+    if (d.hostRecord) return Promise.resolve(hostCard?.(d.hostRecord)).catch(() => {});
+    if (!d.messageId) return;
+    let view = card;
+    if (d.hosted) {
+      const section = sectionView(d.id);
+      view = { text: [d.head || '', section?.text || ''].filter(Boolean).join('\n\n'), reply_markup: { inline_keyboard: [...(section?.buttons || []), ...(d.headButtons || [])] } };
+    }
+    return Promise.resolve(edit?.(d.chatId, d.messageId, view)).catch(() => {});
+  }
   async function retire(except) {
     for (const d of state().digests) {
-      if (d.id === except || d.status !== 'open') continue;
+      // A section that is being sent with its host right now is not retired by it.
+      if (d.id === except || d.status !== 'open' || (d.hosted && !d.messageId && !d.hostRecord)) continue;
       d.status = 'superseded';
-      if (d.messageId) await Promise.resolve(edit?.(d.chatId, d.messageId, { text: t('🔐 This list is outdated: a newer one was sent.'), reply_markup: { inline_keyboard: [] } })).catch(() => {});
+      await refresh(d, outdated());
     }
+  }
+
+  // ---------- one morning message (section of the autonomy digest) ----------
+  const HOSTED_LIMIT = 1400;
+  const findDigest = id => state().digests.find(x => x.id === id) || null;
+  // The morning is taken for today (owner's day): tick() will not send its own morning list.
+  function claimMorning() {
+    const st = state();
+    const day = localClock(now(), tz).day;
+    const free = st.morningDay !== day;
+    st.morningDay = day;
+    save();
+    return free;
+  }
+  // The approvals block for the host's message, or null when nothing is waiting. Nothing is sent here.
+  function openSection() {
+    if (!enabled() || !view().length) return null;
+    const at = now();
+    const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason: 'morning', hosted: true, items: [],
+      chatId: s.chatId, threadId: s.threadId };
+    const { lines } = listLines(d, HOSTED_LIMIT);
+    // A hosting message has no room for the paged list: each request also has its own card.
+    d.text = [...lines, t('One by one: /orchestrator approvals')].join('\n');
+    state().digests = [...state().digests.filter(x => x.status === 'open' || at - x.createdAt < 2 * 86_400_000).slice(-9), d];
+    save();
+    return { id: d.id, count: d.items.length, ...sectionView(d.id) };
+  }
+  // host: { recordId } (a review card) or { chatId, threadId, messageId, head, headButtons } (a plain message).
+  async function bindSection(id, host = {}) {
+    const d = findDigest(id);
+    if (!d || !d.hosted) return false;
+    if (host.recordId) {
+      const a = approvals.get(host.recordId);
+      d.hostRecord = host.recordId;
+      // "Accept all ready" on the morning message also accepts the ready branches of the review card.
+      if (a && a.status === 'pending' && !d.items.some(i => i.id === a.id)) d.items.push({ id: a.id, hash: recordHash(a) });
+    } else Object.assign(d, { chatId: host.chatId ?? d.chatId, threadId: host.threadId ?? d.threadId, messageId: host.messageId ?? null,
+      head: String(host.head || ''), headButtons: Array.isArray(host.headButtons) ? host.headButtons : [] });
+    state().lastSentAt = now();
+    claimMorning();
+    save();
+    await retire(d.id);
+    return true;
+  }
+  // The host could not send: the section never existed.
+  function dropSection(id) {
+    state().digests = state().digests.filter(x => x.id !== id);
+    save();
+  }
+  // Current text and buttons of a section. extraReady: undecided rows of the hosting review card, accepted by the same button.
+  function sectionView(id, { extraReady = 0 } = {}) {
+    const d = findDigest(id);
+    if (!d || !d.hosted) return null;
+    if (d.status === 'open') {
+      const count = d.items.filter(i => i.id !== d.hostRecord).length + extraReady;
+      return { text: [d.text, count ? t('"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.', { count })
+        : t('Nothing can be accepted in a batch: open the cards one by one.')].join('\n'),
+        buttons: count ? [[{ text: t('✅ Accept all ready ({count})', { count }), callback_data: `orch:dg:all:${d.id}` }]] : [], open: true };
+    }
+    if (d.status === 'superseded') return { text: outdated().text, buttons: [], open: false };
+    if (d.status === 'deciding') return { text: d.text, buttons: [], open: false };
+    return { text: resultCard(d).text, buttons: [], open: false };
   }
 
   async function sendDigest(reason = 'manual', where = null) {
@@ -144,8 +229,8 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     }
     d.status = 'done';
     save();
-    if (d.messageId) await Promise.resolve(edit?.(d.chatId, d.messageId, resultCard(d))).catch(() => {});
-    return { record: d, changed: true, card: resultCard(d) };
+    await refresh(d, resultCard(d));
+    return { record: d, changed: true, card: resultCard(d), hosted: Boolean(d.hosted) };
   }
 
   function snooze(id, actor) {
@@ -168,6 +253,8 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     const st = state();
     const clock = localClock(at, tz);
     if (clock.hour >= hour && st.morningDay !== clock.day) {
+      // Autonomy's morning digest is still due today: this list rides on it (it claims the morning) instead.
+      if (morningPending()) return null;
       st.morningDay = clock.day;
       return sendDigest('morning');
     }
@@ -181,5 +268,5 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     return null;
   }
 
-  return { view, render, sendDigest, decideAll, snooze, tick, resultCard, state };
+  return { view, render, sendDigest, decideAll, snooze, tick, resultCard, state, claimMorning, openSection, bindSection, dropSection, sectionView };
 }

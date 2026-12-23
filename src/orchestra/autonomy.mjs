@@ -36,7 +36,9 @@ const shortstat = (cwd, base, commit) => new Promise(done => {
 // config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,
 // text, project) -> 'fits' | 'tight' | 'no' | null; digest(text) sends a plain digest when there is no review card.
 export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
-  config = () => ({}), forecast = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {} }) {
+  config = () => ({}), forecast = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
+  // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
+  morningSection = null }) {
   const fileGoals = () => config()?.goals || {};
   const goalOf = project => resolveGoal(project, { state: store.read().goals || {}, file: fileGoals() });
   const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
@@ -334,17 +336,24 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
         held: alertRows().length, waiting, proposals: proposals.length, usage: String(usageLine() || '').slice(0, 300),
         counts: { done: done.length, owner: owner.length, blocked: blocked.length },
       };
+      // One morning message: the waiting approvals (track D) ride on this digest instead of a list of their own.
+      let section = null;
+      try { section = morningSection?.open?.() || null; } catch { section = null; }
+      if (section?.id) { digest.section = section.id; digest.waiting = 0; }
       let ok = false;
       try {
         if (rows.length) {
           const record = await requestBatch(rows.map(manifestItem), { digest });
           ok = Boolean(record?.id);
           if (ok) finish({ sent: true, recordId: record.id });
+          if (ok && section?.id) { try { await morningSection.bind?.(section.id, { recordId: record.id }); } catch {} }
         } else if (sendDigest) {
+          // The bot binds the section to the message it sent (it knows the message id).
           ok = Boolean(await sendDigest(digest));
           if (ok) finish({ sent: true });
         }
       } catch { ok = false; }
+      if (!ok && section?.id) { try { morningSection.drop?.(section.id); } catch {} }
       if (!ok) finish({ sent: false });
       else {
         // Alerts held overnight are part of the digest now.
@@ -373,6 +382,16 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       },
       next: runnable.slice(0, 5).map(x => ({ id: x.id, project: x.project, title: x.title, score: score(x) })),
     };
+  }
+  // Track D waits for this morning message instead of sending its own list: true while night mode is on and
+  // the last night's digest is neither sent nor given up (three failed attempts).
+  function morningPending() {
+    if (!on()) return false;
+    const w = nightNow();
+    if (!w || !w.key) return false;
+    if (w.inside) return true;
+    const d = store.read().digest;
+    return !(d?.key === w.key && (d.sent || (d.attempts || 0) >= DIGEST_ATTEMPTS));
   }
   // Track A (project card): a pure read for one project.
   function projectCard(project) {
@@ -467,7 +486,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     }
     return store.journal(visible, args);
   }
-  return { on, toggle, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard,
+  return { on, toggle, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),

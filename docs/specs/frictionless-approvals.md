@@ -143,6 +143,17 @@ them through the same `decide()`. Planned interface, not implemented in v1: trac
 to embed the approvals block in its own morning message and `claimMorning(dayKey)` to skip D's own send. Until then
 D sends its own card; two morning messages are possible when both tracks are on.
 
+**Implemented (integration).** One morning message: `approvalDigest.openSection()` renders the approvals block
+(with its own frozen manifest, at most 1400 characters) for track C's morning digest; after the host is sent,
+`bindSection(id, host)` binds it to that message (a review card: `{ recordId }`, the review record joins the
+manifest; a plain digest: `{ chatId, messageId, head, headButtons }`) and calls `claimMorning()`, so `tick()` sends
+no morning list that day. While track C's morning is still due (`autonomy.morningPending()`: night schedule, last
+night's digest neither sent nor given up), `tick()` waits instead of sending. The hosted list has one
+"✅ Accept all ready" (the approvals plus the undecided ready branches of the review card, through `decideAll`), no
+"one by one"/"later" buttons (they would replace the whole message) and a `/orchestrator approvals` hint; every
+later state (deciding, result, outdated) is redrawn inside the host message (`sectionView()`, `hostCard`), never
+over it. `rows` and `digest` of a review record are state/display and are left out of `recordHash`.
+
 ## 5. Scopes (`scopes.mjs`)
 
 - Record: `{ id, kind, project | '*', grantedAt, expiresAt, revokedAt?, uses, lastUsedAt, note }` in

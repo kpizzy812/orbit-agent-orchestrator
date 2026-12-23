@@ -4292,7 +4292,7 @@ async function handleCallback(cq) {
   }
   if (data.startsWith('orch:')) {
     // A vote may answer with its own toast ("already decided"); the short ack timer covers the rest.
-    if (!/^orch:(?:yes|no):/.test(data)) await answer();
+    if (!/^orch:(?:yes|no|dg:all):/.test(data)) await answer();
     try { return await orchestra.callback(ctx, data, editOrSend, cq.from.id, msgId, answer); } finally { void answer(); }
   }
 

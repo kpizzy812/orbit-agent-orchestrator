@@ -619,6 +619,7 @@ export default {
   '  ⚠️ open it separately': '  ⚠️ откройте отдельно',
   '…and {count} more in the list.': '…и ещё {count} в списке.',
   '🔎 One by one': '🔎 По одному',
+  'One by one: /orchestrator approvals': 'По одному: /orchestrator approvals',
   '⏰ Later': '⏰ Позже',
   '"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.': '«Принять всё» подтверждает ровно {count} строк выше без пометок; всё, что появится позже, потребует своей кнопки.',
   'Nothing can be accepted in a batch: open the cards one by one.': 'Пакетно принять нечего: откройте карточки по одной.',

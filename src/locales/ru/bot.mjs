@@ -587,4 +587,13 @@ export default {
   'Bot settings and Vast / Hugging Face keys': 'Настройки бота и ключи Vast / Hugging Face',
   "The Claude CLI was not found on this server.": "Claude CLI не найден на этом сервере.",
   "Channel assistant: news cards, rewrite, publish": "Помощник канала: карточки новостей, переписывание, публикация",
+  // Inbox (/inbox)
+  '📥 Inbox': '📥 Входящие',
+  '📥 Inbox · needs you: {n}': '📥 Входящие · ждут тебя: {n}',
+  'Inbox: what needs you, what runs, what is ready': 'Входящие: что ждёт тебя, что в работе, что готово',
+  '✓ Done': '✓ Готово',
+  'Marked as read: {n}': 'Прочитано: {n}',
+  'Already handled': 'Уже обработано',
+  '🔐 No pending approvals.': '🔐 Нет ожидающих согласований.',
+  'Orchestrator': 'Оркестратор',
 };

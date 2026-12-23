@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { applySubscription, createClaudePool, parseDisabled, parsePriority, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parseDisabled, parseReserve, parsePriority, parseSubscriptions, sessionFileExists } from '../src/agents/claude-pool.mjs';
 import { configErrors } from '../src/config.mjs';
 
 const T0 = Date.UTC(2026, 11, 16, 12, 0, 0);
@@ -199,7 +199,7 @@ test('released leases are idempotent and the pin table is bounded', () => {
 test('the bot wires the pool into spawn, exit handling, status and env', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
-  assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId, only: placement\?\.accounts \|\| seatOnly \}\)/, 'chosen per process, resumed by the session id');
+  assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId, only: placement\?\.accounts \|\| seatOnly, use: task\.reserve \}\)/, 'chosen per process, resumed by the session id');
   assert.match(src, /agentEnv\(\{[^\n]*\}, agent\.id, subLease\?\.sub\)/, 'the account environment reaches the spawn');
   assert.match(src, /subLease\.bind\(id\)|subLease\?\.bind\(id\)/, 'a new session id is pinned');
   assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, limitHold\?\.until \?\? quota\.until\)/, 'a limit error marks the account');
@@ -304,7 +304,35 @@ test('CLAUDE_SUB_DISABLED: validated, case-insensitive, never disables everythin
   assert.match(read('../src/gateway/gateway.mjs'), /'CLAUDE_SUB_DISABLED'\]\.filter/);
   const bot = read('../src/bot/bot.mjs');
   assert.match(bot, /disabled: claudeOff\.disabled/);
-  assert.match(bot, /subs: claudePool\.enabled, homeDir/);
+  assert.match(bot, /claudePool\.enabled\.includes\(s\) \|\| s\.id === claudePool\.reserveId\(\)\), homeDir/);
+});
+
+test('the reserve account: the bot never picks it, also when every other account is limited', () => {
+  const { pool } = make(['a', 'b'], { opts: { reserve: 'b' }, state: { claudePool: { pins: { old: 'b' }, exhausted: {}, cursor: 1, priority: ['b', 'a'] } } });
+  assert.deepEqual(pool.priority(), ['a']);
+  assert.equal(pool.prefer('b'), false);
+  assert.deepEqual([pool.disabled('b'), pool.disabledFor('old')], [false, false], 'a reserve is not a disabled account: its waiting work is kept');
+  assert.deepEqual(Array.from({ length: 4 }, () => pool.acquire().sub.id), ['a', 'a', 'a', 'a'], 'new sessions');
+  assert.equal(pool.acquire({ convId: 'old' }).sub.id, 'a', 'not even for a session that sits on it');
+  pool.markExhausted('a', T0 + H);
+  assert.equal(pool.acquire().sub.id, 'a');
+  assert.equal(pool.freeSub(), null, 'leader moves and helper calls');
+  assert.deepEqual(pool.limitFor({}), { subId: 'a', until: T0 + H }, 'waiting work waits for the ordinary account');
+  assert.equal(pool.accountFor({ only: ['b'] }), null);
+  assert.deepEqual(pool.snapshot().map(s => [s.reserve, s.disabled]), [[false, false], [true, false]]);
+  const lease = pool.acquire({ use: 'b' });
+  assert.deepEqual([lease.sub.id, lease.how], ['b', 'reserve'], 'only the owner button asks for it');
+  assert.equal(pool.acquire({ use: 'a' }).how, 'new', 'use is only for the reserve');
+});
+
+test('CLAUDE_SUB_RESERVE: validated, never the only working account; the gateway passes it on', async () => {
+  const env = { CLAUDE_SUBSCRIPTIONS: 'default,second', CLAUDE_SUB_RESERVE: 'Second' };
+  assert.deepEqual(parseReserve(env), { reserve: 'second', errors: [] });
+  assert.equal(parseReserve({ ...env, CLAUDE_SUB_DISABLED: 'second' }).reserve, null);
+  assert.equal(parseReserve({ ...env, CLAUDE_SUB_DISABLED: 'default' }).reserve, null);
+  assert.ok(configErrors({ BOT_TOKEN: 'x', ...env, CLAUDE_SUB_RESERVE: 'other' }, { getExact: () => ({}) }).includes('CLAUDE_SUB_RESERVE: unknown id other'));
+  const { readFileSync } = await import('node:fs');
+  assert.match(readFileSync(new URL('../src/gateway/gateway.mjs', import.meta.url), 'utf8'), /'CLAUDE_SUB_RESERVE'/);
 });
 
 test('a session on a disabled account is recognised', () => {

@@ -33,7 +33,7 @@ import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
-import { agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
+import { sortEntries, agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -62,7 +62,7 @@ import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from 
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn, execFileSync, execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { applySubscription, createClaudePool, parseDisabled, parsePriority, parseSubscriptions } from '../agents/claude-pool.mjs';
+import { applySubscription, createClaudePool, parseDisabled, parsePriority, parseReserve, parseSubscriptions } from '../agents/claude-pool.mjs';
 import { parseHosts } from '../remote/hosts.mjs';
 import { looksHeavy } from '../orchestra/heavy.mjs';
 import { createRemoteHosts } from '../remote/remote-hosts.mjs';
@@ -489,9 +489,10 @@ process.on('exit', () => { try { stateStore.flushSync(); } catch (err) { console
 const claudeSubs = CLIENT ? { subs: parseSubscriptions({}).subs, errors: [] } : parseSubscriptions(ENV);
 const claudePriority = CLIENT ? { priority: [], errors: [] } : parsePriority(ENV, claudeSubs.subs);
 const claudeOff = CLIENT ? { disabled: [], errors: [] } : parseDisabled(ENV, claudeSubs.subs);
-for (const error of [...claudeSubs.errors, ...claudePriority.errors, ...claudeOff.errors]) console.error(`Claude subscriptions: ${error}`);
+const claudeReserve = CLIENT ? { reserve: null, errors: [] } : parseReserve(ENV, claudeSubs.subs, claudeOff.disabled);
+for (const error of [...claudeSubs.errors, ...claudePriority.errors, ...claudeOff.errors, ...claudeReserve.errors]) console.error(`Claude subscriptions: ${error}`);
 const claudePool = createClaudePool({
-  subs: claudeSubs.subs, priority: claudePriority.priority, disabled: claudeOff.disabled, getState: () => state, save: () => saveState(), homeDir: HOME,
+  subs: claudeSubs.subs, priority: claudePriority.priority, disabled: claudeOff.disabled, reserve: claudeReserve.reserve, getState: () => state, save: () => saveState(), homeDir: HOME,
   cooldownMs: Math.max(1, Number(ENV.CLAUDE_SUB_COOLDOWN_MIN) || 30) * 60_000,
 });
 // Helper calls (chat titles, channel assistant, cloud contractor) follow CLAUDE_SUB_PRIORITY too and skip a limited account.
@@ -1660,7 +1661,8 @@ const usageService = createUsageService({ ledger: usageLedger, getUsage: () => l
   getAccounts: () => (claudePool.multi ? claudePool.enabled.map((s) => ({ sub: s.id, usage: usageFor(state, s.id) })) : []), calOpts: { limitChanges } });
 // The figures of the usage page for accounts with an interactive login; the others keep what their runs report.
 const usageLogins = createUsageLogins({
-  subs: claudePool.enabled, homeDir: HOME,
+  // The reserve is read too (no tokens spent): the owner sees what is left before pressing its button.
+  subs: claudePool.subs.filter((s) => claudePool.enabled.includes(s) || s.id === claudePool.reserveId()), homeDir: HOME,
   ambientToken: () => Boolean(agentEnv({}, 'claude').CLAUDE_CODE_OAUTH_TOKEN) || hasCcSwitchRoute(),
   weekReset: (id) => (usageFor(state, id) || readingFromLedger(usageLedger.records(), id))?.week?.resetsAt ?? null,
   record: (id, rateLimit, at) => { recordLimitUsage(state, rateLimit, at, id); saveState(state); },
@@ -1896,16 +1898,78 @@ async function publishLimitSummary() {
   const text = summaryText(state, QUOTA_TZ);
   const waiting = waitingEntries(state).length;
   if (!waiting && !q.summary) return;
-  if (q.summary?.text === text) return;
-  const markup = waiting ? { inline_keyboard: [[{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } : { inline_keyboard: [] };
+  const urgent = reserveOffer(sortEntries(waitingEntries(state)));
+  const full = urgent ? `${text}\n\n${urgent.line}` : text;
+  const rows = urgent?.rows || [];
+  const markup = waiting ? { inline_keyboard: [...rows, [{ text: t('▶️ Continue now'), callback_data: 'lq:now' }, { text: t('🗑 Drop the queue'), callback_data: 'lq:drop' }]] } : { inline_keyboard: [] };
+  const shown = `${full}${rows.map((r) => r[0].callback_data).join()}`;
+  if (q.summary?.text === shown) return;
   if (q.summary?.messageId) {
-    const edited = await tg('editMessageText', { chat_id: OWNER_ID, message_id: q.summary.messageId, text, reply_markup: markup }).catch(() => null);
-    if (edited) { q.summary.text = text; if (!waiting) q.summary = null; saveState(state); return; }
+    const edited = await tg('editMessageText', { chat_id: OWNER_ID, message_id: q.summary.messageId, text: full, reply_markup: markup }).catch(() => null);
+    if (edited) { q.summary.text = shown; if (!waiting) q.summary = null; saveState(state); return; }
   }
   if (!waiting) { q.summary = null; return; }
-  const sent = await tgSend(OWNER_ID, 0, text, { reply_markup: markup }).catch(() => null);
-  q.summary = sent?.message_id ? { messageId: sent.message_id, text } : null;
+  const sent = await tgSend(OWNER_ID, 0, full, { reply_markup: markup }).catch(() => null);
+  q.summary = sent?.message_id ? { messageId: sent.message_id, text: shown } : null;
   saveState(state);
+}
+
+// ---- The reserve account (CLAUDE_SUB_RESERVE): only the owner's button under a waiting task spends it ----
+function reserveLine(now = Date.now()) {
+  const account = claudePool.reserveId();
+  const until = claudePool.exhaustedUntil(account);
+  if (until) return t('Reserve account {account}: at its limit until {reset}.', { account, reset: clockText(until, QUOTA_TZ, now) });
+  const usage = usageFor(state, account);
+  if (!usage) return t('Reserve account {account}: no limit reading yet.', { account });
+  const left = (w) => !w ? t('no reading') : w.resetsAt && w.resetsAt <= now ? t('reset since the reading') : `${Math.round((1 - w.used) * 100)}%`;
+  return t('Reserve account {account}, left: 5 hours {five}, week {week} (reading of {time}).',
+    { account, five: left(usage.fiveHour), week: left(usage.week), time: clockText(usage.at, QUOTA_TZ, now) });
+}
+
+// { line, rows } for the waiting tasks that may be sent to the reserve, or null.
+function reserveOffer(entries, now = Date.now()) {
+  const account = claudePool.reserveId?.();
+  if (!account || hasCcSwitchRoute()) return null;
+  const list = entries.filter((e) => e.agentId === 'claude' && claudePool.limitFor({ convId: e.convId }).until > now).slice(0, 8);
+  if (!list.length) return null;
+  const rows = claudePool.exhaustedUntil(account) ? [] : list.map((e) => [{
+    text: entries.length > 1 ? t('🚨 Urgent, on the reserve: {title}', { title: String(e.title).slice(0, 32) }) : t('🚨 Urgent: run on the reserve'),
+    callback_data: `lq:res:${e.taskId}`,
+  }]);
+  return { line: reserveLine(now), rows };
+}
+
+// The button: this one task goes to the reserve account. Whatever comes after it uses the ordinary accounts again.
+async function runOnReserve(taskId, answer) {
+  let jobKey = null, task = null, head = false;
+  for (const [key, held] of limitHeld) {
+    const hit = held.id === taskId ? held : getQueue(key).find((x) => x.id === taskId);
+    if (hit) { jobKey = key; task = hit; head = hit === held; break; }
+  }
+  const account = claudePool.reserveId();
+  if (!task || !account || task.agentId !== 'claude' || drainingForRestart || hasCcSwitchRoute() ||
+      activeJobs.has(jobKey) || startingJobs.has(jobKey)) return answer(t('Already started or no longer waiting'));
+  if (claudePool.exhaustedUntil(account)) return answer(reserveLine());
+  if (head) {
+    // A paused turn is stored as "continue after the reset": the run and the dialog keep the name of the request.
+    task.displayTitle = limitStore(state).entries[jobKey]?.title || task.displayTitle;
+    releaseLimitHold(jobKey);
+  } else {
+    const queue = getQueue(jobKey);
+    queue.splice(queue.indexOf(task), 1);
+    persistJob(jobKey);
+    task = { ...task, jobKey: `sess:${task.chatId}:${task.threadId ?? 0}:res-${taskId}`, parallelInTopic: true, preserveMainConv: true };
+  }
+  // The topic's next message must know what this run did: it takes the dialog from here, not from the paused session.
+  if (head && !task.parallelInTopic) delete task.preserveMainConv;
+  task.reserve = account;
+  persistJob(task.jobKey, task);
+  saveStateNow();
+  scheduleLimitSummary(500);
+  await answer(t('Running on the reserve'));
+  await tgSend(task.chatId, task.threadId, t('🚨 This task runs on the reserve account {account}. The next ones use the ordinary account again.', { account }),
+    task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+  runNextTask(task).catch((err) => console.error('Reserve run failed:', err));
 }
 
 // The probe is the bot's own overhead and a fresh reading of the windows: both go to the usage ledger (never throws).
@@ -1923,6 +1987,7 @@ function recordProbeUsage(agent, out, code, startedAt, sub) {
 function probeLimit(entry) {
   if (entry.agentId !== 'claude') return Promise.resolve({ ok: true });
   if (entry.sub && claudePool.disabled(entry.sub)) return Promise.resolve({ ok: false });
+  if (entry.sub && entry.sub === claudePool.reserveId?.()) return Promise.resolve({ ok: false });
   const agent = registry.getExact('claude');
   if (!agent?.resolvedBin) return Promise.resolve({ ok: false });
   const sub = entry.sub ? claudePool.get(entry.sub) : null;
@@ -1981,6 +2046,13 @@ async function limitTick() {
     for (const e of waitingEntries(state)) { // before the probe: it would already spend the disabled account
       const task = e.agentId === 'claude' && e.sub && claudePool.disabled(e.sub) ? limitHeld.get(e.jobKey) : null;
       if (task && !seatable(task)) await dropDisabledWork(task, e.sub);
+    }
+    // A task parked for an account that is the reserve now moves to an ordinary one: never probed, never resumed there.
+    for (const e of waitingEntries(state)) {
+      const task = e.agentId === 'claude' && e.sub && e.sub === claudePool.reserveId?.() ? limitHeld.get(e.jobKey) : null;
+      if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey)) continue;
+      releaseLimitHold(e.jobKey);
+      runNextTask(task).catch((err) => console.error('Reserve move failed:', err));
     }
     const out = await runLimitTick(state, {
       cfg: LIMIT_CFG, save: () => saveStateNow(), probe: probeLimit, resume: resumeLimited,
@@ -2532,6 +2604,7 @@ function triggerSteer(jobKey, task) {
   const job = activeJobs.get(jobKey);
   const start = startingJobs.get(jobKey);
   if ((!job && !start) || job?.stopped || job?.steered || job?.finishing) return false;
+  if ((job?.task || start?.task)?.reserve) return false; // a new instruction waits and runs on an ordinary account
   const q = getQueue(jobKey);
   const idx = q.findIndex((t) => t.id === task.id);
   if (idx !== -1) q.splice(idx, 1);
@@ -3184,7 +3257,7 @@ function chatsMenuPayload(ctx) {
 function claudeSubscriptionLines(ctx) {
   if (!claudePool.multi) return [];
   const rows = claudePool.snapshot().map((sub) => {
-    const state = sub.disabled ? t('off for new sessions') : sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
+    const state = sub.reserve ? t('reserve: only on your button') : sub.disabled ? t('off for new sessions') : sub.exhaustedUntil ? t('limit reached, {reset}', { reset: formatReset(sub.exhaustedUntil, Date.now(), QUOTA_TZ) }) : t('available');
     return t('  • <code>{id}</code>: {active} running, {sessions} sessions · {state}', { id: escapeHtml(sub.id), active: sub.active, sessions: sub.sessions, state: escapeHtml(state) });
   });
   const current = ctx.convId ? claudePool.pinnedTo(ctx.convId) : null;
@@ -3570,12 +3643,14 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
         // The owner's own message waits behind another agent's pause: offer the free Claude right away.
         const altOk = task.userMsgId && !task.quotaContinuation && heldAgent !== 'claude' && registry.getExact('claude')?.resolvedBin &&
           privacy.check({ project: task.projectKey, agent: 'claude' }).ok && !(claudePool.limitFor({ convId: null }).until > Date.now());
-        await tgSend(ctx.chatId, ctx.threadId, reset
+        const urgent = heldAgent === 'claude' ? reserveOffer([{ agentId: 'claude', taskId: task.id, convId: entry?.convId, title: task.displayTitle || task.prompt }]) : null;
+        const rows = [...(urgent?.rows || []), ...(altOk ? [[{ text: t('▶️ Run on Claude now'), callback_data: `lq:alt:${task.id}` }]] : [])];
+        await tgSend(ctx.chatId, ctx.threadId, [reset
           ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })
-          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }),
+          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }), urgent?.line].filter(Boolean).join('\n'),
         {
           ...(task.userMsgId ? { reply_parameters: { message_id: task.userMsgId, allow_sending_without_reply: true } } : {}),
-          ...(altOk ? { reply_markup: { inline_keyboard: [[{ text: t('▶️ Run on Claude now'), callback_data: `lq:alt:${task.id}` }]] } } : {}),
+          ...(rows.length ? { reply_markup: { inline_keyboard: rows } } : {}),
         }).catch(() => null);
       }
       return { queued: true, taskId: task.id, limit: true };
@@ -3796,6 +3871,20 @@ async function runTaskBody(task) {
     prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
     convId = null;
   }
+  // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
+  if (agent.id === 'claude') {
+    if (task.reserve && (task.reserve !== claudePool.reserveId() || claudePool.exhaustedUntil(task.reserve))) delete task.reserve;
+    const move = Boolean(convId) && (task.reserve ? claudePool.pinnedTo(convId) !== task.reserve : claudePool.reservedFor(convId));
+    if (move) {
+      const tail = seatable(task) ? [] : loadTranscript(convId, DATA_DIR).slice(-4);
+      // The leader gets its recent dialog from context(); a move back also forgets the reserve session.
+      if (seatable(task) && !task.reserve) leaderAccount.seat(claudePool.freeSub() || claudePool.limitFor({}).subId);
+      const next = reseatTask(task);
+      Object.assign(task, next, { prompt: tail.length ? freshThreadPrompt(next.prompt, tail) : next.prompt, resumeAfterRestart: false });
+      ({ prompt } = task);
+      convId = null;
+    }
+  }
   // A disabled account (CLAUDE_SUB_DISABLED) runs nothing, also for sessions that started on it.
   if (agent.id === 'claude' && convId && claudePool.disabledFor(convId)) {
     const from = claudePool.limitFor({ convId }).subId;
@@ -3815,7 +3904,7 @@ async function runTaskBody(task) {
     convId = null;
   }
   // The leader's account is at its limit and another one is free: a new leader session there instead of a queue.
-  if (agent.id === 'claude' && seatable(task) && convId) {
+  if (agent.id === 'claude' && !task.reserve && seatable(task) && convId) {
     const lim = claudePool.limitFor({ convId });
     const to = lim.until > Date.now() ? claudePool.freeSub(lim.subId) : null;
     if (to && leaderAccount.seat(to)) {
@@ -3827,7 +3916,7 @@ async function runTaskBody(task) {
   }
   if (task.orchestra?.leader) task.orchestra.seat = state.orchestra.seat || 0;
   // The subscription is known to be limited: the task waits for the reset in its own queue instead of failing.
-  if (LIMIT_ON && agent.id === 'claude' && limitParkable(task)) {
+  if (LIMIT_ON && agent.id === 'claude' && limitParkable(task) && !task.reserve) {
     const lim = claudePool.limitFor({ convId });
     if (lim.until > Date.now()) {
       holdForLimit(task, { convId, until: lim.until, limitKind: 'usage', source: 'event', sub: lim.subId, kind: task.quotaContinuation ? 'resume' : 'task', label });
@@ -3848,10 +3937,12 @@ async function runTaskBody(task) {
       } else if (!task.quiet && !task.orchestra && !task.resumeAfterRestart) {
         const reset = formatOwnerReset(lim.until, QUOTA_TZ);
         const LIMIT_AGENT = agentTitle(agent.id);
-        await tgSend(chatId, threadId, reset
+        const urgent = reserveOffer([limitStore(state).entries[jobKey]]);
+        await tgSend(chatId, threadId, [reset
           ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })
-          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }),
-          replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
+          : t('⏸ The {agent} limit is on: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT }), urgent?.line].filter(Boolean).join('\n'),
+          { ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
+            ...(urgent?.rows.length ? { reply_markup: { inline_keyboard: urgent.rows } } : {}) }).catch(() => null);
       }
       return;
     }
@@ -3875,7 +3966,7 @@ async function runTaskBody(task) {
   const statusTitleText = statusTitle({ topicTitle: ctx.isTopic ? ctx.raw?.title : '', displayTitle, prompt: task.prompt });
   const siblingNote = sibling ? t('⚠️ A parallel task is already running in this folder.') : '';
   const statusBase = (elapsedSec, accNow = null) => ({
-    title: statusTitleText, project: placement ? `${label} · 🖥 ${placement.host}` : label, agentName: agent.shortName,
+    title: statusTitleText, project: placement ? `${label} · 🖥 ${placement.host}` : task.reserve ? `${label} · ${t('🚨 reserve {account}', { account: task.reserve })}` : label, agentName: agent.shortName,
     model: resolveModel({ agent, model: statusModel, acc: accNow }), effort: resolveEffort({ agent, effort: statusEffort }),
     elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
   });
@@ -4054,7 +4145,7 @@ async function runTaskBody(task) {
   // A session that needs nothing of this machine but its worktree may run on another host (docs/specs/multi-host.md).
   const remoteNotices = [];
   if (remoteHosts.enabled && isLinkedWorktreeDir(cwd)) {
-    const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || privateRun || quietAutonomy ||
+    const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || task.reserve || privateRun || quietAutonomy ||
       imagePath || audioPath || prompt.includes(TMP_DIR) || hasCcSwitchRoute();
     const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
       eligible: agent.id === 'claude' && !local, heavy: Boolean(meta?.heavy) || looksHeavy(task.prompt),
@@ -4096,7 +4187,7 @@ async function runTaskBody(task) {
   if (clientNeedsProject(projectKey)) return abandon('route');
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
   const seatOnly = seatable(task) && !convId ? leaderAccount.only() : undefined; // a new leader session
-  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly }) : null;
+  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly, use: task.reserve }) : null;
   const launchOptions = token => ({
     cwd,
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
@@ -4126,7 +4217,7 @@ async function runTaskBody(task) {
     else placement.release();
     if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
       subLease.release();
-      subLease = claudePool.acquire({ convId, only: seatOnly });
+      subLease = claudePool.acquire({ convId, only: seatOnly, use: task.reserve });
     }
     if (!ownsStart()) { // stopped while the host was answering
       const abandoned = placement;
@@ -4450,9 +4541,11 @@ async function runTaskBody(task) {
       console.log(`Claude subscription ${subLease.sub.id}: limit reached`);
     } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
     // Automatic ticks of the agent pause only when no other account can take them.
-    const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.disabled || sub.exhaustedUntil);
+    const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.disabled || sub.reserve || sub.exhaustedUntil);
     const providerUntil = limitHold?.until ?? quota?.until ?? (agent.id === 'codex' ? limit?.until : null);
-    if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
+    // A run on the reserve says nothing about the ordinary accounts.
+    if (task.reserve) { /* no provider-wide pause and no release of one */ }
+    else if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
   }
   if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
@@ -4612,6 +4705,15 @@ async function runTaskBody(task) {
     await runNextTask(retry);
     return;
   }
+  // The reserve ran out too: the task goes back to waiting for an ordinary account, it is never resumed on the reserve.
+  if (limitHold && task.reserve) {
+    const { reserve: account, ...rest } = task;
+    const retry = reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true });
+    await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit too. The task waits for the ordinary account.', { account })).catch(() => null);
+    persistJob(jobKey, retry);
+    await runNextTask(retry);
+    return;
+  }
   const freeSeat = limitHold && subLease && seatable(task) ? claudePool.freeSub(subLease.sub.id) : null;
   if (freeSeat) {
     // The owner may have moved the leader while this reply was running: then it is already where it should be.
@@ -4632,7 +4734,7 @@ async function runTaskBody(task) {
       explicitConvId: resumeConv, quotaContinuation: true, quiet: true, preserveMainConv: true, isForumChat: task.isForumChat,
       parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
       ...(task.orchestra ? { orchestra: route } : {}),
-      ...(task.orchestra?.leader ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
+      ...(task.orchestra?.leader || claudePool.reserveId() ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
     holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
       sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
@@ -4968,6 +5070,7 @@ async function handleCallback(cq) {
     });
     return;
   }
+  if (data.startsWith('lq:res:')) return runOnReserve(Number(data.slice(7)), answer);
   if (data === 'lq:now' || data === 'lq:drop') {
     if (data === 'lq:now') {
       const n = forceNow(state);

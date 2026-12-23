@@ -11,6 +11,8 @@
 //   CLAUDE_SUB_DISABLED=work                  optional: never give these accounts to a new session, also when all the
 //                                             others are exhausted; the bot runs nothing on them: an old session continues
 //                                             as a new one elsewhere, work that waited for their reset is dropped
+//   CLAUDE_SUB_RESERVE=personal               optional: one account the bot never picks by itself; it runs only a task the
+//                                             owner sends there with the button under a waiting task
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -66,6 +68,16 @@ export function parseDisabled(env = {}, subs = parseSubscriptions(env).subs) {
   return { disabled, errors };
 }
 
+// CLAUDE_SUB_RESERVE -> { reserve, errors }: one id (case-insensitive), never the only account left for the bot.
+export function parseReserve(env = {}, subs = parseSubscriptions(env).subs, disabled = parseDisabled(env, subs).disabled) {
+  const id = String(env.CLAUDE_SUB_RESERVE || '').trim().toLowerCase();
+  if (!id) return { reserve: null, errors: [] };
+  if (!subs.some(s => s.id === id)) return { reserve: null, errors: [`CLAUDE_SUB_RESERVE: ${ID.test(id) ? `unknown id ${id}` : 'one account id is required'}`] };
+  if (disabled.includes(id)) return { reserve: null, errors: [`CLAUDE_SUB_RESERVE: ${id} is disabled`] };
+  if (!subs.some(s => s.id !== id && !disabled.includes(s.id))) return { reserve: null, errors: ['CLAUDE_SUB_RESERVE: another account must stay for ordinary work'] };
+  return { reserve: id, errors: [] };
+}
+
 // Environment for one CLI process on the given subscription. `base` already holds the ambient credentials.
 export function applySubscription(base, sub) {
   const e = { ...base };
@@ -89,10 +101,12 @@ export function sessionFileExists(configDir, convId, fsApi = fs) {
 
 // state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n, priority?: [subId] } lives in the bot
 // state. A stored priority (set with the /usage buttons) overrides the configured one; [] means balance by load.
-export function createClaudePool({ subs, priority = [], disabled = [], getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
+export function createClaudePool({ subs, priority = [], disabled = [], reserve = null, getState, save = () => {}, now = Date.now, homeDir = '', cooldownMs = 30 * 60 * 1000, fsApi = fs }) {
   const list = subs.length ? subs : [{ id: DEFAULT_ID, configDir: null, token: null }];
   const byId = new Map(list.map(s => [s.id, s]));
-  const off = new Set(disabled);
+  const held = byId.has(reserve) && !disabled.includes(reserve) ? reserve : null; // only on the owner's button
+  const gone = new Set(disabled);
+  const off = new Set(held ? [...disabled, held] : disabled); // what the bot never picks by itself
   const enabled = list.filter(s => !off.has(s.id)); // the only accounts a new session may get
   const leases = new Map(); // lease -> sub id; in-flight processes (in memory only, they die with the bot)
   const store = () => {
@@ -117,8 +131,14 @@ export function createClaudePool({ subs, priority = [], disabled = [], getState,
   // Legacy sessions (started before the pool) have no pin: find the account whose folder holds the session file.
   function locate(convId) {
     const hits = list.filter(s => sessionFileExists(dirOf(s), convId, fsApi));
-    return (hits.find(s => s.id === DEFAULT_ID) || hits[0] || null)?.id || null;
+    // Accounts may share a folder: the reserve is assumed only when no other account has the file.
+    return (hits.find(s => s.id === DEFAULT_ID) || hits.find(s => s.id !== held) || hits[0] || null)?.id || null;
   }
+  // The account a session may be resumed on without the owner asking: never the reserve.
+  const ownerOf = convId => {
+    const id = convId ? store().pins[convId] || locate(convId) : null;
+    return id && id !== held && byId.has(id) ? id : null;
+  };
 
   const priorityOrder = () => {
     const saved = store().priority;
@@ -161,22 +181,26 @@ export function createClaudePool({ subs, priority = [], disabled = [], getState,
     subs: list,
     multi: list.length > 1,
     enabled,
+    reserveId: () => held,
+    reservedFor: convId => Boolean(held && convId && (store().pins[convId] || locate(convId)) === held),
     get: id => byId.get(id) || null,
     usable: id => byId.has(id) && !off.has(id), // may get new sessions
-    disabled: id => off.has(id),
+    disabled: id => gone.has(id),
     // The session sits on a disabled account: it must not be resumed.
-    disabledFor: convId => off.size > 0 && off.has(store().pins[convId] || locate(convId)),
+    disabledFor: convId => gone.size > 0 && gone.has(store().pins[convId] || locate(convId)),
 
     // Choose the account for a CLI process. convId is the session being resumed (null for a new one).
     // `only`: ids this run may use (a run on another host). A session pinned elsewhere is the caller's check, see accountFor().
-    acquire({ convId = null, only = null } = {}) {
+    // `use`: the owner sent this one run to the reserve account. Nothing else ever gets it.
+    acquire({ convId = null, only = null, use = null } = {}) {
       let sub = null, how = 'new', allExhausted = false;
-      if (convId) {
+      if (use && use === held) { sub = byId.get(held); how = 'reserve'; }
+      else if (convId) {
         const pinned = store().pins[convId];
-        if (pinned && byId.has(pinned)) { sub = byId.get(pinned); how = 'pinned'; }
+        if (pinned && pinned !== held && byId.has(pinned)) { sub = byId.get(pinned); how = 'pinned'; }
         else {
           const found = locate(convId);
-          if (found) { sub = byId.get(found); how = 'located'; }
+          if (found && found !== held) { sub = byId.get(found); how = 'located'; }
         }
       }
       if (!sub) ({ sub, allExhausted } = pickNew(only));
@@ -195,17 +219,13 @@ export function createClaudePool({ subs, priority = [], disabled = [], getState,
     // (until is 0 when it is free). For a new session: all accounts limited -> the one that frees up first.
     // The account acquire() would give a run restricted to `only`: null when it is pinned outside or all are limited.
     accountFor({ convId = null, only }) {
-      const pinned = convId ? store().pins[convId] || locate(convId) : null;
+      const pinned = ownerOf(convId);
       const open = id => only.includes(id) && byId.has(id) && !exhaustedUntil(id);
       return pinned ? (open(pinned) ? pinned : null) : enabled.map(x => x.id).find(open) || null;
     },
 
     limitFor({ convId = null } = {}) {
-      let sub = null;
-      if (convId) {
-        const pinned = store().pins[convId];
-        sub = pinned && byId.has(pinned) ? byId.get(pinned) : byId.get(locate(convId)) || null;
-      }
+      let sub = byId.get(ownerOf(convId)) || null;
       if (!sub) {
         if (enabled.some(x => !exhaustedUntil(x.id))) return { subId: null, until: 0 };
         sub = [...enabled].sort((a, b) => exhaustedUntil(a.id) - exhaustedUntil(b.id))[0];
@@ -247,7 +267,7 @@ export function createClaudePool({ subs, priority = [], disabled = [], getState,
       const s = store();
       const sessions = new Map(list.map(x => [x.id, 0]));
       for (const id of Object.values(s.pins)) if (sessions.has(id)) sessions.set(id, sessions.get(id) + 1);
-      return list.map(x => ({ id: x.id, active: loadOf(x.id), sessions: sessions.get(x.id), exhaustedUntil: exhaustedUntil(x.id) || null, disabled: off.has(x.id) }));
+      return list.map(x => ({ id: x.id, active: loadOf(x.id), sessions: sessions.get(x.id), exhaustedUntil: exhaustedUntil(x.id) || null, disabled: gone.has(x.id), reserve: x.id === held }));
     },
     pinnedTo: convId => store().pins[convId] || null,
   };

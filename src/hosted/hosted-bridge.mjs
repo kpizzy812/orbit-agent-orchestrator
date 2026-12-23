@@ -4,6 +4,7 @@
 // execute the runner's Telegram calls under the same per-user policy as local workers.
 // Nothing is persisted here except the tenant allowlist; updates live in the hub's short in-memory inbox.
 import { authorizeWorkerRequest, collectFileIds } from '../gateway/gateway-policy.mjs';
+import { safeHtmlBody } from '../bot/telegram-html.mjs';
 import { t } from '../i18n.mjs';
 
 const CONTROL = /^\/(connect|disconnect|doctor)(?:@\w+)?(?:\s|$)/i;
@@ -30,7 +31,7 @@ export function createHostedBridge({ hub, telegram, download, tenants, publicUrl
     if (!slots.has(id)) slots.set(id, { files: new Set(), callbacks: new Set(), paths: new Set(), noticeAt: 0 });
     return slots.get(id);
   };
-  const say = (id, text, extra = {}) => telegram('sendMessage', { chat_id: id, text, ...extra });
+  const say = (id, text, extra = {}) => telegram('sendMessage', safeHtmlBody({ chat_id: id, text, ...extra }));
 
   // Why a message did not reach the orchestrator, in words the user can act on.
   function explain(error) {

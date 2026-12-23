@@ -10,6 +10,7 @@ import { createOrchestra } from '../src/orchestra/orchestra.mjs';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
 import { switchLeaderJob } from '../src/orchestra/leader-switch.mjs';
 import { createPrivacy, openPrivacy } from '../src/private/privacy.mjs';
+import { telegramRefuses } from './fixtures/telegram-parser.mjs';
 
 process.env.ORBIT_LANG = 'en';
 const OWNER = 42;
@@ -260,17 +261,6 @@ test('a worker result the old leader was reading is handed to the new one; other
   assert.deepEqual(run(turn(3, { deliveryId: 'timer' })), []);
   assert.deepEqual(run(turn(4, { deliveryId: 'd1', from: 'w1' }), { finishing: true }), [], 'already answered');
 });
-
-// The smallest reading of Telegram's rule: known tags only, properly nested. Returns the complaint or null.
-function telegramRefuses(text) {
-  const open = [];
-  for (const m of String(text).matchAll(/<(\/?)([^\s>]*)[^>]*>?/g)) {
-    if (!/^(b|strong|i|em|u|ins|s|strike|del|span|a|code|pre|blockquote|tg-spoiler|tg-emoji)$/.test(m[2])) return `Unsupported start tag "${m[2]}"`;
-    if (!m[1]) open.push(m[2]);
-    else if (open.pop() !== m[2]) return `Unmatched end tag "${m[2]}"`;
-  }
-  return open.length ? `Can't find end tag for "${open.at(-1)}"` : null;
-}
 
 test('end to end: delegated, leader switched, bot restarted: the task goes on and the result comes back; the decisions screen opens', async t => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'lsw-e2e-'));

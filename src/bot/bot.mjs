@@ -1807,7 +1807,7 @@ function shiftAccounts() {
   return claudePool.grantUntil() - at >= GRANT_TAIL_MS ? [...order, row(claudePool.reserveId(), true)] : order;
 }
 const shiftGrant = { reserve: () => (hasCcSwitchRoute() ? null : claudePool.reserveId?.() || null), until: () => claudePool.grantUntil?.() || 0,
-  set(until) { const done = claudePool.setGrant(until); if (done && until === null) returnGrantedRuns(); return done; } };
+  set(until) { const done = claudePool.setGrant(until); if (done && until === null) returnGrantedRuns(); else if (done) setTimeout(() => limitTick().catch((err) => console.error('Limit tick:', err.message)), 200).unref(); return done; } };
 
 function announceLeaderMove(from, to) {
   const s = state.orchestra;

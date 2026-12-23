@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Night shift: "work all night" keeps at least the chosen number of sessions busy with accepted tasks until a time you name, then sends one summary with branches, buttons, pictures and limits per account. Start it in words, in the menu or with `/orchestrator shift 08:00 5`. Approval rules are unchanged (`docs/orbit-autonomy.md`).
+- The reserve Claude account can be opened for the tasks of a shift until a given time, only by the owner; then everything returns to the ordinary account by itself.
+
 ### Security
 - Mini App: an unauthenticated request with a broken path could stop the bot; every request error now ends in an answer.
 - Private contour: the open model could pass private text to a cloud agent through `ask_agent`, `generate_image` or `youtube_analyze` while cloud agents were switched off. Each call now asks the bot first. The guard for cloud agents also catches names with spaces, symlinks and searches started above a private folder, and the contractor refuses secret files named directly.
@@ -20,6 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
 
 ### Fixed
+- Large projects: a worktree is given up only when git makes no progress, is made one at a time and tried twice, and an unfinished one is cleaned up. A parallel task no longer waits behind a busy session because its copy took too long.
 - Buttons under a decision notice (confirm, reject, revoke, card) work after a restart and after a leader switch; a late press shows where the decision stands. A press on a closed approval card shows that card instead of "unavailable", and an outdated menu screen is replaced by a fresh one without running its action.
 - Changing the orchestrator's provider no longer cancels the tasks it has delegated: they resume after a restart, the heavy queue goes on and results reach the new leader. Switching the orchestrator off or moving it still revokes them, and approvals stay bound to the leader who asked (`docs/specs/leader-mandate.md`).
 - A delegated task that will not finish is reported to the leader as cancelled, with the reason, instead of disappearing.

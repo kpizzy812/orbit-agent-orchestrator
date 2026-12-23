@@ -134,6 +134,8 @@ The orchestrator leader is the exception: when its account hits the limit and an
 
 The owner can also switch to it by hand, in the orchestrator menu under `🔑 Claude account`, where it is listed with what is left there. There are two separate switches: the orchestrator (only its dialog moves, in a new session with the recent lines, its automatic wake-ups included) and new tasks (new sessions the owner starts; waiting and existing sessions stay). The choice holds until the owner returns to the ordinary account; no restart or settings change is needed. It is shown in the menu and in `/usage`. When the ordinary account is free again after being busy, the bot says so once and switches nothing. The orchestrator itself can switch only when the owner asks for it in that very message, never from a wake-up, a worker report or a delegated task.
 
+For a night shift the owner can open the reserve until a given time (`/orchestrator shift both 10:00`, [Night shift](orbit-autonomy.md#night-shift-work-all-night)). It applies to tasks of the shift only and ends by itself.
+
 ### Usage accounting and forecast
 
 Every Claude run appends one line to `<data>/usage/ledger.jsonl` (kept 45 days, mode 600): input, output, cache-read and cache-write tokens and the cost per model family, effort, project, session, task id, task type (from the title and project by simple rules, the title itself is not stored), time, and the 5-hour / weekly window readings the CLI reported. The limit probe is recorded as well (type `probe`).

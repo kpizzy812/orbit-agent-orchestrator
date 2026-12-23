@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { createLatencyMeter, runInteraction, currentInteraction, INTERACTIVE_WINDOW_MS, summarize } from '../src/bot/ui-latency.mjs';
+import { createLatencyMeter, runInteraction, currentInteraction, metricSink, INTERACTIVE_WINDOW_MS, summarize } from '../src/bot/ui-latency.mjs';
 import { createScheduler } from '../src/bot/tg-scheduler.mjs';
 import { worktreeList, branchName } from '../src/agents/git-workspaces.mjs';
 
@@ -96,4 +96,15 @@ test('git helpers: branch from HEAD without git, worktree list cached until git 
     fs.mkdirSync(sub);
     assert.equal(branchName(sub), 'main', 'a subfolder falls back to git');
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('metrics reach the journal: sink writes JSON lines to stderr and bot.mjs wires both meters to it', () => {
+  const lines = [];
+  metricSink((line) => lines.push(line))({ event: 'ui.latency', n: 1 });
+  assert.equal(lines.length, 1);
+  assert.ok(lines[0].endsWith('\n'));
+  assert.deepEqual(JSON.parse(lines[0]), { event: 'ui.latency', n: 1 });
+  const src = fs.readFileSync(new URL('../src/bot/bot.mjs', import.meta.url), 'utf8');
+  assert.match(src, /createScheduler\(\{ log: metricSink\(\) \}\)/);
+  assert.match(src, /createLatencyMeter\(\{ log: metricSink\(\) \}\)/);
 });

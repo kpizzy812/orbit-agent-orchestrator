@@ -67,7 +67,7 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
-import { createLatencyMeter, runInteraction, currentInteraction } from './ui-latency.mjs';
+import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
@@ -678,8 +678,8 @@ function threadExtra(threadId) {
 const telegramBackoffUntil = new Map();
 const backoffKey = (body) => (body?.chat_id != null ? String(body.chat_id) : '*');
 
-const tgScheduler = createScheduler({ log: (entry) => console.log(JSON.stringify(entry)) });
-const uiLatency = createLatencyMeter({ log: (entry) => console.log(JSON.stringify(entry)) });
+const tgScheduler = createScheduler({ log: metricSink() });
+const uiLatency = createLatencyMeter({ log: metricSink() });
 
 // opts.priority: 'high' | 'normal' (default) | 'status' (coalesced edits) | 'typing' (dropped without spare budget); opts.key names a status message.
 // Inside an owner interaction (a tap or a message being handled, see ui-latency.mjs) normal and typing calls are 'high':

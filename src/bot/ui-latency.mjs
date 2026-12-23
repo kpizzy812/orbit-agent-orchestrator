@@ -26,6 +26,12 @@ function percentile(sorted, p) {
   if (!sorted.length) return 0;
   return sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];
 }
+// Worker stdout is ignored by the gateway; only stderr reaches the journal ("[worker <id>] ..."),
+// so metric entries must go to stderr.
+export function metricSink(write = (line) => process.stderr.write(line)) {
+  return (entry) => write(`${JSON.stringify(entry)}\n`);
+}
+
 export function summarize(values) {
   const sorted = [...values].sort((a, b) => a - b);
   return { n: sorted.length, p50: Math.round(percentile(sorted, 50)), p95: Math.round(percentile(sorted, 95)), max: Math.round(sorted.at(-1) || 0) };

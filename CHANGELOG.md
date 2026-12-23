@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- Worker metrics (`ui.latency`, `ui.slow`, `tg.rate`) are written to stderr, the only worker stream the gateway forwards to the journal; they were lost on stdout.
+
 ### Added
 - GPT-Live voice engine for the Mini App console (`docs/voice-live.md`): OpenAI's full-duplex voice/video model as an alternative to the standard voice, chosen in the console settings. The bot relays the WebRTC offer so the key stays on the server; GPT-Live is only the voice and delegates questions and actions to the orchestrator through the fast voice brain (approvals stay on the buttons, no spoken codes); built-in voices only, optional screen/camera where the WebView allows it; minutes and cost are metered per day in `/usage` with `LIVE_DAILY_LIMIT_USD`. Off unless `OPENAI_LIVE_API_KEY` is set.
 - Channel assistant (`/channel`, `docs/channel.md`): keeps an owner's personal Telegram channel by approval, never automatically. It reads source channels chosen from the owner's Telegram folders through the userbot, sends each fresh candidate as a card with a short summary and the link to the original post, rewrites the chosen ones in the author's voice (persona file, editable, no restart), offers *another variant* / *edit by text* / *schedule*, and publishes from the owner's account only after the *Publish* button, with an editable footer of links. Posts from different sources about the same story are shown once and a topic is not repeated for 30 days. The userbot gained `tg_folders`, `tg_feed` and a `tg_publish` tool that can post only to the channel allowed for that call (`TG_PUBLISH_CHATS`, never inherited). The author's voice is learned from the owner's own posts: forward or paste them after `/channel examples` and they join every rewrite. `CHANNEL_ASSISTANT=0` disables it.

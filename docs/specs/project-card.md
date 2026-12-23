@@ -97,6 +97,11 @@ Other forms:
 - `/card revoke|restore|confirm <id>`
 - `/card rule <project|*> <text>` records a decision by hand (`*` = all projects).
 - `/card set <project> live|next <text>` sets the owner's value for the live line or the next goal (`-` clears it).
+- `/card set <project> title|aliases <text>` sets the product name and the other names the owner uses for a project
+  (aliases: up to 8, comma-separated; `-` clears). Without them the card still knows the README title before its
+  tagline (`# Skyfin — …` in a repo called `ledger`) and the package name, unless two projects share that name.
+  These names feed `match()` of the dynamic-context provider (docs/specs/dynamic-context.md §4), decision capture
+  and the leader's card focus.
   An owner value is never overwritten by an agent report.
 
 ## 4. Data

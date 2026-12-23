@@ -290,6 +290,12 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
 
   function initLeader(meta, id) {
     if (!bus.enabled() || !meta?.leader || !id || meta.generation !== s.generation) return;
+    // A background turn in a fork of the leader session (bus.forkTurn) must not take over the leader id.
+    if (meta.forkTurn) {
+      s.leaderIds = [...new Set([...(s.leaderIds || []), id])].slice(-100);
+      save();
+      return;
+    }
     if (meta.callLane) {
       if (!endedCalls.has(meta.callId)) {
         callSessions.set(meta.callId, id);
@@ -474,8 +480,9 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     const view = cardsOf().view(project);
     if (!view) return boardPage(ctx, t('Unknown project.'));
     const body = view.lines.map(l => `${l.changed ? '🆕 ' : ''}${html(l.text)}`).join('\n') || t('Nothing known yet: no results, approvals, decisions or git data for this project.');
+    const known = view.names?.length ? t('Also called: {names}', { names: html(view.names.join(', ')) }) : '';
     const marked = view.lines.some(l => l.changed);
-    return payload([t('<b>📋 {project} · card</b>', { project: html(project) }), body, marked ? t('🆕 changed since you last looked') : ''].filter(Boolean).join('\n\n'),
+    return payload([t('<b>📋 {project} · card</b>', { project: html(project) }), known, body, marked ? t('🆕 changed since you last looked') : ''].filter(Boolean).join('\n\n'),
       [[button(t('📌 Decisions ({count})', { count: view.rulings }), 'cardRulings', project), button(t('🔄 Refresh'), 'card', project)], [button(t('‹ All projects'), 'cardBoard')]]);
   }
   function boardPage(ctx, notice = '') {
@@ -519,7 +526,7 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     if (verb === 'set') {
       const [field, ...words] = rest;
       const result = cards.setField(first, field, words.join(' '));
-      return result.ok ? cardPage(ctx, first) : boardPage(ctx, `${result.error} ${t('Usage: /card set <project> live|next <text> (- clears)')}`);
+      return result.ok ? cardPage(ctx, first) : boardPage(ctx, `${result.error} ${t('Usage: /card set <project> live|next|title|aliases <text> (- clears)')}`);
     }
     return cards.known(verb) ? cardPage(ctx, verb) : boardPage(ctx, t('Unknown project.'));
   }

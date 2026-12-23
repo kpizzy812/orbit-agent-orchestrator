@@ -305,13 +305,15 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
       listModels() {
         return claudeModelList();
       },
-      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, extraMcpServers }) {
+      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, extraMcpServers, forkSession }) {
         const args = liveStdin
           ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--replay-user-messages', '--verbose', '--forward-subagent-text']
           : ['-p', promptArg(prompt), '--output-format', 'stream-json', '--verbose', '--forward-subagent-text'];
         const mcpServers = { ...(bridgePath ? { 'agy-bot': { command: process.execPath, args: [bridgePath] } } : {}), ...(extraMcpServers || {}) };
         if (Object.keys(mcpServers).length) args.push('--mcp-config', JSON.stringify({ mcpServers }));
         if (convId) args.push('--resume', convId);
+        // A background leader turn reads the session but writes a new one (the leader history does not grow).
+        if (convId && forkSession) args.push('--fork-session');
         if (model) args.push('--model', model);
         if (effort) args.push('--effort', effort);
         if (settings) args.push('--settings', typeof settings === 'string' ? settings : JSON.stringify(settings));
@@ -559,7 +561,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
       listModels() {
         return fetchCodexModels(findBinary(codexCliBin));
       },
-      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt }) {
+      buildArgs({ prompt, convId, model, effort, bridgePath, disallowedTools, settings, liveStdin, appendSystemPrompt, forkSession }) {
         ({ model, effort } = codexLaunchDefaults({ convId, model, effort }));
         const mergedDisallowed = [...new Set([...(Array.isArray(disallowedTools) ? disallowedTools : []), 'WebSearch'])];
         const mergedSettings = settings && typeof settings === 'object'
@@ -575,6 +577,7 @@ export function createAgentRegistry(env = {}, botDir = import.meta.dirname) {
           settings: mergedSettings,
           liveStdin,
           appendSystemPrompt,
+          forkSession,
         });
       },
     };

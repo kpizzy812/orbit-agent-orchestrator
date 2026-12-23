@@ -319,3 +319,89 @@ test('wiring: the ruling tool needs a direct owner turn; delegate results carry 
   assert.match(result.ownerDecisions[0], /don't touch it/);
   assert.ok(existsSync(join(dir, 'project-cards.json')));
 });
+
+// ---------- integration: names and the dynamic-context provider (docs/specs/dynamic-context.md §4) ----------
+import { productNames } from '../src/orchestra/project-card.mjs';
+import { classifyIntent } from '../src/orchestra/context/intent.mjs';
+
+function named(t, { repo = {}, projects = ['ledger', 'shop', 'vault'] } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'cards-names-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const clock = { now: 1_800_000_000_000 };
+  const cards = createProjectCards({ dir, now: () => clock.now, projects: () => projects, projectDir: key => `/repos/${key}`,
+    names: path => repo[path.split('/').pop()] || [], goals: key => (key === 'ledger' ? [{ id: 4, type: 'goal', text: 'audit before the launch' }] : []),
+    snapshot: async () => ({ repo: false }), log: () => {} });
+  return { cards, clock };
+}
+
+test('names: README title before its tagline and the package name; generic words and markup are no names', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'cards-readme-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'README.md'), '<!-- badge -->\n# **Skyfin** — redistribution pool\n\nText.\n');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: '@example/skyfin-pool' }));
+  assert.deepEqual(productNames(dir), ['Skyfin', 'skyfin-pool']);
+  writeFileSync(join(dir, 'README.md'), '# Backend\n');
+  writeFileSync(join(dir, 'package.json'), '{ broken');
+  assert.deepEqual(productNames(dir), []);
+  assert.deepEqual(productNames(join(dir, 'missing')), []);
+  assert.deepEqual(productNames(null), []);
+});
+
+test('match: a product name finds its repo; shared names are ambiguous; owner aliases win and show on the card', t => {
+  const { cards } = named(t, { repo: { ledger: ['Skyfin'], shop: ['Store'], vault: ['Store'] } });
+  assert.deepEqual(cards.match('what about Skyfin deposits?'), ['ledger']);
+  assert.deepEqual(cards.match('skyfin'), ['ledger']);
+  assert.deepEqual(cards.match('SkyfinX is something else'), []);
+  assert.deepEqual(cards.match('the Store is slow'), [], 'two repos share the name');
+  assert.ok(cards.setField('shop', 'aliases', 'Store, Lavka; x').ok);
+  assert.deepEqual(cards.match('the Store is slow'), ['shop']);
+  assert.deepEqual(cards.match('compare vault with Skyfin'), ['vault', 'ledger'], 'earliest mention first');
+  assert.equal(cards.setField('shop', 'aliases', 'x, y').ok, false);
+  assert.ok(cards.setField('ledger', 'title', 'Skyfin Pool').ok);
+  assert.deepEqual(cards.view('ledger').names, ['Skyfin Pool', 'Skyfin']);
+  assert.ok(cards.setField('shop', 'aliases', '-').ok);
+  assert.deepEqual(cards.match('Lavka'), []);
+});
+
+test('provider (§4): title, aliases, goals and owner decisions; rulings:false and a base fill-in; unknown is null', t => {
+  const { cards } = named(t, { repo: { ledger: ['Skyfin'] } });
+  cards.addRuling({ project: 'ledger', kind: 'rule', text: 'no new perks before the audit', source: 'owner' });
+  const full = cards.provider().get('ledger');
+  assert.equal(full.key, 'ledger');
+  assert.equal(full.title, 'Skyfin');
+  assert.deepEqual(full.aliases, ['Skyfin']);
+  assert.match(full.goals[0], /audit before the launch/);
+  assert.match(full.decisions[0], /no new perks/);
+  const base = { get: key => (key === 'ledger' ? { summary: 'pool', decisions: ['memory: keep the fee at 15%'] } : null) };
+  const lean = cards.provider({ rulings: false, base }).get('ledger');
+  assert.deepEqual(lean.decisions, ['memory: keep the fee at 15%']);
+  assert.equal(lean.summary, 'pool');
+  assert.equal(cards.provider().get('nope'), null);
+  assert.deepEqual(cards.provider().match('Skyfin'), ['ledger']);
+  const sealed = createProjectCards({ projects: () => ['ledger'], names: () => ['Skyfin'], projectDir: () => '/r', log: () => {},
+    privacy: { visibleTo: ({ project }) => project !== 'ledger' } });
+  assert.equal(sealed.provider({ viewerAgent: 'claude' }).get('ledger'), null);
+  assert.deepEqual(sealed.provider({ viewerAgent: 'claude' }).match('Skyfin'), []);
+  // The dynamic-context classifier takes the provider as is.
+  assert.deepEqual(classifyIntent('fix the Skyfin claim button', {}, { projects: ['ledger', 'shop'], cards: cards.provider() }).projects, ['ledger']);
+});
+
+test('orchestrator: a turn naming the product focuses its repo card; decisions are printed once', t => {
+  const saved = process.env.ORBIT_DYNAMIC_CONTEXT;
+  process.env.ORBIT_DYNAMIC_CONTEXT = 'on';
+  t.after(() => { if (saved === undefined) delete process.env.ORBIT_DYNAMIC_CONTEXT; else process.env.ORBIT_DYNAMIC_CONTEXT = saved; });
+  const dir = mkdtempSync(join(tmpdir(), 'cards-orch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'README.md'), '# Skyfin — pool\n');
+  const state = { onboarding: { step: 'done' } };
+  const memory = { context: () => '', tool: () => ({ items: [] }), active: () => [], cards: () => [], finish() {} };
+  const bus = createOrchestra({ state, dir, owner: 42, save() {}, agents: () => ['claude'], projects: () => ['ledger', 'shop'], getProjectDir: key => (key === 'ledger' ? dir : null),
+    sessions: () => [], memory, now: () => 1_800_000_000_000, scheduler: { observe() {}, list: () => [], cancel() {} }, notifyApproval: async () => ({ message_id: 9 }), submit: async () => ({}) });
+  bus.configure({ chatId: -100, threadId: 7, agent: 'claude' });
+  bus.cards.addRuling({ project: 'ledger', kind: 'rule', text: 'no new perks before the audit', source: 'owner' });
+  const ask = 'how is Skyfin doing?';
+  const text = bus.context({ id: 1, projectKey: '_root', agentId: 'claude', prompt: ask, orchestra: { leader: true, generation: state.orchestra.generation } }, ask, null, 'c1');
+  assert.match(text, /Project context pack ledger/);
+  assert.match(text, /Skyfin/);
+  assert.equal(text.match(/no new perks/g)?.length, 1, 'the decision appears once');
+});

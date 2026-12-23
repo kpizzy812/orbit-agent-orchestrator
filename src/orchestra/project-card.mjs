@@ -2,7 +2,7 @@
 // Spec: docs/specs/project-card.md. Everything here is data for prompts, never a permission.
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, openSync, readFileSync, readSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { t } from '../i18n.mjs';
 import { needsApproval } from './approval-filter.mjs';
@@ -95,6 +95,38 @@ export async function gitSnapshot(dir, { exec = run, readFile = readFileSync } =
     subject: cleanLine(subject || '', 80), version, branches: branches.slice(0, 8), more: Math.max(0, branches.length - 8) };
 }
 
+// ---------- names ----------
+// The owner often names the product, not the folder: "Skyfin" for a repo called ledger (dynamic-context spec §4).
+// A repo's own names are the README title before its tagline ("# Skyfin — payouts pool") and the package name.
+const GENERIC_NAMES = new Set(['app', 'api', 'bot', 'web', 'site', 'server', 'client', 'frontend', 'backend', 'docs', 'readme', 'project',
+  'template', 'demo', 'test', 'tests', 'monorepo', 'contracts', 'core', 'main', 'service', 'website', 'landing', 'telegram bot']);
+export const MAX_ALIASES = 8;
+export function validName(name, { generic = true } = {}) {
+  return typeof name === 'string' && name.length >= 3 && name.length <= 40 && /\p{L}/u.test(name) && name.split(/\s+/).length <= 3 &&
+    !(generic && GENERIC_NAMES.has(name.toLowerCase()));
+}
+function readHead(path, bytes) {
+  const fd = openSync(path, 'r');
+  try { const buf = Buffer.alloc(bytes); return buf.subarray(0, readSync(fd, buf, 0, bytes, 0)).toString('utf8'); } finally { closeSync(fd); }
+}
+const plainName = value => cleanLine(String(value ?? '').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~]/g, '')
+  .replace(/^[\p{Extended_Pictographic}️\s]+/u, '').trim(), 60);
+export function productNames(dir, { readFile = readHead } = {}) {
+  if (!dir) return [];
+  const out = [];
+  try {
+    const heading = /^#[ \t]+(.+)$/m.exec(readFile(join(dir, 'README.md'), 4096));
+    if (heading) out.push(plainName(heading[1].split(/\s+[—–-]\s+|:\s|\s\|\s|\s\(/)[0]));
+  } catch {}
+  try { out.push(plainName(String(JSON.parse(readFile(join(dir, 'package.json'), 65536)).name || '').replace(/^@[^/]+\//, ''))); } catch {}
+  return [...new Set(out.filter(name => validName(name)))];
+}
+// Position of a whole-word mention (also for non-Latin names: `app` is not in `apple`), or -1.
+function mentionAt(text, name) {
+  const m = new RegExp(`(?<![\\p{L}\\p{N}_-])${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'iu').exec(text);
+  return m ? m.index : -1;
+}
+
 const emptyStore = () => ({ schema: SCHEMA, nextId: 1, rulings: [], projects: {}, replies: {}, messages: [], ownerViews: {} });
 
 // sessions(): the leader's visible roster [{id, project, agent, running, queued, title, action}].
@@ -102,7 +134,7 @@ const emptyStore = () => ({ schema: SCHEMA, nextId: 1, rulings: [], projects: {}
 // projects(): known project keys. projectDir(key): folder or null. privacy: the bot's privacy policy.
 // notify(ruling, where): optional quiet Telegram notice with undo/confirm buttons.
 export function createProjectCards({ dir, now = Date.now, projects = () => [], sessions = () => [], approvals = () => [], goals = () => [],
-  projectDir = () => null, privacy = null, notify = null, dialog = () => [], snapshot = gitSnapshot, log = entry => console.error(JSON.stringify(entry)) } = {}) {
+  projectDir = () => null, privacy = null, notify = null, dialog = () => [], snapshot = gitSnapshot, names = productNames, log = entry => console.error(JSON.stringify(entry)) } = {}) {
   const file = dir ? join(dir, 'project-cards.json') : null;
   let store = emptyStore();
   let fresh = true;
@@ -222,8 +254,47 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
   }
 
   // ---------- capture ----------
-  const named = text => projects().filter(key => key.length >= 3 && key !== '_root' &&
-    new RegExp(`(?<![\\p{L}\\p{N}_-])${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}_-])`, 'iu').test(text));
+  // Every name a project goes by: its key, the owner's title and aliases (/card set), the repo's product names.
+  // A repo name two projects share, or one that is another project's own name, is ambiguous and left out.
+  const NAME_TTL = HOUR;
+  const nameCache = new Map(); // key -> { at, list }; read from the project folder, never persisted
+  function repoNames(key) {
+    const hit = nameCache.get(key);
+    if (hit && now() - hit.at < NAME_TTL) return hit.list;
+    let list = [];
+    try { list = (names(projectDir(key)) || []).filter(name => validName(name) && name.toLowerCase() !== key.toLowerCase()); } catch {}
+    nameCache.set(key, { at: now(), list });
+    return list;
+  }
+  function nameIndex() {
+    const rows = [];
+    for (const key of projects()) {
+      if (!known(key)) continue;
+      const entry = store.projects[key];
+      if (key.length >= 3) rows.push({ key, name: key, owner: true });
+      if (entry?.title?.text) rows.push({ key, name: entry.title.text, owner: true });
+      for (const name of entry?.aliases?.list || []) rows.push({ key, name, owner: true });
+      for (const name of repoNames(key)) rows.push({ key, name, owner: false });
+    }
+    const claimed = new Map();
+    for (const r of rows) { const k = r.name.toLowerCase(); claimed.set(k, new Set([...(claimed.get(k) || []), r.key])); }
+    const ownerOf = new Map(rows.filter(r => r.owner).map(r => [r.name.toLowerCase(), r.key]));
+    return rows.filter(r => r.owner || (claimed.get(r.name.toLowerCase()).size === 1 && (ownerOf.get(r.name.toLowerCase()) ?? r.key) === r.key));
+  }
+  // Project keys named in a text by key, title or alias: the earliest mention first, then the longer name.
+  function match(text) {
+    const value = String(text ?? '').slice(0, 4000);
+    if (!value.trim()) return [];
+    const best = new Map();
+    for (const r of nameIndex()) {
+      const at = mentionAt(value, r.name);
+      if (at < 0) continue;
+      const prev = best.get(r.key);
+      if (!prev || at < prev.at || (at === prev.at && r.name.length > prev.len)) best.set(r.key, { at, len: r.name.length });
+    }
+    return [...best].sort((a, b) => a[1].at - b[1].at || b[1].len - a[1].len).map(([key]) => key);
+  }
+  const named = text => match(text);
   function subjectFor({ quote, chatId, threadId, convId }) {
     const quoted = subjectOf(quote);
     if (quoted) return quoted;
@@ -527,6 +598,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     store.ownerViews[key] = signature(list);
     safeSave();
     return { project: key, lines: list.map(({ key: k, text, stable }) => ({ key: k, text, changed: Boolean(before) && before[k] !== hash(stable) })),
+      names: nameIndex().filter(r => r.key === key && r.name !== key).map(r => r.name),
       rulings: store.rulings.filter(r => active(r) && r.project === key).length };
   }
   function boardView() {
@@ -546,10 +618,18 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
       .slice(0, 30).map(r => ({ id: r.id, project: r.project, state: r.state, text: describeRuling(r, { long: true }) }));
   }
   function setField(key, field, text) {
-    if (!known(key) || !['live', 'next'].includes(field)) return { ok: false, error: t('Unknown project or field.') };
+    if (!known(key) || !['live', 'next', 'title', 'aliases'].includes(field)) return { ok: false, error: t('Unknown project or field.') };
     const entry = card(key);
     if (text === '-') delete entry[field];
-    else {
+    else if (field === 'aliases') {
+      const list = [...new Set(String(text ?? '').split(/[,;]+/).map(name => plainName(name)).filter(name => validName(name, { generic: false })))].slice(0, MAX_ALIASES);
+      if (!list.length) return { ok: false, error: t('Aliases: up to 8 names of 3–40 characters, separated by commas.') };
+      entry.aliases = { list, at: now(), source: 'owner' };
+    } else if (field === 'title') {
+      const body = plainName(text);
+      if (!validName(body, { generic: false })) return { ok: false, error: t('Title: one name of 3–40 characters.') };
+      entry.title = { text: body, at: now(), source: 'owner' };
+    } else {
       const body = cleanLine(text, 160);
       if (!body) return { ok: false, error: t('One short line without sensitive data is required (up to 240 characters).') };
       entry[field] = { text: body, at: now(), source: 'owner' };
@@ -601,8 +681,37 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     fail(t('Unknown operation.'));
   }
 
+  // The §4 provider of docs/specs/dynamic-context.md for one viewing agent. Synchronous, never throws, and returns only
+  // what that agent may see (a sealed project or a private decision stays out). rulings:false leaves the owner decision
+  // log out of `decisions` (a caller that already prints it with ids); base: an optional provider whose summary and
+  // decisions fill in (the orchestrator passes the memory-derived one: mission/goal and decision/preference cards).
+  function provider({ viewerAgent = null, rulings = true, base = null } = {}) {
+    const visible = key => known(key) && projectVisible(key, viewerAgent);
+    return {
+      get(key) {
+        try {
+          if (!visible(key)) return null;
+          const entry = store.projects[key] || {};
+          const own = nameIndex().filter(r => r.key === key && r.name !== key);
+          const fresh = v => v && (v.source === 'owner' || now() - v.at < AGENT_VALUE_AGE);
+          const summary = lines(key, { viewerAgent, prose: false, include: ['live', 'shipped'], decisions: 0 }).map(l => l.text).join(' · ');
+          const goalLines = [...(fresh(entry.next) ? [entry.next.text] : []), ...(goals(key) || []).map(goal => `${goal.type} #${goal.id} ${goal.text}`)]
+            .map(line => clip(String(line), 160)).slice(0, 5);
+          let extra = null;
+          try { extra = base?.get?.(key) || null; } catch {}
+          const decisions = [...(rulings ? rulingsFor([key], viewerAgent, { limit: 5 }).filter(r => r.project === key).map(r => clip(describeRuling(r), 200)) : []),
+            ...(Array.isArray(extra?.decisions) ? extra.decisions.filter(x => typeof x === 'string') : [])].slice(0, 5);
+          return { key, title: entry.title?.text || own.find(r => !r.owner)?.name || key, aliases: [...new Set(own.map(r => r.name))].slice(0, MAX_ALIASES),
+            ...(summary || extra?.summary ? { summary: clip(summary || String(extra.summary), 600) } : {}), ...(goalLines.length ? { goals: goalLines } : {}), ...(decisions.length ? { decisions } : {}),
+            ...(entry.updatedAt ? { updatedAt: entry.updatedAt } : {}) };
+        } catch { return null; }
+      },
+      match(text) { try { return match(text).filter(visible); } catch { return []; } },
+    };
+  }
+
   backfill();
   return { context, leaderBlock, workerBlock, observe, evidence, refresh, captureOwner, tool, related, view, boardView, rulingsView, setField, bindLeaderSession,
     addRuling, revoke: (id, by = 'owner') => changeRuling(id, 'revoke', by), restore: (id, by = 'owner') => changeRuling(id, 'restore', by),
-    confirm: (id, by = 'owner') => changeRuling(id, 'confirm', by), describeRuling, rulings: () => structuredClone(store.rulings), touch, known };
+    confirm: (id, by = 'owner') => changeRuling(id, 'confirm', by), describeRuling, rulings: () => structuredClone(store.rulings), touch, known, match, provider };
 }

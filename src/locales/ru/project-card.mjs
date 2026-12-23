@@ -112,6 +112,9 @@ export default {
   'Decision #{id}: {state}.': 'Решение #{id}: {state}.',
   'Usage: /card rule <project|*> <text>': 'Формат: /card rule <проект|*> <текст>',
   'Recorded: {text}': 'Записано: {text}',
-  'Usage: /card set <project> live|next <text> (- clears)': 'Формат: /card set <проект> live|next <текст> (- очищает)',
+  'Usage: /card set <project> live|next|title|aliases <text> (- clears)': 'Формат: /card set <проект> live|next|title|aliases <текст> (- очищает)',
+  'Aliases: up to 8 names of 3–40 characters, separated by commas.': 'Алиасы: до 8 названий по 3–40 символов через запятую.',
+  'Title: one name of 3–40 characters.': 'Название: одно имя из 3–40 символов.',
+  'Also called: {names}': 'Также называется: {names}',
   '↪️ Restore': '↪️ Вернуть',
 };

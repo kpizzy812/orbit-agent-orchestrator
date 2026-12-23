@@ -152,7 +152,7 @@ export function createTickets({ s, owner, now = Date.now, save, dispatch, scopes
     return x;
   };
   // A reply that was being sent when the process stopped has an unknown outcome: never re-send it by itself.
-  for (const r of st().records) if (r.state === 'sending') { r.state = 'unknown'; r.cardDirty = true; }
+  for (const r of s.tickets?.records || []) if (r.state === 'sending') { r.state = 'unknown'; r.cardDirty = true; }
   const sources = () => { try { return config().sources || []; } catch (error) { log({ event: 'orchestra.tickets.config', error: plain(error?.message, 200) }); return []; } };
   const sourceOf = id => sources().find(x => x.id === id) || null;
   const key = (source, id) => `${source}:${id}`;
@@ -209,7 +209,7 @@ export function createTickets({ s, owner, now = Date.now, save, dispatch, scopes
   async function tick() {
     if (!enabled()) return;
     const at = now();
-    for (const [id, r] of Object.entries(st().runs)) if (at - r.startedAt > RUN_LOST_MS) delete st().runs[id];
+    for (const [id, r] of Object.entries(st().runs)) if (at - r.startedAt > RUN_LOST_MS) { delete st().runs[id]; save(); }
     await expire();
     for (const source of sources()) {
       if (at - (st().polledAt[source.id] || 0) < source.pollMinutes * MINUTE) continue;
@@ -261,12 +261,14 @@ export function createTickets({ s, owner, now = Date.now, save, dispatch, scopes
   }
   async function expire() {
     const at = now();
+    let changed = false;
     for (const r of st().records) {
       if (r.state === 'draft' && at - r.at > RECORD_TTL_MS) { r.state = 'expired'; r.cardDirty = true; }
-      if (r.cardDirty) await refresh(r);
+      if (r.cardDirty) { changed = true; await refresh(r); }
     }
-    st().records = st().records.filter(r => r.state === 'draft' || at - r.at < 7 * 24 * HOUR).slice(-MAX_RECORDS);
-    save();
+    const kept = st().records.filter(r => r.state === 'draft' || at - r.at < 7 * 24 * HOUR).slice(-MAX_RECORDS);
+    if (kept.length !== st().records.length) { st().records = kept; changed = true; }
+    if (changed) save();
   }
 
   // Called by orchestra.finish for a run with meta.ticket: no memory, no leader event, one owner message.

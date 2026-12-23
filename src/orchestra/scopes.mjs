@@ -18,7 +18,7 @@ const kindText = kind => t(SCOPE_KINDS[kind]);
 const until = at => new Date(at).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
 
 export function createScopes({ s, owner, now, save, projects = () => [] }) {
-  const records = () => (s.scopes ||= []);
+  const records = () => s.scopes || []; // reading never creates state
   const live = (x, at = now()) => !x.revokedAt && x.expiresAt > at;
   function prune() {
     const at = now();

@@ -87,7 +87,8 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     check(posts && post.channel && post.previewId && Number.isSafeInteger(owner) && notify,t('No preview.'));
     return store({...post,kind:'post',summary:t('Publish a post to {channel}', { channel: post.channel })},origin);
   }
-  async function requestBatch(items) {
+  // extra.digest: the morning digest rides on this card (autonomy.mjs); display data only, not part of the manifest.
+  async function requestBatch(items, extra = {}) {
     check(enabled() && typeof reviewBatch === 'function' && Number.isSafeInteger(owner) && notify, t('Approvals are not configured.'));
     const invalid = t('Expected one to five ready branches with item ID, run ID, project, branch and commit.');
     check(Array.isArray(items) && items.length > 0 && items.length <= 5, invalid);
@@ -112,7 +113,9 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     if (same) return { id:same.id,status:same.status,expiresAt:same.expiresAt };
     // store() claims synchronously before its first await, including while Telegram is sending.
     check(!current.some(isOpen), t('A branch review is already open.'));
-    return store({ kind:'review_batch',items:manifest });
+    const digestJson = extra?.digest && typeof extra.digest === 'object' ? JSON.stringify(extra.digest) : '';
+    const digest = digestJson && digestJson.length <= 8000 ? JSON.parse(digestJson) : null;
+    return store({ kind:'review_batch',items:manifest,rows:manifest.map(() => null),...(digest && Object.keys(digest).length ? {digest} : {}) });
   }
   async function store(fields,origin) {
     check(pending().length < 30, t('Too many open approvals.'));
@@ -186,13 +189,46 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       save();
       try {
         check(typeof reviewBatch === 'function', t('Approvals are not configured.'));
-        await reviewBatch(a.items, approve);
-        a.status = approve ? 'approved' : 'rejected';
+        // Rows already decided one by one keep their decision; "all" applies to the rest.
+        const open = a.items.map((item, i) => [item, i]).filter(([, i]) => !a.rows?.[i]);
+        if (open.length) await reviewBatch(open.length === a.items.length ? a.items : Object.freeze(open.map(([item]) => item)), approve);
+        if (a.rows) for (const [, i] of open) a.rows[i] = approve ? 'accepted' : 'rejected';
+        a.status = approve || a.rows?.includes('accepted') ? 'approved' : 'rejected';
       } catch (error) {
         fail(a, error);
       }
       save();
       return {record:a,changed:true};
+    } finally { activeReviews.delete(a.id); }
+  }
+  // One row of a review card: the same engine and claim as the whole card; the card stays open for the other rows.
+  async function decideRow(id, index, approve, actor, method='telegram') {
+    check(Number.isSafeInteger(owner) && actor === owner, t('Owner only.'));
+    expire();
+    const a = records.find(x => x.id === id && x.owner === actor && x.generation === s.generation);
+    if (!a || a.kind !== 'review_batch' || a.status !== 'pending' || method === 'voice') return {record:a, changed:false};
+    if (!Number.isSafeInteger(index) || index < 0 || index >= a.items.length) return {record:a, changed:false};
+    a.rows ||= a.items.map(() => null);
+    if (a.rows[index]) return {record:a, changed:false};
+    a.status = 'reviewing';
+    activeReviews.add(a.id);
+    try {
+      a.approvalMethod = method;
+      save();
+      try {
+        check(typeof reviewBatch === 'function', t('Approvals are not configured.'));
+        await reviewBatch(Object.freeze([a.items[index]]), Boolean(approve));
+        a.rows[index] = approve ? 'accepted' : 'rejected';
+        if (approve) a.approvedAt ||= now();
+      } catch (error) {
+        a.rows[index] = 'failed';
+        a.error = safeReason(error);
+        log({event:'orchestra.approval.error', id:a.id, kind:'review_row', reason:a.error});
+      }
+      const done = a.rows.every(Boolean);
+      a.status = !done ? 'pending' : a.rows.includes('accepted') ? 'approved' : a.rows.every(x => x === 'failed') ? 'failed' : 'rejected';
+      save();
+      return {record:a, changed:true};
     } finally { activeReviews.delete(a.id); }
   }
   async function decide(id, approve, actor, method='telegram') {
@@ -253,5 +289,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, requestBatch, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
+  return {request, requestPost, requestBatch, decideRow, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
 }

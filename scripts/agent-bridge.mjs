@@ -24,13 +24,20 @@ function orchestraTool(action, description, properties = {}, required = Object.k
 }
 const approval = {...string, maxLength:240, description:'Leader only. Exact operation to confirm in Telegram before dispatch.'};
 const postChannel = configuredPostChannel();
-const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000}, depositImpact:{...number,minimum:0},
+const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000},
+  impact:{...number,minimum:0,description:'Expected improvement of the project goal metric, in goal units (see orchestra_goal).'},
+  confidence:{...number,minimum:0.1,maximum:1}, effort:{type:'string',enum:['S','M','L']},
+  depositImpact:{...number,minimum:0,description:'Legacy alias of impact for deposit goals.'},
   agent:string, session:target, dependsOn:{type:'array',items:string,maxItems:12} };
+const goalFields = { project:{...string,description:"Project key, or '*' for the installation default."}, type:{type:'string',enum:['growth','revenue','deposits','stability','velocity','content','custom']},
+  metric:{...string,maxLength:80}, unit:{...string,maxLength:20}, direction:{type:'string',enum:['up','down']}, target:{...number,exclusiveMinimum:0},
+  horizonDays:{type:'integer',minimum:1,maximum:90}, weight:{...number,minimum:0,maximum:10}, baseline:number, note:{...string,maxLength:200} };
 const orchestraTools = [
-  orchestraTool('backlog_add', 'Leader only: add a local project objective. depositImpact is estimated additional deposits, not a measured result.', {project:string,...backlogFields}, ['project','title','brief','depositImpact']),
-  orchestraTool('backlog_update', 'Leader only: change an unstarted or blocked objective. To retry a blocked task, set status to todo explicitly.', {id:string,...backlogFields,status:{type:'string',enum:['todo','blocked','cancelled']}}, ['id']),
+  orchestraTool('backlog_add', 'Leader only: add a local project objective. impact is the estimated improvement of the project goal metric (an estimate, not a measured result); give impact or the legacy depositImpact.', {project:string,...backlogFields}, ['project','title','brief']),
+  orchestraTool('backlog_update', 'Leader only: change an unstarted or blocked objective. To retry a blocked task, set status to todo explicitly. triage accepted makes a proposal runnable and needs a direct owner turn.', {id:string,...backlogFields,status:{type:'string',enum:['todo','blocked','cancelled']},triage:{type:'string',enum:['accepted','proposed']}}, ['id']),
   orchestraTool('backlog_next', 'Leader only: claim and queue the highest-priority runnable objective, if autonomy is on.'),
-  orchestraTool('backlog_list', 'Leader only: list project objectives and observed status.', {project:string,status:{type:'string',enum:['todo','running','ready','done','blocked','cancelled']},page:number}, []),
+  orchestraTool('backlog_list', 'Leader only: list project objectives and observed status.', {project:string,status:{type:'string',enum:['todo','running','ready','done','blocked','cancelled']},triage:{type:'string',enum:['accepted','proposed','owner']},page:number}, []),
+  orchestraTool('goal', 'Leader only: read project goals (no fields) or, in a direct owner turn, set a goal: type with optional metric, unit, direction, target, horizonDays, weight (0 = never auto-run).', goalFields, []),
   orchestraTool('decision', 'Leader only: record a numeric forecast (project, decision, why, metric, expected, checkAt in Unix ms, optional itemId) or record an observation (id, actual, evidence, lesson). Do not invent actuals.', {id:string,project:string,itemId:string,decision:string,why:string,metric:string,expected:number,checkAt:number,actual:number,evidence:string,lesson:string}, []),
   orchestraTool('journal', 'Leader only: list decisions, forecasts, observed results and lessons. due:true shows checks awaiting evidence.', {project:string,due:{type:'boolean'},page:number}, []),
   orchestraTool('card', 'Project card: what is live, main branch and version, unmerged branches, sessions with results, approvals waiting, owner decisions. The leader may pass project (omit it for the board); a worker always gets its own project.', {project:string}, []),

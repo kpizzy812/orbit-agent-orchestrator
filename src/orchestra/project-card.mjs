@@ -134,7 +134,7 @@ const emptyStore = () => ({ schema: SCHEMA, nextId: 1, rulings: [], projects: {}
 // projects(): known project keys. projectDir(key): folder or null. privacy: the bot's privacy policy.
 // notify(ruling, where): optional quiet Telegram notice with undo/confirm buttons.
 export function createProjectCards({ dir, now = Date.now, projects = () => [], sessions = () => [], approvals = () => [], goals = () => [],
-  projectDir = () => null, privacy = null, notify = null, dialog = () => [], snapshot = gitSnapshot, names = productNames, log = entry => console.error(JSON.stringify(entry)) } = {}) {
+  projectDir = () => null, privacy = null, notify = null, dialog = () => [], snapshot = gitSnapshot, names = productNames, backlog = () => null, log = entry => console.error(JSON.stringify(entry)) } = {}) {
   const file = dir ? join(dir, 'project-cards.json') : null;
   let store = emptyStore();
   let fresh = true;
@@ -412,10 +412,17 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     } finally { refreshing = false; }
   }
 
+  // ---------- autonomy (track C) ----------
+  // autonomy.projectCard(key): { goal, counts, next, recent } or null; a pure read, filtered by the leader's projects.
+  const backlogOf = key => { try { return backlog(key) || null; } catch { return null; } };
+  // The goal only when someone set it: the built-in preset says nothing about this project.
+  const goalText = goal => goal && goal.source && goal.source !== 'preset' && goal.metric
+    ? `${clip(cleanLine(String(goal.metric), 80) || goal.type, 50)} ${goal.direction === 'down' ? '↓' : '↑'}${goal.target}${goal.unit ? ` ${goal.unit}` : ''} / ${goal.horizonDays}d` : '';
+
   // ---------- render ----------
   // Lines of one card: { key, text, stable }. stable leaves out ages, so "changed" means a real change.
   // include: which lines this viewer needs (the leader already gets the roster, backlog and goals elsewhere).
-  const ALL = ['live', 'shipped', 'git', 'branches', 'sessions', 'waiting', 'decisions', 'numbers', 'next'];
+  const ALL = ['live', 'shipped', 'git', 'branches', 'sessions', 'waiting', 'backlog', 'decisions', 'numbers', 'next'];
   function lines(key, { viewerAgent = null, prose = true, include = ALL, decisions = 3 } = {}) {
     const entry = store.projects[key] || { metrics: {}, results: [], shipped: [] };
     const want = new Set(include);
@@ -445,6 +452,16 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     const waiting = (approvals() || []).filter(a => a.status === 'pending' && (a.project === key || a.items?.some?.(i => i.project === key)));
     if (waiting.length) add('waiting', t('Waiting for the owner: {count} — «{first}»', { count: waiting.length, first: clip(cleanLine(String(waiting[0].summary || '')) || t('branch review'), 90) }),
       waiting.map(a => a.id).join(','));
+    if (want.has('backlog')) {
+      const b = backlogOf(key);
+      const c = b?.counts || {};
+      const goal = goalText(b?.goal);
+      const bits = [goal ? t('goal {goal}', { goal }) : '', c.running ? t('{n} running', { n: c.running }) : '', c.todo ? t('{n} to do', { n: c.todo }) : '',
+        c.ready ? t('{n} ready for review', { n: c.ready }) : '', c.proposed ? t('{n} proposed', { n: c.proposed }) : '',
+        b?.next && (c.todo || c.running) ? t('next «{title}»', { title: clip(cleanLine(String(b.next.title || ''), 120), 60) }) : ''].filter(Boolean);
+      if (c.running || c.todo || c.ready || c.proposed) add('backlog', t('Backlog: {list}', { list: bits.join(' · ') }),
+        `${goal}|${c.running || 0}|${c.todo || 0}|${c.ready || 0}|${c.proposed || 0}|${b?.next?.id ?? ''}`);
+    }
     if (want.has('decisions') && decisions) {
       const own = rulingsFor([key], viewerAgent, { limit: 50 }).filter(r => r.project === key);
       if (own.length) add('decisions', t('Decisions: {list}', { list: own.slice(0, decisions).map(r => `#${r.id} ${labelFor(r.kind, r.text)}${clip(r.text, 60)}${r.subject ? ` — ${clip(r.subject, 50)}` : ''}`).join(' · ') +
@@ -695,7 +712,9 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
           const own = nameIndex().filter(r => r.key === key && r.name !== key);
           const fresh = v => v && (v.source === 'owner' || now() - v.at < AGENT_VALUE_AGE);
           const summary = lines(key, { viewerAgent, prose: false, include: ['live', 'shipped'], decisions: 0 }).map(l => l.text).join(' · ');
-          const goalLines = [...(fresh(entry.next) ? [entry.next.text] : []), ...(goals(key) || []).map(goal => `${goal.type} #${goal.id} ${goal.text}`)]
+          const target = goalText(backlogOf(key)?.goal);
+          const goalLines = [...(target ? [t('goal {goal}', { goal: target })] : []), ...(fresh(entry.next) ? [entry.next.text] : []),
+            ...(goals(key) || []).map(goal => `${goal.type} #${goal.id} ${goal.text}`)]
             .map(line => clip(String(line), 160)).slice(0, 5);
           let extra = null;
           try { extra = base?.get?.(key) || null; } catch {}

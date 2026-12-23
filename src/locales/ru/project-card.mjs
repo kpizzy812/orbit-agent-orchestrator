@@ -116,5 +116,11 @@ export default {
   'Aliases: up to 8 names of 3–40 characters, separated by commas.': 'Алиасы: до 8 названий по 3–40 символов через запятую.',
   'Title: one name of 3–40 characters.': 'Название: одно имя из 3–40 символов.',
   'Also called: {names}': 'Также называется: {names}',
+  'Backlog: {list}': 'Бэклог: {list}',
+  'goal {goal}': 'цель {goal}',
+  '{n} to do': 'к выполнению: {n}',
+  '{n} ready for review': 'готово к проверке: {n}',
+  '{n} proposed': 'предложено: {n}',
+  'next «{title}»': 'следующий «{title}»',
   '↪️ Restore': '↪️ Вернуть',
 };

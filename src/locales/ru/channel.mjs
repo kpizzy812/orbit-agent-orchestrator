@@ -169,5 +169,4 @@ export default {
   "channel.digest_words": ["today in crypto", "weekly recap", "monthly recap", "news roundup", "daily digest", "this week in", "итоги дня", "итоги недели", "дайджест", "главное за неделю", "главное за день", "утренний обзор", "вечерний обзор"],
   "channel.boost_words": ["claude", "anthropic", "openai", "gemini", "chatgpt", "agent", "агент", "bitcoin", "btc", "биткоин", "ethereum", "эфир", "solana", "binance", "coinbase", "hack", "exploit", "взлом", "хакер", "etf", "sec ", "trump", "трамп", "airdrop", "аирдроп", "стейбл", "stablecoin"],
   "channel.folders": ["crypto", "ai news", "крипта", "новости ai"],
-  'The draft has no source link. Try again.': 'В черновике нет ссылки на источник. Попробуй ещё раз.',
 };

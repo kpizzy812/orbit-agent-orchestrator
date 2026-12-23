@@ -1,0 +1,183 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { t } from '../i18n.mjs';
+import { analyzeApproval } from './intent.mjs';
+
+// One card with every waiting approval, what each one does, and one "accept all ready" button.
+// The digest stores a frozen manifest (id + content hash) and decides only those records, through the same
+// decide() as the per-card buttons. Posts and ticket replies are never accepted in a batch.
+// See docs/specs/frictionless-approvals.md, section 4.
+
+const HOUR = 3_600_000;
+const MAX_READY = 8;
+const TEXT_LIMIT = 3800;
+const VOLATILE = new Set(['status', 'views', 'cardId', 'cardDirty', 'error', 'approvedAt', 'approvalMethod', 'delivery', 'queuedAt', 'taskId', 'boundKey', 'publishedId']);
+const canonical = value => Array.isArray(value) ? value.map(canonical)
+  : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
+export const recordHash = a => createHash('sha256')
+  .update(JSON.stringify(canonical(Object.fromEntries(Object.entries(a).filter(([k]) => !VOLATILE.has(k)))))).digest('hex');
+const html = text => String(text).replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const hours = ms => Math.max(0, Math.round(ms / HOUR));
+const isTask = a => a.kind == null || a.kind === 'task';
+
+// Local hour and day in the owner's time zone (ORBIT_TZ, else the server's).
+export function localClock(at, tz = process.env.ORBIT_TZ || undefined) {
+  try {
+    const parts = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', hourCycle: 'h23' })
+      .formatToParts(new Date(at)).map(p => [p.type, p.value]));
+    return { day: `${parts.year}-${parts.month}-${parts.day}`, hour: Number(parts.hour) };
+  } catch { const d = new Date(at); return { day: d.toISOString().slice(0, 10), hour: d.getUTCHours() }; }
+}
+
+// What a record would do, from the detector over its full text, and whether the summary declares all of it.
+export function describe(a) {
+  if (a.kind === 'post') return { actions: ['publish'], ready: false, why: 'post' };
+  if (a.kind === 'review_batch') return { actions: ['review'], ready: true };
+  if (!isTask(a)) return { actions: [], ready: false, why: 'kind' };
+  const inText = [...new Set(analyzeApproval(a.text || '').hits.map(h => h.action))];
+  const inSummary = new Set(analyzeApproval(a.summary || '').hits.map(h => h.action));
+  const hidden = inText.filter(x => !inSummary.has(x) && !(x === 'prod-write' && inSummary.size));
+  return { actions: inText.length ? inText : [...inSummary], ready: hidden.length === 0, ...(hidden.length ? { why: 'hidden', hidden } : {}) };
+}
+
+export function createApprovalDigest({ s, owner, approvals, now, save, send, edit, updateCard, enabled = () => true,
+  hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {} }) {
+  const state = () => (s.approvalDigest ||= { digests: [], remindersDay: '', reminders: 0, morningDay: '', lastSentAt: 0, snoozeUntil: 0 });
+  // A restart during a batch decision: never replay it, show it as interrupted.
+  for (const d of state().digests) if (d.status === 'deciding') { d.status = 'failed'; d.error = 'interrupted'; }
+
+  function view() {
+    return approvals.open().map(a => {
+      const info = describe(a);
+      return { id: a.id, kind: a.kind || 'task', project: a.project || null, summary: a.summary || '', createdAt: a.createdAt,
+        expiresAt: a.expiresAt, ...info, ready: info.ready && a.status === 'pending' };
+    });
+  }
+
+  // Text and manifest together: only records fully rendered on the card can be in the batch.
+  function render(record) {
+    const at = now();
+    const rows = view();
+    const byId = new Map(rows.map(r => [r.id, r]));
+    const lines = [t('🔐 <b>Waiting for you: {count}</b>', { count: rows.length })];
+    const manifest = [];
+    for (const [index, r] of rows.entries()) {
+      const a = approvals.get(r.id);
+      const head = `• <code>#${html(r.id.slice(0, 6))}</code> ${html(r.project || '')} · ${html(r.actions.join(', ') || t('task'))} · ${t('{h} h', { h: hours(at - r.createdAt) })}`;
+      const body = [`  ${html(r.summary.slice(0, 240))}`];
+      if (isTask(a) && a.text) body.push(`  <i>${html(a.text.replace(/\s+/gu, ' ').slice(0, 160))}${a.text.length > 160 ? '…' : ''}</i>`);
+      const mark = r.ready ? '' : r.why === 'post' ? t('  ⚠️ a post: open its card to see the preview') : r.why === 'hidden'
+        ? t('  ⚠️ the task text also asks for: {actions}. Open it separately.', { actions: r.hidden.join(', ') }) : t('  ⚠️ open it separately');
+      const block = [head, ...body, ...(mark ? [mark] : [])].join('\n');
+      if (lines.join('\n').length + block.length + 200 > TEXT_LIMIT) { lines.push(t('…and {count} more in the list.', { count: rows.length - index })); break; }
+      lines.push(block);
+      if (r.ready && manifest.length < MAX_READY && a) manifest.push({ id: a.id, hash: recordHash(a) });
+    }
+    if (record) record.items = manifest;
+    const buttons = [];
+    if (record && manifest.length) buttons.push([{ text: t('✅ Accept all ready ({count})', { count: manifest.length }), callback_data: `orch:dg:all:${record.id}` }]);
+    buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, ...(record ? [{ text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }] : [])]);
+    lines.push(manifest.length ? t('"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.', { count: manifest.length })
+      : t('Nothing can be accepted in a batch: open the cards one by one.'));
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: buttons }, byId };
+  }
+
+  function resultCard(d) {
+    const label = { approved: t('started'), queued: t('queued, starts when the folder is free'), published: t('published'), reviewing: t('recording'), failed: t('failed') };
+    const lines = [d.status === 'failed' ? t('🔐 <b>Batch decision interrupted.</b> Check the cards one by one.') : t('🔐 <b>Accepted in one tap:</b>')];
+    for (const r of d.results || []) lines.push(`• <code>#${html(r.id.slice(0, 6))}</code> ${html(r.project || '')}: ${html(label[r.status] || r.status)}${r.error ? ` (${html(r.error)})` : ''}`);
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [] } };
+  }
+
+  async function retire(except) {
+    for (const d of state().digests) {
+      if (d.id === except || d.status !== 'open') continue;
+      d.status = 'superseded';
+      if (d.messageId) await Promise.resolve(edit?.(d.chatId, d.messageId, { text: t('🔐 This list is outdated: a newer one was sent.'), reply_markup: { inline_keyboard: [] } })).catch(() => {});
+    }
+  }
+
+  async function sendDigest(reason = 'manual', where = null) {
+    if (!enabled()) return null;
+    const at = now();
+    const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason, items: [],
+      chatId: where?.chatId ?? s.chatId, threadId: where?.threadId ?? s.threadId };
+    const card = render(d);
+    if (!view().length) return null;
+    state().digests = [...state().digests.filter(x => x.status === 'open' || at - x.createdAt < 2 * 86_400_000).slice(-9), d];
+    state().lastSentAt = at;
+    save();
+    await retire(d.id);
+    try {
+      const message = await send(d.chatId, d.threadId, card.text, { parse_mode: 'HTML', reply_markup: card.reply_markup });
+      if (message?.message_id) d.messageId = message.message_id;
+    } catch (error) { log({ event: 'orchestra.digest.send', error: String(error?.message || error).slice(0, 200) }); }
+    save();
+    return d;
+  }
+
+  // One server-side claim per digest; each record goes through decide() like its own button.
+  async function decideAll(id, actor, method = 'digest') {
+    if (actor !== owner) throw new Error(t('Owner only.'));
+    if (method === 'voice') throw new Error(t('A batch decision needs a button, not a voice code.'));
+    const d = state().digests.find(x => x.id === id);
+    if (!d || d.status !== 'open' || d.generation !== s.generation) return { record: d || null, changed: false };
+    d.status = 'deciding';
+    d.results = [];
+    save();
+    for (const item of d.items) {
+      const a = approvals.get(item.id);
+      const result = { id: item.id, project: a?.project || null };
+      if (!a || a.status !== 'pending') result.status = a ? t('decided elsewhere') : t('not found');
+      else if (recordHash(a) !== item.hash) result.status = t('changed after the list was sent; open it separately');
+      else {
+        try {
+          const decided = await approvals.decide(a.id, true, owner, method);
+          result.status = decided.changed ? decided.record.status : t('decided elsewhere');
+          if (decided.record?.error) result.error = decided.record.error;
+          if (decided.changed) await Promise.resolve(updateCard?.(decided.record)).catch(() => {});
+        } catch (error) { result.status = 'failed'; result.error = String(error?.message || error).slice(0, 200); }
+      }
+      d.results.push(result);
+      save();
+    }
+    d.status = 'done';
+    save();
+    if (d.messageId) await Promise.resolve(edit?.(d.chatId, d.messageId, resultCard(d))).catch(() => {});
+    return { record: d, changed: true, card: resultCard(d) };
+  }
+
+  function snooze(id, actor) {
+    if (actor !== owner) return false;
+    const d = state().digests.find(x => x.id === id);
+    if (!d) return false;
+    const { hour: h } = localClock(now(), tz);
+    // Until the next morning digest.
+    state().snoozeUntil = now() + (((hour - h + 24) % 24) || 24) * HOUR;
+    save();
+    return true;
+  }
+
+  // Morning digest when something is open; a reminder for old buttons every 6 h at most, 3 a day, not at night.
+  async function tick() {
+    if (!enabled()) return null;
+    const open = view();
+    if (!open.length) return null;
+    const at = now();
+    const st = state();
+    const clock = localClock(at, tz);
+    if (clock.hour >= hour && st.morningDay !== clock.day) {
+      st.morningDay = clock.day;
+      return sendDigest('morning');
+    }
+    const quiet = clock.hour >= 23 || clock.hour < 8;
+    if (st.remindersDay !== clock.day) { st.remindersDay = clock.day; st.reminders = 0; }
+    const oldest = Math.min(...open.map(r => r.createdAt));
+    if (!quiet && at - oldest >= 4 * HOUR && at - st.lastSentAt >= 6 * HOUR && st.reminders < 3 && at >= (st.snoozeUntil || 0)) {
+      st.reminders++;
+      return sendDigest('reminder');
+    }
+    return null;
+  }
+
+  return { view, render, sendDigest, decideAll, snooze, tick, resultCard, state };
+}

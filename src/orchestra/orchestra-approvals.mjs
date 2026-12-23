@@ -17,7 +17,8 @@ const validSummary = value => typeof value === 'string' && value.trim() && value
 const reviewFields = { id: 80, runId: 80, project: 100, branch: 255, commit: 64 };
 const reviewRowKey = item => JSON.stringify(Object.keys(reviewFields).map(key => item[key]));
 const manifestKey = items => JSON.stringify(items.map(reviewRowKey).sort());
-const isTask = a => a.kind !== 'post' && a.kind !== 'review_batch';
+// Positive check: only plain task approvals launch work, hold folders or verify a task.
+const isTask = a => a.kind == null || a.kind === 'task';
 const isOpen = a => a.status === 'pending' || (a.kind === 'review_batch' && a.status === 'reviewing');
 // Telegram identifies the request by ID alone, so its displayed manifest cannot be replaced.
 function freezeManifest(a) {
@@ -43,6 +44,8 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       if (a.status !== 'pending') continue;
       if (!enabled() || a.generation !== s.generation || a.owner !== owner || a.expiresAt <= now()) {
         a.status = a.expiresAt <= now() ? 'expired' : 'cancelled';
+        // The Telegram card still shows buttons: the orchestrator tick edits it (sweep()).
+        if (a.cardId || a.views?.length) a.cardDirty = true;
         changed = true;
       }
     }
@@ -55,6 +58,23 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
   function pending() {
     expire();
     return records.filter(a => a.status === 'pending');
+  }
+  // Every record that still waits (pending, or a review being recorded), oldest first.
+  function open() {
+    expire();
+    return records.filter(isOpen).sort((a, b) => a.createdAt - b.createdAt);
+  }
+  const get = id => records.find(a => a.id === id) || null;
+  // Edit the cards of records that closed by themselves (expired, cancelled), once.
+  async function sweep() {
+    expire();
+    const dirty = records.filter(a => a.cardDirty);
+    for (const a of dirty) {
+      delete a.cardDirty;
+      await Promise.resolve(updateCard?.(a)).catch(() => {});
+    }
+    if (dirty.length) save();
+    return dirty.length;
   }
   // Pending requests plus the latest decided ones (so a card keeps its result for a while), newest first.
   function list(recent = 5, maxAge = DAY) {
@@ -253,5 +273,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, requestBatch, pending, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
+  return {request, requestPost, requestBatch, pending, open, get, sweep, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
 }

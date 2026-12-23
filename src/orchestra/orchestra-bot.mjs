@@ -6,6 +6,7 @@ import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
 import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
+import { createApprovalDigest } from './approval-digest.mjs';
 import { createTopicWorktree, registeredWorktree } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
@@ -81,6 +82,19 @@ export function connectOrchestra({ state, dir, owner, posts, notifyVoice, delive
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
+  const digest = createApprovalDigest({ s, owner, approvals: bus.approvals, now: now ?? Date.now, save, send: tgSend, edit: editApproval,
+    updateCard, enabled: () => bus.enabled() && connected(), log });
+  // The orchestrator tick plus the approval lifecycle: expired cards lose their buttons, the digest goes out on time.
+  async function tick(running) {
+    await bus.tick(running);
+    if (!bus.enabled()) return;
+    await bus.approvals.sweep().catch(error => log({ event: 'orchestra.approval.sweep', error: safeReason(error) }));
+    await digest.tick().catch(error => log({ event: 'orchestra.digest.tick', error: safeReason(error) }));
+  }
+  async function decideDigest(id, actor = owner, method = 'miniapp') {
+    if (!bus.enabled() || !connected()) throw Object.assign(new Error(t('Orchestration is off or has changed.')), { status: 409 });
+    return digest.decideAll(id, actor, method);
+  }
   const here = ctx => ctx.chatId === s.chatId && ctx.threadId === s.threadId;
   const topicAt = (chat, thread) => state.contexts[`${chat}:${thread}`];
   const open = c => c && c.threadId > 1 && !c.closed && !c.deleted;
@@ -763,6 +777,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         ...a.items.map(item => '\n' + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
           Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`])))));
     }
+    if (a.status === 'expired') lines.push(t('The buttons expired. Ask the orchestrator to request it again if it is still needed.'));
     if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
     const rows = [];
     if (a.status === 'pending') {
@@ -828,6 +843,21 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (data === 'orch:agents') {
       if (actor !== owner || !isLeader(ctx) || !connected()) return false;
       return sendView(ctx, agentsPage(ctx, availableProviders(ctx)));
+    }
+    const batch = /^orch:dg:(all|later):([a-f0-9]{12})$/.exec(data);
+    if (batch) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      if (batch[1] === 'later') {
+        digest.snooze(batch[2], actor);
+        return editOrSend(payload(t('⏰ Fine, I will remind you with the next morning list. The cards stay valid until they expire.')));
+      }
+      try {
+        const decided = await digest.decideAll(batch[2], actor, 'telegram');
+        if (!decided.changed) return editOrSend(payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        return editOrSend(decided.card);
+      } catch (error) {
+        return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
+      }
     }
     const requests = /^orch:requests:(back|\d{1,2})$/.exec(data);
     const vote = /^orch:(yes|no):([a-f0-9]{20})(?::(\d{1,2}))?$/.exec(data);
@@ -1039,6 +1069,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
         return result;
       }
       if (cmd !== '/orchestrator') return;
+      if (arg === 'approvals digest' || arg === 'digest') {
+        if (!here(ctx) && !privateChat) return send(t('Open approvals in the orchestrator topic or in the private chat.'));
+        const sent = await digest.sendDigest('manual', { chatId, threadId });
+        return sent ? undefined : send(t('🔐 No pending approvals.'));
+      }
       if (arg === 'approvals') {
         if (!here(ctx) && !privateChat) return send(t('Open approvals in the orchestrator topic or in the private chat.'));
         const a = bus.approvals.pending()[0];
@@ -1097,5 +1132,5 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator autonomy on|off|status`, { status: status(), agents: agents().join('|') }));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
-  return { ...bus, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
+  return { ...bus, tick, digest, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };
 }

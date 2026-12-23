@@ -249,6 +249,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   async function launch(dest, text, meta, heavy) {
     const id = randomUUID().slice(0, 8);
     meta.watchId = id;
+    if (heavy) meta.heavy = true;
     const entry = { at: now(), project: dest.project, agent: dest.agent, heavy };
     if (heavy && heavyInUse(watch(), now()) >= maxHeavy()) {
       watch()[id] = { ...entry, queued: true };

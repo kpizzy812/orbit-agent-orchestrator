@@ -1,0 +1,62 @@
+# Agent sessions on extra hosts
+
+ORBIT can run Claude sessions on other Linux machines when its own server is busy. The design and its limits are in
+[specs/multi-host.md](specs/multi-host.md). The feature is off until `ORBIT_HOSTS` and `ORBIT_REMOTE_PROJECTS` are set.
+
+## Prepare a host
+
+Do this once per host, as its administrator. Everything lives in the home folder of a separate user; no service is installed.
+
+```bash
+# on the host: a user without sudo and without the docker group
+useradd --create-home --shell /bin/bash orbit-runner
+cd ~orbit-runner && chmod 700 .
+install -d -m 700 -o orbit-runner -g orbit-runner .ssh
+# put the public key of the ORBIT server into .ssh/authorized_keys (mode 600, same owner)
+```
+
+Then add an alias on the ORBIT server, in `~/.ssh/config` of the user the bot runs as:
+
+```
+Host alpha-runner
+  HostName <address of the host>
+  User orbit-runner
+```
+
+Connect once by hand (`ssh alpha-runner true`) and compare the host key: ORBIT refuses unknown keys. The host needs
+`git`, `python3` and the usual Linux tools.
+
+The runner user can read whatever is world-readable on the host, including the `.env` files of other applications. Check
+it before the first run, and close such folders to this one user; nobody else notices the change:
+
+```bash
+sudo -u orbit-runner find / -xdev -name '.env*' -type f -readable 2>/dev/null   # must print nothing foreign
+setfacl -m u:orbit-runner:--- /path/to/applications
+```
+
+Do not add the user to the `docker` group: that equals root.
+
+## Configure
+
+```bash
+ORBIT_HOSTS=alpha
+ORBIT_REMOTE_PROJECTS=my-project        # or * for all
+ORBIT_HOST_ALPHA_SSH=alpha-runner
+ORBIT_HOST_ALPHA_MAX_SESSIONS=3
+ORBIT_HOST_ALPHA_CPUS=4                 # cores for all sessions together
+ORBIT_HOST_ALPHA_DISK_MAX=80            # percent used
+CLAUDE_CODE_OAUTH_TOKEN=...             # from `claude setup-token`; accounts with a login folder stay on this server
+```
+
+```bash
+node scripts/hosts.mjs check            # read-only
+node scripts/hosts.mjs install alpha    # copies this server's claude binary into the runner folder
+```
+
+Restart the bot. `/status` lists the hosts with their load and the reason when one takes no work; a running session shows
+🖥 and the host. Repeat `install` after an update of the Claude CLI.
+
+## Turn it off
+
+Remove `ORBIT_HOSTS` and restart. Do it when no session is running on a host: work that was not collected yet stays in
+`~/orbit-runner/work` there. Deleting the runner user removes everything ORBIT has put on the host.

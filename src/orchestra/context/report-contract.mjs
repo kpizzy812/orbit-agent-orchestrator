@@ -28,6 +28,8 @@ export function splitReport(text) {
     if (line.trim() === '---') {
       const summary = lines.slice(0, i).join('\n').trim();
       if (summary.length < SUMMARY_MIN || summary.length > SUMMARY_MAX) return null;
+      // A heading alone is decoration, not a summary.
+      if (!summary.split('\n').some(text => text.trim() && !/^\s*#/.test(text))) return null;
       return { summary, details: lines.slice(i + 1).join('\n').trim(), offset: at };
     }
     at += line.length + 1;

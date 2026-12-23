@@ -234,6 +234,7 @@ test('report contract: summary before "---", compression keeps the summary and t
   assert.equal(compressReport(`${summary}\n| a |\n|---|\n${details}`), null);
   assert.equal(compressReport(full.slice(0, 1500)), null);
   assert.equal(splitReport(`## Summary\n---\n${details}`), null);
+  assert.equal(splitReport(`## A long heading that is only decoration here\n## And another one\n---\n${details}`), null);
 });
 
 test('worker briefs from the orchestrator carry the context pack and the report contract; others do not', t => {

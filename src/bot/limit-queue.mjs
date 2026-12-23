@@ -82,22 +82,28 @@ export function usageOf(rateLimit, now = Date.now()) {
   return usage.fiveHour || usage.week ? usage : null;
 }
 
+// Every account has windows of its own: usageBySub keeps the last reading of each, usage is the newest of them all.
 export function recordUsage(state, rateLimit, now = Date.now(), sub = null) {
   const usage = usageOf(rateLimit, now);
   if (!usage) return null;
   const q = limitStore(state);
-  const previous = q.usage;
+  const previous = usageFor(state, sub);
   usage.sub = sub;
-  if ((previous?.sub ?? null) === sub) {
-    for (const key of ['fiveHour', 'week']) {
-      const old = previous?.[key];
-      const at = old?.at ?? previous?.at;
-      if (old && (!usage[key] || at > now)) usage[key] = { ...old, at };
-    }
-    if (previous?.at > now) usage.at = previous.at;
+  for (const key of ['fiveHour', 'week']) {
+    const old = previous?.[key];
+    const at = old?.at ?? previous?.at;
+    if (old && (!usage[key] || at > now)) usage[key] = { ...old, at };
   }
-  if (!(previous?.at > usage.at)) q.usage = usage;
+  if (previous?.at > now) usage.at = previous.at;
+  q.usageBySub[sub || ''] = usage;
+  if (!(q.usage?.at > usage.at)) q.usage = usage;
   return usage;
+}
+
+export function usageFor(state, sub = null) {
+  const q = limitStore(state);
+  if (Object.hasOwn(q.usageBySub, sub || '')) return q.usageBySub[sub || ''];
+  return q.usage && (q.usage.sub ?? null) === (sub || null) ? q.usage : null; // state written before usageBySub
 }
 
 // A reset invalidates the last observation: it does not prove that the new window is at zero.
@@ -124,6 +130,7 @@ export function limitStore(state) {
   const q = state.limitQueue;
   if (!q.entries || typeof q.entries !== 'object' || Array.isArray(q.entries)) q.entries = {};
   if (!q.probes || typeof q.probes !== 'object' || Array.isArray(q.probes)) q.probes = {};
+  if (!q.usageBySub || typeof q.usageBySub !== 'object' || Array.isArray(q.usageBySub)) q.usageBySub = {};
   if (!Number.isFinite(q.nextWaveAt)) q.nextWaveAt = 0;
   if (!Number.isSafeInteger(q.waves) || q.waves < 0) q.waves = 0;
   return q;
@@ -177,6 +184,7 @@ export function limitSummary(state, now = Date.now()) {
   const waiting = waitingEntries(state);
   const all = Object.values(q.entries);
   const resumed = all.filter(e => e.status === 'resumed' && (e.resumedAt || 0) >= (q.episodeAt || 0)).length;
+  const claude = waiting.find(e => e.agentId === 'claude');
   const untils = waiting.map(e => e.until).filter(u => typeof u === 'number' && Number.isFinite(u) && u > 0);
   return {
     waiting: waiting.length, resumed,
@@ -184,7 +192,7 @@ export function limitSummary(state, now = Date.now()) {
     kinds: [...new Set(waiting.map(e => e.limitKind))],
     nextWaveAt: q.nextWaveAt > now ? q.nextWaveAt : null,
     deferred: isCurrentUsage(q.deferred, now) ? q.deferred : null,
-    usage: waiting.some(e => e.agentId === 'claude') ? q.usage || null : null,
+    usage: claude ? usageFor(state, claude.sub || null) : null,
   };
 }
 
@@ -197,10 +205,13 @@ const fmtClock = (ms, tz, now) => {
   const clock = f({ hour: '2-digit', minute: '2-digit' }).format(ms);
   return day(ms) === day(now) ? clock : `${f({ day: '2-digit', month: '2-digit' }).format(ms).replace('/', '.')} ${clock}`;
 };
-export function usageLine(usage, now = Date.now()) {
+export function usageLine(usage, now = Date.now(), account = null) {
   const fmt = (w) => isCurrentUsage(w, now, w?.at ?? usage.at) ? `${Math.round(w.used * 100)}%`
     : w ? t('reading stale') : t('no reading');
-  return usage ? t('Claude usage (percent used): 5 hours {five}, week {week}.', { five: fmt(usage.fiveHour), week: fmt(usage.week) }) : '';
+  if (!usage) return '';
+  const values = { five: fmt(usage.fiveHour), week: fmt(usage.week) };
+  return account ? t('Claude usage, account {account} (percent used): 5 hours {five}, week {week}.', { account, ...values })
+    : t('Claude usage (percent used): 5 hours {five}, week {week}.', values);
 }
 
 const AGENT_NAMES = { claude: 'Claude', codex: 'Codex', agy: 'Antigravity', vast: 'Vast' };
@@ -257,8 +268,7 @@ export async function runLimitTick(state, deps, now = Date.now()) {
     out.probed.push({ key, ok: Boolean(res?.ok) });
     // Only the Claude probe supplies this schema. A Claude cache must not gate another provider or subscription.
     const sub = sample.sub || null;
-    const usage = sample.agentId === 'claude' ? (recordUsage(state, res?.rateLimit, now, sub)
-      || ((q.usage?.sub ?? null) === sub ? q.usage : null)) : null;
+    const usage = sample.agentId === 'claude' ? recordUsage(state, res?.rateLimit, now, sub) || usageFor(state, sub) : null;
     if (!res?.ok) {
       const tries = (hold?.tries || 0) + 1;
       q.probes[key] = { tries, nextAt: now + backoffMs(tries), reason: 'limit' };

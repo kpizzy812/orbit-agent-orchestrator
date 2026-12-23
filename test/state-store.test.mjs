@@ -75,3 +75,40 @@ test('a 500-update burst on a real-sized state blocks the loop far less than syn
   await store.flush();
   assert.ok(asyncMs * 20 < syncMs, `async caller cost ${asyncMs}ms vs sync ${syncMs}ms`);
 });
+
+// A restart calls flushSync() and exits at once, so a write still in flight never lands.
+test('flushSync during an in-flight write persists the newest state and is not overwritten by it', async (t) => {
+  const file = tmpFile(t);
+  const state = { n: 1 };
+  let started, release;
+  const writing = new Promise((r) => { started = r; });
+  const gate = new Promise((r) => { release = r; });
+  const fsApi = { ...fs, promises: { ...fs.promises, writeFile: async (...a) => { await fs.promises.writeFile(...a); started(); await gate; } } };
+  const store = createStateStore(file, () => state, { delayMs: 1, fsApi });
+  store.save();
+  const keepAlive = setTimeout(() => {}, 30_000); // the store's own timer is unref'ed
+  await writing;
+  state.n = 2; store.save(); store.flushSync();
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).n, 2);
+  state.n = 3; // not saved: only the stale in-flight snapshot is left to land
+  release();
+  await store.flush();
+  clearTimeout(keepAlive);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).n, 2);
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['state.json']);
+});
+
+test('flushSync writes what an in-flight write has not landed yet, even with nothing newly dirty', async (t) => {
+  const file = tmpFile(t);
+  const state = { n: 1 };
+  let started;
+  const writing = new Promise((r) => { started = r; });
+  const fsApi = { ...fs, promises: { ...fs.promises, writeFile: () => { started(); return new Promise(() => {}); } } };
+  const store = createStateStore(file, () => state, { delayMs: 1, fsApi });
+  store.save();
+  const keepAlive = setTimeout(() => {}, 30_000);
+  await writing;
+  store.flushSync();
+  clearTimeout(keepAlive);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).n, 1);
+});

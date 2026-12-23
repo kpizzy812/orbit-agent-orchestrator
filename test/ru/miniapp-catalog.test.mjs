@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { runtimeCatalog } from './catalog.mjs';
 
 const root = path.resolve('src');
 const skip = !existsSync(path.join(root, 'locales/ru/miniapp.mjs'));
@@ -20,17 +21,14 @@ function files(dir, out = []) {
 
 test('Mini App / Vast / RTC translation keys exist in the Russian catalogs', { skip }, async () => {
   const sources = [...files(path.join(root, 'miniapp')), ...files(path.join(root, 'vast')), path.join(root, 'voice/rtc/probe.mjs')];
-  const catalog = {
-    ...(await import(pathToFileURL(path.join(root, 'locales/ru/miniapp.mjs')).href)).default,
-    ...(await import(pathToFileURL(path.join(root, 'locales/ru/vast.mjs')).href)).default,
-  };
+  const catalog = await runtimeCatalog();
   const web = (await import(pathToFileURL(path.join(root, 'miniapp/web/locales/ru.js')).href)).default;
   const missing = [];
   let scanned = 0;
   for (const file of sources) {
     const text = readFileSync(file, 'utf8');
     const keys = new Set();
-    for (const m of text.matchAll(/(?<![\w.$])(?:t|data|i18nData)\(\s*'((?:[^'\\\n]|\\.)*)'/g)) keys.add(m[1].replace(/\\'/g, "'"));
+    for (const m of text.matchAll(/(?<![\w.$])(?:t|data|i18nData)\(\s*'((?:[^'\\\n]|\\.)*)'/g)) keys.add(Function(`return '${m[1]}'`)()); // the literal's value, escapes resolved
     if (file.endsWith('.html')) {
       for (const m of text.matchAll(/<([a-z0-9]+)\b[^>]*\bdata-i18n(?:\s[^>]*)?>([^<]*)</g)) keys.add(m[2].trim());
       for (const m of text.matchAll(/<[^>]*data-i18n-attrs="([^"]+)"[^>]*>/g)) {

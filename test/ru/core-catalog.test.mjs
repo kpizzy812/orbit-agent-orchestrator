@@ -3,8 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { runtimeCatalog } from './catalog.mjs';
 
-const catalogFile = new URL('../../src/locales/ru/core.mjs', import.meta.url);
 const skip = !fs.existsSync(new URL('../../src/locales/ru', import.meta.url));
 const root = new URL('../../', import.meta.url).pathname;
 const files = [
@@ -17,7 +17,7 @@ const files = [
 const CALL = /(?<![\w.$])(t|data|tr)\(\s*('(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`[^`$\n]*`)/g;
 
 test('every t()/data() key of the core files is in the ru catalog', { skip }, async () => {
-  const catalog = skip ? {} : (await import(catalogFile.href)).default;
+  const catalog = await runtimeCatalog();
   const missing = [];
   for (const file of files) {
     const src = fs.readFileSync(path.join(root, file), 'utf8');

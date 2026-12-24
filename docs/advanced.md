@@ -116,11 +116,14 @@ When a Claude session ends with "You've hit your 5-hour limit · resets 4:20pm (
 - the session stays at the head of its queue and is saved in `state.json` (`limitQueue`): session id, project, last task title, chat. Nothing else is stored, no prompt text;
 - you get one message, edited as things change: "Claude limit until 16:20, N tasks on pause". Errors from workers are not forwarded to the orchestrator one by one. `/limit` shows the same and has "Continue now" and "Drop the queue";
 - new Claude tasks that arrive during the limit wait in the same queue;
+- worker results, timers and worker signals for the orchestrator go on at once at a free account with their own text; without a free account they wait like the rest. The reserve account is never taken for this;
+- an operation you approved is not repeated, because part of it may already be done. You and the orchestrator get that reason. Calls and Siri answer with a short phrase. The CLI's own limit line is never shown;
+- a session whose background commands (a render, a build) still run gets up to `LIMIT_BG_WAIT_MIN` minutes for them (default 30; the orchestrator at most 2). After that they are stopped, the chat says so and the continued session is told to check them. An approved operation is not stopped: you get a message with a Stop button;
 - 90 seconds after the reset time the bot sends a one-turn Haiku probe. If the limit is still on, it retries after 2, 4, 8, 16 and then every 30 minutes;
 - then it continues sessions in the same conversation, 5 at a time, 15 minutes between waves: the orchestrator first, then tasks you started yourself, then the rest. The continuation text asks the agent to run `git status`, commit locally and bring the task to a report; it does not push, merge or deploy;
 - the CLI reports its usage windows (`rate_limit_event`: 5 hours and week, as shares of the limit). While the 5-hour window is above 90% full (or the week above 97%) a new wave is held back. Each account of the pool has windows of its own, so the reading is kept per account.
 
-If the reset time cannot be read (no time zone in the text), the bot assumes 5 hours plus a margin and the probe corrects it. Variables: `LIMIT_AUTORESUME=0` (off), `LIMIT_WAVE_SIZE`, `LIMIT_WAVE_PAUSE_MIN`, `LIMIT_WAVE_MAX_UTIL`. Other agents (Codex, Gemini) use the same queue and the reset time from their text, but have no probe: they resume on the clock. There is no switch to another agent.
+If the reset time cannot be read (no time zone in the text), the bot assumes 5 hours plus a margin and the probe corrects it. Variables: `LIMIT_AUTORESUME=0` (off), `LIMIT_WAVE_SIZE`, `LIMIT_WAVE_PAUSE_MIN`, `LIMIT_WAVE_MAX_UTIL`, `LIMIT_BG_WAIT_MIN`. Other agents (Codex, Gemini) use the same queue and the reset time from their text, but have no probe: they resume on the clock. There is no switch to another agent.
 
 ### Which Claude account is spent first
 

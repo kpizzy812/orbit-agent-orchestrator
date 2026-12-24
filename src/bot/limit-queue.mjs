@@ -70,6 +70,48 @@ export function detectLimit({ exitCode, status = null, stderr = '', text = '', r
   return { kind: classifyLimit(`${stderr}\n${text}`), until, source: fromEvent ? 'event' : quota.until ? 'text' : 'fallback', resetHint: quota.resetHint };
 }
 
+// The CLI's own line about the limit and nothing else: it is never shown or passed on as somebody's words.
+export const isLimitLine = (text) => /^(?:You['\u2019]ve (?:hit|reached|exceeded) (?:your|the) [^\n]{0,60}\blimit\b|Claude (?:AI )?usage limit reached)[^\n]{0,160}$/i.test(String(text).trim());
+
+// May the bot run a cut-off turn again by itself, at another account or after the reset? Not an approved operation: it may
+// have started. Not a call, Siri or a meeting: nobody waits for that answer any more. Loops start their own next pass.
+export function limitRepeatable(task) {
+  const m = task.orchestra;
+  return !task.loopRun && !(m && (m.voice || m.shortcutId || m.callLane || m.callId || m.meeting || m.superseded || m.ownerApproval));
+}
+
+// What the owner and the orchestrator read instead of the CLI line when the turn is not repeated.
+export function limitNotice(task, { agent = 'Claude', reset = '' } = {}) {
+  if (task.orchestra?.ownerApproval) return reset
+    ? t('The approved operation was cut off by the {agent} limit (until {reset}). It is not repeated by itself: part of it may already be done. Check what was done, then ask for a new confirmation.', { agent, reset })
+    : t('The approved operation was cut off by the {agent} limit. It is not repeated by itself: part of it may already be done. Check what was done, then ask for a new confirmation.', { agent });
+  return reset ? t('{agent} is at its limit until {reset}. This request is not finished: send it again after that.', { agent, reset })
+    : t('{agent} is at its limit. This request is not finished: send it again later.', { agent });
+}
+
+// A CLI that hit the limit stays alive while its background commands run (a render, a build). They may finish, but not
+// for hours: after `waitMs` stop(n) is called with the number still running. Nothing running: the CLI is stuck, `idleMs`.
+export function createLimitWait({ waitMs, idleMs = Math.min(waitMs, 5 * MIN), running, stop, now = Date.now }) {
+  let timer = null, since = 0, idleSince = 0;
+  const clear = () => { clearInterval(timer); timer = null; };
+  const check = () => {
+    const n = running(), at = now();
+    idleSince = n ? 0 : idleSince || at;
+    if (n ? at - since < waitMs : at - idleSince < idleMs) return;
+    clear();
+    stop(n);
+  };
+  return {
+    clear, check,
+    start() { // a repeated limit answer does not prolong the wait
+      if (timer) return;
+      since = now(); idleSince = 0;
+      timer = setInterval(check, Math.max(100, Math.min(5000, idleMs / 4)));
+      timer.unref?.();
+    },
+  };
+}
+
 // ---- usage windows ---------------------------------------------------------------------------------------
 
 // Claude stream-json uses fractions (0.98 = 98% used) and epoch seconds, not percent points.

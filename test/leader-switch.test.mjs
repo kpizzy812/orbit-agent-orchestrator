@@ -238,6 +238,35 @@ test('background turn on limit + two incoming messages + provider switch + old l
   assert.deepEqual(h.started.map(x => x.prompt), ['Incoming worker report 1', 'Incoming worker report 2']);
 });
 
+test('a worker result paused halfway by the limit goes to the new leader once, a paused timer or approval does not', async (t) => {
+  for (const [extra, expected] of [[{ from: 'w1', deliveryId: 'd1' }, 1], [{ deliveryId: 't1' }, 0], [{ from: 'w1', deliveryId: 'd1', ownerApproval: { id: 'a' } }, 0]]) {
+    const h = runtimeHarness(t);
+    h.api.configure({ chatId: owner, threadId: 0, agent: 'claude' });
+    h.holdForLimit({ id: 70, jobKey: leadKey, chatId: owner, threadId: 0, projectKey: '_root', agentId: 'claude', workdir: path.posix.join('/projects', '_root'), prompt: limitContinuePrompt(),
+      originalPrompt: 'the bridge is built', explicitConvId: 'claude-conv-1', quotaContinuation: true, quiet: true,
+      orchestra: { generation: h.s.generation, leader: true, target: 'orchestrator', automatic: true, ...extra } });
+    h.api.configure({ chatId: owner, threadId: 0, agent: 'agy' });
+    assert.equal(h.started.length, expected, JSON.stringify(extra));
+    if (!expected) continue;
+    assert.match(h.started[0].prompt, /Check what was already done[^]*the bridge is built$/);
+    assert.equal(h.started[0].quotaContinuation, false);
+    assert.equal(h.started[0].orchestra.automatic, true);
+    assert.equal(h.started[0].orchestra.deliveryId, 'd1');
+  }
+});
+
+test('a worker result that waits for the reset is not queued again under the same deliveryId', async (t) => {
+  const h = runtimeHarness(t);
+  h.api.configure({ chatId: owner, threadId: 0, agent: 'claude' });
+  h.holdForLimit({ id: 71, jobKey: leadKey, chatId: owner, threadId: 0, projectKey: '_root', agentId: 'claude', workdir: path.posix.join('/projects', '_root'), prompt: limitContinuePrompt(), quotaContinuation: true,
+    orchestra: { generation: h.s.generation, leader: true, target: 'orchestrator', automatic: true, from: 'w1', deliveryId: 'd1' } });
+  const offer = id => h.api.dispatch(h.api.leader(), 'the bridge is built', { automatic: true, from: 'w1', deliveryId: id });
+  assert.deepEqual(await offer('d1'), { queued: true });
+  assert.equal(h.getQueue(leadKey).length, 0);
+  await offer('d2');
+  assert.equal(h.getQueue(leadKey).length, 1, 'another result does wait behind it');
+});
+
 test('unstarted pre-spawn limit hold (kind: task) and queued incoming messages are preserved in order', async (t) => {
   const h = runtimeHarness(t);
   h.api.configure({ chatId: owner, threadId: 0, agent: 'claude' });

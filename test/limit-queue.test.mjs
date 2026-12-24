@@ -277,3 +277,37 @@ test('summary names the agent that is actually limited', () => {
   hold(state, 2);
   assert.match(summaryText(state, 'UTC', NOW), /Codex\/Claude limit|Claude\/Codex limit/);
 });
+
+test('the raw CLI line is recognised only on its own', async () => {
+  const { isLimitLine } = await import('../src/bot/limit-queue.mjs');
+  assert.ok(isLimitLine("You've hit your 5-hour limit \u00b7 resets 2:30am (Europe/Berlin)"));
+  assert.ok(isLimitLine('\nClaude AI usage limit reached|resets soon'));
+  assert.equal(isLimitLine("The worker says: You've hit your 5-hour limit"), false);
+  assert.equal(isLimitLine("You've hit your 5-hour limit \u00b7 resets 2:30am\nand here is what I did"), false);
+});
+
+test('calls and Siri: a short phrase, not the CLI line', async () => {
+  const { limitNotice, limitRepeatable } = await import('../src/bot/limit-queue.mjs');
+  for (const orchestra of [{ voice: true }, { shortcutId: 's' }, { callId: 'c', callLane: true }]) {
+    assert.equal(limitRepeatable({ orchestra }), false);
+    assert.equal(limitNotice({ orchestra }, { reset: '02:30' }), 'Claude is at its limit until 02:30. This request is not finished: send it again after that.');
+  }
+});
+
+test('waiting for background commands: they may finish, a stuck one is stopped once, a repeated limit does not prolong the wait', async () => {
+  const { createLimitWait } = await import('../src/bot/limit-queue.mjs');
+  let at = 1000, running = 1;
+  const stops = [];
+  const wait = createLimitWait({ waitMs: 30 * 60_000, running: () => running, stop: n => stops.push(n), now: () => at });
+  wait.start();
+  at += 29 * 60_000; wait.check(); wait.start();
+  assert.deepEqual(stops, []);
+  at += 60_000; wait.check();
+  assert.deepEqual(stops, [1]);
+  wait.start(); running = 0; wait.check();
+  at += 4 * 60_000; wait.check();
+  assert.deepEqual(stops, [1], 'the CLI gets time to leave by itself');
+  at += 60_000; wait.check();
+  assert.deepEqual(stops, [1, 0]);
+  wait.clear();
+});

@@ -182,6 +182,14 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
     save();
   }
 
+  // The sessions the owner sent to the reserve under the switch of new tasks: they stay there while it is on.
+  const heldSessions = () => {
+    const m = held && store().manual;
+    if (!m?.tasks) return null;
+    // A switch made before this was recorded: what sits on the reserve now is what it sent there.
+    return m.sent ||= Object.fromEntries(Object.entries(store().pins).filter(([, id]) => id === held).map(([convId]) => [convId, 1]));
+  };
+
   return {
     subs: list,
     multi: list.length > 1,
@@ -192,6 +200,8 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
     setManual(patch) {
       if (!held) return false;
       const m = { ...store().manual, ...patch };
+      // A new switch starts with no sessions; switching back releases all of them.
+      if (!m.tasks) delete m.sent; else if (!store().manual?.tasks) m.sent = {};
       if (m.leader || m.tasks) store().manual = m; else delete store().manual;
       save();
       return true;
@@ -221,6 +231,15 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
       save();
       return true;
     },
+    holdOnReserve(convId) {
+      const sent = convId && heldSessions();
+      if (!sent || sent[convId]) return;
+      sent[convId] = 1;
+      const keys = Object.keys(sent);
+      for (const old of keys.slice(0, Math.max(0, keys.length - MAX_PINS))) delete sent[old];
+      save();
+    },
+    heldByOwner: convId => Boolean(convId && heldSessions()?.[convId] && (store().pins[convId] || locate(convId)) === held),
     reservedFor: convId => Boolean(held && convId && (store().pins[convId] || locate(convId)) === held),
     // A session continued elsewhere: the old id leads to the newest one the bot may resume, or null.
     recordMove(from, to) {

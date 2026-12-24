@@ -1770,6 +1770,8 @@ function manualAllows(task, convId) {
   if (task.waited || task.quotaContinuation) return false;
   if (task.orchestra?.leader) return Boolean(m.leader);
   if (!m.tasks) return false;
+  // A session the owner sent there stays for agent messages, timers and replies of its own task.
+  if (!task.orchestra?.shift && claudePool.heldByOwner(convId)) return true;
   const own = task.orchestra ? ownerTurn(task) || task.orchestra.ownerDirected === true : !task.loopRun && !task.quiet;
   return own && (!convId || claudePool.reservedFor(convId));
 }
@@ -1832,12 +1834,18 @@ function reseatHeldLeader() {
 }
 
 // Told to the owner when an old session cannot be resumed on its account and goes on as a new one.
-function announceSessionMove(task, account, lines, reserve = false) {
+// Taken before the prompt is rewritten for the new session.
+const sessionMoveTitle = (task) => statusTitle({ displayTitle: task.displayTitle, prompt: task.prompt });
+function announceSessionMove(task, title, account, lines, reserve = false) {
   const why = reserve ? t('the reserve: it is used only when you say so') : t('switched off');
+  const about = { project: getProjectLabel(task.projectKey), title, account, why };
   const text = lines
-    ? t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account with the recent lines of the dialog.', { account, why })
-    : t('↪️ This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account; no saved lines of the dialog were found.', { account, why });
-  return tgSend(task.chatId, task.threadId, text).catch(() => null);
+    ? t('↪️ {project}, task "{title}". This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account with the recent lines of the dialog.', about)
+    : t('↪️ {project}, task "{title}". This session was on the Claude account {account}, which is {why}. It continues in a new session on the main account; no saved lines of the dialog were found.', about);
+  const { until } = claudePool.limitFor({});
+  const wait = LIMIT_ON && until > Date.now() && limitParkable(task)
+    ? `\n${t('The main account is at its limit, reset {reset}: the task waits.', { reset: formatReset(until, Date.now(), QUOTA_TZ) })}` : '';
+  return tgSend(task.chatId, task.threadId, text + wait).catch(() => null);
 }
 
 // Work that waited for the reset of an account that is now disabled is not started. The session file stays.
@@ -4031,12 +4039,13 @@ async function runTaskBody(task) {
       const tail = seatable(task) ? [] : loadTranscript(convId, DATA_DIR).slice(-4);
       // The leader gets its recent dialog from context(); a move back also forgets the reserve session.
       if (seatable(task)) leaderAccount.seat(task.reserve || claudePool.freeSub() || claudePool.limitFor({}).subId);
+      const title = sessionMoveTitle(task);
       const next = reseatTask(task);
       Object.assign(task, next, { prompt: tail.length ? freshThreadPrompt(next.prompt, tail) : next.prompt, resumeAfterRestart: false });
       ({ prompt } = task);
       if (!task.reserve && !seatable(task)) {
         task.movedFrom = convId;
-        if (!task.orchestra?.backlogRun) await announceSessionMove(task, claudePool.reserveId(), tail.length, true);
+        if (!task.orchestra?.backlogRun) await announceSessionMove(task, title, claudePool.reserveId(), tail.length, true);
       }
       convId = null;
     }
@@ -4055,9 +4064,10 @@ async function runTaskBody(task) {
     } else if (waited) return dropDisabledWork(task, from);
     else {
       const tail = loadTranscript(convId, DATA_DIR).slice(-4);
+      const title = sessionMoveTitle(task);
       Object.assign(task, { prompt: freshThreadPrompt(task.prompt, tail), explicitConvId: null, resumeAfterRestart: false, movedFrom: convId });
       ({ prompt } = task);
-      await announceSessionMove(task, from, tail.length);
+      await announceSessionMove(task, title, from, tail.length);
     }
     convId = null;
   }
@@ -4494,6 +4504,7 @@ async function runTaskBody(task) {
       liveTranscript.bind(jobId, id);
       if (showLive) logBrief(id);
       subLease?.bind(id);
+      if (task.reserve && !task.byGrant) claudePool.holdOnReserve(id);
       placement?.bind(id);
       orchestra.initLeader(task.orchestra, id);
       const route = agentFileRoutes.get(fileToken);
@@ -4720,6 +4731,7 @@ async function runTaskBody(task) {
   clearTimeout(jobObj.limitKillTimer);
   clearInterval(typingInterval);
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
+  if (subLease && acc.convId && task.reserve && !task.byGrant) claudePool.holdOnReserve(acc.convId);
   if (subLease && acc.convId && task.movedFrom && !task.reserve) claudePool.recordMove(task.movedFrom, acc.convId);
   for (const timer of pendingLive) clearTimeout(timer); // short calls use their original final message
   pendingLive.clear();

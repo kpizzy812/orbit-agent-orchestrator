@@ -1770,8 +1770,9 @@ function manualAllows(task, convId) {
   if (task.waited || task.quotaContinuation) return false;
   if (task.orchestra?.leader) return Boolean(m.leader);
   if (!m.tasks) return false;
-  // A session the owner sent there stays for agent messages, timers and replies of its own task.
-  if (!task.orchestra?.shift && claudePool.heldByOwner(convId)) return true;
+  // A session the owner sent there stays for agent messages, timers and replies of its own task, not for work
+  // the bot picked from a list into it.
+  if (!task.orchestra?.shift && !task.orchestra?.backlogRun && claudePool.heldByOwner(convId)) return true;
   const own = task.orchestra ? ownerTurn(task) || task.orchestra.ownerDirected === true : !task.loopRun && !task.quiet;
   return own && (!convId || claudePool.reservedFor(convId));
 }

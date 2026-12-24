@@ -265,13 +265,15 @@ test('under the switch a timer goes on at the reserve, waiting work and a new se
   const bot = await boot(t, { seed: home => ({
     jobs: { held: parked(home, 'held', { id: 1, prompt: 'held request', explicitConvId: 'conv-held' }),
       waited: parked(home, 'waited', { id: 2, prompt: 'waited request', explicitConvId: 'conv-waited', waited: true }),
-      fresh: parked(home, 'fresh', { id: 3, prompt: 'fresh request' }) },
-    claudePool: { pins: { 'conv-held': 'second', 'conv-waited': 'second' }, exhausted: {}, cursor: 0, manual: { tasks: true } } }) });
-  await bot.waitFor(() => bot.runs().length === 3);
+      fresh: parked(home, 'fresh', { id: 3, prompt: 'fresh request' }),
+      listed: parked(home, 'listed', { id: 4, prompt: 'listed request', explicitConvId: 'conv-listed', orchestra: { backlogRun: 'r1' } }) },
+    claudePool: { pins: { 'conv-held': 'second', 'conv-waited': 'second', 'conv-listed': 'second' }, exhausted: {}, cursor: 0, manual: { tasks: true } } }) });
+  await bot.waitFor(() => ['held', 'waited', 'fresh'].every(w => bot.runs().some(r => r.input.includes(w + ' request'))));
   const of = word => bot.runs().find(r => r.input.includes(word)).account;
   assert.equal(of('held request'), 'second');
   assert.equal(of('waited request'), 'first');
   assert.equal(of('fresh request'), 'first');
+  assert.equal(bot.on('second').length, 1, 'only the session itself, nothing picked from a list');
 });
 
 test('the note about leaving the reserve names the project, the task and the wait for the main account', async (t) => {

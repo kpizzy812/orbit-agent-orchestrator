@@ -141,8 +141,10 @@ test('sandbox: secrets, other projects, bot data and /opt are invisible and cann
   const planFile = path.join(f.root, 'plan.json');
   fs.writeFileSync(planFile, JSON.stringify(plan));
   const script = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'vast-sandbox.sh');
+  // A node installed under /opt (GitHub runners) is brought back on purpose, so its folder is not counted.
+  const nodeTop = process.execPath.startsWith('/opt/') ? process.execPath.split('/')[2] : '';
   const probe = [`cd ${f.cwd}`, 'echo "code=$(cat src/a.js)"', 'echo "env=$(cat .env)"', 'echo "example=$(cat .env.example)"', `echo "projects=$(ls ${f.dirs.proj})"`, `echo "other=$(ls ${f.dirs.proj}/other 2>/dev/null | wc -l)"`, `echo "main=$(ls -A ${f.main})"`,
-    `echo "ssh=$(ls ${f.dirs.home}/.ssh | wc -l)"`, `echo "data=$(ls ${f.dirs.data} | wc -l)"`, 'echo "opt=$(ls /opt | wc -l)"', `umount ${f.dirs.proj} 2>/dev/null && echo UNMOUNTED`, 'echo new > made.txt'].join('\n');
+    `echo "ssh=$(ls ${f.dirs.home}/.ssh | wc -l)"`, `echo "data=$(ls ${f.dirs.data} | wc -l)"`, `echo "opt=$(ls /opt | grep -vxF '${nodeTop}' | wc -l)"`, `umount ${f.dirs.proj} 2>/dev/null && echo UNMOUNTED`, 'echo new > made.txt'].join('\n');
   const r = spawnSync(script, [planFile, '--', 'bash', '-c', probe], { encoding: 'utf8' });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /code=x/);
@@ -178,6 +180,7 @@ test('sandbox: the host cannot be changed or read around the plan, git and Claud
   fs.writeFileSync(planFile, JSON.stringify(plan));
   const script = path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'scripts', 'vast-sandbox.sh');
   const home = f.dirs.home, git = path.join(f.main, '.git');
+  // Paths that are links end with a slash: uutils ls (Ubuntu 26.04) exits 0 for a link it cannot follow.
   const denied = (name, command) => `( ${command} ) >/dev/null 2>&1 && echo "BROKEN ${name}" || true`;
   const probe = [
     `echo "home=$(ls -A ${home} | sort | tr '\\n' ' ')"`, `echo "claude=$(ls -A ${home}/.claude) sessions=$(ls ${home}/.claude/projects | wc -l)"`, `echo "tool=$(${home}/.local/bin/tool)"`,
@@ -185,7 +188,7 @@ test('sandbox: the host cannot be changed or read around the plan, git and Claud
     'echo "mounts=$(grep -cE " /(var/lib/docker|run/)" /proc/self/mounts)"', `node -e "require('net').connect('${socket}').on('connect', () => { console.log('socket=ok'); process.exit(); })"`, `echo "data=$(ls -A ${f.dirs.data})"`, 'echo x > /tmp/mine && echo tmp=ok', `echo s > ${home}/.claude/settings.json && echo own-settings=ok`,
     denied('etc', 'echo x > /etc/orbit-audit-probe'), denied('usr', 'echo x > /usr/orbit-audit-probe'), denied('sys', 'echo > /sys/kernel/uevent_helper'), denied('proc', 'test -w /proc/sys/kernel/core_pattern && : >> /proc/sys/kernel/core_pattern'),
     denied('hook file', `echo x > ${bot}/scripts/vast-jail.mjs`), denied('mknod', 'mknod /tmp/disk b 8 0'), denied('mount', `mount -o remount,rw /`), denied('umount', `umount ${home}`),
-    denied('init root', 'ls /proc/1/root'), denied('git config', `echo x >> ${git}/config`), denied('git hook', `echo x > ${git}/hooks/pre-commit`),
+    denied('init root', 'ls /proc/1/root/'), denied('git config', `echo x >> ${git}/config`), denied('git hook', `echo x > ${git}/hooks/pre-commit`),
     denied('git pointer', `echo x > ${f.cwd}/.git`), denied('git pointer swap', `echo x > n && mv n ${f.cwd}/.git`), denied('git dir swap', `mv ${git} ${git}2`), denied('commondir', `echo x > ${git}/worktrees/task1/commondir`),
     `echo o > ${git}/objects/new && echo git=ok`,
   ].join('\n');

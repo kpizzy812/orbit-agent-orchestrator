@@ -136,3 +136,23 @@ test('the permission is for the present shift: a paused task of an earlier one d
   await delay(2500);
   assert.equal(bot.on('second').length, 0);
 });
+
+test('switching new tasks to the reserve by hand in the middle of a shift does not carry its tasks over when the permission is taken back', async t => {
+  const bot = await boot(t, { limited: 'first', slow: 'second' });
+  bot.say(`/orchestrator shift ${bot.clock(5)} 1`);
+  await bot.waitFor(() => waiting(bot).length === 1, 'the first try hit the limit');
+  bot.say(`/orchestrator shift both ${bot.clock(3)}`);
+  await bot.waitFor(() => bot.on('second').length === 1, 'on the reserve');
+  bot.say('/orchestrator');
+  await bot.click(/Claude account/);
+  await bot.click(/New tasks → second/);
+  await bot.waitFor(() => bot.read().claudePool.manual?.tasks === true, 'switched by hand');
+  await delay(1500);
+  assert.deepEqual(bot.lines('killed'), [], 'the switch does not disturb the running task');
+  bot.say('/orchestrator shift both off');
+  await bot.waitFor(() => bot.lines('killed').length === 1, 'stopped on the reserve');
+  await delay(3000);
+  assert.equal(bot.on('second').length, 1, 'the manual switch is for the sessions of the owner, not for the shift');
+  assert.equal(bot.read().claudePool.manual.tasks, true, 'and stays as the owner set it');
+  assert.equal(Object.keys(bot.read().jobs).length, 1);
+});

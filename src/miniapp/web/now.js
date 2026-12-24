@@ -63,13 +63,14 @@ export function mountNow(root, { open, dur, rel, haptic = () => {} }) {
         if (a.used !== null && !a.limited) { const bar = make('i'); bar.style.setProperty('--used', `${Math.round(a.used * 100)}%`); chip.append(bar); }
         return chip;
       }));
-      parts.accounts.hidden = !data.accounts.length;
+      if (data.shift) parts.accounts.append(make('p', 'now-shift', data.shift));
+      parts.accounts.hidden = !data.accounts.length && !data.shift;
       list(parts.questions, t('Waits for you'), data.questions.map((x) => row({ item: x, title: x.title, sub: `${x.projectLabel} · ${QUESTION[x.kind]?.() || ''}`, note: x.text, meta: x.at ? make('span', '', rel(x.at)) : null, className: `ask ${x.kind}`,
         onTap: target(x) })), 'ask');
       list(parts.working, t('Working now'), working.map((s) => row({ item: s, title: s.title, sub: where(s), note: s.action || t('Working…'), meta: since(s.runningSince), className: 'running', onTap: () => open(s) })), 'live');
       list(parts.waiting, t('In the queue'), data.waiting.map((x) => row({ item: x, title: x.title, sub: where(x), note: x.reason, className: 'queued', onTap: target(x) })));
       list(parts.results, t('Ready'), data.results.map((x) => row({ item: x, title: x.title, sub: where(x), note: x.text, meta: make('span', '', rel(x.at)), className: 'ready', onTap: target(x) })));
-      root.dataset.busy = data.questions.length || working.length || data.waiting.length || data.results.length ? '1' : '0';
+      root.dataset.busy = data.shift || data.questions.length || working.length || data.waiting.length || data.results.length ? '1' : '0';
       const idle = make('div', 'now-calm');
       idle.append(make('strong', '', t('All quiet')), make('p', '', t('Nothing works and nothing waits for you. Give the orchestrator a task or start a chat with +.')));
       parts.idle.replaceChildren(idle);

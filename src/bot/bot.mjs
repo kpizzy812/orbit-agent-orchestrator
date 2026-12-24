@@ -93,7 +93,7 @@ import { proposalText } from '../orchestra/autonomy-view.mjs';
 import { approvalProvider, createChatActions, proposalProvider } from '../miniapp/chat-actions.mjs';
 import { archiveSessions, isRelayTitle, LIST_LIMITS } from '../miniapp/session-list.mjs';
 import { createSessionTitles, isNoiseTitle, readRequests } from '../miniapp/session-title.mjs';
-import { accountLines, waitingTasks } from './now.mjs';
+import { accountLines, shiftNote, waitingTasks } from './now.mjs';
 import { defaultMaxHeavy } from '../orchestra/heavy.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
@@ -1594,7 +1594,9 @@ const nowWaiting = () => waitingTasks({
   visible: (key) => key === '_root' || listProjects().includes(key),
   disk: [...startingJobs.values()].filter((j) => j.waitsForDisk).map((j) => ({ project: j.projectKey, agent: j.agentId, title: j.task?.displayTitle || j.task?.prompt, reason: j.latestAction, conv: j.task?.explicitConvId || null, chatId: j.chatId })),
 });
+const nowShift = () => (orchestra.enabled() ? shiftNote(orchestra.autonomy.shiftView(), orchestra.autonomy.shift.tz()) : '');
 const inbox = createInbox({
+  shift: () => nowShift(),
   prompts: () => promptDesk.list(),
   state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
   jobs: () => [...activeJobs.values(), ...[...startingJobs.values()].filter((j) => !j.waitsForDisk)].map((j) => ({
@@ -7247,6 +7249,7 @@ function tmaNow(sessions) {
     ],
     results: v.results.slice(0, 8).map((r) => row(r, { kind: 'result', text: r.preview.slice(0, 160) })),
     waiting: nowWaiting().slice(0, 30).map((x) => ({ ...x, projectLabel: label(x.project), agentShort: short(x.agent) })),
+    shift: nowShift(),
     accounts: claudePool.multi ? accountLines({ accounts: claudePool.snapshot(), usageFor: (id) => usageFor(state, id), clock: nowClock }) : [],
   };
 }

@@ -2,6 +2,7 @@
 // what waits in a queue and why, what waits for the owner, what is ready. Reads only; every action keeps its own path.
 import { t } from '../i18n.mjs';
 import { heavyInUse } from '../orchestra/heavy.mjs';
+import { clock as shiftClock, holdText } from '../orchestra/shift-view.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 
 const line = (value, max) => { const text = String(value ?? '').replace(/^↪\s*/u, '').replace(/\s+/gu, ' ').trim(); return text.length > max ? `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…` : text; };
@@ -35,4 +36,11 @@ export function accountLines({ accounts = [], usageFor = () => null, clock = at 
     const state = a.exhaustedUntil > now ? t('limit until {time}', { time: clock(a.exhaustedUntil) }) : fresh ? t('{n}% used', { n: Math.round(window.used * 100) }) : t('free');
     return { id: a.id, active: a.active || 0, limited: a.exhaustedUntil > now, reserve: Boolean(a.reserve), used: fresh ? window.used : null, state };
   });
+}
+
+// The night shift in one line, also when it waits and nothing runs: without it "Now" would look idle.
+export function shiftNote(view, tz) {
+  if (!view?.active) return '';
+  const head = t('🌙 Night shift until {until}. Sessions working: {working}', { until: shiftClock(view.until, tz), working: view.working });
+  return view.hold ? `${head}. ${t('Nothing new is started right now: {reason}', { reason: holdText(view.hold, tz) })}` : head;
 }

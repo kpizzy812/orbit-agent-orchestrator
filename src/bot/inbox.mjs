@@ -58,7 +58,7 @@ export function messageLink({ chatId, threadId, messageId }) {
 // deps: state (state.inbox is ours), owner (private chat id), jobs/approvals/limits/pauses -> arrays, label(project),
 // title(item) -> current session title, alive(item) -> the topic still exists.
 export function createInbox({ state, owner, save = () => {}, now = Date.now, jobs = () => [], approvals = () => [], limits = () => [], waiting = () => [],
-  pauses = () => [], prompts = () => [], label = (p) => p, title = (x) => x.title, alive = () => true, resetText = () => '' }) {
+  pauses = () => [], prompts = () => [], label = (p) => p, title = (x) => x.title, alive = () => true, resetText = () => '', shift = () => '' }) {
   function store() {
     if (!state.inbox || typeof state.inbox !== 'object' || Array.isArray(state.inbox)) state.inbox = {};
     const s = state.inbox;
@@ -105,6 +105,7 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
       attention: shown.filter((r) => r.kind !== 'result'),
       pauses: paused.filter(mine),
       waiting: waiting().filter((x) => all || x.chatId === chatId),
+      shift: all ? shift() : '',
       prompts: prompts().filter(mine),
       working: running.filter(mine).sort((a, b) => a.startedAt - b.startedAt),
       limits: limits().filter(mine),
@@ -126,6 +127,7 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
 
   function draw(v, { detail, live }) {
     const at = now(), out = [t('📍 <b>Now</b>')], open = [];
+    if (v.shift) out.push(esc(v.shift));
     const more = (n) => (n > 0 ? [t('…and {n} more', { n })] : []);
     const take = (list, cap) => list.slice(0, cap).map((r) => { open.push(r); return row(r, open.length, at, detail); });
     const count = needs(v);

@@ -76,7 +76,7 @@ export function shiftLines(d, max = 3600) {
   return [...head, ...clampLines(body, Math.max(200, max - size(head) - size(tail) - 2)), ...tail];
 }
 
-const holdText = (h, tz) => {
+export const holdText = (h, tz) => {
   const label = { memory: t('the server is short of memory'), disk: t('the server is short of disk space'), heavy: t('all slots for heavy tasks are busy'), pace: t('the accounts are at the pace of their limits'),
     limits: t('all allowed accounts are at their limit'), executors: t('no executor is free for the remaining tasks'), empty: t('no accepted work is left'), failing: t('several tasks in a row failed') }[h.reason];
   if (!label) return h.reason; // the text of a disk check and the like

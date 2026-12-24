@@ -242,6 +242,7 @@ svg { width: 22px; height: 22px; fill: none; stroke: currentColor; stroke-width:
 .account b { color:var(--text); font-weight:600; }
 .account i { position:absolute; left:0; bottom:0; height:2px; width:var(--used,0%); background:var(--accent); }
 .account.limited { color:var(--danger); }
+.now-shift { flex-basis:100%; margin:2px 0 0; font-size:14px; line-height:1.45; color:var(--text-2); }
 #now-view .acards { padding:0 16px; margin:8px auto 4px; }
 .sec.ask { color:var(--violet); }
 .sec.sub { margin-top:8px; font-size:12px; text-transform:none; letter-spacing:0; color:var(--text-3); }

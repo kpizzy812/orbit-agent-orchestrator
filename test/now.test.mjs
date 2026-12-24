@@ -1,7 +1,7 @@
 process.env.ORBIT_LANG = 'en';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { accountLines, waitingTasks } from '../src/bot/now.mjs';
+import { accountLines, shiftNote, waitingTasks } from '../src/bot/now.mjs';
 import { createInbox } from '../src/bot/inbox.mjs';
 
 const now = Date.UTC(2030, 0, 1, 10, 0), H = 3_600_000;
@@ -38,4 +38,15 @@ test('the Telegram screen names the account of running work and the reason of wa
   assert.match(text, /claude \(second\)/);
   assert.match(text, /In the queue: 1[\s\S]*shop[\s\S]*Browser tests[\s\S]*Place in line: 1/);
   assert.doesNotMatch(box.render(-100).text, /Browser tests/, 'a group does not see the queue of others');
+});
+
+test('a night shift that waits for both accounts is said on "Now", which otherwise would look idle', () => {
+  const view = { active: true, until: now + 8 * H, working: 0, hold: { reason: 'limits', until: now + 2 * H } };
+  const note = shiftNote(view, 'UTC');
+  assert.equal(note, '🌙 Night shift until 18:00. Sessions working: 0. Nothing new is started right now: all allowed accounts are at their limit, until 12:00');
+  assert.equal(shiftNote({ active: false }, 'UTC'), '');
+  assert.equal(shiftNote({ active: true, until: now + H, working: 2 }, 'UTC'), '🌙 Night shift until 11:00. Sessions working: 2');
+  const inbox = createInbox({ state: {}, owner: 1, shift: () => note });
+  assert.match(inbox.render(1).text, /Night shift until 18:00/);
+  assert.doesNotMatch(inbox.render(-1001).text, /Night shift/, 'a group is not told about the owner\u2019s night');
 });

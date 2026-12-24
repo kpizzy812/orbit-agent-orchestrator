@@ -202,7 +202,7 @@ test('the bot wires the pool into spawn, exit handling, status and env', async (
   assert.match(src, /agent\.id === 'claude' \? claudePool\.acquire\(\{ convId, only: placement\?\.accounts \|\| seatOnly \|\| paceOnly, use: task\.reserve \}\)/, 'chosen per process, resumed by the session id');
   assert.match(src, /agentEnv\(\{[^\n]*\}, agent\.id, subLease\?\.sub\)/, 'the account environment reaches the spawn');
   assert.match(src, /subLease\.bind\(id\)|subLease\?\.bind\(id\)/, 'a new session id is pinned');
-  assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, limitHold\?\.until \?\? quota\.until\)/, 'a limit error marks the account');
+  assert.match(src, /claudePool\.markExhausted\(subLease\.sub\.id, until\)/, 'a limit error marks the account');
   assert.match(src, /subLease\.release/, 'the account is released when the process ends');
   assert.match(src, /claudeSubscriptionLines\(ctx\)/, 'status shows the accounts');
   assert.match(src, /const claudeSubs = CLIENT \?/, 'client workers keep their own single login');

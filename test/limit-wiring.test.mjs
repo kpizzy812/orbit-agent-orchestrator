@@ -162,11 +162,12 @@ test('glue: a held task that no longer exists is dropped from the queue, a stale
   assert.equal(log.started.length, 0);
 });
 
-test('glue: only plain work is paused; calls, Siri, timers, approved operations and loops are not', async () => {
+test('glue: worker results, timers and signals are paused too; calls, Siri, approved operations and loops are not', async () => {
   const { api } = await glue();
   assert.equal(api.limitParkable(T(1)), true);
   assert.equal(api.limitParkable(T(1, { orchestra: { leader: true } })), true);
-  for (const m of [{ voice: true }, { shortcutId: 's' }, { callLane: true }, { meeting: 'm' }, { deliveryId: 'd' }, { workerNotice: true }, { ownerApproval: { id: 1 } }]) {
+  for (const m of [{ deliveryId: 'd' }, { workerNotice: true }]) assert.equal(api.limitParkable(T(1, { orchestra: m })), true, JSON.stringify(m));
+  for (const m of [{ voice: true }, { shortcutId: 's' }, { callLane: true }, { meeting: 'm' }, { ownerApproval: { id: 1 } }, { deliveryId: 'd', ownerApproval: { id: 1 } }]) {
     assert.equal(api.limitParkable(T(1, { orchestra: m })), false, JSON.stringify(m));
   }
   assert.equal(api.limitParkable(T(1, { loopRun: true })), false);

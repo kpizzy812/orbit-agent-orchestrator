@@ -79,6 +79,11 @@ export function switchLeaderJob({
   const unfinished = activeJob ? (!activeJob.finishing && !activeJob.stopped && redeliver(activeJob.task, true)) : startingTask ? redeliver(startingTask, false) : null;
   if (unfinished) candidates.push(unfinished);
   if (!activeJob && !starting && canCarryLimitHold(heldTask, limitEntry)) candidates.push(heldTask);
+  // A worker's result paused halfway by the limit is still data the new leader has not seen.
+  else if (!activeJob && !starting && heldTask?.originalPrompt) {
+    const result = redeliver({ ...heldTask, quotaContinuation: false, prompt: heldTask.originalPrompt }, true);
+    if (result) candidates.push(result);
+  }
   if (activeJob?.steered && activeJob.steerTask) candidates.push(activeJob.steerTask);
   else if (!activeJob && !starting && prevJob?.steer) candidates.push(prevJob.steer);
   candidates.push(...rawQueued);

@@ -33,7 +33,7 @@ import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
-import { sortEntries, agentTitle, detectLimit, dropWaiting, forceNow, holdEntry, limitContinuePrompt, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
+import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -1960,11 +1960,11 @@ const limitHeld = new Map(); // jobKey -> the paused task (also persisted as sta
 let limitTicking = false;
 let limitPublishTimer = null;
 
-// Only plain chat/worker work is paused. Calls, Siri, timers' wake-ups, approved operations and loops stay as before.
-function limitParkable(task) {
-  const m = task.orchestra;
-  return !task.loopRun && !(m && (m.voice || m.shortcutId || m.callLane || m.callId || m.meeting || m.deliveryId || m.workerNotice || m.superseded || m.ownerApproval));
-}
+// How long the background commands of a session that hit the limit may go on. The leader answers people: it waits less.
+const LIMIT_BG_WAIT_MS = (Number(ENV.LIMIT_BG_WAIT_MIN) > 0 ? Number(ENV.LIMIT_BG_WAIT_MIN) : 30) * 60_000;
+const limitBgWaitMs = (task) => (task.orchestra?.leader ? Math.min(LIMIT_BG_WAIT_MS, 2 * 60_000) : LIMIT_BG_WAIT_MS);
+// May the task wait for the reset in its queue? Moving to a free account is a separate question, asked first (freeSeat).
+const limitParkable = (task) => LIMIT_ON && limitRepeatable(task);
 
 function holdForLimit(task, { convId, until, limitKind, source, sub, kind, label, title = null }) {
   // Neither the held task nor what already queued behind it goes to the reserve by itself.
@@ -4522,6 +4522,7 @@ async function runTaskBody(task) {
       jobObj.unackedUserMsgIds.delete(uuid);
     },
     onTurnResult(evt) {
+      noteTurnLimit(evt);
       if (!useLiveStdin || jobObj.stdinClosed) return;
       if (!jobObj.receivedFirstResult) {
         jobObj.receivedFirstResult = true;
@@ -4537,6 +4538,41 @@ async function runTaskBody(task) {
       }
     },
   };
+  // The limit is known from the answer, the process may live on for its background commands: other work must not start on
+  // this account meanwhile, and the wait for those commands is bounded.
+  const limitWait = createLimitWait({ waitMs: limitBgWaitMs(task), running: () => jobObj.activeBgTaskIds.size, stop: stopLimited });
+  function noteTurnLimit(evt) {
+    const text = String(evt?.result || '');
+    const hit = agent.id === 'claude' && evt?.is_error && text.length < 600
+      ? detectLimit({ exitCode: 1, text: `${acc.cliError || ''}\n${text}`, rateLimit: acc.rateLimit }) : null;
+    if (!hit) {
+      jobObj.limitAt = jobObj.limitSince = null;
+      if (!evt?.is_error) acc.cliError = null; // the account was reset meanwhile and the session went on
+      limitWait.clear();
+      return;
+    }
+    jobObj.limitAt = Date.now();
+    jobObj.limitSince ||= jobObj.limitAt;
+    if (subLease) claudePool.markExhausted(subLease.sub.id, hit.source === 'fallback' ? null : hit.until);
+    if (jobObj.activeBgTaskIds.size) acc.action = t('⏸ {agent} limit: waiting for the background commands to finish', { agent: agentTitle(agent.id) });
+    limitWait.start();
+  }
+  function stopLimited(count) {
+    if (jobObj.stopped || jobObj.steered || jobObj.finishing) return;
+    const minutes = Math.max(1, Math.round((Date.now() - jobObj.limitSince) / 60_000));
+    if (meta?.ownerApproval) { // half a deploy is worse than a long one: only the owner stops it
+      tgSend(chatId, threadId, t('⏸ [{tag}] The {agent} limit is on, and the approved operation still has a process running after {minutes} min. I am not stopping it. The Stop button ends it.', { tag: formatTag(acc.convId), agent: agentTitle(agent.id), minutes }),
+        { reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] } }).catch(() => null);
+      return;
+    }
+    if (count) {
+      jobObj.limitCut = t('[The background commands of the previous run were stopped: they did not finish within {minutes} min after the limit. Check their output and start them again if they are still needed.]', { minutes });
+      tgSend(chatId, threadId, t('⏹ [{tag}] The {agent} limit is on. The background commands did not finish within {minutes} min and were stopped. The session is told to check them.', { tag: formatTag(acc.convId), agent: agentTitle(agent.id), minutes })).catch(() => null);
+    }
+    signalJob(jobObj, 'SIGTERM');
+    jobObj.limitKillTimer = setTimeout(() => signalJob(jobObj, 'SIGKILL'), 10_000);
+    jobObj.limitKillTimer.unref();
+  }
   if (useLiveStdin && initialUserUuid) {
     jobObj.unackedUserMsgIds.add(initialUserUuid);
     try {
@@ -4644,6 +4680,10 @@ async function runTaskBody(task) {
         proof?.run.line(line);
         const before = acc.streamed.length;
         agent.parseLine(line, acc);
+        if (acc.streamed.length > before && isLimitLine(acc.streamed.slice(before))) { // not the agent's words
+          acc.cliError = acc.streamed.slice(before).trim();
+          acc.streamed = acc.streamed.slice(0, before);
+        }
         if (acc.streamed.length > before) liveTranscript.assistant(jobId, acc.streamed.slice(before), { append: Boolean(agent.streamsDeltas) });
         if (spoken && acc.streamed.length > before) spoken.block(acc.streamed);
         if (usesClaudeFramework && acc.streamed.length > before) scheduleLiveReply(acc.streamed.slice(before));
@@ -4670,6 +4710,8 @@ async function runTaskBody(task) {
   if (remoteText) await tgSend(chatId, threadId, remoteText).catch(() => null);
 
   asks?.close();
+  limitWait.clear();
+  clearTimeout(jobObj.limitKillTimer);
   clearInterval(typingInterval);
   if (subLease && acc.convId) subLease.bind(acc.convId); // resume may report a new id: keep it on the same account
   if (subLease && acc.convId && task.movedFrom && !task.reserve) claudePool.recordMove(task.movedFrom, acc.convId);
@@ -4696,22 +4738,30 @@ async function runTaskBody(task) {
   // The CLI no longer has the session we tried to resume: retry once in a fresh thread of the same chat.
   const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&
     !(acc.finalText || acc.streamed).trim() && isStaleResumeError(stderrBuf, acc.finalText));
-  let limitHold = null;
+  let limitHold = null, freeSeat = null;
   const handover = Boolean(jobObj.handover && task.reserve && !wasStopped && !wasSteered && !(exitCode === 0 && acc.finalText));
-  if (!staleRetry && !wasSteered && !wasStopped && !handover && !drainingForRestart) {
+  if (!staleRetry && !wasSteered && !wasStopped && !handover) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
     const quotaStderr = `${stderrBuf}\n${acc.cliError || ''}`;
-    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, quotaStderr, shortText) : null;
+    const limitAt = jobObj.limitAt || Date.now(); // "resets 2:30am" counts from the answer, not from the end of the process
+    const quota = exitCode !== 0 && shortText.length < 600 ? detectQuota(exitCode, quotaStderr, shortText, limitAt) : null;
     // Any of the limit wordings ("5-hour", weekly, Opus ...): the exact reset from the CLI event, else the text, else +5 h.
-    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: quotaStderr, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit }) : null;
-    if (limit && LIMIT_ON && (acc.convId || convId) && !task.orchestra?.superseded && limitParkable(task) &&
-        (limitStore(state).entries[jobKey]?.attempts || 0) < 6) limitHold = limit; // a session that keeps hitting it is an ordinary failure
+    const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: quotaStderr, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit, now: limitAt }) : null;
+    if (limit && limitRepeatable(task)) {
+      const seat = task.reserve ? null : subLease && seatable(reseatTask(task)) ? claudePool.freeSub(subLease.sub.id) : null;
+      const mayWait = LIMIT_ON && (acc.convId || convId || task.orchestra?.leader) && (limitStore(state).entries[jobKey]?.attempts || 0) < 6; // a session that keeps hitting it is an ordinary failure
+      if (seat || mayWait) { limitHold = limit; freeSeat = seat; }
+    }
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
-    if (subLease && (quota || limitHold)) {
-      claudePool.markExhausted(subLease.sub.id, limitHold?.until ?? quota.until);
+    if (subLease && limit) {
+      const until = limitHold || limit.source !== 'fallback' ? limit.until : null;
+      if (!until || until > Date.now()) claudePool.markExhausted(subLease.sub.id, until); // it may have reset while background commands ran
       console.log(`Claude subscription ${subLease.sub.id}: limit reached`);
-    } else if (subLease && exitCode === 0 && shortText) claudePool.clearExhausted(subLease.sub.id);
+    } else if (subLease && exitCode === 0 && shortText) {
+      claudePool.clearExhausted(subLease.sub.id);
+      if (limitStore(state).entries[jobKey]) limitStore(state).entries[jobKey].attempts = 0; // only pauses in a row count
+    }
     // Automatic ticks of the agent pause only when no other account can take them.
     const agentHeld = !subLease || claudePool.snapshot().every((sub) => sub.disabled || sub.reserve || sub.exhaustedUntil);
     const providerUntil = limitHold?.until ?? quota?.until ?? (agent.id === 'codex' ? limit?.until : null);
@@ -4719,6 +4769,10 @@ async function runTaskBody(task) {
     if (task.reserve) { /* no provider-wide pause and no release of one */ }
     else if (providerUntil && agentHeld && recordQuotaHold(state, agent.id, providerUntil)) saveState(state);
     else if (exitCode === 0 && shortText && (!acc.status || acc.status === 'SUCCESS') && clearQuotaHold(state, agent.id)) saveState(state);
+    // Not repeated: everyone gets the reason in plain words, the CLI line goes nowhere.
+    if (limit && !limitHold && detectQuota(1, '', shortText)) {
+      acc.finalText = limitNotice(task, { agent: agentTitle(agent.id), reset: limit.source === 'fallback' ? '' : clockText(limit.until, QUOTA_TZ) });
+    }
   }
   if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
     const failed = (typeof exitCode === 'number' && exitCode !== 0) || Boolean(acc.status && acc.status !== 'SUCCESS');
@@ -4884,26 +4938,29 @@ async function runTaskBody(task) {
     const retry = { ...reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true }), waited: true };
     // From here the ordinary account goes first again.
     if (retry.orchestra?.preferReserve) retry.orchestra = { ...retry.orchestra, preferReserve: undefined };
+    if (jobObj.limitCut) retry.prompt = `${jobObj.limitCut}\n\n${retry.prompt}`;
     if (!byGrant) await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
     persistJob(jobKey, retry);
-    if (drainingForRestart) return; // it starts again after the restart
-    await runNextTask(retry);
+    if (!drainingForRestart) await runNextTask(retry); // else it starts after the restart
     return;
   }
-  const freeSeat = limitHold && subLease && seatable(task) ? claudePool.freeSub(subLease.sub.id) : null;
   if (freeSeat) {
     // The owner may have moved the leader while this reply was running: then it is already where it should be.
     if (sameSeat(state.orchestra, task.orchestra) && leaderAccount.seat(freeSeat)) announceLeaderMove(subLease.sub.id, freeSeat);
     const retry = reseatTask({ ...task, id: taskSeq++, quotaContinuation: true });
+    if (jobObj.limitCut) retry.prompt = `${jobObj.limitCut}\n\n${retry.prompt}`;
     persistJob(jobKey, retry);
-    await runNextTask(retry);
+    if (!drainingForRestart) await runNextTask(retry); // else the saved task starts after the restart
     return;
   }
   if (limitHold) {
     // The paused session becomes the head of its queue; whatever waits behind it stays behind it.
     const { ownerApproval, ...route } = task.orchestra || {};
     const resumeConv = acc.convId || convId;
-    const cont = {
+    // A leader turn whose session is not the leader's (a fork, or the leader moved meanwhile) cannot be resumed there:
+    // it waits with its own text.
+    const anew = task.orchestra?.leader && (task.orchestra.forkTurn || !resumeConv || state.orchestra.convId !== resumeConv);
+    const cont = anew ? reseatTask({ ...task, id: taskSeq++, quotaContinuation: true }) : {
       id: taskSeq++, jobKey, chatId, threadId, projectKey, agentId: agent.id, workdir: cwd,
       prompt: limitContinuePrompt(), displayTitle: t('Continue after the limit reset'),
       workId: task.workId, workType: task.workType,
@@ -4913,7 +4970,8 @@ async function runTaskBody(task) {
       ...(task.movedFrom ? { movedFrom: task.movedFrom } : {}),
       ...(task.orchestra?.leader || claudePool.reserveId() ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
-    holdForLimit(cont, { convId: resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
+    if (jobObj.limitCut) cont.prompt = `${jobObj.limitCut}\n\n${cont.prompt}`;
+    holdForLimit(cont, { convId: anew ? state.orchestra.convId || null : resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
       sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
     console.log(JSON.stringify({ event: 'limit.hold', jobKey, until: limitHold.until, source: limitHold.source, kind: limitHold.kind }));
     if (task.orchestra?.leader && !task.resumeAfterRestart) {

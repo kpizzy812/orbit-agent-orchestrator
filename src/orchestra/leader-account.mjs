@@ -16,9 +16,14 @@ export const sameSeat = (s, meta) => (meta?.seat || 0) === (s?.seat || 0);
 // request back, with a warning not to repeat what has been done.
 export function reseatTask(task) {
   const next = { ...task, explicitConvId: null };
+  if (task.orchestra?.forkTurn) { // decided anew at the next launch: a new session has nothing to fork from
+    const { forkTurn: _fork, ...meta } = task.orchestra;
+    next.orchestra = meta;
+  }
   if (!task.quotaContinuation) return next;
-  return { ...next, quotaContinuation: false, resumeAfterRestart: false,
-    prompt: `${t('[The previous run of this request was cut off by the account limit. Check what was already done before repeating any action.]')}\n\n${task.originalPrompt || task.prompt}` };
+  const originalPrompt = task.originalPrompt || task.prompt; // a second limit must not stack the warning
+  return { ...next, quotaContinuation: false, resumeAfterRestart: false, originalPrompt,
+    prompt: `${t('[The previous run of this request was cut off by the account limit. Check what was already done before repeating any action.]')}\n\n${originalPrompt}` };
 }
 
 export function createLeaderAccount({ pool, getOrchestra, save = () => {} }) {

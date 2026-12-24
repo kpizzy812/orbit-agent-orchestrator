@@ -158,7 +158,7 @@ function navigate(nav) {
     openSession(known || { id: nav.conv, project: nav.project, agent: nav.agent, title: nav.conv.slice(0, 8), projectLabel: nav.project, agentShort: nav.agent, updatedAt: 0 });
   } else if (nav?.type === 'project' && nav.project) {
     if (S.chatOpen) closeChat();
-    S.filter = nav.project; S.q = ''; $('search').value = ''; showTab('sessions'); renderList();
+    S.filter = nav.project; S.q = ''; $('search').value = ''; S.tabChosen = true; showTab('sessions'); renderList();
   } else if (nav?.type === 'url' && /^https:\/\/t\.me\//.test(nav.url)) {
     (tg?.openTelegramLink || tg?.openLink)?.call(tg, nav.url);
   }
@@ -249,7 +249,12 @@ function showTab(tab) {
   for (const name of ['now', 'sessions']) { $(`tab-${name}`).setAttribute('aria-selected', String(name === tab)); $(`${name}-view`).hidden = name !== tab; }
   el.listScroll.scrollTop = 0;
 }
-for (const name of ['now', 'sessions']) $(`tab-${name}`).onclick = () => { haptic(); showTab(name); };
+// The tab the owner chose last is opened again, but a decision that waits for them comes first (openFirstScreen).
+for (const name of ['now', 'sessions']) $(`tab-${name}`).onclick = () => { haptic(); S.tabChosen = true; store.set('orbit.tab', name); showTab(name); };
+function openFirstScreen() {
+  const asked = (S.cards || []).some((c) => c.kind !== 'proposal' && c.status === 'pending') || (S.now?.questions || []).some((q) => q.kind !== 'failed');
+  if (asked && !S.tabChosen && !S.chatOpen) showTab('now');
+}
 
 const PER_PROJECT = 3;
 let listSig = '';
@@ -872,7 +877,7 @@ matchMedia('(min-width: 880px)').addEventListener('change', syncBackButton);
 
 /* ---------- boot ---------- */
 setupTelegram();
-showTab('now');
+showTab(store.get('orbit.tab', 'now') === 'sessions' ? 'sessions' : 'now');
 if (!tg?.initData) { S.authError = true; showAuthError(); }
 else {
   // Telegram may pass the launch hint via signed initData, the fragment or the URL.
@@ -891,8 +896,9 @@ else {
   const cached = store.get('orbit.list', null);
   if (Array.isArray(cached)) S.sessions = cached.filter((s) => s?.id && s.project && s.title && s.projectLabel);
   renderList();
-  loadCards();
+  const cardsLoaded = loadCards();
   loadSessions().then(async () => {
+    cardsLoaded.then(openFirstScreen);
     schedule(); loadVoice().catch(() => {});
     if (!voiceLaunch && !S.sheet && wide() && S.current) {
       const s = S.sessions.find((x) => x.project === S.current.project && x.agent === S.current.agent && x.id === S.current.conv);

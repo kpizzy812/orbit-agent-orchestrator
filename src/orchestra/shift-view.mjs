@@ -78,7 +78,7 @@ export function shiftLines(d, max = 3600) {
 
 const holdText = (h, tz) => {
   const label = { memory: t('the server is short of memory'), disk: t('the server is short of disk space'), heavy: t('all slots for heavy tasks are busy'), pace: t('the accounts are at the pace of their limits'),
-    limits: t('all allowed accounts are at their limit'), executors: t('no executor is free for the remaining tasks'), empty: t('no accepted work is left') }[h.reason];
+    limits: t('all allowed accounts are at their limit'), executors: t('no executor is free for the remaining tasks'), empty: t('no accepted work is left'), failing: t('several tasks in a row failed') }[h.reason];
   if (!label) return h.reason; // the text of a disk check and the like
   return h.until ? t('{reason}, until {time}', { reason: label, time: clock(h.until, tz) }) : label;
 };

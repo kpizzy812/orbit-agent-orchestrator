@@ -171,6 +171,17 @@ async function discardWorktree({ base, target, branch = null, head = null }) {
   if (branch && head) await gitAsync(base, ['update-ref', '-d', `refs/heads/${branch}`, head], { timeout: 60_000 }).catch(() => {});
 }
 
+// Git writes the file list at the very end: without it the copy is unfinished, however many files are there.
+async function hasWork({ target, head }) {
+  if (!fs.existsSync(path.join(target, '.git'))) return false;
+  const ask = (...args) => gitAsync(target, args, { timeout: 5 * 60_000, maxBuffer: 256 * 1024 * 1024 });
+  try {
+    if (head && (await ask('rev-parse', '--verify', 'HEAD')).trim() !== head) return true;
+    if (!(await ask('ls-files'))) return false;
+    return (await ask('status', '--porcelain')).split('\n').some((line) => line && !/^( D|D ) /.test(line));
+  } catch (err) { console.error('Unfinished worktree kept:', err.message); return true; }
+}
+
 const alivePid = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
 /** Copies left unfinished by a process that is gone. Called once at startup, before any task runs. */
 export async function discardUnfinishedWorktrees() {
@@ -183,7 +194,8 @@ export async function discardUnfinishedWorktrees() {
     try { note = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
     if (note?.pid && note.pid !== process.pid && alivePid(note.pid)) continue; // another bot of this user is making it
     if (note?.pid === process.pid && making.has(note.target)) continue;
-    if (note?.base && note.target) { await inWorktreeLine(() => discardWorktree(note)); removed.push(note.target); }
+    // A note speaks only about the folder it is named after, and never against a copy somebody already worked in.
+    if (note?.base && note.target && noteFile(note.target) === file && !await hasWork(note)) { await inWorktreeLine(() => discardWorktree(note)); removed.push(note.target); }
     await fs.promises.rm(file, { force: true });
   }
   return removed;
@@ -198,7 +210,7 @@ async function makeWorktree(base, projectKey, { branch = null, start, cancelled 
     assertDiskRoom();
     const target = worktreeDestination(projectKey, branch || start);
     const head = (await gitAsync(base, ['rev-parse', '--verify', `${branch ? start : `refs/heads/${start}`}^{commit}`], { timeout: 60_000 })).trim();
-    const note = { pid: process.pid, base, target, ...(branch ? { branch, head } : {}) };
+    const note = { pid: process.pid, base, target, head, ...(branch ? { branch } : {}) };
     making.add(target);
     try {
       fs.mkdirSync(notesDir(), { recursive: true, mode: 0o700 });
@@ -323,7 +335,13 @@ export async function selectBranch(base, _projectsDir, projectKey, branch, creat
   assertDiskRoom();
   try {
     if (createNew) await gitAsync(base, ['fetch', 'origin', 'main'], { timeout: 60_000 });
-    return await inWorktreeLine(() => makeWorktree(base, projectKey, createNew ? { branch, start: 'origin/main' } : { start: branch }));
+    return await inWorktreeLine(() => {
+      // Asked again after the wait: an earlier request may have opened or created this very branch.
+      const open = worktreeList(base).find((item) => item.branch === branch);
+      if (open && !createNew) return open.dir;
+      if (open || (createNew && localBranches(base).includes(branch))) throw new Error(t('That branch already exists. Pick it from the list.'));
+      return makeWorktree(base, projectKey, createNew ? { branch, start: 'origin/main' } : { start: branch });
+    });
   } catch (err) {
     if (err.code === 'DISK_LOW') throw err;
     throw new Error(t('Could not create the worktree: {error}', { error: gitReason(err) }));

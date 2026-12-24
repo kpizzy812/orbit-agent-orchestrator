@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createVoiceQueue } from '../src/voice/voice-queue.mjs';
+import { createVoiceQueue, placeVoiceTask } from '../src/voice/voice-queue.mjs';
 import { createOrchestra } from '../src/orchestra/orchestra.mjs';
 import { voiceTurn } from '../src/voice/voice-turn.mjs';
 import { turnReader } from '../src/miniapp/web/voice.js';
@@ -65,4 +65,11 @@ test('interrupt fences unrendered replies and isolates other calls, text, meetin
   const reader=turnReader(()=>assert.fail('stale render'),()=>assert.fail('stale speech'));
   reader.select(id(1)); reader.select(null);
   reader.update({turn:'1',requestId:id(1),target,text:'old',done:true},target,0);
+});
+
+test('an owner turn that took in a forwarded one stays marked as carrying foreign text',()=>{
+  const turn=(id,extra={})=>({id,jobKey:'l',prompt:`p${id}`,orchestra:{leader:true,target:'orchestrator'},...extra});
+  const queue=[turn(1,{foreign:true})], next=turn(2);
+  placeVoiceTask(queue,next);
+  assert.deepEqual([queue.length,next.foreign],[1,true]);
 });

@@ -348,6 +348,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     const w = meta.watchId && watch()[meta.watchId];
     if (w) delete watch()[meta.watchId];
     const why = reason || endedBy(s, meta);
+    if (meta.backlogRun && ['stopped', 'unqueued', 'replaced'].includes(why)) autonomy.dropped(meta);
     if (enabled() && meta.replyTo === LEAD) {
       noteCancelled({ project: task.projectKey, agent: task.agentId, title: oneLine(task.prompt, 80), returnProject: meta.returnProject,
         priv: w?.priv || why === 'private' || privacy.leaderPrivate(task.agentId) }, why);
@@ -667,19 +668,19 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     if (action === 'shift') {
       const { op = 'status', until, sessions: floor, projects: keys } = args;
       requireThat(['start', 'stop', 'accounts', 'status'].includes(op), t('Pass op start, stop, accounts or status.'));
-      if (op === 'status') return autonomy.shift.view();
+      if (op === 'status') return autonomy.shiftView();
       // The same boundary as for the account below: a wake-up, a worker, a delivery, a call or Siri cannot start a shift
-      // or open the second account.
-      requireThat(route.ownerAsked === true && !route.automatic && !route.workerNotice && !route.from && !route.deliveryId && !route.meeting && !route.voice && !route.shortcutId && !route.heartbeat,
+      // or open the second account; nor can a turn that carries somebody else's words (a forwarded message).
+      requireThat(route.ownerAsked === true && !route.foreign && !route.automatic && !route.workerNotice && !route.from && !route.deliveryId && !route.meeting && !route.voice && !route.shortcutId && !route.heartbeat,
         t('The night shift is controlled only on the owner\'s direct request in the owner\'s own turn.'));
       log(action, from, `${op}${until ? `:${until}` : ''}`);
-      if (op === 'start') return autonomy.shift.start({ until, floor, projects: keys });
-      if (op === 'accounts') return autonomy.shift.allowReserve(until === 'off' ? null : until);
-      return { stopped: autonomy.shift.stop(), ...autonomy.shift.view() };
+      if (op === 'start') autonomy.shift.start({ until, floor, projects: keys });
+      if (op === 'accounts') autonomy.shift.allowReserve(until === 'off' ? null : until);
+      return { ...(op === 'stop' ? { stopped: autonomy.shift.stop() } : {}), ...autonomy.shiftView() };
     }
     if (action === 'account') {
       // Only the owner's own request in his own turn: not a wake-up, not a worker's report, not a delegated message.
-      requireThat(route.ownerAsked === true && !route.automatic && !route.workerNotice && !route.from && !route.deliveryId,
+      requireThat(route.ownerAsked === true && !route.foreign && !route.automatic && !route.workerNotice && !route.from && !route.deliveryId,
         t('The Claude account is switched only on the owner\'s direct request in his own turn.'));
       requireThat(accounts?.manual?.(), t('No reserve Claude account is configured.'));
       const { scope, account } = args;
@@ -1039,7 +1040,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     if (evidence) cards.evidence(task, convId, evidence);
     if (!enabled()) return;
     if (task.orchestra && !allowed(meta)) return dropped(task);
-    if (meta.shift) autonomy.shift.finished(meta, { account: extra.account, cwd: extra.cwd || task.workdir, pictures: evidence?.pictures, project: task.projectKey, title: meta.backlogRun ? autonomy.titleOf(meta.backlogId) : task.shiftTitle || oneLine(task.prompt, 120), ok });
+    if (meta.shift) autonomy.shift.finished(meta, { account: extra.account, cwd: extra.cwd || task.workdir, pictures: evidence?.pictures, project: task.projectKey, title: meta.backlogRun ? autonomy.titleOf(meta.backlogId) : task.shiftTitle || oneLine(task.prompt, 120), ok, stopped: outcome === 'stopped' });
     if (evidence) delete evidence.pictures;
     if (meta.backlogRun) {
       autonomy.complete(task, convId, ok, full, evidence || { status: outcome || 'failed', issues: [] });

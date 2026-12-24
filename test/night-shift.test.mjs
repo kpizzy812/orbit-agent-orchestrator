@@ -37,6 +37,7 @@ function harness(t, { accounts = null, projects = ['app', 'shop', 'site'], agent
     accounts: { shift: () => h.accounts?.() || null, grant: { reserve: () => 'spare', until: () => grant, set: v => { grant = v || 0; return true; } } },
     shiftHost: { hold: () => h.hold, cpu: () => h.cpu, stopRun: id => { h.stopped.push(id); for (const [k, j] of Object.entries(h.state.jobs)) if (j.active.orchestra.backlogRun === id) delete h.state.jobs[k]; },
       pictures: async x => { h.pictures.push(...x.pictures); },
+      closing: id => Boolean(h.closing?.includes(id)),
       load: () => ({ working: Object.values(h.state.jobs).length, runs: Object.values(h.state.jobs).map(j => ({ runId: j.active.orchestra.backlogRun, heardAt: h.heard[j.active.id] ?? j.active.at, pid: 77 })) }) },
     async submit(dest, text, meta) {
       if (meta.leader) { (h.leaderTurns ||= []).push(meta); return { taskId: 'lead' }; }
@@ -287,4 +288,114 @@ test('a very full night fits one Telegram message and the stored record', async 
   assert.equal(data.counts.done, 20);
   assert.ok(JSON.stringify({ key: 'shift:x', shift: data }).length < 8000);
   assert.ok(shiftLines(data, 2500).join('\n').length <= 2600);
+});
+
+// ---- Found by the independent review of the shift ----
+test('work the owner stopped, or took over with a message of his own, is not started again as a lost session', async t => {
+  for (const reason of ['stopped', 'replaced', 'unqueued']) {
+    const h = harness(t);
+    await h.add('Task 1');
+    await h.start({ sessions: 1 });
+    await h.settle();
+    const { task } = h.launches[0];
+    delete h.state.jobs[1];
+    await h.bus.dropped(task, reason);
+    h.advance(6 * MIN);
+    await h.tick(); await h.tick();
+    assert.equal(h.launches.length, 1, reason);
+    assert.deepEqual([h.items()[0].status, h.items()[0].result.status], ['blocked', 'stopped'], reason);
+  }
+});
+
+test('a stopped process that is still closing is not a lost session', async t => {
+  const h = harness(t);
+  await h.add('Task 1');
+  await h.start({ sessions: 1 });
+  await h.settle();
+  const { task } = h.launches[0];
+  h.advance(20 * MIN);
+  // stopJob forgets the job at once, the process and its report need seconds more.
+  delete h.state.jobs[1];
+  h.closing = [task.orchestra.backlogRun];
+  await h.tick();
+  assert.equal(h.launches.length, 1);
+  h.closing = [];
+  await h.bus.finish(task, 'conv-1', 'Stopped', false, 'stopped', { cwd: task.workdir });
+  await h.settle();
+  assert.equal(h.launches.length, 1);
+  assert.equal(h.items()[0].status, 'blocked');
+});
+
+test('when everything fails in a row the shift pauses instead of burning the whole backlog', async t => {
+  const h = harness(t);
+  for (let i = 1; i <= 12; i++) await h.add(`Task ${i}`);
+  await h.start({ sessions: 1 });
+  await h.settle();
+  for (let i = 1; i <= 12 && h.launches.length === i; i++) await h.finish(i, { ok: false, commit: false });
+  assert.equal(h.launches.length, 3, 'three failures in a row');
+  assert.match(shiftStatusLines(h.bus.autonomy.shift.view(), 'UTC').join('\n'), /several tasks in a row failed, until 22:30/);
+  h.advance(29 * MIN);
+  await h.tick();
+  assert.equal(h.launches.length, 3);
+  h.advance(2 * MIN);
+  await h.tick();
+  assert.equal(h.launches.length, 4, 'one try after the pause');
+  await h.finish(4, { ok: false, commit: false });
+  assert.equal(h.launches.length, 4, 'it failed too: a longer pause at once');
+  h.advance(59 * MIN);
+  await h.tick();
+  assert.equal(h.launches.length, 4);
+  h.advance(2 * MIN);
+  await h.tick();
+  assert.equal(h.launches.length, 5);
+  await h.finish(5);
+  assert.equal(h.launches.length, 6, 'a result ends the series');
+});
+
+test('an old screen does not open the reserve or start a shift for the next day', async t => {
+  const { createShiftPage } = await import('../src/orchestra/shift-page.mjs');
+  const h = harness(t);
+  const page = createShiftPage({ shift: h.bus.autonomy.shift, projects: () => ['app'], payload: (text, rows) => ({ text, rows }) });
+  const button = (text, action, value) => ({ text, action, value });
+  const find = (view, label) => view.rows.flat().find(b => label.test(b.text));
+  const screen = page.page(button, { until: '23:00', floor: 3, projects: null });
+  h.advance(90 * MIN); // 23:30: the time on the buttons is over
+  for (const label of [/Use both accounts until 23:00/, /Start the shift/]) {
+    const b = find(screen, label);
+    const view = page.press(button, b.action, b.value);
+    assert.match(view.text, /⚠️/);
+  }
+  assert.equal(h.bus.autonomy.shift.view().reserve.until, null);
+  assert.equal(h.bus.autonomy.shift.active(), false);
+  // A fresh screen works.
+  const next = page.page(button, { until: '08:00', floor: 2, projects: null });
+  for (const label of [/Start the shift/, /Use both accounts until 08:00/]) page.press(button, find(next, label).action, find(next, label).value);
+  assert.equal(new Date(h.bus.autonomy.shift.view().until).toISOString(), '2026-07-02T08:00:00.000Z');
+  assert.equal(new Date(h.bus.autonomy.shift.view().reserve.until).toISOString(), '2026-07-02T08:00:00.000Z');
+});
+
+test('a project that became private during the shift leaves the starts, the status for the leader and the summary', async t => {
+  const projects = ['app', 'shop'];
+  const h = harness(t, { projects });
+  await h.add('Task app');
+  await h.add('Secret plan one', { project: 'shop' });
+  await h.add('Secret plan two', { project: 'shop' });
+  await h.start({ sessions: 2, projects: ['app', 'shop'] });
+  await h.settle();
+  assert.deepEqual(h.launches.map(x => x.dest.project).sort(), ['app', 'shop']);
+  const shop = h.launches.findIndex(x => x.dest.project === 'shop') + 1;
+  await h.finish(shop, { picture: true });
+  h.state.orchestra.shift.other = [{ project: 'shop', title: 'Secret side task', ok: true }];
+  const started = h.launches.length;
+  projects.splice(1, 1); // private from now on
+  await h.finish(h.launches.findIndex(x => x.dest.project === 'app') + 1);
+  assert.ok(h.launches.slice(started).every(x => x.dest.project === 'app'), 'nothing more starts there');
+  const status = await h.bus.tool(h.route(), { action: 'shift', op: 'status' });
+  assert.deepEqual(status.projects, ['app']);
+  h.advance(11 * HOUR);
+  h.state.jobs = {};
+  for (let i = 0; i < 3; i++) await h.tick();
+  assert.ok(h.cards.length + h.digests.length, 'the summary was sent');
+  assert.doesNotMatch(JSON.stringify([h.cards, h.digests]), /shop|Secret/);
+  assert.equal(h.pictures.length, 0);
 });

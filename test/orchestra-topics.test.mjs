@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { continueQuota, recordQuotaPause, CONTINUE_PROMPT } from '../src/bot/quota-pause.mjs';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { execFileSync } from 'node:child_process';
 import { join, posix } from 'node:path';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
 import { placeVoiceTask, ownerTurn } from '../src/voice/voice-queue.mjs';
@@ -821,4 +822,23 @@ test('only the private owner chat records a confirmed rollout for a project deci
   assert.equal(launches[0].windows['24h'].status, 'pending');
   await cmd(`show ${id}`, dm, '/memory');
   assert.match(sent.at(-1).text, /demo-rollout.*24h: pending/);
+});
+
+test('a shift ended while the working copy of its task was being made starts nothing',async t=>{
+  const repo=mkdtempSync(join(tmpdir(),'shift-copy-'));
+  t.after(()=>rmSync(repo,{recursive:true,force:true}));
+  const git=(...args)=>execFileSync('git',['-C',repo,'-c','user.email=t@example.invalid','-c','user.name=T',...args],{stdio:'pipe'});
+  git('init','-b','main'); git('commit','--allow-empty','-m','Initial');
+  let ready; const copy=new Promise(done=>{ ready=done; });
+  const {api,cmd,tasks,s,dm}=setup(t,undefined,undefined,undefined,{ isolate:async()=>{ await copy; return repo; }, shiftHealth:()=>null, log(){} });
+  await cmd('on',dm);
+  const direct=args=>api.tool({generation:s.generation,leader:true,ownerAsked:true},args);
+  await direct({action:'backlog_add',project:'app',title:'Improve signup',brief:'Work locally',impact:1});
+  api.autonomy.shift.start({floor:1});
+  assert.equal(s.autonomy.items[0].status,'running');
+  api.autonomy.shift.stop();
+  ready();
+  await api.autonomy.shift.settled();
+  assert.equal(tasks.length,0);
+  assert.equal(s.autonomy.items[0].status,'todo');
 });

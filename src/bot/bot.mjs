@@ -1779,7 +1779,7 @@ function manualAllows(task, convId) {
 const GRANT_TAIL_MS = 15 * 60_000; // too little time left for a useful run
 function grantAllows(task, convId) {
   const meta = task.orchestra;
-  if (!meta?.shift || meta.leader || meta.ownerApproval || claudePool.grantUntil() - Date.now() < GRANT_TAIL_MS) return false;
+  if (!meta?.shift || meta.shift !== state.orchestra?.shift?.id || meta.leader || meta.ownerApproval || claudePool.grantUntil() - Date.now() < GRANT_TAIL_MS) return false;
   return meta.preferReserve === true || claudePool.limitFor({ convId }).until > Date.now();
 }
 // The permission is over: runs it had put on the reserve stop there and go on with the ordinary account in the same folder.
@@ -1925,10 +1925,9 @@ const privateUi = createPrivateUi({
   fallbackAgent: () => [DEFAULT_AGENT, ...registry.list().map(a => a.id)].find(id => !privacy.isPrivateAgent(id) && registry.getExact(id)?.resolvedBin) || null,
   idle: { remaining: () => vastIdle.remaining() },
 });
+setInterval(returnGrantedRuns, 1000).unref(); // to the second, also while a restart waits for the running tasks
 setInterval(() => {
-  if (drainingForRestart) return;
-  returnGrantedRuns();
-  if (!orchestra.enabled()) return;
+  if (drainingForRestart || !orchestra.enabled()) return;
   const running = [...activeJobs.values()].filter(j => !j.task.orchestra?.leader)
     .map(j => ({ target: j.convId || `new:${j.task.id}`, startedAt: j.startedAt }));
   orchestra.tick(running).catch(err => console.error('Orchestra tick:', err.message));
@@ -2728,6 +2727,7 @@ function signalJob(job, signal) {
   } catch {}
 }
 
+const replacesDelegated = (old, next) => ['watchId', 'backlogRun'].some((key) => old.orchestra?.[key] !== next.orchestra?.[key]);
 function triggerSteer(jobKey, task) {
   if (drainingForRestart) return false;
   const job = activeJobs.get(jobKey);
@@ -2739,7 +2739,7 @@ function triggerSteer(jobKey, task) {
   if (idx !== -1) q.splice(idx, 1);
   if (start) {
     cancelTelegramVoice(start.task);
-    if (start.task.orchestra?.watchId !== task.orchestra?.watchId) reportDropped([start.task], 'replaced');
+    if (replacesDelegated(start.task, task)) reportDropped([start.task], 'replaced');
     start.closeStatus?.();
     startingJobs.delete(jobKey);
     task.fastSteer = true;
@@ -2749,7 +2749,11 @@ function triggerSteer(jobKey, task) {
   }
   if (job.canInjectLive?.() && job.activeBgTaskIds?.size > 0 && !task.audioPath && !task.telegramVoice) {
     persistJob(jobKey, job.task);
-    if (job.injectLiveMessage(task.prompt, task.displayTitle)) return 'injected';
+    if (job.injectLiveMessage(task.prompt, task.displayTitle)) {
+      const route = agentFileRoutes.get(job.fileToken);
+      if (route && task.foreign) route.foreign = true; // from here the turn carries forwarded text
+      return 'injected';
+    }
   }
   job.steered = true;
   job.steerTask = task;
@@ -4336,6 +4340,12 @@ async function runTaskBody(task) {
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) return abandon('route');
+  // The permission for the reserve ended while the task was being prepared: choose the account again.
+  if (task.byGrant && !claudePool.grantUntil()) {
+    closeStatus();
+    startingJobs.delete(jobKey);
+    return runNextTask(task);
+  }
   // The pace of the night shift picked this account; if it hit its limit meanwhile, the usual choice applies.
   const paced = meta?.paceAccount;
   const paceOnly = paced && !convId && claudePool.usable(paced) && !claudePool.exhaustedUntil(paced) ? [paced] : undefined;
@@ -4359,7 +4369,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -4667,7 +4677,7 @@ async function runTaskBody(task) {
   pendingLive.clear();
   jobObj.finishing = true;
   // Even if the CLI exited gracefully, don't leave its subprocesses writing into the same session.
-  if (jobObj.processGroup && (jobObj.steered || jobObj.stopped)) signalJob(jobObj, 'SIGKILL');
+  if (jobObj.processGroup && (jobObj.steered || jobObj.stopped || jobObj.handover)) signalJob(jobObj, 'SIGKILL');
   clearTimeout(jobObj.steerKillTimer);
   clearTimeout(jobObj.stopKillTimer);
   if (!jobObj.steered) await liveSendQueue; // normal footer must not overtake the live response
@@ -4687,7 +4697,7 @@ async function runTaskBody(task) {
   const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&
     !(acc.finalText || acc.streamed).trim() && isStaleResumeError(stderrBuf, acc.finalText));
   let limitHold = null;
-  const handover = Boolean(jobObj.handover && task.reserve && !wasStopped && !wasSteered && !drainingForRestart && !(exitCode === 0 && acc.finalText));
+  const handover = Boolean(jobObj.handover && task.reserve && !wasStopped && !wasSteered && !(exitCode === 0 && acc.finalText));
   if (!staleRetry && !wasSteered && !wasStopped && !handover && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
@@ -4730,7 +4740,7 @@ async function runTaskBody(task) {
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
-  if (wasSteered && !wasStopped && nextSteerTask && task.orchestra?.watchId !== nextSteerTask.orchestra?.watchId) reportDropped([task], 'replaced');
+  if (wasSteered && !wasStopped && nextSteerTask && replacesDelegated(task, nextSteerTask)) reportDropped([task], 'replaced');
   activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
   if (agent.id === 'vast') touchVast();
@@ -4876,6 +4886,7 @@ async function runTaskBody(task) {
     if (retry.orchestra?.preferReserve) retry.orchestra = { ...retry.orchestra, preferReserve: undefined };
     if (!byGrant) await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
     persistJob(jobKey, retry);
+    if (drainingForRestart) return; // it starts again after the restart
     await runNextTask(retry);
     return;
   }
@@ -6205,6 +6216,7 @@ async function flushBatch(key) {
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
+      ...(msgs.some((m) => isForwarded(m) || m.via_bot) ? { foreign: true } : {}), // not only the owner's own words
       ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });

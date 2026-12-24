@@ -36,6 +36,7 @@ const strangers = {
   'a worker report': { workerNotice: true },
   'a message from another session': { from: 'worker-1' },
   'a meeting': { meeting: 'm1' },
+  'a turn with a forwarded message in it': { foreign: true },
   'a voice call': { voice: true },
   'Siri': { shortcutId: 'x' },
   'the planner heartbeat': { heartbeat: true, automatic: true },
@@ -125,4 +126,57 @@ test('the pool keeps the permission narrow: the right account, at most a day, no
   state.claudePool.grant.until = START + HOUR;
   clock = START + HOUR;
   assert.equal(pool.grantUntil(), 0);
+});
+
+// ---- Found by the independent review of the shift ----
+test('a permission given without a shift, or left after its end, is closed by off and stop as well', async t => {
+  for (const end of [h => h.bus.tool(h.route(), { action: 'shift', op: 'stop' }), h => h.bus.autonomy.toggle(false), h => h.bus.disable()]) {
+    const alone = harness(t);
+    await alone.bus.tool(alone.route(), { action: 'shift', op: 'accounts', until: '10:00' });
+    await end(alone);
+    assert.equal(alone.pool.grantUntil(), 0, 'given without a shift');
+
+    const after = harness(t);
+    await after.bus.tool(after.route(), { action: 'shift', op: 'start', until: '08:00' });
+    await after.bus.tool(after.route(), { action: 'shift', op: 'accounts', until: '10:00' });
+    after.advance(10 * HOUR + 60_000); // the shift is over by itself, the permission is not
+    assert.ok(after.pool.grantUntil());
+    await end(after);
+    assert.equal(after.pool.grantUntil(), 0, 'after the end of the shift');
+  }
+});
+
+test('a server clock turned back does not lengthen the permission, also across a restart', () => {
+  let clock = START;
+  const state = {};
+  const subs = ['main', 'spare'].map(id => ({ id, configDir: `/nowhere/${id}`, token: null }));
+  const make = () => createClaudePool({ subs, reserve: 'spare', getState: () => state, now: () => clock });
+  const pool = make();
+  pool.setGrant(START + 4 * HOUR);
+  clock += 3 * HOUR;
+  assert.ok(pool.grantUntil());
+  clock -= 30_000; // an ordinary correction of the clock
+  assert.ok(pool.grantUntil());
+  clock -= 2 * HOUR;
+  assert.equal(pool.grantUntil(), 0);
+  clock += 2 * HOUR;
+  assert.equal(pool.grantUntil(), 0, 'closed for good, only the owner opens it again');
+  pool.setGrant(clock + HOUR);
+  clock -= 2 * HOUR;
+  assert.equal(make().grantUntil(), 0, 'the clock is before the moment the permission was given');
+});
+
+test('a clock turned back while the bot was down does not give the used hours back', () => {
+  let clock = START, saves = 0;
+  const state = {};
+  const subs = ['main', 'spare'].map(id => ({ id, configDir: `/nowhere/${id}`, token: null }));
+  const make = () => createClaudePool({ subs, reserve: 'spare', getState: () => state, save: () => { saves++; }, now: () => clock });
+  let pool = make();
+  pool.setGrant(START + 10 * HOUR);
+  for (let i = 0; i < 9 * 60; i++) { clock += 60_000; assert.ok(pool.grantUntil()); }
+  assert.ok(saves < 9 * 60 / 4, 'the state is not written at every look');
+  pool = make();
+  assert.ok(pool.grantUntil(), 'an ordinary restart keeps it');
+  clock -= 7 * HOUR; // still after the moment it was given
+  assert.equal(make().grantUntil(), 0);
 });

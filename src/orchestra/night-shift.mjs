@@ -16,6 +16,7 @@ const PULSE = 5 * MINUTE;              // how often the CPU of a silent session 
 const WORKING_CPU = 0.03;              // an idle CLI spends far less, a silent build or test far more
 const SUMMARY_TRIES = 5, SUMMARY_RETRY = 2 * MINUTE, KEEP_OPEN = 24 * HOUR;
 const START_PAUSE = 2 * MINUTE;        // after a task that could not start
+const FAIL_ROW = 3, FAIL_PAUSE = 30 * MINUTE, FAIL_PAUSE_MAX = 4 * HOUR; // failures in a row: the cause is not in the tasks
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
 
 // load(): { accounts: rows of shift-pace or null (no windows to pace by), working, runs: [{ runId, heardAt, pid, remote }] }
@@ -67,22 +68,23 @@ export function createNightShift({ s, now, save, dir = null, store, visible, pol
     void pump();
     return view();
   }
+  const closeReserve = () => { if (grant?.until?.()) grant.set(null); };
   // Nothing new starts; what is running finishes. The summary follows at the next tick.
   function stop() {
+    closeReserve(); // also a permission given without a shift, or longer than it
     if (!active()) return false;
     record().endedAt = now();
-    grant?.set(null);
     save();
     store.note({ kind: 'schedule', project: null, text: 'Night shift ended by the owner' });
     return true;
   }
   // Background work was switched off altogether: no summary, nothing more from this shift.
   function cancel() {
+    closeReserve();
     const x = record();
     if (!x || x.cancelled || !holding()) return;
     x.cancelled = true;
     x.endedAt ||= now();
-    grant?.set(null);
     dropPictures(dir, x.id);
     save();
   }
@@ -105,7 +107,7 @@ export function createNightShift({ s, now, save, dir = null, store, visible, pol
   }
   async function startOne() {
     const x = record();
-    if (now() < (x.pauseUntil || 0)) return false;
+    if (now() < (x.pauseUntil || 0)) { if (x.failRow >= FAIL_ROW) setHold('failing', x.pauseUntil); return false; }
     const bad = hold({ disk: disk(), heavyFull: heavyFull() });
     if (bad) { setHold(bad.reason); return false; }
     const { accounts, working } = load();
@@ -185,10 +187,16 @@ export function createNightShift({ s, now, save, dir = null, store, visible, pol
     save();
   }
   // Every finished run of the shift: which account paid for it, its pictures, and the results the orchestrator delegated itself.
-  function finished(meta, { account = null, cwd = null, pictures = [], project, title = '', ok = false } = {}) {
+  function finished(meta, { account = null, cwd = null, pictures = [], project, title = '', ok = false, stopped = false } = {}) {
     const x = record();
     if (!x || x.cancelled || !meta?.shift || meta.shift !== x.id || x.summary?.sent) return;
     if (account) x.runs[account] = (x.runs[account] || 0) + 1;
+    // A broken login or CLI fails every task at once: pause, longer each time, instead of going through the whole backlog.
+    if (meta.backlogRun && ok) delete x.failRow;
+    else if (meta.backlogRun && !stopped && now() >= (x.pauseUntil || 0)) {
+      x.failRow = (x.failRow || 0) + 1;
+      if (x.failRow >= FAIL_ROW) x.pauseUntil = now() + Math.min(FAIL_PAUSE * 2 ** (x.failRow - FAIL_ROW), FAIL_PAUSE_MAX);
+    }
     if (!meta.backlogRun && meta.from === 'orchestrator') x.other = [...(x.other || []), { project, title: title.slice(0, 120), ok }].slice(-30);
     for (const file of dir && cwd ? pictures : []) {
       if (x.pictures.length >= PICTURES_MAX) break;

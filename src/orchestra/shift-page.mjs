@@ -17,6 +17,8 @@ export function createShiftPage({ shift, projects, payload }) {
   function page(button, draft = fresh(), notice = '') {
     const v = shift.view(), tz = shift.tz(), rows = [];
     const set = patch => ({ ...draft, ...patch });
+    // The buttons that act carry the moment itself: pressed on an old screen, '10:00' must not mean tomorrow.
+    const until = shift.moment(draft.until);
     const lines = shiftStatusLines(v, tz).map(escapeHtml);
     if (!v.active) lines.push('', escapeHtml(t('Accepted tasks run one after another until the end time, then one summary comes. Pushes, merges and deployments still wait for your button.')));
     lines.push('', escapeHtml(t('Until {until} · at least {floor} sessions · projects: {projects}', { until: draft.until, floor: draft.floor, projects: draft.projects ? draft.projects.join(', ') : t('all') })));
@@ -24,9 +26,9 @@ export function createShiftPage({ shift, projects, payload }) {
     rows.push(times.map(time => button(`${time === draft.until ? '✓ ' : ''}${time}`, 'shift', set({ until: time }))));
     rows.push([button('−', 'shift', set({ floor: Math.max(1, draft.floor - 1) })), button(t('Sessions: {count}', { count: draft.floor }), 'shift', draft), button('+', 'shift', set({ floor: Math.min(SHIFT.floorMax, draft.floor + 1) }))]);
     rows.push([button(t('📁 Projects: {projects}', { projects: draft.projects ? draft.projects.length : t('all') }), 'shiftProjects', { draft, page: 0 })]);
-    rows.push([button(v.active ? t('💾 Apply') : t('▶️ Start the shift'), 'shiftStart', draft), ...(v.active ? [button(t('⏹ End the shift'), 'shiftStop')] : [])]);
+    rows.push([button(v.active ? t('💾 Apply') : t('▶️ Start the shift'), 'shiftStart', set({ until })), ...(v.active ? [button(t('⏹ End the shift'), 'shiftStop')] : [])]);
     if (v.reserve) rows.push([v.reserve.until ? button(t('🔑 Take {account} back', { account: v.reserve.account }), 'shiftBoth', { off: true, draft })
-      : button(t('🔑 Use both accounts until {until}', { until: draft.until }), 'shiftBoth', { until: draft.until, draft })]);
+      : button(t('🔑 Use both accounts until {until}', { until: draft.until }), 'shiftBoth', { until, draft })]);
     rows.push([button(t('‹ Back'), 'menu')]);
     return payload([notice && escapeHtml(notice), lines.join('\n')].filter(Boolean).join('\n\n'), rows);
   }

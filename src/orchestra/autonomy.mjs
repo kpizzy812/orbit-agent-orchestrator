@@ -238,6 +238,12 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     intakeReport(item.project, answer, `run:${backlogRun}`);
     void shift.pump(); // the next accepted task follows at once
   }
+  // Stopped by the owner, or taken over with a message of his own, before there was a result: not a lost session to start again.
+  function dropped(meta) {
+    store.progress(meta.backlogId, meta.backlogRun, 'blocked', { result: { status: 'stopped' } });
+  }
+  // The leader never learns the name of a project that became private during the shift.
+  const shiftView = () => { const v = shift.view(); return v.projects ? { ...v, projects: v.projects.filter(visible) } : v; };
   function reconcile() {
     const tasks = flight();
     for (const item of store.read().items) {
@@ -249,7 +255,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       }
       if (item.status !== 'running' || item.run.id === startingRun) continue;
       const live = current(item) && tasks.some(task => task.orchestra?.backlogRun === item.run.id);
-      if (live || now() - item.run.at < LOST_GRACE) continue;
+      // A stopped process still needs seconds to close and to report: it is not lost.
+      if (live || host.closing?.(item.run.id) || now() - item.run.at < LOST_GRACE) continue;
       if (shift.active() && item.shift === shift.id() && current(item) && shift.restart(item, 'lost')) continue;
       store.progress(item.id, item.run.id, 'blocked', { result: { status: 'missing_run' } });
     }
@@ -417,7 +424,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const w = nightNow();
     const runs = store.read().nightRuns;
     return {
-      enabled: on(), schedule: schedule(), ...(shift.holding() || shift.view().reserve ? { shift: shift.view() } : {}),
+      enabled: on(), schedule: schedule(), ...(shift.holding() || shift.view().reserve ? { shift: shiftView() } : {}),
       ...(schedule() === 'night' ? { night: { ...night(), inside: Boolean(w?.inside), runs: runs?.key === w?.key ? runs.runs : 0 } } : {}),
       counts: {
         todo: items.filter(x => x.status === 'todo' && triageOf(x) === 'accepted').length,
@@ -563,6 +570,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     };
     if (existing) return done(); // stored before a restart
     const generation = s.generation;
+    for (const key of ['other', 'pictures']) x[key] = (x[key] || []).filter(o => visible(o.project)); // private since then
     const rows = openReview() ? [] : await readyRows();
     if (generation !== s.generation) return false;
     const items = shift.items().filter(i => visible(i.project));
@@ -590,7 +598,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const shift = createNightShift({ s, now, save, dir: host.dir, store, visible, policy: night, load: host.load, stopRun: host.stopRun, heavyFull: host.heavyFull, grant: host.grant,
     hold: host.hold, cpu: host.cpu, disk: diskLow, launch: options => next(true, options), report: shiftSummary });
   const titleOf = id => store.read().items.find(x => x.id === id)?.title || '';
-  return { titleOf, on, enabled, shift, heavyRuns, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  return { titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),

@@ -778,6 +778,7 @@ export default {
   "all allowed accounts are at their limit": "все разрешённые аккаунты упёрлись в лимит",
   "no executor is free for the remaining tasks": "для оставшихся задач нет свободного исполнителя",
   "no accepted work is left": "принятых задач не осталось",
+  "several tasks in a row failed": "несколько задач подряд завершились ошибкой",
   "{reason}, until {time}": "{reason}, до {time}",
   "The night shift is off.": "Ночная смена выключена.",
   "🌙 The night shift works until {until} ({tz})": "🌙 Ночная смена работает до {until} ({tz})",

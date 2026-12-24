@@ -103,6 +103,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       };
     },
     stopRun(runId) { for (const [key, j] of activeJobs) if (j.task?.orchestra?.backlogRun === runId) stopJob(key, false); },
+    closing: runId => [...activeJobs.values()].some(j => j.task?.orchestra?.backlogRun === runId),
     ...(shiftHealth ? { hold: shiftHealth } : {}),
     async pictures(x) {
       for (const p of x.pictures) {
@@ -340,6 +341,8 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       if (!initial || !current({orchestra:meta}) || !bus.autonomy.on() || bus.approvals.holder(dest) || (dest.id && (jobBusy(key) || workspaceBusy(key, workdir)))) {
         throw Error('The backlog workspace is not available or its branch is not clean.');
       }
+      // The copy may take minutes: the owner may have ended the shift meanwhile.
+      if (meta.shift && !(bus.autonomy.shift.active() && bus.autonomy.shift.id() === meta.shift)) throw Error('The night shift is over.');
       meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
     } else if (meta.ticket) {
       // Ticket triage always runs in a fresh worktree: a fix lands on its own branch, never in the project folder.

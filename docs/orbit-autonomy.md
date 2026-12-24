@@ -16,7 +16,7 @@ Other commands: `/orchestrator autonomy log [project]` (what ORBIT did on its ow
 
 ## Night shift: "work all night"
 
-Night mode above runs a few tasks. A **shift** keeps the machine busy: until the time you name, at least the chosen number of sessions work through the accepted backlog, and a finished task is followed by the next one at once.
+Night mode above runs a few tasks. A **shift** keeps the machine busy: until the time you name, at least the chosen number of sessions work through the accepted backlog, and a finished task is followed by the next one at once. The number counts the work of the shift only (its backlog tasks and what the orchestrator hands out during it), not your other sessions; close to the ceiling of a subscription window every session counts.
 
 Three ways to start it, all of them yours only:
 
@@ -55,7 +55,7 @@ Invalid fields are dropped one by one and listed in `/orchestrator autonomy goal
 
 ## Automatic intake and safety
 
-- Reports: a delegated or backlog result's "Not done", "Needs decision", "Next steps", "Blocked" sections and explicit `ORBIT_FOLLOWUP {"title","brief","kind"}` lines become **proposals** (at most two per report, de-duplicated, five per project per day, expire after seven days). A proposal never runs until the owner accepts it (`/orchestrator autonomy accept <id>` or a direct turn); the heartbeat planner cannot accept it.
+- Reports: a delegated or backlog result's "Not done", "Needs decision", "Next steps", "Blocked" sections and explicit `ORBIT_FOLLOWUP {"title","brief","kind"}` lines become **proposals** (at most two per report, de-duplicated, five per project per day, expire after seven days). A proposal never runs until the owner accepts it (`/orchestrator autonomy accept <id>` or a direct turn); the heartbeat planner cannot accept it. A turn started by one of the orchestrator's own timers may read the backlog and add proposals, nothing more.
 - Failed checks: when the critic rejects a backlog result's evidence (`mismatch`/`unverified`), the same item is retried once with the critic's notes. Lost or unconfirmed runs are never retried automatically.
 - Guard: items that would move money, delete data, change credentials, message other people, or deploy/publish are never run by ORBIT. A leader add is rejected; an intake signal or a claim-time hit becomes an owner item listed under "needs your decision".
 

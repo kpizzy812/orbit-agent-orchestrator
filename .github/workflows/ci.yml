@@ -25,7 +25,11 @@ jobs:
           node-version: ${{ matrix.node }}
       - run: npm ci
       - run: npm run check
-      - run: npm test
+      # The voice tests convert real audio.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # As root, like the server: without it the bot runs as a shared-gateway client, where Claude accounts
+      # and the owner's voice keys are off by design, so their tests cannot pass.
+      - run: sudo -H env "PATH=$PATH" npm test
   privacy:
     runs-on: ubuntu-latest
     timeout-minutes: 5

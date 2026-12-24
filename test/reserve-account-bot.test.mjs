@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createClaudePool } from '../src/agents/claude-pool.mjs';
 import { spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -18,6 +19,7 @@ async function boot(t, { seed = () => ({}), limitedAtStart = '', env = {} } = {}
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-reserve-'));
   const dir = path.join(home, '.local/share/agy-bot');
   fs.mkdirSync(path.join(home, 'projects/app'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'projects/other'), { recursive: true });
   fs.mkdirSync(dir, { recursive: true });
   const runsFile = path.join(home, 'claude.runs');
   const limited = path.join(home, 'limited');
@@ -26,6 +28,7 @@ async function boot(t, { seed = () => ({}), limitedAtStart = '', env = {} } = {}
   fs.writeFileSync(cli, `#!/usr/bin/env node
 import fs from 'node:fs';
 import path from 'node:path';
+import net from 'node:net';
 const args = process.argv.slice(2);
 let stdin = '';
 process.stdin.on('data', c => { stdin += c; });
@@ -36,7 +39,18 @@ fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify({ account, resume,
 const session_id = resume || 'conv-' + account + '-' + process.pid;
 const off = fs.existsSync(${JSON.stringify(limited)}) && fs.readFileSync(${JSON.stringify(limited)}, 'utf8').includes(account);
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id }));
-console.log(JSON.stringify({ type: 'result', is_error: off, result: off ? "You've hit your 5-hour limit · resets 11:59pm (UTC)" : 'answer from ' + account, session_id }));
+// CALL-<n> <base64> END: the run calls the orchestrator tool once, as an agent would.
+for (const [, n, body] of (stdin + args.join(' ')).matchAll(/CALL-(\\d+) ([A-Za-z0-9+\\/=]+) END/g)) {
+  const done = ${JSON.stringify(path.join(home, 'called-'))} + n;
+  if (fs.existsSync(done)) continue;
+  fs.writeFileSync(done, '');
+  const answer = await new Promise(end => { let text = ''; const c = net.connect(process.env.AGY_FILE_SOCKET, () => c.end(JSON.stringify({ token: process.env.AGY_FILE_TOKEN, orchestra: JSON.parse(Buffer.from(body, 'base64').toString()) }))); c.on('data', x => { text += x; }); c.on('end', () => end(text)); c.on('error', e => end(e.message)); });
+  fs.appendFileSync(${JSON.stringify(path.join(home, 'calls'))}, answer.replace(/\\n/g, ' ') + '\\n');
+}
+// A delegated FENCE task asks, in its result, for one more message to itself and one new task.
+const call = (n, x) => 'CALL-' + n + ' ' + Buffer.from(JSON.stringify(x)).toString('base64') + ' END';
+const then = /FENCE-TASK/.test(stdin) && !fs.existsSync(${JSON.stringify(path.join(home, 'called-2'))}) ? ' ' + call(2, { action: 'send', target: session_id, text: 'FOLLOWUP-WORD' }) + ' ' + call(3, { action: 'delegate', project: 'other', agent: 'claude', text: 'GATE-TASK', heavy: false }) : '';
+console.log(JSON.stringify({ type: 'result', is_error: off, result: off ? "You've hit your 5-hour limit · resets 11:59pm (UTC)" : 'answer from ' + account + then, session_id }));
 process.exit(off ? 1 : 0);
 `, { mode: 0o700 });
   fs.writeFileSync(path.join(home, 'admin.env'), '');
@@ -76,7 +90,8 @@ process.exit(off ? 1 : 0);
   const labelled = label => sent.map(s => JSON.parse(s)).flatMap(p => p.reply_markup?.inline_keyboard?.flat() || []).filter(b => label.test(b.text)).at(-1);
   const click = async label => { await waitFor(() => labelled(label)); press(labelled(label).callback_data); };
 
-  return { sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
+  const calls = () => (fs.existsSync(path.join(home, 'calls')) ? fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n') : []);
+  return { home, calls, sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
 }
 
 test('the reserve account: nothing goes there by itself; the button sends one task, the next ones stay on the ordinary account', { skip }, async (t) => {
@@ -224,4 +239,65 @@ test('new tasks switched by hand start on the reserve; after the return the same
   await bot.waitFor(() => bot.on('first').some(r => r.input.includes('theta task')));
   assert.match(bot.on('first').at(-1).input, /eta task/);
   assert.equal(bot.on('second').length, 2);
+});
+
+test('a session the owner sent to the reserve stays there for agent messages; a new one without the owner does not get it', async (t) => {
+  const bot = await boot(t);
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.press('orch:accounts');
+  await bot.click(/New tasks \u2192 second/);
+  await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+  const order = { action: 'delegate', project: 'app', agent: 'claude', text: 'FENCE-TASK', heavy: false };
+  bot.sendText(`/o CALL-1 ${Buffer.from(JSON.stringify(order)).toString('base64')} END`, 1);
+  // The leader's own turns carry these words too: a worker run is one on a delegated prompt.
+  const worker = word => bot.runs().filter(r => r.input.includes(word) && !r.input.includes('CALL-'));
+  await bot.waitFor(() => worker('FOLLOWUP-WORD').length && worker('GATE-TASK').length, 40000).catch(e => { throw new Error(JSON.stringify(bot.calls()) + '\n' + e.message.slice(0, 200)); });
+  const [first] = worker('FENCE-TASK'), [next] = worker('FOLLOWUP-WORD'), [fresh] = worker('GATE-TASK');
+  assert.equal(first.account, 'second');
+  assert.equal(next.account, 'second', `an agent message keeps the session on the reserve: ${bot.calls()}`);
+  assert.ok(next.resume, 'in the same session');
+  assert.equal(fresh.account, 'first', 'nobody sent the new task to the reserve');
+  assert.doesNotMatch(bot.sent.join('\n'), /This session was on/);
+});
+
+const parked = (home, key, extra) => ({ active: { id: extra.id, jobKey: key, chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), quiet: true, ...extra }, queued: [] });
+
+test('under the switch a timer goes on at the reserve, waiting work and a new session do not', async (t) => {
+  // The switch and the pins as the previous version saved them.
+  const bot = await boot(t, { seed: home => ({
+    jobs: { held: parked(home, 'held', { id: 1, prompt: 'held request', explicitConvId: 'conv-held' }),
+      waited: parked(home, 'waited', { id: 2, prompt: 'waited request', explicitConvId: 'conv-waited', waited: true }),
+      fresh: parked(home, 'fresh', { id: 3, prompt: 'fresh request' }),
+      listed: parked(home, 'listed', { id: 4, prompt: 'listed request', explicitConvId: 'conv-listed', orchestra: { backlogRun: 'r1' } }) },
+    claudePool: { pins: { 'conv-held': 'second', 'conv-waited': 'second', 'conv-listed': 'second' }, exhausted: {}, cursor: 0, manual: { tasks: true } } }) });
+  await bot.waitFor(() => ['held', 'waited', 'fresh'].every(w => bot.runs().some(r => r.input.includes(w + ' request'))));
+  const of = word => bot.runs().find(r => r.input.includes(word)).account;
+  assert.equal(of('held request'), 'second');
+  assert.equal(of('waited request'), 'first');
+  assert.equal(of('fresh request'), 'first');
+  assert.equal(bot.on('second').length, 1, 'only the session itself, nothing picked from a list');
+});
+
+test('the note about leaving the reserve names the project, the task and the wait for the main account', async (t) => {
+  const until = Date.now() + 3600_000;
+  const bot = await boot(t, { seed: home => ({ jobs: { held: parked(home, 'held', { id: 1, prompt: 'held request', displayTitle: 'Veteran cave', explicitConvId: 'conv-held' }) },
+    claudePool: { pins: { 'conv-held': 'second' }, exhausted: { first: { until, at: Date.now() } }, cursor: 0 } }) });
+  await bot.waitFor(() => bot.sent.some(s => /This session was on/.test(s)));
+  const note = JSON.parse(bot.sent.find(s => /This session was on/.test(s))).text;
+  assert.match(note, /app, task "Veteran cave"/);
+  assert.match(note, /main account is at its limit, reset .+: the task waits/);
+  assert.equal(bot.on('second').length, 0);
+});
+
+test('switching new tasks back releases the sessions: the next switch does not take them', () => {
+  const state = { claudePool: { pins: { old: 'second' }, manual: { tasks: true } } };
+  const pool = createClaudePool({ subs: [{ id: 'first' }, { id: 'second' }], reserve: 'second', getState: () => state });
+  assert.equal(pool.heldByOwner('old'), true);
+  pool.setManual({ tasks: false });
+  assert.equal(pool.heldByOwner('old'), false);
+  pool.setManual({ tasks: true });
+  assert.equal(pool.heldByOwner('old'), false);
+  pool.holdOnReserve('old');
+  assert.equal(pool.heldByOwner('old'), true);
 });

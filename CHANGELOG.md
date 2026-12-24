@@ -4,6 +4,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Fixed
+- With new tasks switched to the reserve Claude account by hand, a session sent there was moved back to the main account by the next message of another agent, a timer or a reply, and stopped at its limit. It now stays on the reserve while the switch is on.
+- The note about a session leaving an account names the project and the task, and says when the task waits for the limit of the main account.
+
 ### Added
 - Night shift: "work all night" keeps at least the chosen number of sessions busy with accepted tasks until a time you name, then sends one summary with branches, buttons, pictures and limits per account. Start it in words, in the menu or with `/orchestrator shift 08:00 5`. Approval rules are unchanged (`docs/orbit-autonomy.md`).
 - The reserve Claude account can be opened for the tasks of a shift until a given time, only by the owner; then everything returns to the ordinary account by itself.

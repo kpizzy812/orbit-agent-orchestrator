@@ -179,6 +179,12 @@ test('a card fits into one message, escapes everything and folds the reply when 
 });
 
 // ---- end to end over a real repository ----
+test('a reply shown right above the card is not repeated in it', () => {
+  const verdict = assess({ run: run(), changes: changes({ files: [file('a')] }), reply: 'Login works again.' });
+  assert.match(renderCard(verdict, {}).plain, /Login works again/);
+  assert.doesNotMatch(renderCard(verdict, { shownAbove: true }).plain, /Login works again/);
+});
+
 test('finish: facts from git, claims checked, buttons that work once and only in their chat', async (t) => {
   const r = repo(t);
   const state = {}, cards = createProofCards({ state });

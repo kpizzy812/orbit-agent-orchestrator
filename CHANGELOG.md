@@ -17,6 +17,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - `npm run doctor` warns when Claude or Gemini would run without permission checks.
 
 ### Changed
+- A long reply starts with its essence in up to three lines and the question to you; the full text is folded in the same message. The line under a reply is only the project, the agent and the time (no tokens and no file receipts unless a file did not arrive), the history has one button instead of three, and the proof card no longer repeats a short reply standing right above it.
+- "The agent did not start" shows the last lines of the reason; the full error output goes to the service journal.
 - `📍 Now` (`/now`, `/inbox` still works) replaces the inbox in the bot and opens the Mini App: decisions with their buttons, running work with its Claude account, the queue with the reason of every wait, fresh results. Any row opens its chat with one tap.
 - Mini App sessions: readable names instead of "↪ orchestrator" and limit messages, groups by project with running work on top, old chats and repeats in an archive.
 - Mini App on a phone: both themes on every page (keys and first steps included), a selected tab that is visible in the dark theme, a "no connection" line and a retry button, the last list shown at once on opening, compressed files that are downloaded again only after an update, a confirmation before a project is made public.

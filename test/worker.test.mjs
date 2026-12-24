@@ -499,7 +499,7 @@ test('agent jobs run below the worker CPU priority', async (t) => {
   let stderr = '';
   child.stderr.on('data', (buffer) => { stderr += buffer; });
   child.on('message', (request) => {
-    if (request.type === 'request') child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 2 } } });
+    if (request.type === 'request') child.send({ type: 'response', id: request.id, result: { ok: true, result: { message_id: 2 } } }, () => {}); // the bot may already be stopping
   });
   child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' },
     from: { id: 123 }, text: 'Check', message_id: 1 } } });

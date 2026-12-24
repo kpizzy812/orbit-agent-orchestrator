@@ -258,11 +258,12 @@ function details({ runs, changes }) {
 }
 
 // One message. `folded` tells whether the full reply is inside it; when it is not, the caller sends the reply as before.
-export function renderCard(verdict, { label = '', reply = '', footer = '' } = {}) {
+export function renderCard(verdict, { label = '', reply = '', footer = '', shownAbove = false } = {}) {
   const { status, facts, unchecked, needs, said } = verdict;
   const block = (title, list, mark = '') => (list.length ? ['', `<b>${title}</b>`, ...list.slice(0, PROOF_LIMITS.facts).map((x) => `${mark}${x}`), ...(list.length > PROOF_LIMITS.facts ? [t('…and {n} more', { n: list.length - PROOF_LIMITS.facts })] : [])] : []);
   const head = [`${TITLE[status]()}${label ? ` · ${esc(clip(label, 40))}` : ''}`,
-    ...(said.summary.length ? ['', ...said.summary.map(esc), `<i>${t('in the agent\'s words')}</i>`] : []),
+    // The short reply is already the message right above: it is not repeated here.
+    ...(said.summary.length && !shownAbove ? ['', ...said.summary.map(esc), `<i>${t('in the agent\'s words')}</i>`] : []),
     ...block(t('Facts'), facts), ...block(t('Not checked'), unchecked, '• '),
     ...block(t('From you'), needs.length ? needs : [t('Nothing')], '• ')].join('\n');
   const fold = (title, body) => `\n<blockquote expandable><b>${title}</b>\n${body}</blockquote>`;
@@ -301,7 +302,7 @@ export function createProofCards({ state, save = () => {}, now = Date.now }) {
 
   // before: the promise or value of snapshot(). session: { chatId, threadId, convId, projectKey, agentId, jobKey, workdir }.
   // Returns null when there is nothing to prove, else { id, text, plain, folded, status, reply_markup }.
-  async function finish({ before, run, ok = true, reply = '', delivered = false, receipts = [], shared = false, session, label = '', footer = '' }) {
+  async function finish({ before, run, ok = true, reply = '', delivered = false, shownAbove = false, receipts = [], shared = false, session, label = '', footer = '' }) {
     try {
       const start = await before, changes = await changesSince(start);
       const critic = /^ORBIT_EVIDENCE[ \t]/m.test(reply) ? await critique({ answer: reply, cwd: session.workdir, receipts }).catch(() => null) : null;
@@ -315,7 +316,7 @@ export function createProofCards({ state, save = () => {}, now = Date.now }) {
         ...(changes?.url && paths.length ? { url: changes.url } : {}) };
       s.items = [...s.items.filter((x) => item.at - x.at < PROOF_LIMITS.keepMs), item].slice(-PROOF_LIMITS.keep);
       save();
-      return { id: item.id, status: item.status, ...renderCard(verdict, { label, reply: delivered ? '' : clean, footer }), reply_markup: markup(item) };
+      return { id: item.id, status: item.status, ...renderCard(verdict, { label, reply: delivered ? '' : clean, footer, shownAbove }), reply_markup: markup(item) };
     } catch (error) {
       console.error('Proof card:', error.message); // the ordinary reply is sent instead
       return null;

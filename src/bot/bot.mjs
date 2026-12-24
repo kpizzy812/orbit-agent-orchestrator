@@ -84,6 +84,7 @@ import { createPromptDesk } from './prompt-card.mjs';
 import { promptArgs } from '../agents/cli-prompts.mjs';
 import { createRunEvidence } from '../agents/run-evidence.mjs';
 import { createProofCards, snapshot } from './proof-card.mjs';
+import { foldReply, replyFooter, unfold } from './reply-view.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -99,7 +100,7 @@ import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
-import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
+import { humanDuration, renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
@@ -1330,9 +1331,10 @@ async function speakInto(chatId, threadId, text, replyTo) {
   } finally { clearInterval(typing); }
 }
 
+// rawText: Markdown, or a list of ready messages (foldReply).
 async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '') {
   replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText) : replyMarkup;
-  const chunks = splitText(rawText.trim() || t('(empty reply)'), 12000);
+  const chunks = Array.isArray(rawText) ? rawText : splitText(rawText.trim() || t('(empty reply)'), 12000);
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
@@ -1349,7 +1351,7 @@ async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined,
       });
       if (sent?.message_id) sentIds.push(sent.message_id);
     } catch {
-      const fallbackChunks = splitText(chunk, 3600);
+      const fallbackChunks = splitText(Array.isArray(rawText) ? unfold(chunk) : chunk, 3600);
       for (let j = 0; j < fallbackChunks.length; j++) {
         const part = fallbackChunks[j];
         const extra = {
@@ -4487,10 +4489,6 @@ async function runTaskBody(task) {
       return { inline_keyboard: [...rows, ...orchestra.buttons(ctx)] };
     }
     const historyPrefix = acc.convId && acc.convId.length <= 45 ? `histc:${acc.convId}:` : 'hist:';
-    rows.push([
-      { text: t('◀️ Earlier · 6'), callback_data: `${historyPrefix}1` },
-      { text: t('Newer · 6 ▶️'), callback_data: `${historyPrefix}0` },
-    ]);
     if (parallelInTopic && acc.convId && acc.convId.length <= 45) {
       rows.push([{ text: t('📖 Chat history'), callback_data: `${historyPrefix}0` }, { text: t('📝 Changes (diff)'), callback_data: 'diff' }]);
       rows.push([{ text: t('📌 Make primary'), callback_data: `pinconv:${acc.convId}` }]);
@@ -4520,7 +4518,8 @@ async function runTaskBody(task) {
       const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const header = liveHeader({ title: statusTitleText, project: formatTag(acc.convId), elapsedSec: elapsed });
       const shown = voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body;
-      const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
+      const folded = foldReply(body), lead = `${header}\n\n${first ? transcriptPrefix : ''}`;
+      const ids = await sendFormatted(chatId, threadId, folded ? [lead + folded[0], ...folded.slice(1)] : `${lead}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
       if (!ids.length) return;
       liveTexts.push(body);
       if (acc.convId) recordMsgRoutes(chatId, ids, acc.convId, projectKey, agent.id, cwd, jobKey);
@@ -4726,7 +4725,7 @@ async function runTaskBody(task) {
   } else if (limitHold) {
     // The owner gets one edited summary for all paused sessions instead of a message from each of them.
   } else if (wasStopped) {
-    const sent = await tgSend(chatId, threadId, t('⏹ [{tag}] Stopped ({totalSec}s).', { tag, totalSec }), {
+    const sent = await tgSend(chatId, threadId, t('⏹ Stopped · {tag} · {time}', { tag, time: humanDuration(totalSec) }), {
       ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
       reply_markup: footerMarkup,
     }).catch(() => null);
@@ -4739,10 +4738,12 @@ async function runTaskBody(task) {
     saveState(state);
     await tgSend(chatId, threadId, quotaMessage(pause, QUOTA_TZ), { reply_markup: quotaButtons(pause) }).catch(() => null);
   } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim()) {
-    const errSnippet = redact(stderrBuf.trim()).slice(-800) || t('Exit code: {exitCode}', { exitCode });
+    // The reason is in the last lines; the whole output goes to the journal.
+    if (stderrBuf.trim()) console.error(JSON.stringify({ event: 'agent.launch', agent: agent.id, exitCode, stderr: redact(stderrBuf.trim()).slice(-800) }));
+    const errSnippet = redact(stderrBuf.trim()).split('\n').filter((line) => line.trim() && !/^\s*at /.test(line)).slice(-3).join('\n').slice(-300) || t('Exit code: {exitCode}', { exitCode });
     const failure = WORKER_MODE && !ADMIN_MODE
       ? clientLaunchFailure(stderrBuf)
-      : t('❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
+      : t('❌ {tag}: the agent did not start.\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
     const sent = await tgSend(chatId, threadId, failure, {
       ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
       reply_markup: footerMarkup,
@@ -4757,27 +4758,31 @@ async function runTaskBody(task) {
       appendLocalTranscript(DATA_DIR, acc.convId, 'assistant', body);
     }
     const statusIcon = exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? '⚠️' : '✅';
-    const tokTag = acc.usage?.total ? ` · ${fmtTokens(acc.usage.total)} tok` : '';
-    const replyHint = parallelInTopic && acc.convId ? t('\n↩️ Replying to this message will continue this chat') : '';
+    const replyHint = parallelInTopic && acc.convId ? t('↩️ Replying to this message will continue this chat') : '';
     // A long-lived /loop already sent its assistant messages. Send only the footer on exit,
     // except when the result contains new text that did not arrive in an assistant event.
     const finalText = acc.finalText.trim();
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
-    const footer = `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}${fileReceipt ? `\n${fileReceipt}` : ''}`;
-    const full = alreadyDelivered
-      ? footer
-      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
+    const footer = replyFooter({ ok: statusIcon === '✅', tag, seconds: totalSec, hint: replyHint, undelivered: artifacts ? artifacts.unconfirmed + artifacts.pending : 0, alone: alreadyDelivered });
+    const shown = `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}`;
+    const withFooter = () => {
+      const folded = foldReply(body);
+      if (!folded) return `${shown}\n\n${footer}`;
+      if (transcriptPrefix) folded[0] = `${transcriptPrefix}${folded[0]}`;
+      folded[folded.length - 1] += `\n\n${footer}`;
+      return folded;
+    };
     const quietReply = task.orchestra?.automatic && body === '[QUIET]';
     const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
-      delivered: alreadyDelivered || Boolean(transcriptPrefix), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: footer.slice(statusIcon.length).trim(),
+      delivered: alreadyDelivered || Boolean(transcriptPrefix), shownAbove: alreadyDelivered && !foldReply(body), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: replyFooter({ tag, seconds: totalSec }).slice(1).trim(),
       session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
     let sentIds = [];
     if (card) {
       // A reply that does not fit into the card goes first, as before; the card closes the task.
-      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, full.slice(0, -footer.length).trim(), undefined, replyToMsgId);
+      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, foldReply(body, { lead: false }) && !transcriptPrefix ? foldReply(body, { lead: false }) : shown, undefined, replyToMsgId);
       sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
         footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
-    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
     if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
       convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
@@ -4804,7 +4809,7 @@ async function runTaskBody(task) {
     const retry = { ...task, id: taskSeq++, explicitConvId: null, freshRetry: true, resumeAfterRestart: false, quotaContinuation: false,
       prompt: freshThreadPrompt(task.prompt, tail) };
     saveState(state);
-    await tgSend(chatId, threadId, t('⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.', { tag }),
+    await tgSend(chatId, threadId, t('⚠️ {tag}: the previous session could not be resumed. Continuing the task in a new session.', { tag }),
       replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
     persistJob(jobKey, retry);
     await runNextTask(retry);

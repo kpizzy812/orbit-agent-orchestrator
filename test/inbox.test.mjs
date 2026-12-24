@@ -222,7 +222,7 @@ console.log(JSON.stringify({ type: 'result', is_error: false, session_id: 'conv-
   await waitFor(() => stored().some((r) => r.kind === 'question'), 'question stored');
   const row = stored()[0];
   text('/inbox', 2);
-  const screen = await waitFor(() => calls.find((c) => c.method === 'sendMessage' && /Inbox/.test(c.text || '')), 'inbox screen');
+  const screen = await waitFor(() => calls.find((c) => c.method === 'sendMessage' && /Now/.test(c.text || '')), 'inbox screen');
   assert.match(screen.text, /Needs you: 1/);
   assert.match(screen.text, /Should I push it\?/);
 

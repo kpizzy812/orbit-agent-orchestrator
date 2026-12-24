@@ -1,6 +1,8 @@
 import { mountVoice } from './voice.js';
 import { t } from './i18n.js';
 
+// Opened in the phone's browser, outside Telegram: follow the phone's theme.
+if (matchMedia('(prefers-color-scheme: light)').matches) document.documentElement.dataset.theme = 'light';
 const notice = document.getElementById('notice');
 let call, token;
 function expire() {

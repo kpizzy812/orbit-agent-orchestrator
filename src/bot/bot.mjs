@@ -79,7 +79,7 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
-import { createInbox } from './inbox.mjs';
+import { createInbox, messageLink } from './inbox.mjs';
 import { createPromptDesk } from './prompt-card.mjs';
 import { promptArgs } from '../agents/cli-prompts.mjs';
 import { createRunEvidence } from '../agents/run-evidence.mjs';
@@ -89,7 +89,10 @@ import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { proposalText } from '../orchestra/autonomy-view.mjs';
 import { approvalProvider, createChatActions, proposalProvider } from '../miniapp/chat-actions.mjs';
-import { tidySessions } from '../miniapp/session-list.mjs';
+import { archiveSessions, isRelayTitle, LIST_LIMITS } from '../miniapp/session-list.mjs';
+import { createSessionTitles, isNoiseTitle, readRequests } from '../miniapp/session-title.mjs';
+import { accountLines, waitingTasks } from './now.mjs';
+import { defaultMaxHeavy } from '../orchestra/heavy.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
@@ -1574,23 +1577,39 @@ function resolveReplyTaskOpts(msg, ctx) {
 // --- Inbox: one screen of what needs the owner, what runs and what is ready (inbox.mjs) ---
 // The CLI's own questions and permission requests as buttons (prompt-card.mjs).
 const promptDesk = createPromptDesk({ owner: OWNER_ID, tg, send: tgSend });
+// Session names (session-title.mjs). A name read from the log replaces the stored service text for good.
+const sessionTitles = createSessionTitles({ requests: (id) => readRequests(DATA_DIR, id), dateLabel: (at) => clockText(at, QUOTA_TZ) });
+function sessionName(item) {
+  const { title, derived } = sessionTitles.resolve(item);
+  if (derived && item.title !== title) { item.title = title; saveState(state); }
+  return title;
+}
+// What waits and why, for the "Now" screens of Telegram and the Mini App (now.mjs).
+const nowClock = (at) => clockText(at, QUOTA_TZ);
+const nowWaiting = () => waitingTasks({
+  orchestra: state.orchestra || {}, limits: sortEntries(waitingEntries(state)), queues, maxHeavy: defaultMaxHeavy(), clock: nowClock, accountOf: limitAccount,
+  visible: (key) => key === '_root' || listProjects().includes(key),
+  disk: [...startingJobs.values()].filter((j) => j.waitsForDisk).map((j) => ({ project: j.projectKey, agent: j.agentId, title: j.task?.displayTitle || j.task?.prompt, reason: j.latestAction, conv: j.task?.explicitConvId || null, chatId: j.chatId })),
+});
 const inbox = createInbox({
   prompts: () => promptDesk.list(),
   state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
-  jobs: () => [...activeJobs.values(), ...startingJobs.values()].map((j) => ({
+  jobs: () => [...activeJobs.values(), ...[...startingJobs.values()].filter((j) => !j.waitsForDisk)].map((j) => ({
     jobKey: j.jobKey, convId: j.convId || j.task?.explicitConvId || null, projectKey: j.projectKey, agentId: j.agentId, chatId: j.chatId, threadId: j.threadId,
-    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', queued: (queues.get(j.jobKey) || []).length,
+    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', account: limitAccount(j.agentId, j.subscription), queued: (queues.get(j.jobKey) || []).length,
     leader: Boolean(j.task?.orchestra?.leader), hidden: Boolean(j.task?.orchestra?.heartbeat),
   })),
   approvals: () => (orchestra.enabled() ? orchestra.approvals.pending() : []),
   limits: () => waitingEntries(state),
+  waiting: () => nowWaiting().filter((x) => !['limit', 'turn'].includes(x.kind)),
   pauses: () => Object.values(quotaPauses(state)).filter((p) => p.status === 'waiting' && p.autoAt == null),
   resetText: (list) => { const at = list.map((e) => e.until).filter((x) => x > 0); return at.length ? formatOwnerReset(Math.min(...at), QUOTA_TZ) : ''; },
   // A topic is named by the owner; a private-chat session gets its (auto) title from the history.
   title: (x) => {
     if (x.leader || (x.convId && x.convId === state.orchestra?.convId)) return t('Orchestrator');
     const topic = isTopicCtx(x.threadId) ? state.contexts[makeCtxKey(x.chatId, x.threadId)]?.title : '';
-    return topic || (x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId)?.title) || x.title;
+    const known = x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId);
+    return topic || (known ? sessionName(known) : isNoiseTitle(x.title) ? '' : x.title);
   },
   alive: (x) => !isTopicCtx(x.threadId) || Boolean(state.contexts[makeCtxKey(x.chatId, x.threadId)]),
 });
@@ -2516,6 +2535,7 @@ async function waitForDiskRoom(task, starting, ownsStart) {
     if (drainingForRestart || !ownsStart()) return false;
     if (room.ok) { diskTold.clear(); return true; }
     starting.latestAction = diskLowText(room);
+    starting.waitsForDisk = true;
     if (!diskTold.has(chat)) {
       diskTold.add(chat);
       console.log(JSON.stringify({ event: 'worktree.disk_low', free: room.free, min: room.min, project: task.projectKey }));
@@ -3126,7 +3146,7 @@ function mainMenuPayload(ctx, isForumChat = false) {
   ];
 
   const waiting = inbox.badge(ctx.chatId);
-  keyboard.unshift([{ text: waiting ? t('📥 Inbox · needs you: {n}', { n: waiting }) : t('📥 Inbox'), callback_data: 'inbox' }]);
+  keyboard.unshift([{ text: waiting ? t('📍 Now · needs you: {n}', { n: waiting }) : t('📍 Now'), callback_data: 'inbox' }]);
   if (WORKER_MODE && !ADMIN_MODE) keyboard.push([{ text: '🔐 GitHub', callback_data: 'git:check' }]);
   if (TMA_URL && !ctx.isTopic && ctx.chatId === OWNER_ID) keyboard.unshift([{ text: t('✨ Open app'), web_app: { url: TMA_URL } }]);
 
@@ -3299,7 +3319,7 @@ function chatsMenuPayload(ctx) {
   for (const item of list) {
     const icon = item.id === activeId ? '✅ ' : (item.external ? '🖥 ' : '💬 ');
     const stepsTag = item.steps ? ` (${item.steps})` : '';
-    const label = `${icon}${(item.title || item.id.slice(0, 8)).slice(0, 34)}${stepsTag}`;
+    const label = `${icon}${sessionName(item).slice(0, 40)}${stepsTag}`;
     rows.push([{ text: label, callback_data: `conv:${item.id}` }]);
   }
 
@@ -6693,7 +6713,7 @@ async function handleMessage(msg) {
     return;
   }
 
-  if (cmd === '/inbox') {
+  if (cmd === '/inbox' || cmd === '/now') {
     const p = inbox.render(chatId);
     const sent = await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup });
     inbox.attach(chatId, sent?.message_id, p);
@@ -6984,6 +7004,8 @@ function tmaJobs() {
     title: String(j.task?.displayTitle || '').replace(/\s+/g, ' ').slice(0, 80),
     own: j.chatId === OWNER_ID && !(j.threadId > 0),
     jobId: j.jobId,
+    account: limitAccount(j.agentId, j.subscription),
+    delegated: Boolean(j.task?.orchestra?.automatic),
     canLive: Boolean(j.canInjectLive?.() && j.activeBgTaskIds?.size > 0),
   }));
 }
@@ -7003,6 +7025,7 @@ function tmaRunInfo(project, agent, conv) {
   return { running: true, runningSince: j.startedAt, action: j.action, queue };
 }
 
+// Every session with a readable name; `archived` marks what the list keeps folded (session-list.mjs).
 function tmaSessions() {
   const ctx = getCtx(OWNER_ID, 0);
   const out = new Map();
@@ -7011,7 +7034,7 @@ function tmaSessions() {
     if (!c?.id || out.has(c.id) || !visible.has(project) || c.id === state.orchestra.convId || state.orchestra.leaderIds?.includes(c.id)) return;
     out.set(c.id, {
       id: c.id, project, projectLabel: getProjectLabel(project), agent, agentShort: registry.get(agent)?.shortName || agent,
-      title: c.title || t('Chat'), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external, private: privacy.isPrivate(project),
+      title: sessionName(c), delegated: isRelayTitle(c.title), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external, private: privacy.isPrivate(project),
     });
   };
   for (const [sk, list] of Object.entries(state.history || {})) {
@@ -7025,10 +7048,10 @@ function tmaSessions() {
     const hit = j.conv && [...out.values()].find((x) => x.id === j.conv);
     if (!hit && !j.conv) {
       out.set(`new:${j.jobId}`, { id: `new:${j.jobId}`, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
-        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('New chat'), updatedAt: j.startedAt, steps: 0, external: false });
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: isNoiseTitle(j.title) ? t('New chat') : j.title.replace(/^↪\s*/, ''), updatedAt: j.startedAt, steps: 0, external: false });
     } else if (!hit) {
       out.set(j.conv, { id: j.conv, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
-        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('Chat'), updatedAt: j.startedAt, steps: 0, external: false });
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: sessionName({ id: j.conv, title: j.title, updatedAt: j.startedAt }), updatedAt: j.startedAt, steps: 0, external: false });
     }
   }
   const jobs = tmaJobs();
@@ -7036,12 +7059,30 @@ function tmaSessions() {
     const job = jobs.find((j) => j.project === it.project && j.agent === it.agent && (it.id.startsWith('new:') ? `new:${j.jobId}` === it.id : j.conv === it.id));
     return {
       ...it,
-      running: Boolean(job), runningSince: job?.startedAt || 0, action: job?.action || '',
+      running: Boolean(job), runningSince: job?.startedAt || 0, action: job?.action || '', ...(job ? { account: job.account, delegated: job.delegated } : {}),
       active: it.id === ctx.convId && it.project === ctx.projectKey && it.agent === ctx.agentId,
     };
   });
   list.sort((a, b) => (Number(b.running) - Number(a.running)) || (b.running ? b.runningSince - a.runningSince : (b.updatedAt || 0) - (a.updatedAt || 0)));
-  return tidySessions(list).slice(0, 200);
+  return archiveSessions(list).slice(0, LIST_LIMITS.max);
+}
+
+// What waits for the owner outside the approval cards, what waits in a queue, what is ready, and the accounts.
+function tmaNow(sessions) {
+  const v = inbox.view(OWNER_ID), label = (key) => getProjectLabel(key), short = (id) => registry.get(id)?.shortName || id;
+  const find = (conv) => (conv ? sessions.find((s) => s.id === conv) : null);
+  const row = (r, extra) => ({ id: r.id ?? null, conv: r.convId || null, project: r.projectKey, projectLabel: label(r.projectKey), agent: r.agentId, agentShort: short(r.agentId),
+    title: find(r.convId)?.title || (isNoiseTitle(r.title) ? t('Task') : r.title), at: r.at, link: messageLink(r), ...extra });
+  return {
+    questions: [
+      ...v.prompts.map((p) => row({ ...p, id: null }, { kind: 'prompt', text: String(p.text || '').slice(0, 300) })),
+      ...v.pauses.map((p) => row({ ...p, id: null }, { kind: 'pause', text: t('The limit is reached. Press "Continue" in the chat of this session') })),
+      ...v.attention.slice(0, 12).map((r) => row(r, { kind: r.kind, text: r.question || r.preview.slice(0, 300) })),
+    ],
+    results: v.results.slice(0, 8).map((r) => row(r, { kind: 'result', text: r.preview.slice(0, 160) })),
+    waiting: nowWaiting().slice(0, 30).map((x) => ({ ...x, projectLabel: label(x.project), agentShort: short(x.agent) })),
+    accounts: claudePool.multi ? accountLines({ accounts: claudePool.snapshot(), usageFor: (id) => usageFor(state, id), clock: nowClock }) : [],
+  };
 }
 
 const voiceStream = createVoiceStream();
@@ -7219,10 +7260,15 @@ const tmaApi = {
       queued: getQueue(getJobKey(ctx)).length,
     };
   },
-  sessions() {
+  // The list without the archive (its size only), plus everything the "Now" screen shows: one request per refresh.
+  sessions({ archive = false } = {}) {
     const ctx = getCtx(OWNER_ID, 0);
-    return { readiness:setupStatus(), sessions: tmaSessions(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), update: updateChecker.banner(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
+    const all = tmaSessions(), leader = activeJobs.get(LEADER_KEY);
+    return { readiness:setupStatus(), sessions: archive ? all : all.filter(s => !s.archived), archived: all.filter(s => s.archived).length, now: tmaNow(all),
+      leader: leader ? { since: leader.startedAt } : null, fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), update: updateChecker.banner(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
   },
+  // The owner has opened a finished result: it no longer waits on the "Now" screen.
+  seen(id) { return { ok: inbox.get(Number(id))?.kind === 'result' && inbox.done(Number(id)) }; },
   chats(projectKey, agentId) {
     const ctx = getCtx(OWNER_ID, 0);
     const project = projectKey && (projectKey === '_root' || listProjects().includes(projectKey)) ? projectKey : ctx.projectKey;
@@ -7409,7 +7455,7 @@ async function setupCommands() {
       commands: [
         { command: 'setup', description: t('First steps and setup in a private chat') },
         { command: 'menu', description: t('Main menu (project, agent, model)') },
-        { command: 'inbox', description: t('Inbox: what needs you, what runs, what is ready') },
+        { command: 'now', description: t('Now: what needs you, what runs, what waits') },
         { command: 'jarvis', description: t('Siri and the action button (private chat only)') },
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },

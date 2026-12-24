@@ -625,9 +625,6 @@ export default {
   "Channel assistant: news cards, rewrite, publish": "Помощник канала: карточки новостей, переписывание, публикация",
   '⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.': '⚠️ [{tag}] Прошлую сессию не удалось продолжить. Выполняю задачу в новой сессии.',
   // Inbox (/inbox)
-  '📥 Inbox': '📥 Входящие',
-  '📥 Inbox · needs you: {n}': '📥 Входящие · ждут тебя: {n}',
-  'Inbox: what needs you, what runs, what is ready': 'Входящие: что ждёт тебя, что в работе, что готово',
   '✓ Done': '✓ Готово',
   'Marked as read: {n}': 'Прочитано: {n}',
   'Already handled': 'Уже обработано',
@@ -644,4 +641,8 @@ export default {
   '  • <code>{id}</code>: {sessions}/{limit} sessions{load} · {state}': '  • <code>{id}</code>: сессий {sessions}/{limit}{load} · {state}',
   ', load {load}/{cores}, disk {disk}%': ', нагрузка {load}/{cores}, диск {disk}%',
   '🖥 <b>Extra hosts</b>': '🖥 <b>Дополнительные хосты</b>',
+  "📍 Now": "📍 Сейчас",
+  "📍 Now · needs you: {n}": "📍 Сейчас · ждут тебя: {n}",
+  "Now: what needs you, what runs, what waits": "Сейчас: что ждёт тебя, что в работе, что в очереди",
+  "The limit is reached. Press \"Continue\" in the chat of this session": "Лимит исчерпан. Нажми «Продолжить» в чате этой сессии",
 };

@@ -17,9 +17,13 @@ All notable changes to this project are documented here. The format follows [Kee
 - `npm run doctor` warns when Claude or Gemini would run without permission checks.
 
 ### Changed
+- `📍 Now` (`/now`, `/inbox` still works) replaces the inbox in the bot and opens the Mini App: decisions with their buttons, running work with its Claude account, the queue with the reason of every wait, fresh results. Any row opens its chat with one tap.
+- Mini App sessions: readable names instead of "↪ orchestrator" and limit messages, groups by project with running work on top, old chats and repeats in an archive.
+- Mini App on a phone: both themes on every page (keys and first steps included), a selected tab that is visible in the dark theme, a "no connection" line and a retry button, the last list shown at once on opening, compressed files that are downloaded again only after an update, a confirmation before a project is made public.
 - Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
 
 ### Fixed
+- Automatic chat names were sometimes taken from an error of the naming model ("You've hit your 5-hour limit"); such text is never used as a name, and names saved that way are ignored.
 - Proposals taken from reports are readable: a complete sentence with the project, the matter, a recommendation and *Take it* / *No* buttons (`💡 Proposals` in the orchestrator menu, the morning digest and the Mini App). Tails of headings and single words are dropped, wrapped lines are joined, repeats are glued into one row, a dismissed proposal is not offered again for 30 days, and rows saved by older versions are cleaned.
 - The test suite passes for an unprivileged user and whatever `ORBIT_LANG` is; `npm run test:ru` joined CI.
 - Buttons under a decision notice (confirm, reject, revoke, card) work after a restart and after a leader switch; a late press shows where the decision stands. A press on a closed approval card shows that card instead of "unavailable", and an outdated menu screen is replaced by a fresh one without running its action.

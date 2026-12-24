@@ -19,7 +19,7 @@ test('the first message gets a truncated fallback at once and a model title afte
   await flush();
   assert.equal(r.titles.c1, 'Deploy the voice update');
   assert.equal(r.prompts.length, 1);
-  assert.match(r.prompts[0], /3 to 6 words, in Russian/);
+  assert.match(r.prompts[0], /3 to 6 words, in the language of the messages/);
 });
 
 test('not on every message: the third and later messages cost no calls', async () => {

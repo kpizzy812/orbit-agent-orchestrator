@@ -1,6 +1,9 @@
 server {
   listen 80;
   root /usr/share/nginx/html;
+  gzip on;
+  gzip_min_length 1024;
+  gzip_types text/css text/javascript application/javascript application/json image/svg+xml;
   add_header Cache-Control "private, no-store, max-age=0, must-revalidate" always;
   add_header X-Content-Type-Options nosniff always;
   add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
@@ -15,7 +18,13 @@ server {
     client_max_body_size 512k;
   }
   # Never serve the SPA shell in place of a missing module.
-  location /assets/ { try_files $uri =404; }
+  # The folder name is the hash of its content (build-assets.sh), so a file in it never changes.
+  location /assets/ {
+    try_files $uri =404;
+    add_header Cache-Control "private, max-age=604800, immutable" always;
+    add_header X-Content-Type-Options nosniff always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
+  }
   location / {
     try_files $uri /index.html;
   }

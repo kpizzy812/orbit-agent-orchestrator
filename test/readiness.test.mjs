@@ -57,8 +57,7 @@ test('optional sessions panel respects dismissal, reopening and refresh', () => 
   panel.open = true;
   panel.ontoggle();
   updatePanel(panel, complete, store);
-  assert.equal(panel.open, true);
-  assert.match(body.children[0].textContent, /All set/);
+  assert.equal(panel.hidden, true, 'a finished setup takes no space');
 });
 
 test('scoped page needs Telegram auth, only loads setup, copies fixed commands and clears stale data', async t => {

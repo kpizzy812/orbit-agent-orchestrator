@@ -12,7 +12,7 @@ test('the inbox screen is Russian for a Russian owner', () => {
     const box = createInbox({ state: {}, owner: 1, now: () => 1e9 });
     box.record({ jobKey: 'k', projectKey: 'app', agentId: 'claude', chatId: 1, title: 'Задача', text: 'Выкатывать сейчас?' });
     const text = withLocale('ru', () => box.render(1).text);
-    assert.match(text, /Входящие/);
+    assert.match(text, /Сейчас/);
     assert.match(text, /Ждут тебя: 1/);
     assert.match(text, /сейчас/);
     assert.doesNotMatch(text.replace(/app|<[^>]+>/g, ''), /[A-Za-z]{3,}/);

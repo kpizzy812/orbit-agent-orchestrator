@@ -47,15 +47,16 @@ export function renderChecklist(root, status, copy) {
 }
 
 export function updatePanel(panel, status, store) {
-  if (!validStatus(status)) {
+  // A finished setup needs no space on the first screen; /setup in the bot shows the same list.
+  if (!validStatus(status) || status.ready) {
     panel.hidden = true;
     return;
   }
   if (panel.hidden) {
     panel.hidden = false;
-    panel.open = !status.ready && !store.get('setupDismissed', false);
+    panel.open = !store.get('setupDismissed', false);
     panel.ontoggle = () => store.set('setupDismissed', !panel.open);
   }
-  panel.querySelector('summary').textContent = status.ready ? t('Setup complete') : t('Getting started');
+  panel.querySelector('summary').textContent = t('Getting started');
   renderChecklist(panel.querySelector('.checklist'), status);
 }

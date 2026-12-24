@@ -5,6 +5,7 @@ const STYLE = { primary: 'primary', danger: 'danger' };
 
 export function createCards(container, { api, navigate, haptic = () => {}, toast = () => {}, t = s => s, onChange = () => {} }) {
   const nodes = new Map(); // card id -> { key, node }
+  const decided = new Set(); // cards answered on this screen: their result stays visible
   let busy = false;
 
   const el = (tag, className, text) => {
@@ -18,8 +19,8 @@ export function createCards(container, { api, navigate, haptic = () => {}, toast
     const root = el('section', `acard ${card.status}`);
     root.dataset.card = card.id;
     const head = el('header', 'acard-head');
-    head.append(el('span', 'acard-title', `🔐 ${card.title}`));
-    if (card.expiresAt) head.append(el('span', 'acard-time', new Date(card.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })));
+    head.append(el('span', 'acard-title', `${card.kind === 'proposal' ? '💡' : '🔐'} ${card.title}`));
+    if (card.expiresAt) head.append(el('span', 'acard-time', t('until {time}', { time: new Date(card.expiresAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })));
     root.append(head);
     if (card.fields?.length) {
       const list = el('dl', 'acard-fields');
@@ -28,16 +29,18 @@ export function createCards(container, { api, navigate, haptic = () => {}, toast
     }
     // The exact action text that a Confirm applies to.
     if (card.summary) root.append(el('p', 'acard-summary', card.summary));
-    if (card.detail) {
+    if (card.detail && card.kind === 'proposal') root.append(el('p', 'acard-text', card.detail));
+    else if (card.detail) {
       const more = el('details', 'acard-detail');
       more.append(el('summary', '', t('Details')), el('pre', '', card.detail));
       root.append(more);
     }
+    if (card.advice) root.append(el('p', 'acard-advice', `👉 ${card.advice}`));
     if (card.error) root.append(el('p', 'acard-error', `⚠️ ${card.error}`));
     if (card.buttons?.length) {
       const row = el('div', 'acard-buttons');
       for (const b of card.buttons) {
-        const button = el('button', `abtn ${STYLE[b.style] || 'plain'}`, b.label);
+        const button = el('button', `abtn ${STYLE[b.style] || 'plain'}${b.kind === 'nav' ? ' nav' : ''}`, b.label);
         button.type = 'button';
         button.dataset.button = b.id;
         button.addEventListener('click', event => press(card, b, event, root));
@@ -59,6 +62,7 @@ export function createCards(container, { api, navigate, haptic = () => {}, toast
     try {
       const result = await api('/api/actions/run', { card: card.id, button: b.id, revision: card.revision });
       haptic('ok');
+      decided.add(card.id);
       replace(result.card);
     } catch (error) {
       haptic('heavy');
@@ -97,5 +101,6 @@ export function createCards(container, { api, navigate, haptic = () => {}, toast
       onChange();
     },
     get count() { return nodes.size; },
+    decided: id => decided.has(id),
   };
 }

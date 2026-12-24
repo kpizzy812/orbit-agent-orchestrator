@@ -1,6 +1,7 @@
-// Inbox (/inbox): one screen for every session of the owner, sorted by what needs a person.
+// Now (/now, earlier /inbox): one screen for every session of the owner, sorted by what needs a person.
 //   needs you  - approvals, questions an agent ended its reply with, failed runs, pauses that wait for a button
 //   working    - running sessions
+//   waiting    - accepted tasks that have not started, each with its reason (now.mjs)
 //   paused     - sessions held by a subscription limit that come back by themselves
 //   results    - finished replies the owner has not reacted to yet
 // Telegram does not tell a bot what was read, so "handled" means: the owner wrote to that session, opened the row, or
@@ -8,7 +9,7 @@
 import { t } from '../i18n.mjs';
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
-export const INBOX_LIMITS = { keep: 60, keepMs: 3 * DAY, pauseMs: 2 * DAY, attention: 6, working: 8, results: 6, title: 60, preview: 600, text: 3900, liveGapMs: 20_000 };
+export const INBOX_LIMITS = { keep: 60, keepMs: 3 * DAY, pauseMs: 2 * DAY, attention: 6, working: 8, waiting: 5, results: 6, title: 60, preview: 600, text: 3900, liveGapMs: 20_000 };
 
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const clip = (s, max) => {
@@ -56,7 +57,7 @@ export function messageLink({ chatId, threadId, messageId }) {
 
 // deps: state (state.inbox is ours), owner (private chat id), jobs/approvals/limits/pauses -> arrays, label(project),
 // title(item) -> current session title, alive(item) -> the topic still exists.
-export function createInbox({ state, owner, save = () => {}, now = Date.now, jobs = () => [], approvals = () => [], limits = () => [],
+export function createInbox({ state, owner, save = () => {}, now = Date.now, jobs = () => [], approvals = () => [], limits = () => [], waiting = () => [],
   pauses = () => [], prompts = () => [], label = (p) => p, title = (x) => x.title, alive = () => true, resetText = () => '' }) {
   function store() {
     if (!state.inbox || typeof state.inbox !== 'object' || Array.isArray(state.inbox)) state.inbox = {};
@@ -98,16 +99,17 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
     const results = store().results.filter((r) => at - r.at < INBOX_LIMITS.keepMs && alive(r) && !running.some((j) => same(j, r)));
     const shown = results.filter(mine).sort((a, b) => b.at - a.at || b.id - a.id);
     // A pause is a row only while its button is the way on: not when the session already runs again, not for weeks.
-    const waiting = pauses().filter((p) => at - p.at < INBOX_LIMITS.pauseMs && alive(p) && !running.some((j) => same(j, p)));
+    const paused = pauses().filter((p) => at - p.at < INBOX_LIMITS.pauseMs && alive(p) && !running.some((j) => same(j, p)));
     return {
       approvals: all ? approvals().length : 0,
       attention: shown.filter((r) => r.kind !== 'result'),
-      pauses: waiting.filter(mine),
+      pauses: paused.filter(mine),
+      waiting: waiting().filter((x) => all || x.chatId === chatId),
       prompts: prompts().filter(mine),
       working: running.filter(mine).sort((a, b) => a.startedAt - b.startedAt),
       limits: limits().filter(mine),
       results: shown.filter((r) => r.kind === 'result'),
-      elsewhere: all ? 0 : results.length - shown.length + waiting.filter((x) => !mine(x)).length,
+      elsewhere: all ? 0 : results.length - shown.length + paused.filter((x) => !mine(x)).length,
     };
   }
   const needs = (v) => v.approvals + v.prompts.length + v.attention.length + v.pauses.length;
@@ -123,7 +125,7 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
   }
 
   function draw(v, { detail, live }) {
-    const at = now(), out = [t('📥 <b>Inbox</b>')], open = [];
+    const at = now(), out = [t('📍 <b>Now</b>')], open = [];
     const more = (n) => (n > 0 ? [t('…and {n} more', { n })] : []);
     const take = (list, cap) => list.slice(0, cap).map((r) => { open.push(r); return row(r, open.length, at, detail); });
     const count = needs(v);
@@ -142,11 +144,16 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
       out.push('', t('🟢 <b>Working: {n}</b>', { n: v.working.length }));
       for (const j of v.working.slice(0, INBOX_LIMITS.working)) {
         const queued = j.queued ? t(' · {n} queued', { n: j.queued }) : '';
-        out.push(`• <b>${esc(label(j.projectKey))}</b> · ${esc(clip(title(j) || t('New chat'), INBOX_LIMITS.title))} · ${esc(j.agentId)} · ${esc(ageText(j.startedAt, at))}${esc(queued)}`);
+        out.push(`• <b>${esc(label(j.projectKey))}</b> · ${esc(clip(title(j) || t('New chat'), INBOX_LIMITS.title))} · ${esc(j.agentId)}${j.account ? ` (${esc(j.account)})` : ''} · ${esc(ageText(j.startedAt, at))}${esc(queued)}`);
         // The live copy is edited in place: without the ever-changing action it is edited only when something really moved.
         if (detail && !live && j.action) out.push(`   <i>${esc(clip(j.action, 70))}</i>`);
       }
       out.push(...more(v.working.length - INBOX_LIMITS.working));
+    }
+    if (v.waiting.length) {
+      out.push('', t('⏳ <b>In the queue: {n}</b>', { n: v.waiting.length }));
+      for (const x of v.waiting.slice(0, INBOX_LIMITS.waiting)) out.push(`• <b>${esc(label(x.project))}</b> · ${esc(clip(x.title, INBOX_LIMITS.title))}`, `   <i>${esc(x.reason)}</i>`);
+      out.push(...more(v.waiting.length - INBOX_LIMITS.waiting));
     }
     if (v.limits.length) {
       const reset = resetText(v.limits);
@@ -156,7 +163,7 @@ export function createInbox({ state, owner, save = () => {}, now = Date.now, job
     if (v.results.length) {
       out.push('', t('📬 <b>New results: {n}</b>', { n: v.results.length }), ...take(v.results, INBOX_LIMITS.results), ...more(v.results.length - INBOX_LIMITS.results));
     }
-    if (v.elsewhere) out.push('', t('🔒 In other chats: {n}. Open /inbox in the private chat to see everything.', { n: v.elsewhere }));
+    if (v.elsewhere) out.push('', t('🔒 In other chats: {n}. Open /now in the private chat to see everything.', { n: v.elsewhere }));
     return { text: out.join('\n'), open };
   }
   const visibleLength = (html) => html.replace(/<[^>]+>/g, '').length;

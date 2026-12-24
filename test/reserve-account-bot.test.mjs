@@ -8,6 +8,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 process.env.ORBIT_LANG = 'en';
 
+// Claude accounts exist only for the admin worker, which is root: any other user is a client with one login.
+const skip = process.getuid?.() !== 0;
+
 // Account `first` is the ordinary one, `second` is the reserve.
 
 
@@ -76,7 +79,7 @@ process.exit(off ? 1 : 0);
   return { sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
 }
 
-test('the reserve account: nothing goes there by itself; the button sends one task, the next ones stay on the ordinary account', async (t) => {
+test('the reserve account: nothing goes there by itself; the button sends one task, the next ones stay on the ordinary account', { skip }, async (t) => {
   const reading = { used: 0.4, resetsAt: Date.now() + 3600_000, at: Date.now() };
   const bot = await boot(t, { limitedAtStart: 'first', seed: () => ({ limitQueue: { usageBySub: { second: { sub: 'second', at: Date.now(), fiveHour: reading, week: { ...reading, used: 0.1 } } } } }) });
   bot.sendText('alpha task', 1);
@@ -102,7 +105,7 @@ test('the reserve account: nothing goes there by itself; the button sends one ta
   assert.equal(bot.on('second').length, 1, 'only the pressed task ever ran there');
 });
 
-test('the reserve hits its limit too: the task waits for the ordinary account and is never resumed on the reserve', async (t) => {
+test('the reserve hits its limit too: the task waits for the ordinary account and is never resumed on the reserve', { skip }, async (t) => {
   const bot = await boot(t, { limitedAtStart: 'first second' });
   bot.sendText('gamma task', 1);
   await bot.waitFor(() => bot.button('gamma task'));
@@ -116,7 +119,7 @@ test('the reserve hits its limit too: the task waits for the ordinary account an
   assert.equal(bot.on('second').length, 1);
 });
 
-test('work parked for an account that became the reserve, and the leader sitting on it, continue on the ordinary one', async (t) => {
+test('work parked for an account that became the reserve, and the leader sitting on it, continue on the ordinary one', { skip }, async (t) => {
   const until = Date.now() + 3600_000;
   const bot = await boot(t, { seed: home => {
     const task = { id: 1, jobKey: 'parked', chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), explicitConvId: 'conv-parked', prompt: 'parked request' };
@@ -128,7 +131,7 @@ test('work parked for an account that became the reserve, and the leader sitting
   assert.match(bot.sent.join('\n'), /This session was on the Claude account second, which is the reserve/);
 });
 
-test('after a lone urgent run the next message is back on the ordinary account and knows the dialog', async (t) => {
+test('after a lone urgent run the next message is back on the ordinary account and knows the dialog', { skip }, async (t) => {
   const bot = await boot(t, { limitedAtStart: 'first' });
   bot.sendText('delta task', 1);
   await bot.waitFor(() => bot.button('delta task'));
@@ -147,7 +150,7 @@ test('after a lone urgent run the next message is back on the ordinary account a
   assert.equal(bot.on('second').length, 1);
 });
 
-test('the owner switches new tasks to the reserve and back from the menu; what was waiting stays, one reminder, no switch of its own', async (t) => {
+test('the owner switches new tasks to the reserve and back from the menu; what was waiting stays, one reminder, no switch of its own', { skip }, async (t) => {
   const bot = await boot(t, { limitedAtStart: 'first' });
   bot.sendText('/orchestrator on', 9);
   await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
@@ -180,7 +183,7 @@ test('the owner switches new tasks to the reserve and back from the menu; what w
   await bot.waitFor(() => !bot.read().claudePool?.manual);
 });
 
-test('the leader switched by hand runs on the reserve until the owner returns it', async (t) => {
+test('the leader switched by hand runs on the reserve until the owner returns it', { skip }, async (t) => {
   const bot = await boot(t);
   bot.sendText('/orchestrator on', 9);
   await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
@@ -202,7 +205,7 @@ test('the leader switched by hand runs on the reserve until the owner returns it
   assert.equal(bot.on('second').length, 2);
 });
 
-test('new tasks switched by hand start on the reserve; after the return the same dialog goes on at the ordinary account', async (t) => {
+test('new tasks switched by hand start on the reserve; after the return the same dialog goes on at the ordinary account', { skip }, async (t) => {
   const bot = await boot(t);
   bot.sendText('/orchestrator on', 9);
   await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));

@@ -24,7 +24,7 @@ import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { createShiftPage } from './shift-page.mjs';
 import { dropPictures, loadPicture } from './shift-pictures.mjs';
 import { waitingEntries } from '../bot/limit-queue.mjs';
-import { clampLines, digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
+import { clampLines, digestLines, goalLines, logLines, proposalPage, statusLines } from './autonomy-view.mjs';
 
 let ownerResetLoader = null;
 async function defaultFormatOwnerReset(epochMs) {
@@ -706,7 +706,8 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
     const section = night.section ? digest.sectionView(night.section) : null;
     const head = clampLines(digestLines(night, 3800 - (section ? section.text.length + 2 : 0)), 3900 - (section ? section.text.length + 2 : 0)).join('\n');
-    const headButtons = night.shift ? [] : [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]];
+    const headButtons = [...(night.proposals ? [[{ text: t('💡 Proposals ({count})', { count: night.proposals }), callback_data: 'orch:pp:0' }]] : []),
+      ...(night.shift ? [] : [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]])];
     const sent = await tgSend(s.chatId, s.threadId, [head, section?.text].filter(Boolean).join('\n\n'),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: [...(section?.buttons || []), ...headButtons] } }).catch(() => null);
     if (sent?.message_id && section) await digest.bindSection(night.section, { chatId: s.chatId, threadId: s.threadId, messageId: sent.message_id, head, headButtons });
@@ -852,6 +853,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const voice = voiceButton(ctx.chatId);
       if (voice) rows.push([voice]);
       if (here(ctx) || privateChat) rows.push([{text:t('🔐 Approvals ({count})', { count: bus.approvals.pending().length }),callback_data:'orch:requests:0'}]);
+      const offers = here(ctx) || privateChat ? bus.autonomy.proposals().length : 0;
+      if (offers) rows.push([{text:t('💡 Proposals ({count})', { count: offers }),callback_data:'orch:pp:0'}]);
       if (accountList().length) rows.push([button(t('🔑 Claude account'), 'accounts')]);
       rows.push([button(t('🌙 Night shift'), 'shift')]);
       rows.push([button(t('🤖 Agent'), 'agents'), button(t('🎛 Model'), 'model'), button(t('🔗 Agent link'), 'peers')],
@@ -1154,6 +1157,21 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
       bus.autonomy.setSchedule('manual');
       return tgSend(ctx.chatId, ctx.threadId, t('Night runs are paused (schedule: manual). Resume: /orchestrator autonomy night'));
+    }
+    // Proposals from reports: the buttons carry the row's id, so they work after a restart and say so when it is closed.
+    const offer = /^orch:p([pyn]):(?:([0-9a-f-]{36}):)?(\d{1,3})$/.exec(data);
+    if (offer) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      const [, op, id, page] = offer;
+      let notice = '';
+      if (op !== 'p') {
+        const row = bus.autonomy.proposals().find(x => x.id === id);
+        try {
+          notice = !row ? t('This proposal is already closed.')
+            : op === 'y' ? t('Taken: {title}', { title: bus.autonomy.accept(id).title }) : t('Closed: {title}', { title: bus.autonomy.dismiss(id).title });
+        } catch (error) { notice = `⚠️ ${safeReason(error)}`; }
+      }
+      return editOrSend(proposalPage(bus.autonomy.proposals(), page, notice));
     }
     const card = /^orch:k:/.test(data);
     if (card) {
@@ -1549,8 +1567,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
           a.setSchedule(sub, range ? { from: range[1], to: range[2], ...(rest[1] ? { tz: rest[1] } : {}) } : {});
           a.toggle(true);
         } else if (sub === 'proposals') {
-          const rows = [...a.list({ triage: 'owner', status: 'todo' }).items, ...a.list({ triage: 'proposed', status: 'todo' }).items].slice(0, 10);
-          return send(proposalLines(rows).join('\n'));
+          return sendView(ctx, proposalPage(a.proposals()));
         } else if (sub === 'accept' || sub === 'dismiss') {
           const row = rest.length === 1 && byPrefix(rest[0]);
           if (!row) return send(t('Item not found: give the first characters of its ID from /orchestrator autonomy proposals.'));

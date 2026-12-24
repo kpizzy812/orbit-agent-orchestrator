@@ -26,6 +26,8 @@ async function replay(t, { overlap = false, holdStatus = false, discard = false 
   const helper = `process.on('SIGTERM', () => {}); require('node:fs').writeFileSync(${JSON.stringify(helperReady)}, String(process.pid)); setTimeout(() => {}, 8000);`;
   await fs.mkdir(data, { recursive: true });
   await fs.mkdir(path.join(projects, 'fixture'), { recursive: true });
+  // A client worker (not root) takes speech keys only from its own voice.env, never from the server environment.
+  if (!admin) await fs.writeFile(path.join(data, 'voice.env'), 'STT_API_KEY=fixture-key\n', { mode: 0o600 });
   await fs.writeFile(path.join(data, 'state.json'), JSON.stringify({
     onboarding: { step: 'done' }, currentProject: 'fixture', currentAgent: 'claude',
   }));

@@ -5,7 +5,7 @@ import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcVoice } from './rtc.js';
 import { channelEntry, voiceEntry } from './launch.js';
 import { mountChannel } from './channel.js';
-import { mountVoice } from './voice.js';
+import { hue, mountNow } from './now.js';
 import { renderMarkdown } from './markdown.js';
 import { createCards } from './cards.js';
 import { createTray, renderTray } from './attach.js';
@@ -33,7 +33,7 @@ const S = {
   openThink: new Set(), // reasoning blocks the user has expanded (by position), kept across live redraws
   entries: [], total: 0, pending: [], run: { running: false, runningSince: 0, action: '', queued: 0, queue: [] },
   sig: '', gen: 0, chatBusy: -1, listBusy: false, stick: true, sheet: null, authError: false,
-  filter: 'all', q: '', seen: store.get('seen', null), prevRunning: new Set(), chatOpen: false,
+  filter: 'all', q: '', tab: 'now', archive: null, archived: 0, now: null, expanded: new Set(), seen: store.get('seen', null), prevRunning: new Set(), chatOpen: false,
 };
 
 /* ---------- Telegram ---------- */
@@ -55,7 +55,7 @@ function setupFullscreen() {
   };
   // A launch with mode=fullscreen (or the BotFather default) reports itself in the launch parameters.
   let confirmed = /[#&?]tgWebAppFullscreen=(1|true)\b/.test(location.hash + location.search);
-  let answered = false, toasted = false;
+  let answered = false;
   const mark = (state) => { document.documentElement.dataset.fs = state; };
   const apply = () => {
     insets();
@@ -93,13 +93,6 @@ function setupFullscreen() {
     };
     addEventListener('pointerup', gesture, { once: true, capture: true });
   }
-  // Tell the owner once why the normal header stays, so the cause is visible without a debugger.
-  setTimeout(() => {
-    const state = document.documentElement.dataset.fs || '';
-    if (toasted || voiceEntry() || (confirmed && tg.isFullscreen) || store.get('orbit.fsnote', '') === state) return;
-    toasted = true; store.set('orbit.fsnote', state); // once per distinct outcome, not on every launch
-    toast(`Fullscreen unavailable: ${state.replace(/^failed:/, '') || 'no reply'} (Telegram ${tg.version || '?'}, ${tg.platform || '?'})`);
-  }, 4000);
   apply();
 }
 function setupTelegram() {
@@ -130,7 +123,7 @@ function setupTelegram() {
     store.set('orbit.theme', next === tg.colorScheme ? 'auto' : next);
     theme(); haptic();
   };
-  const fit = () => { el.app.style.height = `${tg.viewportHeight || window.innerHeight}px`; };
+  const fit = () => { el.app.style.height = `${Math.min(tg.viewportHeight || Infinity, window.innerHeight)}px`; };
   fit(); tg.onEvent('viewportChanged', fit);
   tg.BackButton.onClick(() => (S.sheet ? closeSheet() : closeChat()));
 }
@@ -165,24 +158,43 @@ function navigate(nav) {
     openSession(known || { id: nav.conv, project: nav.project, agent: nav.agent, title: nav.conv.slice(0, 8), projectLabel: nav.project, agentShort: nav.agent, updatedAt: 0 });
   } else if (nav?.type === 'project' && nav.project) {
     if (S.chatOpen) closeChat();
-    S.q = nav.project; $('search').value = S.q; renderList();
+    S.filter = nav.project; S.q = ''; $('search').value = ''; showTab('sessions'); renderList();
   } else if (nav?.type === 'url' && /^https:\/\/t\.me\//.test(nav.url)) {
     (tg?.openTelegramLink || tg?.openLink)?.call(tg, nav.url);
   }
 }
 const cardDeps = { api: (path, body) => api(path, body), navigate, haptic: (k) => haptic(k), toast: (m) => toast(m), t, onChange: (what) => { syncCards(); if (what === 'refresh') loadCards(); } };
-const listCards = createCards($('cards-list'), cardDeps), chatCards = createCards($('cards-chat'), cardDeps);
+const now = mountNow($('now-view'), { dur, rel, haptic: (k) => haptic(k), open: (s, item) => {
+  if (item?.kind === 'result') api('/api/seen', { id: item.id }).catch(() => {});
+  openSession(S.sessions.find((x) => x.id === s.id) || s);
+} });
+const listCards = createCards(now.cards, cardDeps), offerCards = createCards(now.offers, cardDeps), chatCards = createCards($('cards-chat'), cardDeps);
 function syncCards() { $('chat-view').style.setProperty('--cards-h', `${$('cards-chat').hidden ? 0 : $('cards-chat').offsetHeight + 8}px`); }
+const OPEN = new Set(['pending', 'reviewing', 'queued', 'publishing']);
+function showCards() {
+  const cards = S.cards || [], open = cards.filter((c) => c.kind !== 'proposal' && (OPEN.has(c.status) || listCards.decided(c.id)));
+  listCards.update(open);
+  // A decision that has just been made on a proposal leaves the server's list at once: keep its row until the next visit.
+  offerCards.update(cards.filter((c) => c.kind === 'proposal'));
+  // Above the chat only what belongs to this project: requests of other projects wait on the "Now" screen.
+  chatCards.update(S.cur ? open.filter((c) => c.status === 'pending' && c.fields?.some((f) => f.value === S.cur.project)) : []);
+  now.counts({ decisions: open.filter((c) => c.status === 'pending').length, offered: cards.filter((c) => c.kind === 'proposal').length });
+  badge();
+}
+function badge() {
+  const n = now.attention(S.now), node = $('now-count');
+  node.hidden = !n; node.textContent = n > 99 ? '99+' : String(n);
+}
 async function loadCards() {
   try {
     const { cards } = await api('/api/actions');
-    listCards.update(cards); chatCards.update(cards);
+    S.cards = cards;
+    showCards();
     if (S.stick && S.chatOpen) scrollBottom();
   } catch { /* The list and chat polls report auth problems. */ }
 }
 const escapeHtml = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const h = (html) => Object.assign(document.createElement('div'), { innerHTML: html }).firstElementChild;
-const hue = (str) => { let x = 0; for (const c of str) x = (x * 31 + c.charCodeAt(0)) % 360; return x; };
 function dur(ms) { const s = Math.max(0, Math.round(ms / 1000)); return s >= 3600 ? t('{h}h {m}m', { h: Math.floor(s / 3600), m: Math.floor(s % 3600 / 60) }) : s >= 60 ? t('{m}m {s}s', { m: Math.floor(s / 60), s: s % 60 }) : t('{s}s', { s }); }
 function rel(ts) {
   if (!ts) return '';
@@ -201,15 +213,24 @@ const isUnread = (s) => S.seen && !s.running && !(S.chatOpen && sameSession(s, S
 const sameSession = (s, c) => c && s.project === c.project && s.agent === c.agent && (s.id === c.conv || (!c.conv && s.id.startsWith('new:') && s.running));
 function markSeen(s) { if (!S.seen) S.seen = {}; if (s?.id) { S.seen[s.id] = Math.max(S.seen[s.id] || 0, s.updatedAt || Date.now()); store.set('seen', S.seen); } }
 
+// The last list is painted at once on the next start, before the server answers. Private projects are never stored.
+const cacheList = () => store.set('orbit.list', S.sessions.filter((s) => !s.private).slice(0, 60).map(({ id, project, projectLabel, agent, agentShort, title, updatedAt }) => ({ id, project, projectLabel, agent, agentShort, title, updatedAt })));
+function offline(error) {
+  const box = $('offline');
+  box.hidden = !error;
+  if (error) box.textContent = t('No connection to the bot. Trying again…');
+}
 async function loadSessions() {
-  if (S.listBusy) return;
-  S.listBusy = true;
+  if (S.listBusy) { S.listAgain = true; return; } // a tap during a poll is not lost
+  S.listBusy = true; S.listAgain = false;
   try {
-    const d = await api('/api/sessions');
-    S.sessions = d.sessions; S.current = d.current;
+    const d = await api(S.archive ? '/api/sessions?archive=1' : '/api/sessions');
+    offline(null);
+    S.archive = S.archive ? d.sessions.filter((s) => s.archived) : null;
+    S.sessions = d.sessions.filter((s) => !s.archived); S.current = d.current; S.archived = d.archived || 0; S.now = d.now; S.loaded = true;
     S.fish = d.fish === true;
     updatePanel($('setup-panel'), d.readiness, store);
-    $('hub-detail').textContent = d.orchestrator === false ? t('Disabled') : t('Voice and text');
+    $('hub-detail').textContent = d.orchestrator === false ? t('Disabled') : d.leader ? t('Answering now…') : t('Voice and text');
     updateNotice();
     showUpdate(d.update);
     if (!S.seen) { S.seen = Object.fromEntries(S.sessions.map((s) => [s.id, s.updatedAt || 0])); store.set('seen', S.seen); }
@@ -218,54 +239,90 @@ async function loadSessions() {
       if (S.prevRunning.has(s.id) && !s.running && !(S.chatOpen && sameSession(s, S.cur))) { toast(t('✓ Done: {title}', { title: s.title.slice(0, 40) })); haptic('ok'); }
     }
     S.prevRunning = nowRunning;
-    renderList(); renderStrip();
-  } catch (e) { if (S.authError) showAuthError(); } finally { S.listBusy = false; }
+    now.update(d); badge();
+    renderList(); renderStrip(); cacheList();
+  } catch (e) { if (S.authError) showAuthError(); else { offline(e); now.failed(loadSessions); } } finally { S.listBusy = false; if (S.listAgain) loadSessions(); }
 }
 
+function showTab(tab) {
+  S.tab = tab;
+  for (const name of ['now', 'sessions']) { $(`tab-${name}`).setAttribute('aria-selected', String(name === tab)); $(`${name}-view`).hidden = name !== tab; }
+  el.listScroll.scrollTop = 0;
+}
+for (const name of ['now', 'sessions']) $(`tab-${name}`).onclick = () => { haptic(); showTab(name); };
+
+const PER_PROJECT = 3;
+let listSig = '';
 function renderList() {
   const q = S.q.trim().toLowerCase();
   const match = (s) => !q || `${s.title} ${s.projectLabel} ${s.agentShort}`.toLowerCase().includes(q);
+  const pool = q && S.archive ? [...S.sessions, ...S.archive] : S.sessions;
   const counts = new Map();
   for (const s of S.sessions) { const c = counts.get(s.project) || { label: s.projectLabel, n: 0, live: 0 }; c.n++; c.live += s.running ? 1 : 0; counts.set(s.project, c); }
-  if (S.filter !== 'all' && !counts.has(S.filter)) S.filter = 'all';
+  if (S.filter !== 'all' && !counts.has(S.filter) && S.loaded && !S.archive?.some((s) => s.project === S.filter)) S.filter = 'all';
+  // The list is polled: it is rebuilt only when something on it has changed, so a tap or a scroll is never interrupted.
+  const sig = JSON.stringify([pool.map((s) => [s.id, s.title, s.updatedAt, s.running, s.action, s.account, isUnread(s)]), S.archive?.length, S.archived, S.filter, q, [...S.expanded], S.loaded, S.cur?.conv, S.chatOpen, Math.floor(Date.now() / 60000)]);
+  if (sig === listSig) return;
+  listSig = sig;
   const liveTotal = S.sessions.filter((s) => s.running).length;
+  el.chips.hidden = counts.size < 2 && S.filter === 'all';
   el.chips.replaceChildren(
     chip('all', t('All'), S.sessions.length, liveTotal),
     ...[...counts.entries()].sort((a, b) => b[1].live - a[1].live || b[1].n - a[1].n).map(([k, c]) => chip(k, c.label, c.n, c.live)),
   );
-  const live = S.sessions.filter((s) => s.running && match(s));
-  const rest = S.sessions.filter((s) => !s.running && match(s) && (S.filter === 'all' || s.project === S.filter));
+  const inFilter = (s) => S.filter === 'all' || s.project === S.filter;
+  const live = pool.filter((s) => s.running && match(s) && inFilter(s));
+  const rest = pool.filter((s) => !s.running && match(s) && inFilter(s));
   const frag = document.createDocumentFragment();
   if (live.length) {
     frag.append(h(`<div class="sec live"><span class="live-dot"></span>${t('Working now')} · ${live.length}</div>`));
     live.forEach((s) => frag.append(row(s)));
   }
-  let last = '';
-  rest.forEach((s) => {
-    const b = s.updatedAt ? bucket(s.updatedAt) : t('Earlier');
-    if (b !== last) { frag.append(h(`<div class="sec">${b}</div>`)); last = b; }
-    frag.append(row(s));
-  });
-  if (!live.length && !rest.length) frag.append(h(`<div class="empty-list">${S.sessions.length ? t('Nothing found') : t('No sessions yet.<br>Tap + to start.')}</div>`));
+  const groups = new Map();
+  for (const s of rest) groups.set(s.project, [...(groups.get(s.project) || []), s]);
+  for (const [project, list] of groups) {
+    const all = q || S.filter !== 'all' || S.expanded.has(project), shown = all ? list : list.slice(0, PER_PROJECT);
+    if (S.filter === 'all') frag.append(h(`<div class="sec">${escapeHtml(list[0].projectLabel)}</div>`));
+    shown.forEach((s) => frag.append(row(s)));
+    if (shown.length < list.length) {
+      const more = h(`<button class="more">${t('Show {n} more', { n: list.length - shown.length })}</button>`);
+      more.onclick = () => { haptic(); S.expanded.add(project); renderList(); };
+      frag.append(more);
+    }
+  }
+  if (!live.length && !rest.length) {
+    if (!S.loaded && !S.sessions.length) frag.append(h('<div class="list-skeleton"><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div></div>'));
+    else frag.append(h(`<div class="empty-list">${S.sessions.length || S.archived ? t('Nothing found') : t('No sessions yet.<br>Tap + to start.')}</div>`));
+  }
+  if (S.archive && !q) {
+    const old = S.archive.filter(inFilter);
+    if (old.length) frag.append(h(`<div class="sec">${t('Archive')} · ${old.length}</div>`));
+    let last = '';
+    old.forEach((s) => { const b = s.updatedAt ? bucket(s.updatedAt) : t('Earlier'); if (b !== last) { frag.append(h(`<div class="sec sub">${b}</div>`)); last = b; } frag.append(row(s)); });
+  } else if (S.archived && !q) {
+    const button = h(`<button class="more archive">${t('Archive')} · ${S.archived}</button>`);
+    button.onclick = () => { haptic(); button.disabled = true; openArchive(); };
+    frag.append(button);
+  }
   el.sessions.replaceChildren(frag);
 }
+async function openArchive() { S.archive ||= []; await loadSessions(); renderList(); }
 function chip(key, label, n, live) {
   const b = h(`<button class="pchip ${S.filter === key ? 'on' : ''}">${live ? '<span class="live-dot"></span>' : ''}${escapeHtml(label)} <span class="n">${n}</span></button>`);
   b.onclick = () => { haptic(); S.filter = key; renderList(); };
   return b;
 }
 function row(s) {
-  const act = s.running;
-  const sub = act ? `${escapeHtml(s.action || t('Working…'))}` : `${escapeHtml(s.projectLabel)} · ${escapeHtml(s.agentShort)}`;
-  const meta = act ? `<span style="color:var(--accent)" data-since="${s.runningSince}">${dur(Date.now() - s.runningSince)}</span>` : `<span>${rel(s.updatedAt)}</span>${isUnread(s) ? '<span class="unread"></span>' : ''}`;
+  const act = s.running, who = [s.projectLabel, s.agentShort, act && s.account].filter(Boolean).map(escapeHtml).join(' · ');
+  const meta = act ? `<span class="tick" data-since="${s.runningSince}">${dur(Date.now() - s.runningSince)}</span>` : `<span>${rel(s.updatedAt)}</span>${isUnread(s) ? '<span class="unread"></span>' : ''}`;
   const b = h(`<button class="srow ${act ? 'running' : ''} ${S.chatOpen && sameSession(s, S.cur) ? 'active' : ''}">
     <div class="pavatar" style="--h:${hue(s.project)}">${escapeHtml((s.projectLabel.replace(/[^\p{L}\p{N}]/gu, '')[0] || '•'))}</div>
-    <div class="sbody"><div class="stitle">${escapeHtml(s.title)}</div><div class="ssub ${act ? 'act' : ''}">${act ? `${escapeHtml(s.projectLabel)} · ${escapeHtml(s.agentShort)} · ` : ''}${sub}</div></div>
+    <div class="sbody"><div class="stitle">${escapeHtml(s.title)}</div><div class="ssub">${who}${s.private ? ' · 🔒' : ''}</div>${act ? `<div class="snote">${escapeHtml(s.action || t('Working…'))}</div>` : ''}</div>
     <div class="smeta">${meta}</div></button>`);
   b.onclick = () => { haptic(); openSession(s); };
   return b;
 }
-el.search.addEventListener('input', () => { S.q = el.search.value; renderList(); });
+el.search.addEventListener('input', () => { S.q = el.search.value; if (S.q.trim() && !S.archive && S.archived) openArchive(); renderList(); });
 
 function renderStrip() {
   const others = S.sessions.filter((s) => s.running && !(S.chatOpen && sameSession(s, S.cur)));
@@ -284,7 +341,7 @@ function showChat(on) {
   S.chatOpen = on;
   el.app.classList.toggle('chat-open', on);
   syncBackButton();
-  renderStrip();
+  renderStrip(); showCards();
 }
 function closeChat() {
   if (!S.chatOpen) return;
@@ -379,6 +436,7 @@ function applyChat(data) {
 }
 
 const chatTitle = () => {
+  if (S.cur?.conv && S.cur.title && S.cur.title !== t('New chat')) return S.cur.title; // the name from the list
   const first = S.entries.find((e) => e.role === 'user')?.text || S.pending[0]?.text;
   return (first ? first.replace(/\s+/g, ' ').slice(0, 60) : S.cur?.title) || t('New chat');
 };
@@ -671,6 +729,7 @@ el.scrim.onclick = closeSheet; $('sheet-close').onclick = closeSheet;
   });
 })();
 
+const confirmTap = (text) => new Promise((done) => { if (tg?.showConfirm && tg.isVersionAtLeast?.('6.2')) tg.showConfirm(text, done); else done(window.confirm(text)); });
 async function openNewChatSheet() {
   let snap = S.snap;
   try { snap = await api('/api/state'); S.snap = snap; } catch (e) { return toast(e.message); }
@@ -696,6 +755,8 @@ async function openNewChatSheet() {
       const toggle = h(`<button class="priv-toggle" aria-label="${escapeHtml(p.private ? t('Make public') : t('Make private'))}" title="${escapeHtml(p.private ? t('Make public') : t('Make private'))}">${p.private ? '🔓' : '🔒'}</button>`);
       toggle.onclick = async () => {
         haptic();
+        // Opening a private project to cloud agents is asked first: one stray tap must not do it.
+        if (p.private && !await confirmTap(t('Make “{project}” public? Cloud agents will be able to read it.', { project: p.label }))) return;
         try { S.snap = await api('/api/private', { project: p.key, private: !p.private }); closeSheet(); openNewChatSheet(); }
         catch (e) { toast(e.message); }
       };
@@ -706,8 +767,12 @@ async function openNewChatSheet() {
     body.append(g);
   });
 }
-let call;
-function openVoice(initial) {
+let call, voiceModule;
+// The console is the largest module: it is fetched after the first screen is on (or at the tap, whichever comes first).
+const loadVoice = () => voiceModule ||= import('./voice.js').catch((e) => { voiceModule = null; throw e; });
+async function openVoice(initial) {
+  let mountVoice;
+  try { ({ mountVoice } = await loadVoice()); } catch { return toast(t('No connection to the bot. Trying again…')); }
   openSheet(t('Voice call'), body => {
     if (call?.active) {
       call.restore(body);
@@ -801,12 +866,13 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) { lo
 setInterval(() => {
   if (document.hidden) return;
   if (S.chatOpen && isRunning()) updateThinking();
-  el.sessions.querySelectorAll('[data-since]').forEach((n) => { n.textContent = dur(Date.now() - Number(n.dataset.since)); });
+  el.listScroll.querySelectorAll('[data-since]').forEach((n) => { n.textContent = dur(Date.now() - Number(n.dataset.since)); });
 }, 1000);
 matchMedia('(min-width: 880px)').addEventListener('change', syncBackButton);
 
 /* ---------- boot ---------- */
 setupTelegram();
+showTab('now');
 if (!tg?.initData) { S.authError = true; showAuthError(); }
 else {
   // Telegram may pass the launch hint via signed initData, the fragment or the URL.
@@ -822,9 +888,12 @@ else {
   }).catch(() => {});   // 404: the assistant is off in this build
   if (channelLaunch) feed.open();
   if (voiceLaunch) openVoice('orchestrator');
+  const cached = store.get('orbit.list', null);
+  if (Array.isArray(cached)) S.sessions = cached.filter((s) => s?.id && s.project && s.title && s.projectLabel);
+  renderList();
   loadCards();
   loadSessions().then(async () => {
-    schedule();
+    schedule(); loadVoice().catch(() => {});
     if (!voiceLaunch && !S.sheet && wide() && S.current) {
       const s = S.sessions.find((x) => x.project === S.current.project && x.agent === S.current.agent && x.id === S.current.conv);
       if (s) openSession(s);

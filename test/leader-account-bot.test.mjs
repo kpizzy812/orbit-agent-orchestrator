@@ -8,7 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 process.env.ORBIT_LANG = 'en';
 
-test('the leader moves to a free Claude account instead of queueing the owner behind a limit', async (t) => {
+// Claude accounts exist only for the admin worker, which is root: any other user is a client with one login.
+const skip = process.getuid?.() !== 0;
+
+test('the leader moves to a free Claude account instead of queueing the owner behind a limit', { skip }, async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-leader-account-'));
   const dir = path.join(home, '.local/share/agy-bot');
   fs.mkdirSync(path.join(home, 'projects/app'), { recursive: true });

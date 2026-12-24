@@ -303,7 +303,7 @@ test('bot: the question and the permission arrive as buttons and the taps finish
   say('go', 1);
   const question = await card(/Which &lt;database&gt;\?/);
   say('/inbox', 2);
-  const inbox = await card(/Inbox/);
+  const inbox = await card(/Now/);
   assert.match(inbox.text, /Needs you: 1/);
   assert.match(inbox.text, /Which &lt;database&gt;\?/);
   tap(question, 'Postgres');

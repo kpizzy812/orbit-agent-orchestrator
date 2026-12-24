@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createMemory } from '../../src/orchestra/memory-core.mjs';
 
+process.env.ORBIT_LANG = 'en'; // the replies checked here are the English ones; only the card text is Russian
+
 function fixture(t, options) {
   const dir = mkdtempSync(join(tmpdir(), 'memory-recall-'));
   const m = createMemory(dir, options);

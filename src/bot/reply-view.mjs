@@ -1,0 +1,71 @@
+// How a finished reply looks in the chat. A short one is sent as it is. A long one starts with its essence in up to
+// three lines (plus the question to the owner, if there is one); the whole text stays in the same message, folded.
+// The lines are the agent's own words: nothing here is written or judged by the bot.
+import { t } from '../i18n.mjs';
+import { readReply } from './proof-card.mjs';
+import { humanDuration } from './status-view.mjs';
+
+export const REPLY_LIMITS = { chars: 1200, lines: 18, lead: 600, leadLines: 5, part: 11_000 };
+
+const SEPARATOR = /^\s*-{3,}\s*$/m;
+const full = (text) => text.split('\n').filter((line) => line.trim()).length;
+const isLong = (text) => text.length > REPLY_LIMITS.chars || full(text) > REPLY_LIMITS.lines;
+// Line starts and tags inside the quoted line must not turn into markup of our own.
+const inline = (line) => line.replace(/[\\*_`~[\]<>=|]/g, '\\$&');
+
+// Cuts before a paragraph and never inside a code block, so that every part is valid Markdown.
+function split(text, max) {
+  const parts = [];
+  let part = '', fence = '';
+  for (const line of text.split('\n')) {
+    if (part.length + line.length + 1 > max && part) {
+      parts.push(fence ? `${part}\n\`\`\`` : part);
+      part = fence;
+    }
+    let rest = line;
+    while (rest.length > max) { parts.push(part ? `${part}\n${rest.slice(0, max)}` : rest.slice(0, max)); part = ''; rest = rest.slice(max); }
+    part = part ? `${part}\n${rest}` : rest;
+    const mark = /^\s*```/.test(line);
+    if (mark) fence = fence ? '' : line.trim();
+  }
+  if (part.trim()) parts.push(part);
+  return parts;
+}
+
+const details = (body, i, total) => `<details><summary>${t('Full reply')}${total > 1 ? ` · ${i + 1}/${total}` : ''}</summary>\n\n${body.trim()}\n\n</details>`;
+
+// -> the Markdown messages to send, or null when the reply should go as it is.
+// lead: false leaves out the essence: the card that follows already shows it.
+export function foldReply(reply, { lead = true } = {}) {
+  const body = String(reply || '').trim();
+  if (!isLong(body) || /<\/?details\b/i.test(body)) return null;
+  const said = readReply(body);
+  let head = '', rest = body;
+  const at = body.search(SEPARATOR);
+  if (at > 0) {
+    // The agent wrote a short summary above a line, as asked: it stays as written and is not repeated below.
+    const own = body.slice(0, at).trim();
+    if (own.length >= 40 && own.length <= REPLY_LIMITS.lead && full(own) <= REPLY_LIMITS.leadLines && !own.includes('```')) {
+      head = own;
+      rest = body.slice(at).replace(SEPARATOR, '').trim();
+    }
+  }
+  if (!head) head = said.summary.map(inline).join('\n\n');
+  if (!lead) { head = ''; rest = body; }
+  else if (!head || !rest) return null;
+  else {
+    if (said.question && !head.includes(said.question) && !head.includes(inline(said.question))) head += `\n\n❓ ${inline(said.question)}`;
+    for (const need of said.needs) if (need !== said.question && !head.includes(need) && !head.includes(inline(need))) head += `\n\n👉 ${inline(need)}`;
+  }
+  const parts = split(rest, REPLY_LIMITS.part).map((text, i, all) => details(text, i, all.length));
+  return head ? [`${head}\n\n${parts[0]}`, ...parts.slice(1)] : parts;
+}
+
+// For a client or an API that has no folded blocks.
+export const unfold = (markdown) => markdown.replace(/<details><summary>([^<]*)<\/summary>\n*/g, '**$1**\n\n').replace(/\n*<\/details>/g, '');
+
+// The last line of a reply: where it comes from and how long it took. Token counts and ids are in /usage and in the history.
+export function replyFooter({ ok = true, tag, seconds, hint = '', undelivered = 0, alone = false }) {
+  return [`${ok ? '✅' : '⚠️'} ${alone ? `${ok ? t('Ready') : t('Ended with an error')} · ` : ''}${tag} · ${humanDuration(seconds)}`,
+    ...(undelivered ? [t('📎 Files not delivered: {n}', { n: undelivered })] : []), ...(hint ? [hint] : [])].join('\n');
+}

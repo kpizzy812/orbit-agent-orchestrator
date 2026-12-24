@@ -9,6 +9,8 @@ import { createVoiceKeyStore } from '../../src/voice/voice-keys.mjs';
 import { createVoiceSetup } from '../../src/voice/voice-setup.mjs';
 import { voiceHelpNote } from '../../src/voice/voice-help.mjs';
 
+delete process.env.ORBIT_LANG; // a forced language wins over withLocale
+
 const has = fs.existsSync(new URL('../../src/locales/ru/voice.mjs', import.meta.url));
 const test = has ? baseTest : baseTest.skip;
 

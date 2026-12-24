@@ -218,7 +218,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   // Report intake: at most two proposals per report, de-duplicated; never runnable without the owner.
   function intakeReport(project, answer, ref) {
     if (!on() || intake().reports === false || !visible(project)) return [];
-    return reportSignals(answer).map(x => store.ingest({ kind: 'report', project, title: x.text, brief: x.brief || `${x.kind}: ${x.text}`, ref }, visible));
+    return reportSignals(answer).map(x => store.ingest({ kind: 'report', project, title: x.text, brief: x.brief || x.text, about: x.kind, recommend: x.recommend, ref }, visible));
   }
   function complete(task, convId, ok, answer, critique) {
     const { backlogId, backlogRun, backlogBase, backlogBranch } = task.orchestra;
@@ -601,6 +601,13 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   return { titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
-    accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.update({ id, status: 'cancelled' }, visible, { owner: true }),
+    accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.dismiss(id, visible),
+    // What waits for the owner's word: his own items first, then proposals, newest first; the list is cleaned before it is shown.
+    proposals() {
+      store.tidy();
+      const order = x => (triageOf(x) === 'owner' ? 0 : x.about === 'decision' ? 1 : 2);
+      return structuredClone(store.read().items.filter(x => visible(x.project) && x.status === 'todo' && ['owner', 'proposed'].includes(triageOf(x)))
+        .sort((a, b) => order(a) - order(b) || b.createdAt - a.createdAt));
+    },
     configIssues: () => config()?.issues || [] };
 }

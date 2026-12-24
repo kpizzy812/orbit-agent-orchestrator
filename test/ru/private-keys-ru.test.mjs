@@ -8,6 +8,8 @@ import { withLocale } from '../../src/i18n.mjs';
 import { createVastKeyStore } from '../../src/private/vast-keys.mjs';
 import { createSecretInput } from '../../src/private/secret-input.mjs';
 
+delete process.env.ORBIT_LANG; // a forced language wins over withLocale
+
 const test = (...a) => (fs.existsSync(new URL('../../src/locales/ru/private.mjs', import.meta.url)) ? baseTest(...a) : baseTest.skip(...a));
 
 test('Russian locale renders Settings -> Vast & Hugging Face keys and all private.mjs keys exist', async (t) => {

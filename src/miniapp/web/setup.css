@@ -14,6 +14,11 @@
   background: var(--tg-theme-bg-color, #fff);
   color: var(--tg-theme-text-color, #19232d);
 }
+/* Telegram gives its own colours; the fallbacks follow the phone's theme. */
+.setup-page { color-scheme: light dark; }
+@media (prefers-color-scheme: dark) {
+  .setup-page { background: var(--tg-theme-bg-color, #091019); color: var(--tg-theme-text-color, #f2f6ff); --own-accent: #54e2ce; --own-on: #042320; }
+}
 .setup-page main { max-width: 36rem; margin: auto; padding: calc(12px + env(safe-area-inset-top)) 18px calc(16px + env(safe-area-inset-bottom)); }
 .setup-page h1 { font-size: 1.45rem; }
 .setup-page button {
@@ -23,11 +28,11 @@
   font: inherit;
   font-weight: 600;
   cursor: pointer;
-  color: var(--tg-theme-button-text-color, white);
-  background: var(--tg-theme-button-color, #00665c);
+  color: var(--tg-theme-button-text-color, var(--own-on, white));
+  background: var(--tg-theme-button-color, var(--own-accent, #00665c));
   border: none;
 }
-.setup-page .checklist button { background: transparent; color: var(--tg-theme-link-color, #00665c); border: 1px solid currentColor; }
+.setup-page .checklist button { background: transparent; color: var(--tg-theme-link-color, var(--own-accent, #00665c)); border: 1px solid currentColor; }
 .setup-page footer { display: flex; flex-wrap: wrap; gap: 8px; }
 .setup-page footer button { flex: 1 1 auto; }
 .setup-page button:disabled { opacity: .6; }
@@ -52,4 +57,4 @@
   margin-bottom: 10px;
 }
 .keys-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.keys-actions button.secondary { background: transparent; color: var(--tg-theme-link-color, #00665c); border: 1px solid currentColor; }
+.keys-actions button.secondary { background: transparent; color: var(--tg-theme-link-color, var(--own-accent, #00665c)); border: 1px solid currentColor; }

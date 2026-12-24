@@ -8,6 +8,8 @@ import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { createMemory } from '../../src/orchestra/memory-core.mjs';
 
+process.env.ORBIT_LANG = 'en'; // the replies checked here are the English ones; only the card text is Russian
+
 const DAY = 86400000;
 function fixture(t, extra = {}) {
   const clock = { at: Date.UTC(2026, 11, 1) };

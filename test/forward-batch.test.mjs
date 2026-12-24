@@ -56,10 +56,13 @@ test('audio transcriber prefers STT, then falls back, and never throws', async (
 test('worker transcribes a forwarded voice message into text for the agent', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-fwd-voice-'));
   const projects = path.join(home, 'projects');
-  const data = path.join(home, 'data');
+  // Root runs an admin worker on the given data folder; any other user is a client with its own.
+  const data = process.getuid?.() === 0 ? path.join(home, 'data') : path.join(home, '.local/share/agy-bot');
   const captured = path.join(home, 'prompts.jsonl');
   const fakeAgent = path.join(home, 'fake-agy.mjs');
-  fs.mkdirSync(projects); fs.mkdirSync(data);
+  fs.mkdirSync(path.join(projects, 'app'), { recursive: true }); fs.mkdirSync(data, { recursive: true });
+  // A client worker starts nothing until it has a project.
+  fs.writeFileSync(path.join(data, 'state.json'), JSON.stringify({ onboarding: { step: 'done' }, currentProject: 'app' }));
   fs.writeFileSync(fakeAgent, `#!/usr/bin/env node
 import fs from 'node:fs';
 const argv = process.argv.slice(2);

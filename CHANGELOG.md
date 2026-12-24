@@ -21,12 +21,20 @@ All notable changes to this project are documented here. The format follows [Kee
 - `npm run doctor` warns when Claude or Gemini would run without permission checks.
 
 ### Changed
+- A long reply starts with its essence in up to three lines and the question to you; the full text is folded in the same message. The line under a reply is only the project, the agent and the time (no tokens and no file receipts unless a file did not arrive), the history has one button instead of three, and the proof card no longer repeats a short reply standing right above it.
+- "The agent did not start" shows the last lines of the reason; the full error output goes to the service journal.
+- `📍 Now` (`/now`, `/inbox` still works) replaces the inbox in the bot and opens the Mini App: decisions with their buttons, running work with its Claude account, the queue with the reason of every wait, fresh results. Any row opens its chat with one tap.
+- Mini App sessions: readable names instead of "↪ orchestrator" and limit messages, groups by project with running work on top, old chats and repeats in an archive.
+- Mini App on a phone: both themes on every page (keys and first steps included), a selected tab that is visible in the dark theme, a "no connection" line and a retry button, the last list shown at once on opening, compressed files that are downloaded again only after an update, a confirmation before a project is made public.
 - Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
 
 ### Fixed
 - At the Claude limit: forwarded text stays marked as somebody else's words when its turn is replayed; a result delivered to the orchestrator is never given up after repeated limits; background commands that still use the CPU get up to `LIMIT_BG_MAX_MIN` minutes; a paused worker signal survives a change of the orchestrator's provider.
 - Large projects: a worktree is given up only when git makes no progress, is made one at a time and tried twice, and an unfinished one is cleaned up. A parallel task no longer waits behind a busy session because its copy took too long.
 - Claude limit: a worker result, a timer or a worker signal that reached the orchestrator at its limit was lost, and the owner got the raw CLI line. Now it goes on at a free account or waits for the reset. An approved operation is not repeated and says why, and a session no longer hangs for hours after the limit because of a background command (`LIMIT_BG_WAIT_MIN`).
+- Automatic chat names were sometimes taken from an error of the naming model ("You've hit your 5-hour limit"); such text is never used as a name, and names saved that way are ignored.
+- Proposals taken from reports are readable: a complete sentence with the project, the matter, a recommendation and *Take it* / *No* buttons (`💡 Proposals` in the orchestrator menu, the morning digest and the Mini App). Tails of headings and single words are dropped, wrapped lines are joined, repeats are glued into one row, a dismissed proposal is not offered again for 30 days, and rows saved by older versions are cleaned.
+- The test suite passes for an unprivileged user and whatever `ORBIT_LANG` is; `npm run test:ru` joined CI.
 - Buttons under a decision notice (confirm, reject, revoke, card) work after a restart and after a leader switch; a late press shows where the decision stands. A press on a closed approval card shows that card instead of "unavailable", and an outdated menu screen is replaced by a fresh one without running its action.
 - Changing the orchestrator's provider no longer cancels the tasks it has delegated: they resume after a restart, the heavy queue goes on and results reach the new leader. Switching the orchestrator off or moving it still revokes them, and approvals stay bound to the leader who asked (`docs/specs/leader-mandate.md`).
 - A delegated task that will not finish is reported to the leader as cancelled, with the reason, instead of disappearing.

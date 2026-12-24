@@ -62,4 +62,9 @@ export default {
   "Key removed from protected storage.": "Ключ удалён из защищённого хранилища.",
   "Invalid key format. Use a single line of 8–512 ASCII characters without spaces or slashes.": "Некорректный формат ключа. Нужна одна строка из 8–512 ASCII-символов без пробелов и слешей.",
   "Could not update protected storage.": "Не удалось обновить защищённое хранилище.",
+  '✓ Close': '✓ Закрыть',
+  '✅ Take it': '✅ Берём',
+  '✖️ No': '✖️ Не надо',
+  'Taken into work': 'Взято в работу',
+  'Closed': 'Закрыто',
 };

@@ -8,6 +8,8 @@
 <link rel="stylesheet" href="/app.css">
 <link rel="stylesheet" href="/setup.css">
 <link rel="stylesheet" href="/channel.css">
+<link rel="modulepreload" href="/app.js">
+<link rel="modulepreload" href="/i18n.js">
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
 </head>
 <body>
@@ -28,19 +30,25 @@
         <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
       </button>
     </header>
-    <button id="hub"><span class="hub-copy"><small data-i18n>Main console</small><strong data-i18n>Orchestrator</strong><span id="hub-detail" data-i18n>Voice and text</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
-    <button id="channel-card" hidden><span class="hub-copy"><small data-i18n>Channel</small><strong data-i18n>Post feed</strong><span id="channel-detail" data-i18n>Candidates for the channel</span></span><b id="channel-count" hidden></b><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     <div id="list-scroll">
+      <button id="hub"><span class="hub-copy"><small data-i18n>Main console</small><strong data-i18n>Orchestrator</strong><span id="hub-detail" data-i18n>Voice and text</span></span><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
+      <button id="channel-card" hidden><span class="hub-copy"><small data-i18n>Channel</small><strong data-i18n>Post feed</strong><span id="channel-detail" data-i18n>Candidates for the channel</span></span><b id="channel-count" hidden></b><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
       <a id="update-banner" hidden target="_blank" rel="noopener noreferrer"></a>
       <details hidden id="setup-panel">
         <summary data-i18n>Getting started</summary>
         <div class="checklist"></div>
       </details>
-      <div id="cards-list" class="acards" hidden></div>
-      <h1 data-i18n>Sessions</h1>
-      <div id="search-wrap"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg><input id="search" type="search" placeholder="Search chats and projects" data-i18n-attrs="placeholder" autocomplete="off"></div>
-      <div id="chips"></div>
-      <div id="sessions"></div>
+      <div id="offline" role="status" hidden></div>
+      <div id="tabs" role="tablist">
+        <button role="tab" id="tab-now" aria-controls="now-view"><span data-i18n>Now</span><b id="now-count" hidden></b></button>
+        <button role="tab" id="tab-sessions" aria-controls="sessions-view"><span data-i18n>Sessions</span></button>
+      </div>
+      <div id="now-view" role="tabpanel" aria-labelledby="tab-now"></div>
+      <div id="sessions-view" role="tabpanel" aria-labelledby="tab-sessions" hidden>
+        <div id="search-wrap"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/></svg><input id="search" type="search" placeholder="Search chats and projects" data-i18n-attrs="placeholder" autocomplete="off"></div>
+        <div id="chips"></div>
+        <div id="sessions"></div>
+      </div>
     </div>
   </section>
 
@@ -89,7 +97,7 @@
 <div id="scrim" hidden></div>
 <section id="sheet" role="dialog" aria-modal="true" hidden>
   <div id="grabber"></div>
-  <div id="sheet-head"><h2 id="sheet-title"></h2><button id="sheet-close" aria-label="Close" data-i18n-attrs="aria-label" data-i18n>Done</button></div>
+  <div id="sheet-head"><h2 id="sheet-title"></h2><button id="sheet-close" data-i18n>Close</button></div>
   <div id="sheet-body"></div>
 </section>
 <div id="toast" hidden></div>

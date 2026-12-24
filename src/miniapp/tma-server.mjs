@@ -1,7 +1,8 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
+import { gzip } from 'node:zlib';
+import { createHash, createHmac, timingSafeEqual, randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
 
 const MIME = {
@@ -12,6 +13,8 @@ const MIME = {
   '.png': 'image/png',
   '.json': 'application/json; charset=utf-8',
 };
+const TEXT = /^(?:text\/|application\/json|image\/svg)/;
+const packed = (req, type, size) => size > 1024 && TEXT.test(type) && /\bgzip\b/.test(String(req.headers['accept-encoding'] || ''));
 const MAX_AGE_SEC = 24 * 3600;
 const MAX_BODY = 64 * 1024;
 const MAX_UPLOAD = 20 * 1024 * 1024;
@@ -92,12 +95,14 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
 
   const json = (res, status, body) => {
     const data = JSON.stringify(body);
-    res.writeHead(status, {
-      'content-type': MIME['.json'],
-      'cache-control': 'no-store',
-      'content-length': Buffer.byteLength(data),
-    });
-    res.end(data);
+    const send = (out, extra = {}) => {
+      if (res.destroyed) return;
+      res.writeHead(status, { 'content-type': MIME['.json'], 'cache-control': 'no-store', 'content-length': Buffer.byteLength(out), ...extra });
+      res.end(out);
+    };
+    // Lists and transcripts are polled over a phone network. Nothing secret is mixed with attacker-chosen text in them.
+    if (status !== 200 || !packed(res.req, MIME['.json'], data.length)) return send(data);
+    gzip(data, { level: 4 }, (error, out) => (error ? send(data) : send(out, { 'content-encoding': 'gzip', vary: 'accept-encoding' })));
   };
 
   // One owner per server. No cookies or Telegram initData in an external browser.
@@ -243,7 +248,9 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         case 'GET /api/state':
           return json(res, 200, await api.snapshot());
         case 'GET /api/sessions':
-          return json(res, 200, await api.sessions());
+          return json(res, 200, await api.sessions({ archive: q.get('archive') === '1' }));
+        case 'POST /api/seen':
+          return json(res, 200, api.seen((await readBody(req)).id));
         case 'GET /api/branches':
           return json(res, 200, await api.branches(q.get('project')));
         case 'POST /api/branch':
@@ -327,14 +334,20 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         res.writeHead(404).end('Not found');
         return;
       }
-      res.writeHead(200, {
-        'content-type': MIME[path.extname(file)] || 'application/octet-stream',
-        'cache-control': 'private, no-store, max-age=0, must-revalidate',
+      // Pages are never stored (one of them takes keys). Scripts and styles are checked on every opening and sent again only when changed.
+      const type = MIME[path.extname(file)] || 'application/octet-stream';
+      const etag = `"${createHash('sha256').update(data).digest('base64url').slice(0, 27)}"`;
+      const headers = {
+        'content-type': type, etag, vary: 'accept-encoding',
+        'cache-control': type.startsWith('text/html') ? 'no-store' : 'private, no-cache, must-revalidate',
         'x-content-type-options': 'nosniff',
         'content-security-policy':
           "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org",
-      });
-      res.end(req.method === 'HEAD' ? undefined : data);
+      };
+      if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers).end(); return; }
+      const send = (body, extra) => { if (!res.destroyed) res.writeHead(200, { ...headers, ...extra }).end(req.method === 'HEAD' ? undefined : body); };
+      if (!packed(req, type, data.length)) return send(data);
+      gzip(data, (error, out) => (error ? send(data) : send(out, { 'content-encoding': 'gzip' })));
     });
   }
 

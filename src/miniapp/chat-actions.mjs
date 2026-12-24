@@ -83,3 +83,25 @@ export function approvalProvider({ approvals, decide, enabled = () => true }) {
     },
   };
 }
+
+// Proposals from reports: the same accept / dismiss as the Telegram buttons. Taking one makes a local backlog item
+// runnable; it never approves a push, a deploy or a message to people.
+export function proposalProvider({ list, accept, dismiss, describe, enabled = () => true }) {
+  function card(x) {
+    const p = describe(x);
+    const body = { kind: 'proposal', status: 'pending', title: p.label, fields: [{ label: t('Project'), value: clip(x.project, 80) }],
+      summary: p.title, detail: p.brief, advice: p.advice, error: '', expiresAt: null };
+    return { id: `proposal:${x.id}`, ...body, revision: sha([body.summary, body.detail, x.triage]),
+      buttons: x.triage === 'owner' ? [{ id: 'no', kind: 'decide', style: 'plain', label: t('✓ Close') }]
+        : [{ id: 'yes', kind: 'decide', style: 'primary', label: t('✅ Take it') }, { id: 'no', kind: 'decide', style: 'plain', label: t('✖️ No') }] };
+  }
+  return {
+    owns: id => typeof id === 'string' && id.startsWith('proposal:'),
+    cards: () => (enabled() ? list().slice(0, 20).map(card) : []),
+    async run(current, choice) {
+      const id = current.id.slice('proposal:'.length), yes = choice.id === 'yes';
+      try { (yes ? accept : dismiss)(id); } catch (error) { throw fail(409, error.message); }
+      return { ...current, status: yes ? 'approved' : 'rejected', title: yes ? t('Taken into work') : t('Closed'), advice: '', detail: '', buttons: [] };
+    },
+  };
+}

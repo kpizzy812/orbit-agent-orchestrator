@@ -55,6 +55,8 @@ async function bootRecoveredBot(t, { task, sttResult = { ok: true, text: 'Fix th
     },
   }));
   await fs.writeFile(envFile, '');
+  // A client worker (not root) takes speech keys only from its own voice.env, never from the server environment.
+  if (!admin) await fs.writeFile(path.join(data, 'voice.env'), 'STT_API_KEY=fixture-key\n', { mode: 0o600 });
   await fs.writeFile(claudeCli, `#!${process.execPath}
 const args = process.argv.slice(2);
 if (args.includes('models') || args.includes('--version')) process.exit(0);

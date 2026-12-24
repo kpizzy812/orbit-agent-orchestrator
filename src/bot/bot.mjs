@@ -80,23 +80,28 @@ import { createVastIdle, idleMinutes } from '../private/vast-idle.mjs';
 import { createVastCoordinator } from '../vast/vast-coordinator.mjs';
 import { withRetry } from './tg-retry.mjs';
 import { createScheduler } from './tg-scheduler.mjs';
-import { createInbox } from './inbox.mjs';
+import { createInbox, messageLink } from './inbox.mjs';
 import { createPromptDesk } from './prompt-card.mjs';
 import { promptArgs } from '../agents/cli-prompts.mjs';
 import { createRunEvidence } from '../agents/run-evidence.mjs';
 import { createProofCards, snapshot } from './proof-card.mjs';
+import { foldReply, replyFooter, unfold } from './reply-view.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
-import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
-import { tidySessions } from '../miniapp/session-list.mjs';
+import { proposalText } from '../orchestra/autonomy-view.mjs';
+import { approvalProvider, createChatActions, proposalProvider } from '../miniapp/chat-actions.mjs';
+import { archiveSessions, isRelayTitle, LIST_LIMITS } from '../miniapp/session-list.mjs';
+import { createSessionTitles, isNoiseTitle, readRequests } from '../miniapp/session-title.mjs';
+import { accountLines, waitingTasks } from './now.mjs';
+import { defaultMaxHeavy } from '../orchestra/heavy.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
-import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
+import { humanDuration, renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
@@ -1327,9 +1332,10 @@ async function speakInto(chatId, threadId, text, replyTo) {
   } finally { clearInterval(typing); }
 }
 
+// rawText: Markdown, or a list of ready messages (foldReply).
 async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '') {
   replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText) : replyMarkup;
-  const chunks = splitText(rawText.trim() || t('(empty reply)'), 12000);
+  const chunks = Array.isArray(rawText) ? rawText : splitText(rawText.trim() || t('(empty reply)'), 12000);
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
     const chunk = chunks[i];
@@ -1346,7 +1352,7 @@ async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined,
       });
       if (sent?.message_id) sentIds.push(sent.message_id);
     } catch {
-      const fallbackChunks = splitText(chunk, 3600);
+      const fallbackChunks = splitText(Array.isArray(rawText) ? unfold(chunk) : chunk, 3600);
       for (let j = 0; j < fallbackChunks.length; j++) {
         const part = fallbackChunks[j];
         const extra = {
@@ -1574,23 +1580,39 @@ function resolveReplyTaskOpts(msg, ctx) {
 // --- Inbox: one screen of what needs the owner, what runs and what is ready (inbox.mjs) ---
 // The CLI's own questions and permission requests as buttons (prompt-card.mjs).
 const promptDesk = createPromptDesk({ owner: OWNER_ID, tg, send: tgSend });
+// Session names (session-title.mjs). A name read from the log replaces the stored service text for good.
+const sessionTitles = createSessionTitles({ requests: (id) => readRequests(DATA_DIR, id), dateLabel: (at) => clockText(at, QUOTA_TZ) });
+function sessionName(item) {
+  const { title, derived } = sessionTitles.resolve(item);
+  if (derived && item.title !== title) { item.title = title; saveState(state); }
+  return title;
+}
+// What waits and why, for the "Now" screens of Telegram and the Mini App (now.mjs).
+const nowClock = (at) => clockText(at, QUOTA_TZ);
+const nowWaiting = () => waitingTasks({
+  orchestra: state.orchestra || {}, limits: sortEntries(waitingEntries(state)), queues, maxHeavy: defaultMaxHeavy(), clock: nowClock, accountOf: limitAccount,
+  visible: (key) => key === '_root' || listProjects().includes(key),
+  disk: [...startingJobs.values()].filter((j) => j.waitsForDisk).map((j) => ({ project: j.projectKey, agent: j.agentId, title: j.task?.displayTitle || j.task?.prompt, reason: j.latestAction, conv: j.task?.explicitConvId || null, chatId: j.chatId })),
+});
 const inbox = createInbox({
   prompts: () => promptDesk.list(),
   state, owner: OWNER_ID, save: () => saveState(state), label: (key) => getProjectLabel(key),
-  jobs: () => [...activeJobs.values(), ...startingJobs.values()].map((j) => ({
+  jobs: () => [...activeJobs.values(), ...[...startingJobs.values()].filter((j) => !j.waitsForDisk)].map((j) => ({
     jobKey: j.jobKey, convId: j.convId || j.task?.explicitConvId || null, projectKey: j.projectKey, agentId: j.agentId, chatId: j.chatId, threadId: j.threadId,
-    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', queued: (queues.get(j.jobKey) || []).length,
+    startedAt: j.startedAt, title: j.task?.displayTitle || '', action: j.latestAction || '', account: limitAccount(j.agentId, j.subscription), queued: (queues.get(j.jobKey) || []).length,
     leader: Boolean(j.task?.orchestra?.leader), hidden: Boolean(j.task?.orchestra?.heartbeat),
   })),
   approvals: () => (orchestra.enabled() ? orchestra.approvals.pending() : []),
   limits: () => waitingEntries(state),
+  waiting: () => nowWaiting().filter((x) => !['limit', 'turn'].includes(x.kind)),
   pauses: () => Object.values(quotaPauses(state)).filter((p) => p.status === 'waiting' && p.autoAt == null),
   resetText: (list) => { const at = list.map((e) => e.until).filter((x) => x > 0); return at.length ? formatOwnerReset(Math.min(...at), QUOTA_TZ) : ''; },
   // A topic is named by the owner; a private-chat session gets its (auto) title from the history.
   title: (x) => {
     if (x.leader || (x.convId && x.convId === state.orchestra?.convId)) return t('Orchestrator');
     const topic = isTopicCtx(x.threadId) ? state.contexts[makeCtxKey(x.chatId, x.threadId)]?.title : '';
-    return topic || (x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId)?.title) || x.title;
+    const known = x.convId && (state.history[`${x.projectKey}:${x.agentId}`] || []).find((c) => c.id === x.convId);
+    return topic || (known ? sessionName(known) : isNoiseTitle(x.title) ? '' : x.title);
   },
   alive: (x) => !isTopicCtx(x.threadId) || Boolean(state.contexts[makeCtxKey(x.chatId, x.threadId)]),
 });
@@ -2571,6 +2593,7 @@ async function waitForDiskRoom(task, starting, ownsStart) {
     if (drainingForRestart || !ownsStart()) return false;
     if (room.ok) { diskTold.clear(); return true; }
     starting.latestAction = diskLowText(room);
+    starting.waitsForDisk = true;
     if (!diskTold.has(chat)) {
       diskTold.add(chat);
       console.log(JSON.stringify({ event: 'worktree.disk_low', free: room.free, min: room.min, project: task.projectKey }));
@@ -3198,7 +3221,7 @@ function mainMenuPayload(ctx, isForumChat = false) {
   ];
 
   const waiting = inbox.badge(ctx.chatId);
-  keyboard.unshift([{ text: waiting ? t('📥 Inbox · needs you: {n}', { n: waiting }) : t('📥 Inbox'), callback_data: 'inbox' }]);
+  keyboard.unshift([{ text: waiting ? t('📍 Now · needs you: {n}', { n: waiting }) : t('📍 Now'), callback_data: 'inbox' }]);
   if (WORKER_MODE && !ADMIN_MODE) keyboard.push([{ text: '🔐 GitHub', callback_data: 'git:check' }]);
   if (TMA_URL && !ctx.isTopic && ctx.chatId === OWNER_ID) keyboard.unshift([{ text: t('✨ Open app'), web_app: { url: TMA_URL } }]);
 
@@ -3371,7 +3394,7 @@ function chatsMenuPayload(ctx) {
   for (const item of list) {
     const icon = item.id === activeId ? '✅ ' : (item.external ? '🖥 ' : '💬 ');
     const stepsTag = item.steps ? ` (${item.steps})` : '';
-    const label = `${icon}${(item.title || item.id.slice(0, 8)).slice(0, 34)}${stepsTag}`;
+    const label = `${icon}${sessionName(item).slice(0, 40)}${stepsTag}`;
     rows.push([{ text: label, callback_data: `conv:${item.id}` }]);
   }
 
@@ -4594,10 +4617,6 @@ async function runTaskBody(task) {
       return { inline_keyboard: [...rows, ...orchestra.buttons(ctx)] };
     }
     const historyPrefix = acc.convId && acc.convId.length <= 45 ? `histc:${acc.convId}:` : 'hist:';
-    rows.push([
-      { text: t('◀️ Earlier · 6'), callback_data: `${historyPrefix}1` },
-      { text: t('Newer · 6 ▶️'), callback_data: `${historyPrefix}0` },
-    ]);
     if (parallelInTopic && acc.convId && acc.convId.length <= 45) {
       rows.push([{ text: t('📖 Chat history'), callback_data: `${historyPrefix}0` }, { text: t('📝 Changes (diff)'), callback_data: 'diff' }]);
       rows.push([{ text: t('📌 Make primary'), callback_data: `pinconv:${acc.convId}` }]);
@@ -4627,7 +4646,8 @@ async function runTaskBody(task) {
       const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const header = liveHeader({ title: statusTitleText, project: formatTag(acc.convId), elapsedSec: elapsed });
       const shown = voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body;
-      const ids = await sendFormatted(chatId, threadId, `${header}\n\n${first ? transcriptPrefix : ''}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
+      const folded = foldReply(body), lead = `${header}\n\n${first ? transcriptPrefix : ''}`;
+      const ids = await sendFormatted(chatId, threadId, folded ? [lead + folded[0], ...folded.slice(1)] : `${lead}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
       if (!ids.length) return;
       liveTexts.push(body);
       if (acc.convId) recordMsgRoutes(chatId, ids, acc.convId, projectKey, agent.id, cwd, jobKey);
@@ -4856,7 +4876,7 @@ async function runTaskBody(task) {
   } else if (limitHold || handover) {
     // The owner gets one edited summary for all paused sessions instead of a message from each of them.
   } else if (wasStopped) {
-    const sent = await tgSend(chatId, threadId, t('⏹ [{tag}] Stopped ({totalSec}s).', { tag, totalSec }), {
+    const sent = await tgSend(chatId, threadId, t('⏹ Stopped · {tag} · {time}', { tag, time: humanDuration(totalSec) }), {
       ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
       reply_markup: footerMarkup,
     }).catch(() => null);
@@ -4869,10 +4889,12 @@ async function runTaskBody(task) {
     saveState(state);
     await tgSend(chatId, threadId, quotaMessage(pause, QUOTA_TZ), { reply_markup: quotaButtons(pause) }).catch(() => null);
   } else if (exitCode !== 0 && !acc.finalText && !acc.streamed.trim()) {
-    const errSnippet = redact(stderrBuf.trim()).slice(-800) || t('Exit code: {exitCode}', { exitCode });
+    // The reason is in the last lines; the whole output goes to the journal.
+    if (stderrBuf.trim()) console.error(JSON.stringify({ event: 'agent.launch', agent: agent.id, exitCode, stderr: redact(stderrBuf.trim()).slice(-800) }));
+    const errSnippet = redact(stderrBuf.trim()).split('\n').filter((line) => line.trim() && !/^\s*at /.test(line)).slice(-3).join('\n').slice(-300) || t('Exit code: {exitCode}', { exitCode });
     const failure = WORKER_MODE && !ADMIN_MODE
       ? clientLaunchFailure(stderrBuf)
-      : t('❌ [{tag}] Launch error:\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
+      : t('❌ {tag}: the agent did not start.\n{errSnippet}\n\nIf an old chat is broken, press /new.', { tag, errSnippet });
     const sent = await tgSend(chatId, threadId, failure, {
       ...(replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}),
       reply_markup: footerMarkup,
@@ -4887,27 +4909,31 @@ async function runTaskBody(task) {
       appendLocalTranscript(DATA_DIR, acc.convId, 'assistant', body);
     }
     const statusIcon = exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? '⚠️' : '✅';
-    const tokTag = acc.usage?.total ? ` · ${fmtTokens(acc.usage.total)} tok` : '';
-    const replyHint = parallelInTopic && acc.convId ? t('\n↩️ Replying to this message will continue this chat') : '';
+    const replyHint = parallelInTopic && acc.convId ? t('↩️ Replying to this message will continue this chat') : '';
     // A long-lived /loop already sent its assistant messages. Send only the footer on exit,
     // except when the result contains new text that did not arrive in an assistant event.
     const finalText = acc.finalText.trim();
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
-    const footer = `${statusIcon} [${tag}] ${totalSec}s${tokTag}${replyHint}${fileReceipt ? `\n${fileReceipt}` : ''}`;
-    const full = alreadyDelivered
-      ? footer
-      : `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}\n\n${footer}`;
+    const footer = replyFooter({ ok: statusIcon === '✅', tag, seconds: totalSec, hint: replyHint, undelivered: artifacts ? artifacts.unconfirmed + artifacts.pending : 0, alone: alreadyDelivered });
+    const shown = `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}`;
+    const withFooter = () => {
+      const folded = foldReply(body);
+      if (!folded) return `${shown}\n\n${footer}`;
+      if (transcriptPrefix) folded[0] = `${transcriptPrefix}${folded[0]}`;
+      folded[folded.length - 1] += `\n\n${footer}`;
+      return folded;
+    };
     const quietReply = task.orchestra?.automatic && body === '[QUIET]';
     const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
-      delivered: alreadyDelivered || Boolean(transcriptPrefix), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: footer.slice(statusIcon.length).trim(),
+      delivered: alreadyDelivered || Boolean(transcriptPrefix), shownAbove: alreadyDelivered && !foldReply(body), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: replyFooter({ tag, seconds: totalSec }).slice(1).trim(),
       session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
     let sentIds = [];
     if (card) {
       // A reply that does not fit into the card goes first, as before; the card closes the task.
-      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, full.slice(0, -footer.length).trim(), undefined, replyToMsgId);
+      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, foldReply(body, { lead: false }) && !transcriptPrefix ? foldReply(body, { lead: false }) : shown, undefined, replyToMsgId);
       sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
         footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
-    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, full, footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
     if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
       convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
@@ -4934,7 +4960,7 @@ async function runTaskBody(task) {
     const retry = { ...task, id: taskSeq++, explicitConvId: null, freshRetry: true, resumeAfterRestart: false, quotaContinuation: false,
       prompt: freshThreadPrompt(task.prompt, tail) };
     saveState(state);
-    await tgSend(chatId, threadId, t('⚠️ [{tag}] The previous session could not be resumed. Continuing the task in a new session.', { tag }),
+    await tgSend(chatId, threadId, t('⚠️ {tag}: the previous session could not be resumed. Continuing the task in a new session.', { tag }),
       replyToMsgId ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {}).catch(() => null);
     persistJob(jobKey, retry);
     await runNextTask(retry);
@@ -6853,7 +6879,7 @@ async function handleMessage(msg) {
     return;
   }
 
-  if (cmd === '/inbox') {
+  if (cmd === '/inbox' || cmd === '/now') {
     const p = inbox.render(chatId);
     const sent = await tgSend(chatId, threadId, p.text, { parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: p.reply_markup });
     inbox.attach(chatId, sent?.message_id, p);
@@ -7144,6 +7170,8 @@ function tmaJobs() {
     title: String(j.task?.displayTitle || '').replace(/\s+/g, ' ').slice(0, 80),
     own: j.chatId === OWNER_ID && !(j.threadId > 0),
     jobId: j.jobId,
+    account: limitAccount(j.agentId, j.subscription),
+    delegated: Boolean(j.task?.orchestra?.automatic),
     canLive: Boolean(j.canInjectLive?.() && j.activeBgTaskIds?.size > 0),
   }));
 }
@@ -7163,6 +7191,7 @@ function tmaRunInfo(project, agent, conv) {
   return { running: true, runningSince: j.startedAt, action: j.action, queue };
 }
 
+// Every session with a readable name; `archived` marks what the list keeps folded (session-list.mjs).
 function tmaSessions() {
   const ctx = getCtx(OWNER_ID, 0);
   const out = new Map();
@@ -7171,7 +7200,7 @@ function tmaSessions() {
     if (!c?.id || out.has(c.id) || !visible.has(project) || c.id === state.orchestra.convId || state.orchestra.leaderIds?.includes(c.id)) return;
     out.set(c.id, {
       id: c.id, project, projectLabel: getProjectLabel(project), agent, agentShort: registry.get(agent)?.shortName || agent,
-      title: c.title || t('Chat'), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external, private: privacy.isPrivate(project),
+      title: sessionName(c), delegated: isRelayTitle(c.title), updatedAt: c.updatedAt || 0, steps: c.steps || 0, external, private: privacy.isPrivate(project),
     });
   };
   for (const [sk, list] of Object.entries(state.history || {})) {
@@ -7185,10 +7214,10 @@ function tmaSessions() {
     const hit = j.conv && [...out.values()].find((x) => x.id === j.conv);
     if (!hit && !j.conv) {
       out.set(`new:${j.jobId}`, { id: `new:${j.jobId}`, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
-        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('New chat'), updatedAt: j.startedAt, steps: 0, external: false });
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: isNoiseTitle(j.title) ? t('New chat') : j.title.replace(/^↪\s*/, ''), updatedAt: j.startedAt, steps: 0, external: false });
     } else if (!hit) {
       out.set(j.conv, { id: j.conv, project: j.project, projectLabel: getProjectLabel(j.project), agent: j.agent,
-        agentShort: registry.get(j.agent)?.shortName || j.agent, title: j.title || t('Chat'), updatedAt: j.startedAt, steps: 0, external: false });
+        agentShort: registry.get(j.agent)?.shortName || j.agent, title: sessionName({ id: j.conv, title: j.title, updatedAt: j.startedAt }), updatedAt: j.startedAt, steps: 0, external: false });
     }
   }
   const jobs = tmaJobs();
@@ -7196,12 +7225,30 @@ function tmaSessions() {
     const job = jobs.find((j) => j.project === it.project && j.agent === it.agent && (it.id.startsWith('new:') ? `new:${j.jobId}` === it.id : j.conv === it.id));
     return {
       ...it,
-      running: Boolean(job), runningSince: job?.startedAt || 0, action: job?.action || '',
+      running: Boolean(job), runningSince: job?.startedAt || 0, action: job?.action || '', ...(job ? { account: job.account, delegated: job.delegated } : {}),
       active: it.id === ctx.convId && it.project === ctx.projectKey && it.agent === ctx.agentId,
     };
   });
   list.sort((a, b) => (Number(b.running) - Number(a.running)) || (b.running ? b.runningSince - a.runningSince : (b.updatedAt || 0) - (a.updatedAt || 0)));
-  return tidySessions(list).slice(0, 200);
+  return archiveSessions(list).slice(0, LIST_LIMITS.max);
+}
+
+// What waits for the owner outside the approval cards, what waits in a queue, what is ready, and the accounts.
+function tmaNow(sessions) {
+  const v = inbox.view(OWNER_ID), label = (key) => getProjectLabel(key), short = (id) => registry.get(id)?.shortName || id;
+  const find = (conv) => (conv ? sessions.find((s) => s.id === conv) : null);
+  const row = (r, extra) => ({ id: r.id ?? null, conv: r.convId || null, project: r.projectKey, projectLabel: label(r.projectKey), agent: r.agentId, agentShort: short(r.agentId),
+    title: find(r.convId)?.title || (isNoiseTitle(r.title) ? t('Task') : r.title), at: r.at, link: messageLink(r), ...extra });
+  return {
+    questions: [
+      ...v.prompts.map((p) => row({ ...p, id: null }, { kind: 'prompt', text: String(p.text || '').slice(0, 300) })),
+      ...v.pauses.map((p) => row({ ...p, id: null }, { kind: 'pause', text: t('The limit is reached. Press "Continue" in the chat of this session') })),
+      ...v.attention.slice(0, 12).map((r) => row(r, { kind: r.kind, text: r.question || r.preview.slice(0, 300) })),
+    ],
+    results: v.results.slice(0, 8).map((r) => row(r, { kind: 'result', text: r.preview.slice(0, 160) })),
+    waiting: nowWaiting().slice(0, 30).map((x) => ({ ...x, projectLabel: label(x.project), agentShort: short(x.agent) })),
+    accounts: claudePool.multi ? accountLines({ accounts: claudePool.snapshot(), usageFor: (id) => usageFor(state, id), clock: nowClock }) : [],
+  };
 }
 
 const voiceStream = createVoiceStream();
@@ -7291,7 +7338,9 @@ if (live) process.once('exit', () => live.close());
 
 // Interactive chat buttons of the Mini App: one registry, the approval provider decides through the same path as Telegram.
 const chatActions = createChatActions({ providers: [approvalProvider({
-  approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() })] });
+  approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() }),
+proposalProvider({ list: () => orchestra.autonomy.proposals(), accept: id => orchestra.autonomy.accept(id), dismiss: id => orchestra.autonomy.dismiss(id),
+  describe: proposalText, enabled: () => orchestra.enabled() })] });
 const tmaApi = {
   actions: chatActions,
   channel,
@@ -7377,10 +7426,15 @@ const tmaApi = {
       queued: getQueue(getJobKey(ctx)).length,
     };
   },
-  sessions() {
+  // The list without the archive (its size only), plus everything the "Now" screen shows: one request per refresh.
+  sessions({ archive = false } = {}) {
     const ctx = getCtx(OWNER_ID, 0);
-    return { readiness:setupStatus(), sessions: tmaSessions(), fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), update: updateChecker.banner(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
+    const all = tmaSessions(), leader = activeJobs.get(LEADER_KEY);
+    return { readiness:setupStatus(), sessions: archive ? all : all.filter(s => !s.archived), archived: all.filter(s => s.archived).length, now: tmaNow(all),
+      leader: leader ? { since: leader.startedAt } : null, fish:Boolean(fish), fishStreet:Boolean(fish && validFishVoiceId(ENV.FISH_STREET_VOICE_ID?.trim())), orchestrator:orchestra.enabled(), update: updateChecker.banner(), current: { project: ctx.projectKey, agent: ctx.agentId, conv: ctx.convId } };
   },
+  // The owner has opened a finished result: it no longer waits on the "Now" screen.
+  seen(id) { return { ok: inbox.get(Number(id))?.kind === 'result' && inbox.done(Number(id)) }; },
   chats(projectKey, agentId) {
     const ctx = getCtx(OWNER_ID, 0);
     const project = projectKey && (projectKey === '_root' || listProjects().includes(projectKey)) ? projectKey : ctx.projectKey;
@@ -7567,7 +7621,7 @@ async function setupCommands() {
       commands: [
         { command: 'setup', description: t('First steps and setup in a private chat') },
         { command: 'menu', description: t('Main menu (project, agent, model)') },
-        { command: 'inbox', description: t('Inbox: what needs you, what runs, what is ready') },
+        { command: 'now', description: t('Now: what needs you, what runs, what waits') },
         { command: 'jarvis', description: t('Siri and the action button (private chat only)') },
         { command: 'orchestrator', description: t('Orchestrator: on / off / timers / peers') },
         { command: 'o', description: t('Ask the orchestrator') },

@@ -9,6 +9,9 @@ import { appendLocalTranscript } from '../src/bot/history.mjs';
 
 process.env.ORBIT_LANG = 'en';
 
+// Claude accounts exist only for the admin worker, which is root: any other user is a client with one login.
+const skip = process.getuid?.() !== 0;
+
 const task = (home, id, jobKey, convId, prompt) => ({ id, jobKey, chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), explicitConvId: convId, prompt, displayTitle: prompt });
 
 async function boot(t, seed, env = {}) {
@@ -68,7 +71,7 @@ process.exit(off ? 1 : 0);
   return { runs, sent, waitFor, read: () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')) };
 }
 
-test('a disabled Claude account runs nothing after a restart: waiting work is dropped, running work moves over', async (t) => {
+test('a disabled Claude account runs nothing after a restart: waiting work is dropped, running work moves over', { skip }, async (t) => {
   // What a restart finds: one task parked for the reset of the account that is now disabled, one that was running on it.
   const { runs, sent, waitFor, read } = await boot(t, ({ home }) => {
     const until = Date.now() + 3600_000;
@@ -86,7 +89,7 @@ test('a disabled Claude account runs nothing after a restart: waiting work is dr
   assert.equal(read().claudePool.pins['conv-parked'], 'second', 'the session itself is not touched');
 });
 
-test('a finished session of a disabled account, resumed by hand, continues on the main one with a note, and stays there', async (t) => {
+test('a finished session of a disabled account, resumed by hand, continues on the main one with a note, and stays there', { skip }, async (t) => {
   const { runs, sent, waitFor, read } = await boot(t, ({ home, dir }) => {
     appendLocalTranscript(dir, 'conv-old', 'user', 'remember the green window');
     return { jobs: { chat: { queued: [task(home, 1, 'chat', 'conv-old', 'first follow-up'), task(home, 2, 'chat', 'conv-old', 'second follow-up')] } },

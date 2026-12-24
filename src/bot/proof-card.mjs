@@ -152,6 +152,22 @@ const plain = (line) => line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/(?
 const UNCHECKED = /^(?:(?:what (?:is|was) )?not (?:yet )?(?:checked|verified|tested)|unverified|untested)\b/i;
 const NEEDED = /^(?:needs? (?:from )?you|(?:needed |required )?from you|your (?:decision|action)|(?:what )?(?:i|is) needs? from you|decision needed)\b/i;
 
+// A risk, a failure or a request for consent anywhere in a long reply: it must not stay folded out of sight.
+const ALERT = /\b(?:risks?|warning|careful|caution|fail(?:s|ed|ure|ures|ing)?|errors?|broken|not (?:fixed|done|working)|could not|couldn't|cannot|can't|blocked|approv(?:e|al)|confirm(?:ation)?|permission|data loss)\b/i;
+const CALM = /\b(?:no|without|zero|0) (?:errors?|risks?|failures?|warnings?)\b|\b(?:errors?|failures?|fail(?:ed)?): ?0\b|(?:passed|tests?)\W+0 fail|^0 fail/i;
+
+function alertLines(lines, taken) {
+  const local = data('proof.alert', ALERT), calm = data('proof.calm', CALM), out = [];
+  const hit = (text) => (ALERT.test(text) || local.test(text)) && !CALM.test(text) && !calm.test(text);
+  for (let i = 0; i < lines.length; i++) {
+    if (!hit(lines[i].text)) continue;
+    // A heading such as "Risks" only names what follows it.
+    const found = lines[i].heading ? lines.slice(i + 1, i + 3).filter((l) => !l.heading) : [lines[i]];
+    for (const line of found) if (!taken.has(clip(line.text, 220)) && !taken.has(clip(line.text, 300))) out.push(clip(line.text, 220));
+  }
+  return [...new Set(out)];
+}
+
 function section(lines, english, local) {
   const out = [];
   for (let i = 0; i < lines.length; i++) {
@@ -182,7 +198,8 @@ export function readReply(reply) {
     summary.push(`${line.item ? '• ' : ''}${clip(line.text, PROOF_LIMITS.summary)}`);
     size += line.text.length;
   }
-  return { summary, question, unchecked, needs, links: new Set(body.match(/\bhttps?:\/\/[^\s)>\]"'`]+/g) || []).size };
+  const alerts = alertLines(all, new Set([...taken, ...summary.map((x) => x.replace(/^• /, ''))]));
+  return { summary, question, unchecked, needs, alerts, links: new Set(body.match(/\bhttps?:\/\/[^\s)>\]"'`]+/g) || []).size };
 }
 
 // ---------------------------------------------------------------- facts -> a verdict and the lines of the card
@@ -264,6 +281,7 @@ export function renderCard(verdict, { label = '', reply = '', footer = '', shown
   const head = [`${TITLE[status]()}${label ? ` · ${esc(clip(label, 40))}` : ''}`,
     // The short reply is already the message right above: it is not repeated here.
     ...(said.summary.length && !shownAbove ? ['', ...said.summary.map(esc), `<i>${t('in the agent\'s words')}</i>`] : []),
+    ...block(t('Watch out'), (said.alerts || []).map(esc), '⚠️ '),
     ...block(t('Facts'), facts), ...block(t('Not checked'), unchecked, '• '),
     ...block(t('From you'), needs.length ? needs : [t('Nothing')], '• ')].join('\n');
   const fold = (title, body) => `\n<blockquote expandable><b>${title}</b>\n${body}</blockquote>`;

@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { join, posix } from 'node:path';
 import { connectOrchestra } from '../src/orchestra/orchestra-bot.mjs';
+import { approvalProvider, createChatActions } from '../src/miniapp/chat-actions.mjs';
 import { placeVoiceTask, ownerTurn } from '../src/voice/voice-queue.mjs';
 import { voiceTarget } from '../src/voice/voice-turn.mjs';
 
@@ -841,4 +842,52 @@ test('a shift ended while the working copy of its task was being made starts not
   await api.autonomy.shift.settled();
   assert.equal(tasks.length,0);
   assert.equal(s.autonomy.items[0].status,'todo');
+});
+
+test('a decision made on the Mini App "Now" screen and the same button in the chat give one result, once', async t => {
+  for (const approve of [true, false]) {
+    const { api, cmd, tool, dm, tasks, s, hooks } = setup(t);
+    await cmd('on', dm);
+    let card; const edited = [], answers = [];
+    hooks.tgSend = async (_, __, text, extra) => { card = { text, ...extra }; return { message_id: 12 }; };
+    hooks.edit = (chat, msg, p) => edited.push(p.text);
+    const { id } = await tool(deployRequest);
+    const actions = createChatActions({ providers: [approvalProvider({ approvals: api.approvals, decide: (key, yes) => api.decideApproval(key, yes) })] });
+    const [shown] = actions.cards().cards;
+    const body = { card: shown.id, button: approve ? 'yes' : 'no', revision: shown.revision };
+    // A double tap: the second call arrives while the first is being carried out.
+    const [done, again] = await Promise.allSettled([actions.run(body), actions.run(body)]);
+    assert.equal(done.status, 'fulfilled');
+    assert.equal(again.status, 'rejected');
+    assert.equal(done.value.card.status, approve ? 'approved' : 'rejected');
+    assert.equal(tasks.length, approve ? 1 : 0);
+    assert.ok(edited.length, 'the Telegram card loses its buttons');
+    // The chat still shows the old buttons to a slow finger: both of them only report what was decided.
+    for (const button of card.reply_markup.inline_keyboard.flat().filter(b => /^orch:(yes|no):/.test(b.callback_data))) {
+      let view;
+      await api.callback(dm, button.callback_data, p => { view = p; }, owner, 12, note => answers.push(note));
+    }
+    assert.equal(tasks.length, approve ? 1 : 0);
+    assert.equal(s.approvals.find(a => a.id === id).status, approve ? 'approved' : 'rejected');
+    assert.ok(answers.length && answers.every(a => a === 'Already decided.'), String(answers));
+  }
+});
+
+test('an expired request: no live button on "Now", and the old chat button starts nothing', async t => {
+  let clock = Date.parse('2030-01-01T10:00:00Z');
+  const { api, cmd, tool, dm, tasks, s, hooks } = setup(t, undefined, undefined, () => clock);
+  await cmd('on', dm);
+  let card;
+  hooks.tgSend = async (_, __, text, extra) => { card = { text, ...extra }; return { message_id: 12 }; };
+  await tool(deployRequest);
+  const actions = createChatActions({ providers: [approvalProvider({ approvals: api.approvals, decide: (key, yes) => api.decideApproval(key, yes) })] });
+  const [shown] = actions.cards().cards;
+  clock += 25 * 3_600_000;
+  await assert.rejects(actions.run({ card: shown.id, button: 'yes', revision: shown.revision }), error => [400, 404, 409].includes(error.status));
+  assert.ok(actions.cards().cards.every(c => c.buttons.every(b => b.kind !== 'decide')));
+  let view;
+  const yes = card.reply_markup.inline_keyboard.flat().find(b => b.callback_data.startsWith('orch:yes:')).callback_data;
+  await api.callback(dm, yes, p => { view = p; }, owner, 12);
+  assert.equal(tasks.length, 0);
+  assert.equal(s.approvals[0].status, 'expired');
 });

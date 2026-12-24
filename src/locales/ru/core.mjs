@@ -1,5 +1,6 @@
 // Russian catalog for src/bot/* (except bot.mjs), src/agents, src/config, src/gateway and the setup/doctor/ops scripts. Private overlay.
 export default {
+  "⚠️ …and {n} more warnings in the full reply": "⚠️ …и ещё предупреждений в полном ответе: {n}",
   "🌙 Night shift until {until}. Sessions working: {working}": "🌙 Ночная смена до {until}. Работает сессий: {working}",
   // forward-batch
   'an unknown sender': 'неизвестного отправителя',

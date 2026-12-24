@@ -5,7 +5,15 @@ import { t } from '../i18n.mjs';
 import { readReply } from './proof-card.mjs';
 import { humanDuration } from './status-view.mjs';
 
-export const REPLY_LIMITS = { chars: 1200, lines: 18, lead: 600, leadLines: 5, part: 11_000 };
+export const REPLY_LIMITS = { chars: 1200, lines: 18, lead: 600, leadLines: 5, part: 11_000, alerts: 4 };
+
+// Up to a few of them outside the fold; the rest are counted, so that nothing looks fine only because it is out of sight.
+function alertBlock(alerts, head) {
+  const hidden = alerts.filter((line) => !head.includes(line) && !head.includes(inline(line)));
+  if (!hidden.length) return '';
+  const more = hidden.length - REPLY_LIMITS.alerts;
+  return `\n\n${hidden.slice(0, REPLY_LIMITS.alerts).map((line) => `⚠️ ${inline(line)}`).join('\n\n')}${more > 0 ? `\n\n${t('⚠️ …and {n} more warnings in the full reply', { n: more })}` : ''}`;
+}
 
 const SEPARATOR = /^\s*-{3,}\s*$/m;
 const full = (text) => text.split('\n').filter((line) => line.trim()).length;
@@ -51,18 +59,21 @@ export function foldReply(reply, { lead = true } = {}) {
     }
   }
   if (!head) head = said.summary.map(inline).join('\n\n');
+  // Without the essence the card shows it; a risk is named there as well (renderCard).
   if (!lead) { head = ''; rest = body; }
   else if (!head || !rest) return null;
   else {
     if (said.question && !head.includes(said.question) && !head.includes(inline(said.question))) head += `\n\n❓ ${inline(said.question)}`;
     for (const need of said.needs) if (need !== said.question && !head.includes(need) && !head.includes(inline(need))) head += `\n\n👉 ${inline(need)}`;
+    head += alertBlock(said.alerts, head);
   }
   const parts = split(rest, REPLY_LIMITS.part).map((text, i, all) => details(text, i, all.length));
   return head ? [`${head}\n\n${parts[0]}`, ...parts.slice(1)] : parts;
 }
 
 // For a client or an API that has no folded blocks.
-export const unfold = (markdown) => markdown.replace(/<details><summary>([^<]*)<\/summary>\n*/g, '**$1**\n\n').replace(/\n*<\/details>/g, '');
+// The escapes of the quoted lines above the fold mean something only to Rich Markdown: they are taken away too.
+export const unfold = (markdown) => markdown.replace(/^[\s\S]*?(?=<details>)/, (head) => head.replace(/\\([\\*_`~[\]<>=|])/g, '$1')).replace(/<details><summary>([^<]*)<\/summary>\n*/g, '**$1**\n\n').replace(/\n*<\/details>/g, '');
 
 // The last line of a reply: where it comes from and how long it took. Token counts and ids are in /usage and in the history.
 export function replyFooter({ ok = true, tag, seconds, hint = '', undelivered = 0, alone = false }) {

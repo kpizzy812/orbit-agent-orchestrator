@@ -67,3 +67,18 @@ test('the footer: no tokens and no seconds with fractions; files are named only 
   assert.equal(replyFooter({ ok: false, tag: 'shop · claude', seconds: 5, undelivered: 2 }), '⚠️ shop · claude · 5 sec\n📎 Files not delivered: 2');
   assert.equal(replyFooter({ tag: 'shop · claude', seconds: 5, alone: true }), '✅ Ready · shop · claude · 5 sec');
 });
+
+test('a question, a risk, an error or a request for consent in the middle of a long reply stays outside the fold', () => {
+  const report = `The import works.\n\n${filler(8)}\n\nThe old export failed with a timeout.\n\n## Risks\n- old rows may be written twice\n\nI need your approval before the migration.\n\n${filler(20)}`;
+  const [text] = foldReply(report);
+  const head = text.split('<details>')[0];
+  for (const needle of ['failed with a timeout', 'written twice', 'approval before the migration']) assert.ok(head.includes(needle), needle);
+});
+
+test('good news is not dressed up as a warning, and many warnings are counted', () => {
+  const calm = foldReply(`The import works.\n\n24 tests passed, 0 failed, no errors.\n\n${filler(30)}`)[0].split('<details>')[0];
+  assert.doesNotMatch(calm, /⚠️/);
+  const many = foldReply(`The import works.\n\n${filler(8)}\n\n${Array.from({ length: 7 }, (_, i) => `Step ${i} failed.`).join('\n\n')}\n\n${filler(8)}`)[0].split('<details>')[0];
+  assert.equal(many.split('⚠️').length - 1, 5);
+  assert.match(many, /and 3 more warnings/);
+});

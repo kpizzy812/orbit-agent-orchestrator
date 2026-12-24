@@ -21,6 +21,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `npm run doctor` warns when Claude or Gemini would run without permission checks.
 
 ### Changed
+- A risk, a failure or a request for consent in a long reply stays outside the fold (and in the proof card under *Watch out*), and "Now" says that a night shift is on and why it waits.
 - A long reply starts with its essence in up to three lines and the question to you; the full text is folded in the same message. The line under a reply is only the project, the agent and the time (no tokens and no file receipts unless a file did not arrive), the history has one button instead of three, and the proof card no longer repeats a short reply standing right above it.
 - "The agent did not start" shows the last lines of the reason; the full error output goes to the service journal.
 - `📍 Now` (`/now`, `/inbox` still works) replaces the inbox in the bot and opens the Mini App: decisions with their buttons, running work with its Claude account, the queue with the reason of every wait, fresh results. Any row opens its chat with one tap.

@@ -46,6 +46,33 @@ test('taking the permission back stops the reserve run and continues the task on
   await bot.waitFor(() => bot.read().orchestra.autonomy.items[0].status === 'blocked', 'the result arrives (the fake one has no evidence)');
 });
 
+test('the owner\'s own sessions are not the work of the shift: it still starts its task', async t => {
+  const bot = await boot(t, { slow: 'first' });
+  bot.say('an ordinary question');
+  await bot.waitFor(() => bot.on('first').length === 1, 'the owner\'s session works');
+  bot.say(`/orchestrator shift ${bot.clock(5)} 1`);
+  await bot.waitFor(() => bot.on('first').some(r => /Task alpha/.test(r.input)), 'the shift task starts next to it');
+  assert.equal(bot.read().orchestra.autonomy.items[0].status, 'running');
+});
+
+test('a delegated result handed over is not produced again when its message cannot be sent, also after a restart', async t => {
+  for (const refused of ['gone', 'hang']) {
+    let tried = 0;
+    const bot = await boot(t, { items: [], refuse: m => /^send/.test(m.method) && /answer from first/.test(JSON.stringify(m.payload)) ? (tried++, refused) : null });
+    // The worker runs in the project; the orchestrator, which later quotes the task, does not.
+    const work = () => bot.runs().filter(r => /[\\/]app([\\/]|$)/.test(r.cwd) && /Improve alpha locally/.test(r.input));
+    const call = { action: 'delegate', project: 'app', agent: 'claude', text: 'Improve alpha locally' };
+    bot.say(`/o CALL ${Buffer.from(JSON.stringify(call)).toString('base64')} END`);
+    await bot.waitFor(() => work().length === 1 && tried >= 2, 'the worker answered and its message was not sent');
+    await delay(1000);
+    if (refused === 'gone') assert.ok(!Object.values(bot.read().jobs).some(j => j.active?.orchestra?.replyTo === 'orchestrator'), 'the task is not left in work');
+    await bot.crash();
+    bot.again();
+    await delay(4000);
+    assert.equal(work().length, 1, `${refused}: the task ran once`);
+  }
+});
+
 test('a stranger can press nothing; the owner starts, sees and ends the shift with buttons and gets one summary', async t => {
   const bot = await boot(t, { items: [] });
   bot.say('/orchestrator');

@@ -31,15 +31,16 @@ export function accountRoom(account, now, limits) {
   const full = [five, week].filter(w => !w.slots);
   // Above the floor only on a known, lagging 5-hour window and a week that is not running ahead.
   const extra = five.room === 'behind' && week.room !== 'taper' && week.room !== 'none';
-  return { slots: extra ? five.slots : Math.min(five.slots, week.slots, limits.floor), extra,
+  return { slots: extra ? five.slots : Math.min(five.slots, week.slots, limits.floor), extra, taper: five.room === 'taper' || week.room === 'taper',
     until: full.length ? Math.max(...full.map(w => w.resetsAt || 0)) || null : null };
 }
 
-// accounts: [{ id, reserve, usage, limitedUntil, running }] in the order they are spent (the reserve, if allowed, last).
+// accounts: [{ id, reserve, usage, limitedUntil, running, total }] in the order they are spent (the reserve, if allowed,
+// last). `running` counts the sessions of the shift; close to a ceiling every session (`total`) counts, whoever started it.
 // -> { account, reserve } for the next start, or { wait, until } when every account is at its pace.
 export function nextSeat(accounts, { now, floor, max, working, lastStartAt = 0 }) {
   const rooms = accounts.map(a => ({ a, ...accountRoom(a, now, { floor, max }) }));
-  const free = rooms.find(r => r.a.running < r.slots);
+  const free = rooms.find(r => (r.taper ? r.a.total ?? r.a.running : r.a.running) < r.slots);
   const soonest = Math.min(...rooms.filter(r => !r.slots && r.until).map(r => r.until));
   const until = Number.isFinite(soonest) ? soonest : null;
   if (!free) return { wait: rooms.some(r => r.slots) ? 'pace' : 'limits', until };

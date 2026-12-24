@@ -5,7 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 
-export async function boot(t, { limited = '', slow = '', broken = '', items = ['alpha'], topic = 0 } = {}) {
+export async function boot(t, { limited = '', slow = '', broken = '', items = ['alpha'], topic = 0, refuse = null } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'e2e-shift-')), dir = path.join(home, 'data'), repo = path.join(home, 'projects/app');
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(dir, { recursive: true });
@@ -72,6 +72,9 @@ process.exit(off ? 1 : 0);
     child.stderr.on('data', c => { errors += c; });
     child.on('message', m => {
       if (m.type !== 'request') return;
+      const refused = refuse?.(m); // 'gone': the topic was deleted; 'hang': Telegram never answers
+      if (refused === 'hang') return;
+      if (refused === 'gone') return child.send({ type: 'response', id: m.id, result: { ok: false, error_code: 400, description: 'Bad Request: message thread not found' } });
       if (['sendMessage', 'sendRichMessage', 'editMessageText', 'sendPhoto'].includes(m.method)) sent.push(m.payload);
       child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: m.id } } });
     });

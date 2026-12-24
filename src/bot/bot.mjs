@@ -1828,9 +1828,13 @@ function shiftAccounts() {
   // Also the ones that are only starting or wait for the reset of their account: they will need its window.
   const parked = new Map(waitingEntries(state).map((e) => [e.jobKey, e.sub]));
   const seat = (key, task) => activeJobs.get(key)?.subscription || parked.get(key) || (task.orchestra?.preferReserve ? claudePool.reserveId() : task.orchestra?.paceAccount);
-  const seats = Object.entries(state.jobs || {}).filter(([, j]) => j.active?.agentId === 'claude' && !j.active.orchestra?.leader).map(([key, j]) => seat(key, j.active));
-  const running = (id) => seats.filter((x) => x === id).length;
-  const row = (id, reserve = false) => ({ id, reserve, usage: usageFor(state, claudePool.multi ? id : null) || usageFor(state, id), limitedUntil: claudePool.exhaustedUntil(id) || 0, running: running(id) });
+  const seats = Object.entries(state.jobs || {}).filter(([, j]) => j.active?.agentId === 'claude' && !j.active.orchestra?.leader)
+    .map(([key, j]) => ({ id: seat(key, j.active), shift: j.active.orchestra?.shift }));
+  const shift = state.orchestra?.shift?.id;
+  // `running` is what the shift itself runs on the account; `total` is everything that spends its window.
+  const row = (id, reserve = false) => { const here = seats.filter((x) => x.id === id);
+    return { id, reserve, usage: usageFor(state, claudePool.multi ? id : null) || usageFor(state, id), limitedUntil: claudePool.exhaustedUntil(id) || 0,
+      running: here.filter((x) => shift && x.shift === shift).length, total: here.length }; };
   const order = [...new Set([...claudePool.priority(), ...claudePool.enabled.map((s) => s.id)])].map((id) => row(id));
   return claudePool.grantUntil() - at >= GRANT_TAIL_MS ? [...order, row(claudePool.reserveId(), true)] : order;
 }
@@ -2386,6 +2390,12 @@ function skipUnstartedTask(jobKey) {
 }
 
 function recoverJobs() {
+  // A result already handed over is not produced a second time; what waited behind it goes on.
+  for (const [jobKey, saved] of Object.entries(state.jobs)) {
+    if (!saved.active?.reported || saved.steer) continue;
+    delete saved.active;
+    if (!saved.queued?.length) delete state.jobs[jobKey];
+  }
   const pending = Object.entries(state.jobs);
   state.restartLog = recordBoot(state.restartLog, state.jobs);
   for (const [jobKey, saved] of pending) {
@@ -4834,8 +4844,12 @@ async function runTaskBody(task) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
+    let handed = false;
     await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts, account: jobObj.subscription })
-      .catch(error => console.error('Orchestra completion:', error.message));
+      .then(() => { handed = true; }).catch(error => console.error('Orchestra completion:', error.message));
+    // The orchestrator has the result: from here a restart must not run the task again, whatever happens to its message.
+    const saved = state.jobs[jobKey]?.active;
+    if (handed && (meta?.backlogRun || meta?.replyTo === 'orchestrator') && saved?.id === task.id) { saved.reported = true; saveState(state); }
   }
   if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
   if (wasSteered && !wasStopped && nextSteerTask && replacesDelegated(task, nextSteerTask)) reportDropped([task], 'replaced');
@@ -4939,19 +4953,25 @@ async function runTaskBody(task) {
       return folded;
     };
     const quietReply = task.orchestra?.automatic && body === '[QUIET]';
-    const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
-      delivered: alreadyDelivered || Boolean(transcriptPrefix), shownAbove: alreadyDelivered && !foldReply(body), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: replyFooter({ tag, seconds: totalSec }).slice(1).trim(),
-      session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
-    let sentIds = [];
-    if (card) {
-      // A reply that does not fit into the card goes first, as before; the card closes the task.
-      if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, foldReply(body, { lead: false }) && !transcriptPrefix ? foldReply(body, { lead: false }) : shown, undefined, replyToMsgId);
-      sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
-        footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
-    } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    let sentIds = [], undelivered = false;
+    // A deleted topic or a refusal of Telegram must not leave the finished task "in work": it would be run again.
+    try {
+      const card = proof && !staleRetry && !quietReply ? await proofs.finish({ before: proof.before, run: proof.run.result(), ok: statusIcon === '✅', reply: cleaned,
+        delivered: alreadyDelivered || Boolean(transcriptPrefix), shownAbove: alreadyDelivered && !foldReply(body), receipts: fileReceipts, shared: Boolean(sibling || findOtherJobInSameCwd(jobKey, cwd)), label: getProjectLabel(projectKey), footer: replyFooter({ tag, seconds: totalSec }).slice(1).trim(),
+        session: { chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, jobKey, workdir: cwd } }) : null;
+      if (card) {
+        // A reply that does not fit into the card goes first, as before; the card closes the task.
+        if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, foldReply(body, { lead: false }) && !transcriptPrefix ? foldReply(body, { lead: false }) : shown, undefined, replyToMsgId);
+        sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
+          footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
+      } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+    } catch (error) {
+      undelivered = true;
+      console.error(JSON.stringify({ event: 'reply.undelivered', jobKey, error: redact(String(error?.message || error)).slice(0, 200) }));
+    }
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
-    if (sentIds.length && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
-      convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0], workdir: cwd, text: body });
+    if ((sentIds.length || undelivered) && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
+      convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0] || null, workdir: cwd, text: body });
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
     if (voiceTask && !privacy.isPrivateAgent(agent.id) && !privacy.sealed(projectKey) && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {

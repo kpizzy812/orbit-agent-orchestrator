@@ -84,7 +84,8 @@ process.exit(off ? 1 : 0);
   const crash = async () => { await new Promise(done => { child.once('exit', done); child.kill('SIGKILL'); }); killRuns(); };
   const again = () => { child = start(); listen(); };
   const lines = name => fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8').trim().split('\n').filter(Boolean) : [];
-  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').trim().split('\n').map(JSON.parse) : []);
+  // A run appends its line while the test reads: only the lines that are written whole count.
+  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []);
   function killRuns() { for (const { pid } of runs()) try { process.kill(pid, 'SIGKILL'); } catch {} }
   const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
   const waitFor = async (fn, what, ms = 25000) => {

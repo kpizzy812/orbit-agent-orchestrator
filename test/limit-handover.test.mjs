@@ -80,7 +80,7 @@ process.exit(0);
     if (['sendMessage', 'sendRichMessage', 'editMessageText'].includes(m.method)) sent.push(JSON.stringify(m.payload));
     child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: m.id } } });
   });
-  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').trim().split('\n').map(JSON.parse) : []);
+  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []);
   const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
   const waitFor = async (fn, ms = 20000) => {
     const end = Date.now() + ms;

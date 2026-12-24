@@ -75,7 +75,8 @@ process.exit(off ? 1 : 0);
     child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: m.id } } });
   });
   const sendText = (text, message_id) => child.send({ type: 'update', update: { message: { chat: { id: 123, type: 'private' }, from: { id: 123 }, text, message_id } } });
-  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').trim().split('\n').map(JSON.parse) : []);
+  // A run appends its line while the test reads: only the lines that are written whole count.
+  const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').split('\n').slice(0, -1).map(JSON.parse) : []);
   const waitFor = async (fn, ms = 20000) => {
     const end = Date.now() + ms;
     while (Date.now() < end) { if (fn()) return; await delay(40); }

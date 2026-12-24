@@ -1,12 +1,14 @@
 import { t } from '../i18n.mjs';
+import { shiftLines } from './shift-view.mjs';
 
 // Owner-facing text for autonomy: the morning digest, /orchestrator autonomy status, log, goals and proposals.
 // Pure functions over data returned by autonomy.mjs; HTML-escaped where the caller sends parse_mode HTML.
 export const escapeHtml = text => String(text ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-const one = (text, n = 140) => String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, n);
-const guardLabel = category => ({ deploy: t('deploy or publish'), money: t('money'), deletion: t('deletion'), credentials: t('credentials'), outreach: t('messages to people') })[category] || category;
-const reasonLabel = reason => ({ mismatch: t('evidence mismatch'), unverified: t('result not verified'), missing_run: t('session not found'),
-  dispatch_unconfirmed: t('queue did not confirm'), stale: t('branch changed'), rejected: t('rejected'), failed: t('failed') })[reason] || reason;
+export const one = (text, n = 140) => String(text ?? '').replace(/\s+/gu, ' ').trim().slice(0, n);
+export const guardLabel = category => ({ deploy: t('deploy or publish'), money: t('money'), deletion: t('deletion'), credentials: t('credentials'), outreach: t('messages to people') })[category] || category;
+export const reasonLabel = reason => ({ mismatch: t('evidence mismatch'), unverified: t('result not verified'), missing_run: t('session not found'),
+  dispatch_unconfirmed: t('queue did not confirm'), stale: t('branch changed'), rejected: t('rejected'), failed: t('failed'),
+  stuck: t('went silent twice, stopped'), start_failed: t('could not start'), stopped: t('stopped'), returned: t('back in the queue'), blocked: t('blocked') })[reason] || reason;
 
 // Keeps whole lines within a character budget (Telegram allows 4096 per message; the review rows need the rest).
 export function clampLines(lines, max) {
@@ -21,7 +23,8 @@ export function clampLines(lines, max) {
 }
 
 // HTML lines for the digest header of a review card (or a plain digest message without ready branches).
-export function digestLines(d) {
+export function digestLines(d, max) {
+  if (d.shift) return shiftLines(d.shift, max);
   const lines = [t('🌙 <b>Night {key}</b> · ORBIT runs: {runs}', { key: escapeHtml(d.key), runs: d.runs ?? 0 })];
   if (d.done?.length) {
     lines.push('', t('✅ <b>Done by ORBIT</b> ({count})', { count: d.counts?.done ?? d.done.length }));

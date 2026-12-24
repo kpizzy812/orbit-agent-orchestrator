@@ -12,7 +12,8 @@
 //                                             others are exhausted; the bot runs nothing on them: an old session continues
 //                                             as a new one elsewhere, work that waited for their reset is dropped
 //   CLAUDE_SUB_RESERVE=personal               optional: one manual-only account. The bot never picks it by itself; the owner
-//                                             sends one waiting task there, or switches the orchestrator / new tasks to it
+//                                             sends one waiting task there, switches the orchestrator / new tasks to it, or
+//                                             lets the night shift use it until a given time
 // <ID> is the id in upper case with "-" replaced by "_". An id with neither variable is the ambient login of the
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
@@ -22,6 +23,9 @@ const ID = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const DEFAULT_ID = 'default';
 const HOLD_MAX_MS = 7 * 24 * 3600 * 1000;
 const MAX_PINS = 2000;
+export const GRANT_MAX_MS = 24 * 3600 * 1000;
+const CLOCK_SLACK_MS = 60_000; // an ordinary correction of the server clock
+const SEEN_EVERY_MS = 5 * 60_000;
 const envKey = (id, suffix) => `CLAUDE_SUB_${id.toUpperCase().replace(/-/g, '_')}_${suffix}`;
 
 // Returns { subs, errors }. Messages carry variable names only, never values.
@@ -108,6 +112,7 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
   const gone = new Set(disabled);
   const off = new Set(held ? [...disabled, held] : disabled); // what the bot never picks by itself
   const enabled = list.filter(s => !off.has(s.id)); // the only accounts a new session may get
+  let clockSeen = 0; // the latest time seen while a permission was looked at
   const leases = new Map(); // lease -> sub id; in-flight processes (in memory only, they die with the bot)
   const store = () => {
     const state = getState();
@@ -188,6 +193,31 @@ export function createClaudePool({ subs, priority = [], disabled = [], reserve =
       if (!held) return false;
       const m = { ...store().manual, ...patch };
       if (m.leader || m.tasks) store().manual = m; else delete store().manual;
+      save();
+      return true;
+    },
+    // The owner's permission for night-shift tasks to use the reserve as well, until a moment (0: none). It names the
+    // account it was given for, is asked for at every start and ends by itself; the pool never extends or renews it.
+    grantUntil() {
+      const g = store().grant;
+      if (!g) return 0;
+      // The clock went back: how much of the time was used is unknown, so the permission is over for good.
+      const at = now();
+      if (at < Math.max(clockSeen, Number(g.at) || 0, Number(g.seen) || 0) - CLOCK_SLACK_MS) {
+        clockSeen = at;
+        delete store().grant;
+        save();
+        return 0;
+      }
+      clockSeen = Math.max(clockSeen, at);
+      if (at - Math.max(Number(g.seen) || 0, Number(g.at) || 0) >= SEEN_EVERY_MS) { g.seen = at; save(); } // also for the time after a crash
+      return held && g.account === held && Number.isSafeInteger(g.until) && g.until > now() && g.until - now() <= GRANT_MAX_MS ? g.until : 0;
+    },
+    setGrant(until) {
+      if (!held) return false;
+      if (until !== null && !(Number.isSafeInteger(until) && until > now() && until - now() <= GRANT_MAX_MS)) return false;
+      clockSeen = now();
+      if (until === null) delete store().grant; else store().grant = { account: held, until, at: now() };
       save();
       return true;
     },

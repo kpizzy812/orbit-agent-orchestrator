@@ -51,7 +51,7 @@ test('orchestra tools require both task credentials, including direct calls', as
 
 test('lists all actions and sends exactly the task token and orchestra payload', async t => {
   const actions = {
-    publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, account:{scope:'tasks',account:'reserve'}, approval:{}, scope:{}, metrics:{project:'repo'}, metrics_journal:{project:'repo',decisionId:2,offset:3}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
+    publish_post:{text:'# Preview',format:'markdown',mode:'preview'}, account:{scope:'tasks',account:'reserve'}, shift:{op:'start',until:'08:00',sessions:4,projects:['repo']}, approval:{}, scope:{}, metrics:{project:'repo'}, metrics_journal:{project:'repo',decisionId:2,offset:3}, sessions:{}, send:{target:'orchestrator', text:'Done', reply:false},
     delegate:{project:'repo', agent:'agy', text:'Review', effort:'high', approval:'Push branch'}, recall:{text:'Goals'}, suggest:{text:'Lesson'},
     schedule:{reason:'Check', minutes:1.5, repeatMinutes:10, event:'stalled', target:'s1'},
     timers:{}, report:{id:'r-1', page:2}, cancel_timer:{id:'timer'}, status:{target:'s1'}, stop:{target:'s1'},

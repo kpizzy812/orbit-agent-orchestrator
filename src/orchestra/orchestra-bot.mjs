@@ -10,7 +10,7 @@ import { deliverCard } from './approval-card.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
 import { join } from 'node:path';
-import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree } from '../agents/git-workspaces.mjs';
+import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree, worktreeList } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
 import { codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
@@ -21,6 +21,9 @@ import { sameSeat } from './leader-account.mjs';
 import { inForce } from './mandate.mjs';
 import { safeHtml } from '../bot/telegram-html.mjs';
 import { quotaHeldUntil } from '../bot/quota-pause.mjs';
+import { createShiftPage } from './shift-page.mjs';
+import { dropPictures, loadPicture } from './shift-pictures.mjs';
+import { waitingEntries } from '../bot/limit-queue.mjs';
 import { clampLines, digestLines, goalLines, logLines, proposalLines, statusLines } from './autonomy-view.mjs';
 
 let ownerResetLoader = null;
@@ -42,7 +45,11 @@ async function defaultFormatOwnerReset(epochMs) {
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000,
-  isolate = (base, project) => createTopicWorktree(base, null, project), restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  isolate = null, uploadPhoto = null, shiftHealth = undefined, restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  // A large project takes minutes to copy, and the leader must not wait for it (nor for the copies of other tasks before it):
+  // the task is accepted at once and makes its own worktree when it starts. Background and ticket runs need the folder first.
+  const laterWorktree = isolate ? () => false : base => worktreeList(base).length > 0;
+  isolate ||= (base, project) => createTopicWorktree(base, null, project);
   const memory = createMemory(dir);
   const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
   const scheduler = createScheduler(dir);
@@ -84,7 +91,32 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     delete(id) { delete callMap()[id]; },
     clear() { s.callSessions = {}; },
   };
-  const bus = createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, privacy, usage,
+  // What the night shift needs to know about the running sessions: how many work now (a session that waits for the reset
+  // of its limit does not), and the last sign of life of its own ones.
+  const shiftHost = {
+    load() {
+      const waiting = new Map(waitingEntries(state).map(e => [e.jobKey, e])), at = (now ?? Date.now)();
+      return {
+        working: Object.entries(state.jobs).filter(([key, { active }]) => active && !active.orchestra?.leader && !(waiting.get(key)?.until > at)).length,
+        runs: [...activeJobs.values()].filter(j => j.task?.orchestra?.backlogRun && !j.stopped && !j.finishing)
+          .map(j => ({ runId: j.task.orchestra.backlogRun, heardAt: j.heardAt ?? j.startedAt, pid: j.child?.pid, remote: Boolean(j.remote) })),
+      };
+    },
+    stopRun(runId) { for (const [key, j] of activeJobs) if (j.task?.orchestra?.backlogRun === runId) stopJob(key, false); },
+    closing: runId => [...activeJobs.values()].some(j => j.task?.orchestra?.backlogRun === runId),
+    ...(shiftHealth ? { hold: shiftHealth } : {}),
+    async pictures(x) {
+      for (const p of x.pictures) {
+        const bytes = uploadPhoto && loadPicture(dir, x.id, p.name);
+        if (bytes) await uploadPhoto({ chatId: s.chatId, threadId: s.threadId }, { name: p.name, bytes, photo: true, caption: `${p.project} · ${p.title}` })
+          .catch(error => log({ event: 'orchestra.shift.picture', error: safeReason(error) }));
+      }
+      dropPictures(dir, x.id);
+      x.pictures = [];
+      save();
+    },
+  };
+  const bus = createOrchestra({ shiftHost, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, privacy, usage,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
@@ -250,7 +282,16 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     return topicAt(s.chatId, made.threadId) || made;
   }
 
+  // A refusal before the queue accepted anything is marked: the task certainly does not run.
   async function submit(dest, text, meta) {
+    const entry = { queued: false };
+    try { return await submitTask(dest, text, meta, entry); }
+    catch (error) {
+      if (!entry.queued && error && typeof error === 'object') error.notQueued = true;
+      throw error;
+    }
+  }
+  async function submitTask(dest, text, meta, entry) {
     checkLocation(s.chatId, s.threadId);
     if (meta.deliveryId && Object.values(state.jobs).some(j => [j.active,...(j.queued || [])].some(t => t && current(t) && t.orchestra?.deliveryId === meta.deliveryId))) return { queued:true };
     const lane = meta.leader && meta.voice && meta.callId && !meta.meeting && !meta.automatic &&
@@ -282,7 +323,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     // operations bound to a concrete session id keep the queue; an approved delegate (no id) goes parallel.
     const boundApproval = meta.ownerApproval && dest.id && !dest.id.startsWith('new:');
     const parallel = meta.automatic && !meta.leader && !meta.continueSession && !boundApproval && jobBusy(key);
-    let target = dest.id, parallelSession = false, diskWait = null;
+    let target = dest.id, parallelSession = false, diskWait = null, later = false;
     if (meta.backlogRun) {
       if (!current({orchestra:meta}) || !bus.autonomy.on()) throw Error('Background work was paused or reconfigured.');
       const base = getProjectDir(dest.project);
@@ -292,7 +333,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
           throw Error('Backlog continuation needs an idle session in its own worktree.');
         }
       } else {
-        workdir = isolate(base, dest.project);
+        workdir = await isolate(base, dest.project);
         if (!workdir) throw Error('Backlog execution requires an isolated Git worktree.');
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       }
@@ -300,10 +341,12 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       if (!initial || !current({orchestra:meta}) || !bus.autonomy.on() || bus.approvals.holder(dest) || (dest.id && (jobBusy(key) || workspaceBusy(key, workdir)))) {
         throw Error('The backlog workspace is not available or its branch is not clean.');
       }
+      // The copy may take minutes: the owner may have ended the shift meanwhile.
+      if (meta.shift && !(bus.autonomy.shift.active() && bus.autonomy.shift.id() === meta.shift)) throw Error('The night shift is over.');
       meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
     } else if (meta.ticket) {
       // Ticket triage always runs in a fresh worktree: a fix lands on its own branch, never in the project folder.
-      workdir = isolate(getProjectDir(dest.project), dest.project);
+      workdir = await isolate(getProjectDir(dest.project), dest.project);
       if (!workdir) throw Error('Ticket triage requires an isolated Git worktree.');
       key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       conv = null;
@@ -315,37 +358,43 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       // The new task may run beside the busy one in its own git worktree.
       let isolated = null;
       if (parallel || (!conv && !dest.jobKey && !dest.ctx && !dest.workdir)) {
-        try { isolated = isolate(parallel ? getProjectDir(dest.project) : workdir, dest.project); }
-        catch (error) {
+        const source = parallel ? getProjectDir(dest.project) : workdir;
+        try {
+          later = laterWorktree(source);
+          const room = later ? workspaceRoom() : null;
+          if (room && !room.ok) diskWait = diskLowText(room);
+          if (!later) isolated = await isolate(source, dest.project);
+        } catch (error) {
           log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)});
           // No room for a new worktree: the task is accepted and creates its worktree itself once space is freed.
           if (error?.code === 'DISK_LOW') diskWait = error.message;
         }
       }
-      if (isolated || diskWait) {
+      if (isolated || diskWait || later) {
         workdir = isolated || (parallel ? getProjectDir(dest.project) : workdir);
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
         // A fresh session in its own folder, not a continuation of the busy one.
         conv = null;
         target = null;
         parallelSession = parallel;
-        log({event:'orchestra.worktree', project:dest.project, workdir, parallel});
+        log({event:'orchestra.worktree', project:dest.project, workdir, parallel, ...(later ? { later } : {})});
       } else if (!parallel || workspaceBusy(key, workdir)) {
         throw Object.assign(Error(t('The folder is busy with another agent. Wait for it to finish or pick a session in another worktree.')), {code:'WORKSPACE_BUSY'});
       }
       // Not a git project and the folder is free: keep the old behaviour and wait in the queue.
     }
+    entry.queued = true;
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
-      workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait ? { needsWorktree:true } : {}),
+      workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait || later ? { needsWorktree:true } : {}),
       orchestra:{ ...meta, target, delivery },
     });
     // Tell the leader the task went to a new parallel session, not the busy one it addressed.
     const waits = diskWait && result && !result.rejected;
     const out = !parallelSession && !waits ? result : { ...result, ...(parallelSession ? { newSession:true, parallel:true } : {}),
       ...(waits ? { queued:true, reason:'disk_space', note:t('{reason} The task is queued and will start by itself when space is freed.', { reason:diskWait }) } : {}) };
-    return meta.from === 'orchestrator' ? { ...out, delivery } : out;
+    return meta.from === 'orchestrator' ? { ...out, delivery, ...(meta.backlogBranch ? { branch:meta.backlogBranch } : {}) } : out;
   }
 
   function initLeader(meta, id) {
@@ -656,8 +705,8 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   async function notifyDigest(night) {
     if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
     const section = night.section ? digest.sectionView(night.section) : null;
-    const head = clampLines(digestLines(night), 3900 - (section ? section.text.length + 2 : 0)).join('\n');
-    const headButtons = [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]];
+    const head = clampLines(digestLines(night, 3800 - (section ? section.text.length + 2 : 0)), 3900 - (section ? section.text.length + 2 : 0)).join('\n');
+    const headButtons = night.shift ? [] : [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]];
     const sent = await tgSend(s.chatId, s.threadId, [head, section?.text].filter(Boolean).join('\n\n'),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: [...(section?.buttons || []), ...headButtons] } }).catch(() => null);
     if (sent?.message_id && section) await digest.bindSection(night.section, { chatId: s.chatId, threadId: s.threadId, messageId: sent.message_id, head, headButtons });
@@ -788,6 +837,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
     return [[{text:t('🧠 Orchestrator'),callback_data:'orch:open'}, ...(voice ? [voice] : [])]];
   }
 
+  const shiftPage = createShiftPage({ shift:bus.autonomy.shift, payload, projects:() => listProjects().filter(key => key !== '_root' && privacy.visibleTo({ viewerAgent:s.agent, project:key })) });
+
   function menu(ctx, forum = false) {
     const privateChat = ctx.chatId === owner;
     if (!validSource(ctx) || (!privateChat && ctx.chatId !== s.chatId && !(forum && !bus.enabled()))) {
@@ -802,6 +853,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (voice) rows.push([voice]);
       if (here(ctx) || privateChat) rows.push([{text:t('🔐 Approvals ({count})', { count: bus.approvals.pending().length }),callback_data:'orch:requests:0'}]);
       if (accountList().length) rows.push([button(t('🔑 Claude account'), 'accounts')]);
+      rows.push([button(t('🌙 Night shift'), 'shift')]);
       rows.push([button(t('🤖 Agent'), 'agents'), button(t('🎛 Model'), 'model'), button(t('🔗 Agent link'), 'peers')],
         [button(t('⏱ Timers'), 'timers', 0), button(t('📚 Topics'), 'topics', 0), button(t('🧠 Memory'), 'memory', 1)]);
     }
@@ -1006,7 +1058,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const reviewRows = a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
         Object.fromEntries(Object.entries(item).map(([key, value]) => [key, `<code>${html(value)}</code>`]))));
       // The digest shares one Telegram message (4096) with the exact review rows, which are never shortened.
-      if (a.digest) lines.push(...clampLines(digestLines(a.digest), Math.max(500, 3700 - reviewRows.join('\n').length - (morning ? morning.text.length + 2 : 0))), '');
+      const room = Math.max(500, 3700 - reviewRows.join('\n').length - (morning ? morning.text.length + 2 : 0));
+      if (a.digest) lines.push(...clampLines(digestLines(a.digest, room), room), '');
       lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'), ...reviewRows);
       if (morning) lines.push('', morning.text);
     }
@@ -1025,7 +1078,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
           rows.push(undecided.slice(i, i + 2).flatMap(k => [{text:`✅ ${k + 1}`,callback_data:`orch:ry:${a.id}:${k}`},{text:`❌ ${k + 1}`,callback_data:`orch:rn:${a.id}:${k}`}]));
         }
       }
-      if (batch && a.digest) rows.push([{text:t('⏸ Pause nights'),callback_data:'orch:np'}]);
+      if (batch && a.digest && !a.digest.shift) rows.push([{text:t('⏸ Pause nights'),callback_data:'orch:np'}]);
     }
     return payload(lines.join('\n'),rows);
   }
@@ -1236,6 +1289,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (action === 'stop') return show(t('Stop the leader, clear its queue and delete all timers? Executors will keep working.'),
       [[button(t('Yes, stop'), 'disable')]]);
     if (!connected()) return stale();
+    if (action.startsWith('shift')) {
+      if (actor !== owner) return false;
+      const view = shiftPage.press(button, action, value);
+      return view ? editOrSend(view) : stale();
+    }
     if (action === 'agents') return editOrSend(agentsPage(ctx));
     if (action === 'agent') {
       if (!agents().includes(value)) return stale();
@@ -1459,6 +1517,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
         }
         return send(status());
       }
+      if (action === 'shift') {
+        if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
+        return send(shiftPage.command(arg.split(/\s+/).slice(1)));
+      }
       if (action === 'autonomy') {
         if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
         const [, sub = 'status', ...rest] = arg.split(/\s+/);
@@ -1517,7 +1579,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
 /orchestrator timers | cancel ID | audit | memory list
 /orchestrator autonomy on|off|status|night|log|goals|proposals`, { status: status(), agents: agents().join('|') }) + '\n' +
         t('/orchestrator approvals | approvals digest | scope list | scope grant <kind> <project|*> [hours] | scope revoke <id|all>') + '\n' +
-        t('/orchestrator tickets [poll] | ticket <id> <new reply text>'));
+        t('/orchestrator tickets [poll] | ticket <id> <new reply text>') + '\n' +
+        t('/orchestrator shift HH:MM [sessions] [project,project] | off | both HH:MM | both off'));
     } catch (error) { return send(`⚠️ ${error.message}`); }
   }
   return { ...bus, tick, digest, workspaces: () => bus.autonomy.workspaces(), tickets, decideDigest, decideApproval, close: memory.close, launch, isLeader, menu, buttons, callback, configure, disable, autoEnable, prepare, command, initLeader, finish, endCall, notifyLimit, availableProviders, callSession:id => callSessions.get(id) || null, resumeId, forgetSession };

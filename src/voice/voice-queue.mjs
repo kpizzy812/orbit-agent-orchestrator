@@ -79,6 +79,7 @@ export function placeVoiceTask(queue, task, { onMerge } = {}) {
   if (folded.length) {
     task.prompt = [...folded.map(x => x.prompt), task.prompt].join('\n');
     if (task.displayTitle) task.displayTitle = task.prompt.slice(0, 100);
+    if (folded.some(x => x.foreign)) task.foreign = true; // forwarded text stays somebody else's words
     const first = folded.map(x => x.queuedAt).find(Number.isFinite);
     if (Number.isFinite(first)) task.queuedAt = first;
     const rcv = folded.map(x => x.orchestra.receivedAt).find(Number.isFinite);

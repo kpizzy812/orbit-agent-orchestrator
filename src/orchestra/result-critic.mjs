@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { realpath, stat } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { isPicture } from './shift-pictures.mjs';
 
 const exec = promisify(execFile);
 const oid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -154,6 +155,7 @@ async function inspect({ answer, cwd, baseline, receipts }) {
     return await inCommit(cwd, resolved, path, touched) ? 'commit' : null;
   }));
   const filesPresent = present.filter(Boolean).length;
+  const pictures = checked.filter((path, i) => present[i] === 'here' && isPicture(path)); // for the summary of a night shift
   if (checked.length && !filesPresent) issues.push('Claimed files are missing or outside the task workspace.');
   else if (filesPresent !== checked.length) notes.push(`${checked.length - filesPresent} claimed files were not found.`);
   if (present.some(x => x === 'root' || x === 'commit')) notes.push('Some files were found at the repository root or in the commit, not in the session folder.');
@@ -168,7 +170,7 @@ async function inspect({ answer, cwd, baseline, receipts }) {
   const hasEvidence = Boolean(claim.commit || checked.length || sent.length);
   const status = issues.length ? 'mismatch' : !hasEvidence ? 'no_artifacts' : notes.length ? 'noted' : 'verified';
   return { status, issues, notes, filesPresent, filesAccepted,
-    ...(resolved && resolved === head ? { commit: head } : {}), ...(elsewhere ? { elsewhere, claimedCommit: resolved } : {}), ...(branch ? { branch } : {}) };
+    ...(resolved && resolved === head ? { commit: head } : {}), ...(elsewhere ? { elsewhere, claimedCommit: resolved } : {}), ...(branch ? { branch } : {}), ...(pictures.length ? { pictures } : {}) };
 }
 
 export function criticNote(result) {

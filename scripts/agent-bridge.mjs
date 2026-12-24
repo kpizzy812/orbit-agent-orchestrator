@@ -74,6 +74,8 @@ const orchestraTools = [
   }, ['reason']),
   orchestraTool('account', 'Leader only, and only when the owner asks for it in his current message: switch the orchestrator dialog or his new tasks to the reserve Claude account, or back.',
     {scope:{type:'string',enum:['orchestrator','tasks']},account:{type:'string',enum:['reserve','primary']}}, ['scope','account']),
+  orchestraTool('shift', 'Leader only: the night shift. op start (until HH:MM, sessions = how many at least work at once, projects) keeps accepted backlog items running one after another until then; op accounts (until HH:MM or off) lets shift tasks also use the reserve Claude account; op stop; op status. start, accounts and stop only when the owner asks for it in the current message.',
+    {op:{type:'string',enum:['start','accounts','stop','status']},until:{type:'string',description:'HH:MM in the time zone of the installation, or off'},sessions:{type:'integer',minimum:1,maximum:6},projects:{type:'array',items:string}}, ['op']),
   orchestraTool('timers', 'List scheduled notifications.'),
   orchestraTool('cancel_timer', 'Cancel a scheduled notification by ID.', {id:string}),
   orchestraTool('status', 'Check the status of a session.', {target}),

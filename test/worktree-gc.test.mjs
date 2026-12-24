@@ -42,7 +42,7 @@ const inode = (file) => fs.statSync(file).ino;
 
 test('dependencies are hard-linked when the lock file matches; the main copy survives changes in the worktree', async (t) => {
   const { repo, modules } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const info = await prepareWorktree(repo, dir);
   assert.deepEqual([info.linked, info.install, info.tmp], [['.'], [], 'tmp']);
   const mine = path.join(dir, 'node_modules');
@@ -70,7 +70,7 @@ test('a different lock file or an incomplete main copy is not linked: the brief 
   write(path.join(repo, 'package-lock.json'), lock('2.0.0'));
   git(repo, 'commit', '-qam', 'bump');
   git(repo, 'checkout', '-q', 'main');
-  const newer = selectBranch(repo, null, 'demo', 'newer');
+  const newer = await selectBranch(repo, null, 'demo', 'newer');
   const info = await prepareWorktree(repo, newer);
   assert.deepEqual(info.linked, []);
   assert.deepEqual(info.install.map((x) => x.dir), ['.']);
@@ -78,12 +78,12 @@ test('a different lock file or an incomplete main copy is not linked: the brief 
   assert.equal(fs.existsSync(path.join(newer, 'node_modules')), false);
   // The lock file is the same, but node_modules of the main copy was installed from another one.
   write(path.join(modules, '.package-lock.json'), JSON.stringify({ packages: { 'node_modules/dep': { version: '0.9.0' } } }));
-  assert.deepEqual((await prepareWorktree(repo, createTopicWorktree(repo, null, 'demo'))).linked, []);
+  assert.deepEqual((await prepareWorktree(repo, await createTopicWorktree(repo, null, 'demo'))).linked, []);
 });
 
 test('the scratch folder is invisible to git and never blocks removal', async (t) => {
   const { repo } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   await prepareWorktree(repo, dir);
   write(path.join(dir, 'tmp/perf/profile.json'), 'x');
   assert.equal(status(dir), '');
@@ -96,14 +96,14 @@ test('the scratch folder is invisible to git and never blocks removal', async (t
   write(path.join(repo, 'tmp/keep.txt'), 'tracked');
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'tmp');
-  const other = createTopicWorktree(repo, null, 'demo');
+  const other = await createTopicWorktree(repo, null, 'demo');
   assert.equal((await prepareWorktree(repo, other)).tmp, '.orbit-tmp');
   assert.equal(status(other), '');
 });
 
 test('only a worktree without unsaved work is removed', async (t) => {
   const { repo } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const check = async () => { const r = await reclaimWorktree(repo, dir); assert.ok(fs.existsSync(dir) !== r.removed); return r; };
   write(path.join(dir, 'new.txt'), 'work');
   assert.match((await check()).reason, /uncommitted.*new\.txt/);
@@ -128,7 +128,7 @@ test('only a worktree without unsaved work is removed', async (t) => {
 
 test('a removed worktree comes back at the same path with its commits', async (t) => {
   const { repo } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   write(path.join(dir, 'result.txt'), 'done');
   git(dir, 'add', '-A');
   git(dir, 'commit', '-qm', 'result');
@@ -147,7 +147,7 @@ test('a removed worktree comes back at the same path with its commits', async (t
 
 test('a status check does not make an idle worktree look fresh', async (t) => {
   const { repo } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const index = path.join(read(path.join(dir, '.git')).match(/^gitdir:\s*(.+)$/m)[1], 'index');
   const old = new Date(Date.now() - 48 * 3600e3);
   fs.utimesSync(path.join(dir, 'package.json'), new Date(), new Date()); // stale stat data: plain `git status` would rewrite the index
@@ -166,13 +166,13 @@ test('little disk space: no new worktree from the bot, a restore or an agent', a
   assert.equal(diskRoom({ ...fake(11), env: { ORBIT_DISK_MIN_FREE_GB: '20' } }).ok, false);
   assert.equal(diskRoom({ ...fake(0), env: { ORBIT_DISK_MIN_FREE_GB: '0' } }).ok, true);
   assert.equal(diskRoom({ statfs: () => ({ bavail: 3, blocks: 20, bsize: 1024 ** 3 }), dir: home, env: {} }).ok, true); // a small disk
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const gone = await reclaimWorktree(repo, dir);
   process.env.ORBIT_DISK_MIN_FREE_GB = '99999';
   t.after(() => { process.env.ORBIT_DISK_MIN_FREE_GB = '0'; });
   const low = (e) => e.code === 'DISK_LOW' && /Low disk space/.test(e.message);
-  assert.throws(() => createTopicWorktree(repo, null, 'demo'), low);
-  assert.throws(() => selectBranch(repo, null, 'demo', gone.branch), low);
+  await assert.rejects(() => createTopicWorktree(repo, null, 'demo'), low);
+  await assert.rejects(() => selectBranch(repo, null, 'demo', gone.branch), low);
   await assert.rejects(restoreWorktree(repo, dir, gone), low);
   assert.equal(worktreeList(repo).length, 1);
   const root = process.env.ORBIT_WORKTREES_DIR;
@@ -189,7 +189,7 @@ test('a project may leave folders out of new worktrees; restore does the same an
   git(repo, 'add', '-A');
   git(repo, 'commit', '-qm', 'assets');
   write(path.join(repo, '.orbit-project.json'), JSON.stringify({ worktree: { sparseExclude: ['art/', 'public/models', '../x', '/', '*', '-n', '.git'] } }));
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const has = (file) => fs.existsSync(path.join(dir, file));
   assert.deepEqual(['art', 'public/models/m.glb', 'public/index.html', 'package.json'].map(has), [false, false, true, true]);
   assert.equal(status(dir), '');
@@ -210,7 +210,7 @@ test('a project may leave folders out of new worktrees; restore does the same an
 
 test('a missing worktree without a record is found by its folder name', async (t) => {
   const { repo, home } = setup(t);
-  const dir = createTopicWorktree(repo, null, 'demo');
+  const dir = await createTopicWorktree(repo, null, 'demo');
   const branch = git(dir, 'branch', '--show-current');
   assert.equal(reclaimedWorktree(repo, 'demo', dir), null); // still there
   await reclaimWorktree(repo, dir);

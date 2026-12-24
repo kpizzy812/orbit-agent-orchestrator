@@ -25,17 +25,17 @@ function setup(t) {
   return { home, repo, git };
 }
 
-test('worktrees live outside the projects dir', (t) => {
+test('worktrees live outside the projects dir', async (t) => {
   const { home, repo } = setup(t);
-  const dir = createTopicWorktree(repo, path.join(home, 'projects'), 'demo');
+  const dir = await createTopicWorktree(repo, path.join(home, 'projects'), 'demo');
   assert.ok(dir.startsWith(fs.realpathSync(worktreesRoot())));
   assert.equal(isLinkedWorktreeDir(dir), true);
   assert.equal(isLinkedWorktreeDir(repo), false);
 });
 
-test('regenerable ignored files (node_modules, build info) do not block removal, local data does', (t) => {
+test('regenerable ignored files (node_modules, build info) do not block removal, local data does', async (t) => {
   const { home, repo } = setup(t);
-  const dir = createTopicWorktree(repo, home, 'demo');
+  const dir = await createTopicWorktree(repo, home, 'demo');
   fs.mkdirSync(path.join(dir, 'node_modules', 'x'), { recursive: true });
   fs.writeFileSync(path.join(dir, 'node_modules', 'x', 'i.js'), 'x');
   fs.writeFileSync(path.join(dir, 'tsconfig.tsbuildinfo'), '{}');
@@ -49,10 +49,10 @@ test('regenerable ignored files (node_modules, build info) do not block removal,
 
 test('sweep removes idle unreferenced worktrees, keeps referenced, recent and dirty ones', async (t) => {
   const { home, repo, git } = setup(t);
-  const idle = createTopicWorktree(repo, home, 'demo');
-  const kept = createTopicWorktree(repo, home, 'demo');
-  const recent = createTopicWorktree(repo, home, 'demo');
-  const dirty = createTopicWorktree(repo, home, 'demo');
+  const idle = await createTopicWorktree(repo, home, 'demo');
+  const kept = await createTopicWorktree(repo, home, 'demo');
+  const recent = await createTopicWorktree(repo, home, 'demo');
+  const dirty = await createTopicWorktree(repo, home, 'demo');
   fs.writeFileSync(path.join(dirty, 'new.txt'), 'work\n');
   const old = new Date(Date.now() - 48 * 3600e3);
   for (const d of [idle, kept, dirty]) {

@@ -716,7 +716,7 @@ test('topic worktree removal preserves local files and removes only clean regist
   git(repo, 'add', '.gitignore', 'tracked.txt');
   git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'initial');
   useWorktreesRoot(t, path.join(home, 'wt'));
-  const dir = createTopicWorktree(repo, projects, 'demo');
+  const dir = await createTopicWorktree(repo, projects, 'demo');
   assert.ok(dir.startsWith(path.join(fs.realpathSync(home), 'wt')));
   assert.ok(worktreeList(repo).some((tree) => tree.dir === dir));
   fs.writeFileSync(path.join(dir, 'tracked.txt'), 'modified\n');

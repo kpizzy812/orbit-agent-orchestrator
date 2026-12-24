@@ -34,8 +34,8 @@ test('bot wiring: gate, hold in place, no per-session forwarding, one summary, s
   assert.match(src, /LIMIT_ON && agent\.id === 'claude' && limitParkable\(task\)/, 'new tasks wait instead of failing');
   assert.match(src, /claudePool\.limitFor\(\{ convId \}\)/);
   assert.match(src, /!wasSteered && !task\.orchestra\?\.superseded && !limitHold/, 'no orchestrator/memory result for a pause');
-  assert.match(src, /const outcome = limitHold \? null/, 'a pause is not recorded as a failure');
-  assert.match(src, /else if \(limitHold\) \{\s*\/\/ The owner gets one edited summary/, 'no per-session Telegram message');
+  assert.match(src, /const outcome = limitHold \|\| handover \? null/, 'a pause is not recorded as a failure');
+  assert.match(src, /else if \(limitHold \|\| handover\) \{\s*\/\/ The owner gets one edited summary/, 'no per-session Telegram message');
   assert.match(src, /activeJobs\.has\(jobKey\) \|\| startingJobs\.has\(jobKey\) \|\| limitHeld\.has\(jobKey\)/, 'a paused queue is busy, new tasks queue behind it');
   assert.match(src, /limitHeld\.has\(jobKey\)\) \{ \/\/ an explicit stop also ends a pause/, '/stop releases a pause');
   assert.match(src, /limitContinuePrompt\(\)/, 'the resume text');

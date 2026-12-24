@@ -96,7 +96,7 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
 import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
@@ -1773,6 +1773,42 @@ function manualAllows(task, convId) {
   return own && (!convId || claudePool.reservedFor(convId));
 }
 
+// Night shift: the owner may let its tasks use the reserve until a time he names (claudePool.setGrant, reachable only from his
+// button, command or own turn). The ordinary account still goes first: the reserve takes a task when that one is at its limit
+// or the pace of the shift has no room on it. Asked again at every start, so nothing outlives the permission.
+const GRANT_TAIL_MS = 15 * 60_000; // too little time left for a useful run
+function grantAllows(task, convId) {
+  const meta = task.orchestra;
+  if (!meta?.shift || meta.shift !== state.orchestra?.shift?.id || meta.leader || meta.ownerApproval || claudePool.grantUntil() - Date.now() < GRANT_TAIL_MS) return false;
+  return meta.preferReserve === true || claudePool.limitFor({ convId }).until > Date.now();
+}
+// The permission is over: runs it had put on the reserve stop there and go on with the ordinary account in the same folder.
+function returnGrantedRuns() {
+  if (claudePool.grantUntil()) return;
+  for (const job of activeJobs.values()) {
+    if (!job.task.byGrant || job.stopped || job.steered || job.finishing || job.handover) continue;
+    job.handover = true;
+    signalJob(job, 'SIGTERM');
+    setTimeout(() => signalJob(job, 'SIGKILL'), 5000).unref();
+  }
+}
+// What the pace of the shift looks at: the ordinary accounts in their order, then the reserve while it is allowed.
+function shiftAccounts() {
+  usageLogins.refresh();
+  if (hasCcSwitchRoute()) return null; // not a subscription: no windows to pace by
+  const at = Date.now();
+  // Also the ones that are only starting or wait for the reset of their account: they will need its window.
+  const parked = new Map(waitingEntries(state).map((e) => [e.jobKey, e.sub]));
+  const seat = (key, task) => activeJobs.get(key)?.subscription || parked.get(key) || (task.orchestra?.preferReserve ? claudePool.reserveId() : task.orchestra?.paceAccount);
+  const seats = Object.entries(state.jobs || {}).filter(([, j]) => j.active?.agentId === 'claude' && !j.active.orchestra?.leader).map(([key, j]) => seat(key, j.active));
+  const running = (id) => seats.filter((x) => x === id).length;
+  const row = (id, reserve = false) => ({ id, reserve, usage: usageFor(state, claudePool.multi ? id : null) || usageFor(state, id), limitedUntil: claudePool.exhaustedUntil(id) || 0, running: running(id) });
+  const order = [...new Set([...claudePool.priority(), ...claudePool.enabled.map((s) => s.id)])].map((id) => row(id));
+  return claudePool.grantUntil() - at >= GRANT_TAIL_MS ? [...order, row(claudePool.reserveId(), true)] : order;
+}
+const shiftGrant = { reserve: () => (hasCcSwitchRoute() ? null : claudePool.reserveId?.() || null), until: () => claudePool.grantUntil?.() || 0,
+  set(until) { const done = claudePool.setGrant(until); if (done && until === null) returnGrantedRuns(); else if (done) setTimeout(() => limitTick().catch((err) => console.error('Limit tick:', err.message)), 200).unref(); return done; } };
+
 function announceLeaderMove(from, to) {
   const s = state.orchestra;
   const text = claudePool.disabled(from)
@@ -1826,7 +1862,7 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -1889,6 +1925,7 @@ const privateUi = createPrivateUi({
   fallbackAgent: () => [DEFAULT_AGENT, ...registry.list().map(a => a.id)].find(id => !privacy.isPrivateAgent(id) && registry.getExact(id)?.resolvedBin) || null,
   idle: { remaining: () => vastIdle.remaining() },
 });
+setInterval(returnGrantedRuns, 1000).unref(); // to the second, also while a restart waits for the running tasks
 setInterval(() => {
   if (drainingForRestart || !orchestra.enabled()) return;
   const running = [...activeJobs.values()].filter(j => !j.task.orchestra?.leader)
@@ -2116,6 +2153,15 @@ async function limitTick() {
       if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey)) continue;
       releaseLimitHold(e.jobKey);
       runNextTask(task).catch((err) => console.error('Reserve move failed:', err));
+    }
+    // Shift tasks cut off by the limit go to the reserve while the owner allows it: one per tick, not all at once.
+    const spare = claudePool.reserveId?.();
+    const next = spare && !hasCcSwitchRoute() && !claudePool.exhaustedUntil(spare) && sortEntries(waitingEntries(state))
+      .find((e) => { const task = limitHeld.get(e.jobKey); return task?.agentId === 'claude' && !activeJobs.has(e.jobKey) && !startingJobs.has(e.jobKey) && grantAllows(task, e.convId); });
+    if (next) {
+      const task = limitHeld.get(next.jobKey);
+      releaseLimitHold(next.jobKey);
+      runNextTask(task).catch((err) => console.error('Shift run on the reserve failed:', err));
     }
     const out = await runLimitTick(state, {
       cfg: LIMIT_CFG, save: () => saveStateNow(), probe: probeLimit, resume: resumeLimited,
@@ -2403,6 +2449,13 @@ const DISK_POLL_MS = 5000;
 
 const managedWorktree = (dir) => { try { return dir.startsWith(fs.realpathSync(worktreesRoot()) + path.sep); } catch { return false; } };
 
+// The folder of a branch the owner picked. Git may need minutes for it: the chat must not switch if it has moved on meanwhile.
+async function openBranch(ctx, branch, createNew = false) {
+  const dir = await selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, branch, createNew);
+  if (getCtx(ctx.chatId, ctx.threadId).projectKey !== ctx.projectKey) throw new Error(t('⚠️ The project changed. Open /branch again.'));
+  return dir;
+}
+
 // Folders some running, waiting or paused work will come back to.
 function worktreesInUse() {
   const inUse = new Set([...(orchestra.workspaces?.() || []), ...remoteHosts.pendingDirs()]); // pending: work still on another host
@@ -2550,7 +2603,16 @@ async function taskWorkspace(task, base, starting, ownsStart) {
         delete state.reclaimedWorktrees?.[task.workdir];
         console.log(`Worktree restored: ${dir}`);
       } else {
-        task.workdir = createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey) || task.workdir;
+        const dir = await createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey, {
+          cancelled: () => !ownsStart() || drainingForRestart,
+          onProgress: (percent) => { starting.latestAction = t('Preparing a working copy: {percent}%', { percent }); },
+        });
+        if (!ownsStart() || (!dir && drainingForRestart)) { // stopped or restarting while git worked
+          if (dir) noteFinishedWorktree(task.projectKey, dir);
+          else if (ownsStart()) startingJobs.delete(task.jobKey); // state.jobs keeps the task
+          return null;
+        }
+        task.workdir = dir || task.workdir;
         delete task.needsWorktree;
       }
     } catch (err) { if (err.code === 'DISK_LOW') continue; throw err; }
@@ -2563,6 +2625,9 @@ async function taskWorkspace(task, base, starting, ownsStart) {
 }
 
 const sweepSafely = () => sweepManagedWorktrees().catch((err) => console.error('Worktree sweep failed:', err.message));
+// Copies a crash or a restart left half-made: they look like worktrees with every file deleted, so the sweep would keep them.
+discardUnfinishedWorktrees().then((dirs) => { for (const dir of dirs) console.log(`Unfinished worktree removed: ${dir}`); })
+  .catch((err) => console.error('Unfinished worktrees:', err.message));
 setTimeout(sweepSafely, 15000).unref();
 setInterval(sweepSafely, 30 * 60e3).unref();
 setInterval(collectWorktrees, 2 * 60e3).unref();
@@ -2662,6 +2727,7 @@ function signalJob(job, signal) {
   } catch {}
 }
 
+const replacesDelegated = (old, next) => ['watchId', 'backlogRun'].some((key) => old.orchestra?.[key] !== next.orchestra?.[key]);
 function triggerSteer(jobKey, task) {
   if (drainingForRestart) return false;
   const job = activeJobs.get(jobKey);
@@ -2673,7 +2739,7 @@ function triggerSteer(jobKey, task) {
   if (idx !== -1) q.splice(idx, 1);
   if (start) {
     cancelTelegramVoice(start.task);
-    if (start.task.orchestra?.watchId !== task.orchestra?.watchId) reportDropped([start.task], 'replaced');
+    if (replacesDelegated(start.task, task)) reportDropped([start.task], 'replaced');
     start.closeStatus?.();
     startingJobs.delete(jobKey);
     task.fastSteer = true;
@@ -2683,7 +2749,11 @@ function triggerSteer(jobKey, task) {
   }
   if (job.canInjectLive?.() && job.activeBgTaskIds?.size > 0 && !task.audioPath && !task.telegramVoice) {
     persistJob(jobKey, job.task);
-    if (job.injectLiveMessage(task.prompt, task.displayTitle)) return 'injected';
+    if (job.injectLiveMessage(task.prompt, task.displayTitle)) {
+      const route = agentFileRoutes.get(job.fileToken);
+      if (route && task.foreign) route.foreign = true; // from here the turn carries forwarded text
+      return 'injected';
+    }
   }
   job.steered = true;
   job.steerTask = task;
@@ -2734,7 +2804,7 @@ async function createProjectTopic(chatId, projectKey, customTitle = '', opts = {
   let worktreeError = null;
   if (opts.isTemp) {
     try {
-      ownedWorktree = createTopicWorktree(
+      ownedWorktree = await createTopicWorktree(
         registeredWorktree(getProjectDir(projectKey), opts.workdir) || getProjectDir(projectKey),
         PROJECTS_DIR, projectKey
       );
@@ -3944,10 +4014,15 @@ async function runTaskBody(task) {
   }
   // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
   if (agent.id === 'claude') {
-    // A run is on the reserve for one of two reasons, both the owner's: the button under it, or his manual switch.
+    // A run is on the reserve for one of three reasons, all the owner's: the button under it, his manual switch, or his
+    // permission for the night shift until a given time.
     const spare = claudePool.reserveId();
     if (!task.button || task.reserve !== spare || claudePool.exhaustedUntil(spare)) { delete task.reserve; delete task.button; }
-    if (!task.reserve && spare && !hasCcSwitchRoute() && !claudePool.exhaustedUntil(spare) && manualAllows(task, convId)) task.reserve = spare;
+    delete task.byGrant;
+    if (!task.reserve && spare && !hasCcSwitchRoute() && !claudePool.exhaustedUntil(spare)) {
+      if (manualAllows(task, convId)) task.reserve = spare;
+      else if (grantAllows(task, convId)) { task.reserve = spare; task.byGrant = true; }
+    }
     const move = Boolean(convId) && (task.reserve ? claudePool.pinnedTo(convId) !== task.reserve : claudePool.reservedFor(convId));
     if (move) {
       const tail = seatable(task) ? [] : loadTranscript(convId, DATA_DIR).slice(-4);
@@ -3958,7 +4033,7 @@ async function runTaskBody(task) {
       ({ prompt } = task);
       if (!task.reserve && !seatable(task)) {
         task.movedFrom = convId;
-        await announceSessionMove(task, claudePool.reserveId(), tail.length, true);
+        if (!task.orchestra?.backlogRun) await announceSessionMove(task, claudePool.reserveId(), tail.length, true);
       }
       convId = null;
     }
@@ -4265,9 +4340,18 @@ async function runTaskBody(task) {
   const startedAt = Date.now();
   // Status delivery and transcription can yield while the folder is removed.
   if (clientNeedsProject(projectKey)) return abandon('route');
+  // The permission for the reserve ended while the task was being prepared: choose the account again.
+  if (task.byGrant && !claudePool.grantUntil()) {
+    closeStatus();
+    startingJobs.delete(jobKey);
+    return runNextTask(task);
+  }
+  // The pace of the night shift picked this account; if it hit its limit meanwhile, the usual choice applies.
+  const paced = meta?.paceAccount;
+  const paceOnly = paced && !convId && claudePool.usable(paced) && !claudePool.exhaustedUntil(paced) ? [paced] : undefined;
   // The account is chosen right before the spawn (no await in between) so concurrent starts see each other's load.
   const seatOnly = seatable(task) && !convId ? leaderAccount.only() : undefined; // a new leader session
-  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly, use: task.reserve }) : null;
+  let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly || paceOnly, use: task.reserve }) : null;
   const launchOptions = token => ({
     cwd,
     env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
@@ -4285,7 +4369,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -4297,7 +4381,7 @@ async function runTaskBody(task) {
     else placement.release();
     if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
       subLease.release();
-      subLease = claudePool.acquire({ convId, only: seatOnly, use: task.reserve });
+      subLease = claudePool.acquire({ convId, only: seatOnly || paceOnly, use: task.reserve });
     }
     if (!ownsStart()) { // stopped while the host was answering
       const abandoned = placement;
@@ -4340,6 +4424,8 @@ async function runTaskBody(task) {
     task,
     cwd,
     startedAt,
+    heardAt: startedAt, // the last output of the CLI: a sign of life for the night shift
+    remote: Boolean(placement),
     projectKey,
     agentId: agent.id,
     convId,
@@ -4546,6 +4632,7 @@ async function runTaskBody(task) {
 
   let stdoutLineBuf = '';
   child.stdout.on('data', (chunk) => {
+    jobObj.heardAt = Date.now();
     stdoutLineBuf += chunk.toString('utf8');
     let nl;
     while ((nl = stdoutLineBuf.indexOf('\n')) !== -1) {
@@ -4590,7 +4677,7 @@ async function runTaskBody(task) {
   pendingLive.clear();
   jobObj.finishing = true;
   // Even if the CLI exited gracefully, don't leave its subprocesses writing into the same session.
-  if (jobObj.processGroup && (jobObj.steered || jobObj.stopped)) signalJob(jobObj, 'SIGKILL');
+  if (jobObj.processGroup && (jobObj.steered || jobObj.stopped || jobObj.handover)) signalJob(jobObj, 'SIGKILL');
   clearTimeout(jobObj.steerKillTimer);
   clearTimeout(jobObj.stopKillTimer);
   if (!jobObj.steered) await liveSendQueue; // normal footer must not overtake the live response
@@ -4610,7 +4697,8 @@ async function runTaskBody(task) {
   const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&
     !(acc.finalText || acc.streamed).trim() && isStaleResumeError(stderrBuf, acc.finalText));
   let limitHold = null;
-  if (!staleRetry && !wasSteered && !wasStopped && !drainingForRestart) {
+  const handover = Boolean(jobObj.handover && task.reserve && !wasStopped && !wasSteered && !(exitCode === 0 && acc.finalText));
+  if (!staleRetry && !wasSteered && !wasStopped && !handover && !drainingForRestart) {
     // An explicit quota with an unambiguous reset time pauses only the automatic ticks of this agent.
     const shortText = (acc.finalText || acc.streamed).trim();
     const quotaStderr = `${stderrBuf}\n${acc.cliError || ''}`;
@@ -4635,7 +4723,7 @@ async function runTaskBody(task) {
   if (!staleRetry && !wasSteered && !drainingForRestart && !task.orchestra?.superseded) {
     const failed = (typeof exitCode === 'number' && exitCode !== 0) || Boolean(acc.status && acc.status !== 'SUCCESS');
     const done = exitCode === 0 && !failed && Boolean((acc.finalText || acc.streamed).trim());
-    const outcome = limitHold ? null : wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
+    const outcome = limitHold || handover ? null : wasStopped ? 'stopped' : failed ? 'failed' : done ? 'success' : null;
     if (outcome) { recordOutcome(state.restartLog, task, outcome); saveState(state); }
   }
   agentFileRoutes.delete(fileToken);
@@ -4644,15 +4732,15 @@ async function runTaskBody(task) {
   // A limit pause is not a result: nothing goes to the orchestrator, its memory or the delivery route one by one.
   if (staleRetry) {
     // Not a result: the task is rerun below, nothing goes to the orchestrator or the chat as a failure.
-  } else if (!wasSteered && !task.orchestra?.superseded && !limitHold) {
+  } else if (!wasSteered && !task.orchestra?.superseded && !limitHold && !handover) {
     const rawAnswer = (acc.finalText || acc.streamed).trim();
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
-    await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts })
+    await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts, account: jobObj.subscription })
       .catch(error => console.error('Orchestra completion:', error.message));
   }
   if (cwd !== base) noteFinishedWorktree(projectKey, cwd);
-  if (wasSteered && !wasStopped && nextSteerTask && task.orchestra?.watchId !== nextSteerTask.orchestra?.watchId) reportDropped([task], 'replaced');
+  if (wasSteered && !wasStopped && nextSteerTask && replacesDelegated(task, nextSteerTask)) reportDropped([task], 'replaced');
   activeJobs.delete(jobKey);
   liveTranscript.finish(jobId);
   if (agent.id === 'vast') touchVast();
@@ -4702,7 +4790,7 @@ async function runTaskBody(task) {
     return;
   } else if (task.orchestra?.superseded || task.orchestra?.shortcutId || quietAutonomy) {
     // Background backlog and planning turns surface through the review card, not raw Telegram replies.
-  } else if (limitHold) {
+  } else if (limitHold || handover) {
     // The owner gets one edited summary for all paused sessions instead of a message from each of them.
   } else if (wasStopped) {
     const sent = await tgSend(chatId, threadId, t('⏹ [{tag}] Stopped ({totalSec}s).', { tag, totalSec }), {
@@ -4790,11 +4878,15 @@ async function runTaskBody(task) {
     return;
   }
   // The reserve ran out too: the task goes back to waiting for an ordinary account, it is never resumed on the reserve.
-  if (limitHold && task.reserve) {
-    const { reserve: account, button: _button, ...rest } = task;
+  // The same when the owner's permission for the shift ended in the middle of a run.
+  if ((limitHold || handover) && task.reserve) {
+    const { reserve: account, button: _button, byGrant, ...rest } = task;
     const retry = { ...reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true }), waited: true };
-    await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
+    // From here the ordinary account goes first again.
+    if (retry.orchestra?.preferReserve) retry.orchestra = { ...retry.orchestra, preferReserve: undefined };
+    if (!byGrant) await tgSend(chatId, threadId, t('⏸ The reserve account {account} hit its limit. The task goes to the ordinary account.', { account })).catch(() => null);
     persistJob(jobKey, retry);
+    if (drainingForRestart) return; // it starts again after the restart
     await runNextTask(retry);
     return;
   }
@@ -5283,7 +5375,7 @@ async function handleCallback(cq) {
     try {
       const before = isBranch ? new Set(worktreeList(base).map((tree) => tree.dir)) : null;
       const dir = isBranch
-        ? selectBranch(base, PROJECTS_DIR, ctx.projectKey, choices[index], false)
+        ? await openBranch(ctx, choices[index])
         : choices[index].dir;
       setCtxWorkdir(ctx, dir, isBranch && !before.has(dir));
       setCtxConv(ctx, null);
@@ -6124,6 +6216,7 @@ async function flushBatch(key) {
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
+      ...(msgs.some((m) => isForwarded(m) || m.via_bot) ? { foreign: true } : {}), // not only the owner's own words
       ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });
@@ -6364,7 +6457,7 @@ async function handleMessage(msg) {
       return;
     }
     try {
-      const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, cmdArg, cmd === '/worktree');
+      const dir = await openBranch(ctx, cmdArg, cmd === '/worktree');
       setCtxWorkdir(ctx, dir, cmd === '/worktree');
       setCtxConv(ctx, null);
       await tgSend(chatId, threadId, t('🌿 Selected <code>{branch}</code>\n📁 <code>{folder}</code>\n💬 New chat for this working folder.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
@@ -6726,7 +6819,7 @@ async function handleMessage(msg) {
         return;
       }
       try {
-        const dir = selectBranch(getProjectDir(ctx.projectKey), PROJECTS_DIR, ctx.projectKey, rawText, true);
+        const dir = await openBranch(ctx, rawText, true);
         setCtxWorkdir(ctx, dir, true);
         setCtxConv(ctx, null);
         await tgSend(chatId, threadId, t('✅ Branch <code>{branch}</code> created in a separate worktree:\n<code>{folder}</code>\nThe new chat will work here.', { branch: escapeHtml(branchName(dir)), folder: escapeHtml(dir) }), { parse_mode: 'HTML' });
@@ -7262,14 +7355,14 @@ const tmaApi = {
     if (!branches.some((b) => b.current) && current && !current.startsWith('detached')) branches.unshift({ name: current, current: true, open: true });
     return { git: true, project, current, branches };
   },
-  checkout({ project, branch, create }) {
+  async checkout({ project, branch, create }) {
     if (typeof branch !== 'string' || !branch) throw Object.assign(new Error('branch required'), { status: 400 });
     if (project !== undefined) tmaApi.select({ project });
     const ctx = getCtx(OWNER_ID, 0);
     const base = getProjectDir(ctx.projectKey);
     try {
       const before = new Set(worktreeList(base).map((tree) => tree.dir));
-      const dir = selectBranch(base, PROJECTS_DIR, ctx.projectKey, branch, Boolean(create));
+      const dir = await openBranch(ctx, branch, Boolean(create));
       setCtxWorkdir(ctx, dir, !before.has(dir));
       setCtxConv(getCtx(OWNER_ID, 0), null); // agent sessions are bound to the working directory
     } catch (err) {

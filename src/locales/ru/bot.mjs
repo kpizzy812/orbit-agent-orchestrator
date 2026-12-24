@@ -644,4 +644,5 @@ export default {
   '  • <code>{id}</code>: {sessions}/{limit} sessions{load} · {state}': '  • <code>{id}</code>: сессий {sessions}/{limit}{load} · {state}',
   ', load {load}/{cores}, disk {disk}%': ', нагрузка {load}/{cores}, диск {disk}%',
   '🖥 <b>Extra hosts</b>': '🖥 <b>Дополнительные хосты</b>',
+  "Preparing a working copy: {percent}%": "Готовлю рабочую копию: {percent}%",
 };

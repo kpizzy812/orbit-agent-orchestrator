@@ -87,7 +87,8 @@ import { createProofCards, snapshot } from './proof-card.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
-import { approvalProvider, createChatActions } from '../miniapp/chat-actions.mjs';
+import { proposalText } from '../orchestra/autonomy-view.mjs';
+import { approvalProvider, createChatActions, proposalProvider } from '../miniapp/chat-actions.mjs';
 import { tidySessions } from '../miniapp/session-list.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
@@ -7130,7 +7131,9 @@ if (live) process.once('exit', () => live.close());
 
 // Interactive chat buttons of the Mini App: one registry, the approval provider decides through the same path as Telegram.
 const chatActions = createChatActions({ providers: [approvalProvider({
-  approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() })] });
+  approvals: orchestra.approvals, decide: (id, approve) => orchestra.decideApproval(id, approve), enabled: () => orchestra.enabled() }),
+proposalProvider({ list: () => orchestra.autonomy.proposals(), accept: id => orchestra.autonomy.accept(id), dismiss: id => orchestra.autonomy.dismiss(id),
+  describe: proposalText, enabled: () => orchestra.enabled() })] });
 const tmaApi = {
   actions: chatActions,
   channel,

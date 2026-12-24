@@ -1,4 +1,5 @@
 import { t } from '../i18n.mjs';
+import { cutText } from './intake.mjs';
 
 // Owner-facing text for autonomy: the morning digest, /orchestrator autonomy status, log, goals and proposals.
 // Pure functions over data returned by autonomy.mjs; HTML-escaped where the caller sends parse_mode HTML.
@@ -37,7 +38,7 @@ export function digestLines(d) {
   if (d.held) decide.push(t('• {count} background alert(s) held overnight: /orchestrator autonomy status', { count: d.held }));
   if (d.waiting) decide.push(t('• Approvals waiting: {count} · /orchestrator approvals', { count: d.waiting }));
   if (decide.length) lines.push('', t('❓ <b>Needs your decision</b>'), ...decide.slice(0, 8));
-  if (d.proposals) lines.push('', t('💡 New proposals: {count} · /orchestrator autonomy proposals', { count: d.proposals }));
+  if (d.proposals) lines.push('', t('💡 Proposals: {count} · /orchestrator autonomy proposals', { count: d.proposals }));
   if (d.usage) lines.push('', `📊 ${escapeHtml(one(d.usage, 280))}`);
   lines.push('', t('Accepting records a review only: nothing is merged, pushed or deployed.'));
   return lines;
@@ -82,8 +83,34 @@ export function goalLines(view, issues = []) {
   return lines;
 }
 
-export function proposalLines(items) {
-  if (!items.length) return [t('No proposals or owner items.')];
-  return [t('Proposals from reports and items that need you. Accept: /orchestrator autonomy accept <id> · drop: /orchestrator autonomy dismiss <id>'),
-    ...items.map(x => `${x.id.slice(0, 8)} · ${x.project} · ${x.triage === 'owner' ? `${t('needs you')}${x.guard ? ` (${guardLabel(x.guard)})` : ''}` : t('proposal')}${x.seen > 1 ? ` · ${x.seen}x` : ''}\n   ${one(x.title, 120)}\n   ${one(x.brief, 300)}`)];
+// One proposal in the owner's words: what it is about, the matter, what is advised. Shared by Telegram and the Mini App.
+export function proposalText(x) {
+  const mine = x.triage === 'owner';
+  const label = mine ? t('Only you can do this') : { decision: t('Needs your decision'), blocked: t('Something is in the way'), not_done: t('Left unfinished') }[x.about] || t('Next step');
+  const brief = one(String(x.brief || '').replace(/^(?:next|not_done|decision|blocked): /u, ''), 2000);
+  // A long matter is stored cut in the title and whole in the text: show it once, whole.
+  const whole = x.title.endsWith('…') && brief.toLowerCase().startsWith(x.title.slice(0, -1).toLowerCase());
+  const same = !brief || whole || brief === one(x.title, 2000);
+  const advice = x.recommend || (mine ? (x.guard ? t('It involves {what}: ORBIT never does this by itself.', { what: guardLabel(x.guard) }) : t('Do it yourself or close the row.'))
+    : { decision: t('If you agree, take it: the work is prepared on a separate branch and shown to you.'), blocked: t('Look at the obstacle first, then take it.') }[x.about]
+      || t('Take it: a small step on a separate branch, the result comes to you for review.'));
+  return { label, title: whole ? cutText(brief, 400) : x.title, brief: same ? '' : brief, advice };
+}
+
+export const PROPOSALS_PER_PAGE = 3;
+// The list with its buttons: orch:pp:<page> opens a page, orch:py / orch:pn:<id>:<page> take or drop one row.
+export function proposalPage(items, page = 0, notice = '') {
+  const pages = Math.max(1, Math.ceil(items.length / PROPOSALS_PER_PAGE));
+  const at = Math.min(pages - 1, Math.max(0, Number(page) || 0));
+  const head = [...(notice ? [escapeHtml(notice), ''] : []), items.length ? t('💡 <b>Proposals: {n}</b>', { n: items.length }) : t('✨ No proposals are waiting for you.')];
+  const rows = [], keyboard = [];
+  items.slice(at * PROPOSALS_PER_PAGE, (at + 1) * PROPOSALS_PER_PAGE).forEach((x, i) => {
+    const n = at * PROPOSALS_PER_PAGE + i + 1, p = proposalText(x);
+    rows.push('', `<b>${n}. ${escapeHtml(x.project)}</b> · ${escapeHtml(p.label)}${x.seen > 1 ? ` · ${t('reported {n} times', { n: x.seen })}` : ''}`, escapeHtml(p.title),
+      ...(p.brief ? [`<i>${escapeHtml(one(p.brief, 400))}</i>`] : []), `👉 ${escapeHtml(p.advice)}`);
+    keyboard.push(x.triage === 'owner' ? [{ text: t('✓ {n} · Close', { n }), callback_data: `orch:pn:${x.id}:${at}` }]
+      : [{ text: t('✅ {n} · Take it', { n }), callback_data: `orch:py:${x.id}:${at}` }, { text: t('✖️ {n} · No', { n }), callback_data: `orch:pn:${x.id}:${at}` }]);
+  });
+  if (pages > 1) keyboard.push([{ text: '◀', callback_data: `orch:pp:${(at + pages - 1) % pages}` }, { text: `${at + 1}/${pages}`, callback_data: `orch:pp:${at}` }, { text: '▶', callback_data: `orch:pp:${(at + 1) % pages}` }]);
+  return { text: [...head, ...rows].join('\n'), reply_markup: { inline_keyboard: keyboard } };
 }

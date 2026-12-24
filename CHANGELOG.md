@@ -20,6 +20,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
 
 ### Fixed
+- Proposals taken from reports are readable: a complete sentence with the project, the matter, a recommendation and *Take it* / *No* buttons (`💡 Proposals` in the orchestrator menu, the morning digest and the Mini App). Tails of headings and single words are dropped, wrapped lines are joined, repeats are glued into one row, a dismissed proposal is not offered again for 30 days, and rows saved by older versions are cleaned.
+- The test suite passes for an unprivileged user and whatever `ORBIT_LANG` is; `npm run test:ru` joined CI.
 - Buttons under a decision notice (confirm, reject, revoke, card) work after a restart and after a leader switch; a late press shows where the decision stands. A press on a closed approval card shows that card instead of "unavailable", and an outdated menu screen is replaced by a fresh one without running its action.
 - Changing the orchestrator's provider no longer cancels the tasks it has delegated: they resume after a restart, the heavy queue goes on and results reach the new leader. Switching the orchestrator off or moving it still revokes them, and approvals stay bound to the leader who asked (`docs/specs/leader-mandate.md`).
 - A delegated task that will not finish is reported to the leader as cancelled, with the reason, instead of disappearing.

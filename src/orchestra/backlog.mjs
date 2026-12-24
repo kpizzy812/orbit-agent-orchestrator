@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { guardCategory } from './autonomy-guard.mjs';
 import { impactOf } from './goals.mjs';
-import { DUPLICATE_AT, fingerprint, similarity } from './intake.mjs';
+import { cutText, fingerprint, isStatement, plainLine, sameMatter } from './intake.mjs';
 import { redact } from '../redact.mjs';
 
 const MAX_ITEMS = 500;
@@ -13,7 +13,6 @@ export const triages = ['accepted', 'proposed', 'owner'];
 const efforts = ['S', 'M', 'L'];
 const OPEN = ['todo', 'running', 'ready', 'blocked'];
 const MAX_ACTIVITY = 200;
-const MAX_IGNORED = 200;
 const IGNORE_FOR = 30 * 86_400_000;
 const PROPOSAL_TTL = 7 * 86_400_000;
 const DAY = 86_400_000;
@@ -228,15 +227,17 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
   // a new row is a proposal (or an owner item if the text is guarded); duplicates only raise `seen`.
   function ingest(signal, visible, { perProjectDaily = 5, maxProposed = 30 } = {}) {
     if (!visible(signal.project)) return { status: 'hidden' };
-    const title = activityText(signal.title).slice(0, 160);
-    if (title.length < 6) return { status: 'empty' };
-    const brief = activityText(signal.brief || signal.title).slice(0, 3000);
-    const fp = fingerprint(`${title} ${brief}`);
+    const title = cutText(plainLine(signal.title), 160);
+    if (title.length < 6 || (signal.kind === 'report' && !isStatement(title))) return { status: 'empty' };
+    const brief = cutText(activityText(signal.brief || signal.title), 3000);
+    const fp = fingerprint(title);
     return write(d => {
-      const open = d.items.filter(x => x.project === signal.project && OPEN.includes(x.status));
-      const dup = open.find(x => (signal.ref && x.source?.ref === signal.ref && x.source?.kind === signal.kind && x.title === title) ||
-        similarity(x.fingerprint || fingerprint(`${x.title} ${x.brief}`), fp) >= DUPLICATE_AT);
+      const mine = d.items.filter(x => x.project === signal.project && sameMatter(fingerprint(x.title), fp));
+      // The owner has said no: the same thing is not offered again for a month.
+      if (mine.some(x => x.dismissedAt && now() - x.dismissedAt < IGNORE_FOR)) return { status: 'dismissed' };
+      const dup = mine.find(x => OPEN.includes(x.status));
       if (dup) {
+        if (signal.recommend && !dup.recommend) dup.recommend = activityText(signal.recommend).slice(0, 240);
         dup.seen = (dup.seen || 1) + 1;
         dup.lastSeenAt = now();
         if (dup.seen <= 6) note(d, { kind: 'duplicate', project: dup.project, itemId: dup.id, text: dup.title, why: `Reported again (${dup.seen}x) from ${signal.kind}` });
@@ -251,9 +252,10 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       }
       const item = { id: randomUUID(), project: signal.project, status: 'todo', triage: 'proposed', dependsOn: [], session: null, agent: null,
         source: { kind: signal.kind, ...(signal.ref ? { ref: String(signal.ref).slice(0, 80) } : {}), at: now() },
+        ...(signal.about ? { about: signal.about } : {}), ...(signal.recommend ? { recommend: activityText(signal.recommend).slice(0, 240) } : {}),
         impact: 0, seen: 1, createdAt: now(), updatedAt: now() };
       fields(d, item, { title, brief }, visible, { intake: true });
-      item.fingerprint = fp;
+      item.fingerprint = fingerprint(`${title} ${brief}`);
       d.items.push(item);
       note(d, { kind: 'intake', project: item.project, itemId: item.id, text: item.title, why: item.guard ? `From ${signal.kind}; needs the owner: ${item.guard}` : `Proposed from ${signal.kind}` });
       return { status: item.triage, id: item.id };
@@ -261,6 +263,7 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
   }
   // Housekeeping: proposals expire, finished rows and stale auto-forecasts are pruned so intake never fills the store.
   function prune() {
+    tidy();
     const at = now();
     const d0 = read();
     const stale = x => (triageOf(x) === 'proposed' && x.status === 'todo' && at - x.createdAt > PROPOSAL_TTL) ||
@@ -283,7 +286,46 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
   function resembles(project, value, kinds) {
     const fp = fingerprint(value);
     return read().items.some(x => x.project === project && x.status === 'todo' && kinds.includes(triageOf(x)) &&
-      similarity(x.fingerprint || fingerprint(`${x.title} ${x.brief}`), fp) >= DUPLICATE_AT);
+      sameMatter(x.fingerprint || fingerprint(`${x.title} ${x.brief}`), fp));
+  }
+  // Report proposals saved by older versions: fragments of headings go, cut titles are restored from the stored text,
+  // repeats become one row. Runs at every prune and changes nothing once the list is clean.
+  function tidy() {
+    const plan = { drop: new Map(), title: new Map(), seen: new Map() }, kept = [];
+    for (const x of read().items) {
+      if (x.source?.kind !== 'report' || x.status !== 'todo' || triageOf(x) === 'accepted') continue;
+      const full = plainLine(String(x.brief || '').replace(/^(?:next|not_done|decision|blocked): /u, ''));
+      const cut = full.length > x.title.length && full.startsWith(plainLine(x.title).replace(/…$/u, ''));
+      let title = cutText(cut ? full : plainLine(x.title), 160);
+      if (!isStatement(title)) { plan.drop.set(x.id, 'Not a complete proposal.'); continue; }
+      title = title[0].toUpperCase() + title.slice(1);
+      const fp = fingerprint(title), twin = kept.find(k => k.project === x.project && sameMatter(k.fp, fp));
+      if (twin) { plan.drop.set(x.id, `Same as ${twin.id.slice(0, 8)}.`); plan.seen.set(twin.id, (plan.seen.get(twin.id) || 0) + (x.seen || 1)); continue; }
+      kept.push({ id: x.id, project: x.project, fp });
+      if (title !== x.title) plan.title.set(x.id, title);
+    }
+    if (!plan.drop.size && !plan.title.size) return 0;
+    write(d => {
+      for (const x of d.items) {
+        if (plan.title.has(x.id)) x.title = plan.title.get(x.id);
+        if (plan.seen.has(x.id)) x.seen = (x.seen || 1) + plan.seen.get(x.id);
+        if (!plan.drop.has(x.id)) continue;
+        x.status = 'cancelled';
+        x.updatedAt = now();
+        note(d, { kind: 'expired', project: x.project, itemId: x.id, text: x.title, why: plan.drop.get(x.id) });
+      }
+    });
+    return plan.drop.size;
+  }
+  // The owner's "no" to a proposal; the row is kept so that ingest() does not offer the same thing again.
+  function dismiss(id, visible) {
+    return write(d => {
+      const item = get(d, id, visible);
+      check(['todo', 'blocked'].includes(item.status), 'This item is no longer open.');
+      Object.assign(item, { status: 'cancelled', dismissedAt: now(), updatedAt: now() });
+      note(d, { kind: 'rejected', project: item.project, itemId: item.id, text: item.title, why: 'Dismissed by the owner.' });
+      return item;
+    });
   }
   function activity(visible, { project, limit = 15 } = {}) {
     // Installation-level entries (schedule, default goal, digest) have no project and are always shown.
@@ -331,5 +373,5 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
     const entries = read().decisions.filter(x => visible(x.project) && (!project || x.project === project) && (!due || x.actual === undefined && !x.expired && x.checkAt <= now())).reverse();
     return structuredClone({ total: entries.length, entries: entries.slice((page - 1) * MAX_LIST, page * MAX_LIST) });
   }
-  return { add, update, list, candidates, claim, skip, guard, retry, ingest, prune, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
+  return { add, update, list, candidates, claim, skip, guard, retry, ingest, prune, tidy, dismiss, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
 }

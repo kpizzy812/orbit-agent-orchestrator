@@ -131,7 +131,7 @@ function intact(bot, when) {
 }
 const deliveries = bot => bot.runs().filter(r => r.mark === null && !/CALL-\d+ [A-Za-z0-9+\/=]+ END$/m.test(r.input.split('\n').at(-1) || '') && /Result \(CLI finished\)/.test(r.input));
 
-test('crash, graceful restart and then the button: nothing is lost, nothing runs twice', { timeout: 1500000 }, async t => {
+test('crash, graceful restart and then the button: nothing is lost, nothing runs twice', { timeout: 25 * 60_000 }, async t => {
   const { bot, button } = await load(t);
   intact(bot, 'before');
   for (const [times, stop] of [[2, bot.crash], [3, bot.restart]]) {
@@ -155,7 +155,7 @@ test('crash, graceful restart and then the button: nothing is lost, nothing runs
   for (const mark of delegated) assert.ok(bot.runs().some(r => r.mark === null && new RegExp(`finished ${mark}\\b`).test(r.input)), `the leader got ${mark}`);
 });
 
-test('every session hits the limit at once and the bot restarts: one notice, nothing lost, each continued once', { timeout: 1500000 }, async t => {
+test('every session hits the limit at once and the bot restarts: one notice, nothing lost, each continued once', { timeout: 25 * 60_000 }, async t => {
   const { bot } = await load(t);
   bot.mode('limit');
   await bot.waitFor(() => Object.values(bot.read().limitQueue?.entries || {}).filter(e => e.status === 'waiting').length >= running.length, 'all paused');

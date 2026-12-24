@@ -22,7 +22,7 @@ function fixture(t) {
   git(dir, 'commit', '-m', 'Initial');
   return dir;
 }
-function harness(dir) {
+function harness(dir, scheduler = {}) {
   let clock = 20 * minute;
   const state = { onboarding: { step: 'done' }, jobs: {} };
   const launches = [], cards = [], recalls = [], alerts = [];
@@ -30,7 +30,7 @@ function harness(dir) {
     getProjectDir: () => dir, notifyApproval: async row => { cards.push(row); return { message_id: 1 }; }, sessions: () => [],
     notifyAutonomy: async rows => { alerts.push(rows.map(x => x.id)); return true; },
     memory: { context: () => '', tool: key => { recalls.push(key); return { items: ['Goal: more first deposits'] }; }, finish() {} },
-    scheduler: { list: () => [], tick() {}, observe() {} }, leaderIdle: () => !state.jobs.planner,
+    scheduler: { list: () => [], tick() {}, observe() {}, ...scheduler }, leaderIdle: () => !state.jobs.planner,
     async submit(dest, text, meta) {
       launches.push({ dest, text, meta });
       const task = { id: launches.length, projectKey: dest.project, agentId: 'agy', workdir: meta.heartbeat ? join(dir, '..') : dir, orchestra: meta };
@@ -45,6 +45,24 @@ function harness(dir) {
 }
 const add = (h, props = {}) => h.bus.tool(h.leader(), { action: 'backlog_add', project: 'app', title: 'Improve signup', brief: 'Add a local test', depositImpact: 5, ...props });
 const evidence = x => 'Work summary\nORBIT_EVIDENCE ' + JSON.stringify(x);
+
+test('a timer turn of the orchestrator reads the backlog and proposes; it cannot accept or start anything', async t => {
+  const wake = async (running, run) => run({ deliveryId: 'wake-1', reason: 'Look at the work', trigger: {} });
+  const h = harness(fixture(t), { tick: wake });
+  await h.bus.tick([]);
+  const turn = h.launches.find(x => x.meta.deliveryId === 'wake-1').meta;
+  const list = await h.bus.tool(turn, { action: 'backlog_list' });
+  assert.equal(list.total, 0);
+  const item = await h.bus.tool(turn, { action: 'backlog_add', project: 'app', title: 'Improve signup', brief: 'Add a local test', depositImpact: 5 });
+  assert.equal(item.triage, 'proposed');
+  await assert.rejects(async () => h.bus.tool(turn, { action: 'backlog_add', project: 'app', title: 'Other', brief: 'More', depositImpact: 1, triage: 'accepted' }), /only propose/);
+  for (const action of ['backlog_update', 'backlog_next', 'goal', 'journal']) {
+    await assert.rejects(async () => h.bus.tool(turn, { action, id: item.id, triage: 'accepted' }), /only available to the orchestrator/, action);
+  }
+  h.bus.autonomy.toggle(true);
+  await h.bus.tick([]);
+  assert.ok(!h.launches.some(x => x.meta.backlogRun), 'a proposal does not start by itself');
+});
 
 test('heartbeat waits when off, executes highest impact exactly once, recalls goals and batches verified commits', async t => {
   const dir = fixture(t), h = harness(dir);

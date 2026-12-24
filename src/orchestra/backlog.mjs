@@ -112,7 +112,7 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       item.dependsOn.forEach(visit);
     }
   }
-  function add(args, visible, planningId) {
+  function add(args, visible, planningId, { proposed = false } = {}) {
     check(visible(args.project), 'Project not available to the orchestrator.');
     check(args.title !== undefined && args.brief !== undefined && (args.impact !== undefined || args.depositImpact !== undefined), 'Title, brief and impact are required.');
     return write(d => {
@@ -124,6 +124,10 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       const item = { id: randomUUID(), project: args.project, status: 'todo', triage: 'accepted', dependsOn: [], session: null, agent: null,
         source: { kind: planningId ? 'planner' : 'manual', at: now() }, createdAt: now(), updatedAt: now() };
       fields(d, item, args, visible);
+      if (proposed) {
+        check(d.items.filter(x => triageOf(x) === 'proposed' && x.status === 'todo').length < 30, 'Too many proposals are waiting for the owner.');
+        if (item.triage === 'accepted') item.triage = 'proposed';
+      }
       // An unattended planner cannot claim certainty: its confidence is capped.
       if (planningId) item.confidence = Math.min(item.confidence ?? 0.5, 0.7);
       item.fingerprint = fingerprint(`${item.title} ${item.brief}`);

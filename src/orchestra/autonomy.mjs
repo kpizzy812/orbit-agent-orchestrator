@@ -537,6 +537,11 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       if (route.heartbeat) requireThat(route.planProjects?.includes(args.project) && route.heartbeatId, 'Project is not assigned to this planning turn.');
       // A planner cannot launder a proposal (worker text) into a runnable item by re-adding it.
       if (route.heartbeat) requireThat(!store.resembles(args.project, `${args.title ?? ''} ${args.brief ?? ''}`, ['proposed', 'owner']), 'This matches a proposal or an owner item; only the owner can accept it.');
+      if (route.wake) {
+        // Added on a timer, without the owner: a proposal that waits for their yes.
+        requireThat(args.triage === undefined || args.triage === 'proposed', 'A timer turn can only propose.');
+        return store.add({ ...args, triage: undefined }, visible, null, { proposed: true });
+      }
       requireThat(args.triage === undefined || args.triage === 'accepted', 'New items are accepted; use backlog_update to change triage.');
       return store.add(args, visible, route.heartbeatId);
     }

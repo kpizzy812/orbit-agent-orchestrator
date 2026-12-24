@@ -468,7 +468,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     }
     if (autonomyActions.includes(action)) {
       const direct = !route.automatic && !route.from && !route.workerNotice && !route.deliveryId && !route.meeting && !route.voice && !route.shortcutId;
-      requireThat(allowed(route) && route.leader === true && (direct || route.heartbeat), 'Backlog and journal are only available to the orchestrator.');
+      // The leader's own timer is its ordinary turn too: it may read the backlog and propose, nothing more.
+      const timer = route.wake === true && !route.workerNotice && ['backlog_list', 'backlog_add'].includes(action);
+      requireThat(allowed(route) && route.leader === true && (direct || route.heartbeat || timer), 'Backlog and journal are only available to the orchestrator.');
       return autonomy.tool(action, args, { ...route, direct });
     }
     // Check the agent before effort/model: an unknown id must not surface as an effort error.
@@ -1146,7 +1148,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       // Explicit quota with a known reset time: the event is not lost, it is deferred until the reset.
       const heldUntil = quotaHeldUntil(state, leader().agent, now());
       if (heldUntil) throw Object.assign(new Error(t('The agent quota is exhausted')), { deferUntil: heldUntil });
-      await dispatch(leader(), t('Wake-up: {reason}. Event (data): {event}', { reason, event: clean(trigger) }), { automatic:true, deliveryId });
+      await dispatch(leader(), t('Wake-up: {reason}. Event (data): {event}', { reason, event: clean(trigger) }), { automatic:true, deliveryId, wake:true });
       s.delivered = [...s.delivered.slice(-199), deliveryId];
       save();
     });

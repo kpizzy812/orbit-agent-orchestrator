@@ -36,7 +36,7 @@ process.stdin.on('data', c => { stdin += c; });
 await new Promise(r => { process.stdin.on('end', r); setTimeout(r, 700); });
 const account = path.basename(process.env.CLAUDE_CONFIG_DIR || 'ambient');
 const session_id = args.includes('--resume') ? args[args.indexOf('--resume') + 1] : 'conv-' + account + '-' + process.pid;
-fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify({ account, cwd: process.cwd(), input: stdin + args.join(' ') }) + '\\n');
+fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify({ account, pid: process.pid, cwd: process.cwd(), input: stdin + args.join(' ') }) + '\\n');
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id }));
 // The leader in these tests is a script: CALL <base64 of json> END in its input is a call of an orchestrator tool.
 const wanted = [...(stdin + args.join(' ')).matchAll(/CALL ([A-Za-z0-9+\\/=]+) END/g)].at(-1);
@@ -63,24 +63,26 @@ process.exit(off ? 1 : 0);
   let child = start();
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) await new Promise(resolve => { child.once('exit', resolve); child.kill(); });
-    fs.rmSync(home, { recursive: true, force: true });
+    killRuns();
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   });
   let errors = '';
   const sent = [];
   const listen = () => {
-  child.stderr.on('data', c => { errors += c; });
-  child.on('message', m => {
-    if (m.type !== 'request') return;
-    if (['sendMessage', 'sendRichMessage', 'editMessageText', 'sendPhoto'].includes(m.method)) sent.push(m.payload);
-    child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: m.id } } });
-  });
+    child.stderr.on('data', c => { errors += c; });
+    child.on('message', m => {
+      if (m.type !== 'request') return;
+      if (['sendMessage', 'sendRichMessage', 'editMessageText', 'sendPhoto'].includes(m.method)) sent.push(m.payload);
+      child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: m.id } } });
+    });
   };
   listen();
-  // A crash: no chance to save or to say goodbye. Then the same data folder again.
-  const crash = () => new Promise(done => { child.once('exit', done); child.kill('SIGKILL'); });
+  // A crash: no chance to save or to say goodbye; systemd then kills what is left of the service. After it the same data folder again.
+  const crash = async () => { await new Promise(done => { child.once('exit', done); child.kill('SIGKILL'); }); killRuns(); };
   const again = () => { child = start(); listen(); };
   const lines = name => fs.existsSync(file(name)) ? fs.readFileSync(file(name), 'utf8').trim().split('\n').filter(Boolean) : [];
   const runs = () => (fs.existsSync(runsFile) ? fs.readFileSync(runsFile, 'utf8').trim().split('\n').map(JSON.parse) : []);
+  function killRuns() { for (const { pid } of runs()) try { process.kill(pid, 'SIGKILL'); } catch {} }
   const read = () => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
   const waitFor = async (fn, what, ms = 25000) => {
     const end = Date.now() + ms;

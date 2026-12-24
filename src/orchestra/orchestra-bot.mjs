@@ -98,7 +98,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       const waiting = new Map(waitingEntries(state).map(e => [e.jobKey, e])), at = (now ?? Date.now)();
       return {
         working: Object.entries(state.jobs).filter(([key, { active }]) => active && !active.orchestra?.leader && !(waiting.get(key)?.until > at)).length,
-        runs: [...activeJobs.values()].filter(j => j.task?.orchestra?.backlogRun && !j.stopped && !j.finishing)
+        runs: [...activeJobs.values()].filter(j => j.task?.orchestra?.backlogRun && !j.stopped && !j.finishing && !j.limitAt) // at the limit: its own wait watches it
           .map(j => ({ runId: j.task.orchestra.backlogRun, heardAt: j.heardAt ?? j.startedAt, pid: j.child?.pid, remote: Boolean(j.remote) })),
       };
     },

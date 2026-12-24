@@ -56,7 +56,7 @@ test('sampling overrides and timeout fallback, with no paid retry for an explici
     if(calls.length===1) return new Promise(()=>{});
     return pcm();
   };
-  await createFishTts({...config,temperature:'0.38',topP:'0.75',timeout:200,fetcher})('Test');
+  await createFishTts({...config,temperature:'0.38',topP:'0.75',timeout:2000,fetcher})('Test'); // the retry gets a fifth of the time: 40 ms of 200 were too few on a busy server
   assert.equal(calls[0].signal.aborted,true);
   assert.equal(calls[1].headers.model,'s3-pro-free');
   assert.equal(JSON.parse(calls[1].body).temperature,.38);

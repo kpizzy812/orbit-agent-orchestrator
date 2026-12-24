@@ -255,6 +255,17 @@ test('a worker result paused halfway by the limit goes to the new leader once, a
   }
 });
 
+test('a worker signal paused halfway by the limit is not lost when the leader changes', async (t) => {
+  const h = runtimeHarness(t);
+  h.api.configure({ chatId: owner, threadId: 0, agent: 'claude' });
+  h.holdForLimit({ id: 72, jobKey: leadKey, chatId: owner, threadId: 0, projectKey: '_root', agentId: 'claude', workdir: path.posix.join('/projects', '_root'), prompt: limitContinuePrompt(),
+    originalPrompt: 'the worker needs a lantern', explicitConvId: 'claude-conv-1', quotaContinuation: true, quiet: true,
+    orchestra: { generation: h.s.generation, leader: true, target: 'orchestrator', automatic: true, from: 'w1', workerNotice: true } });
+  h.api.configure({ chatId: owner, threadId: 0, agent: 'agy' });
+  assert.equal(h.started.length, 1);
+  assert.match(h.started[0].prompt, /needs a lantern$/);
+});
+
 test('a worker result that waits for the reset is not queued again under the same deliveryId', async (t) => {
   const h = runtimeHarness(t);
   h.api.configure({ chatId: owner, threadId: 0, agent: 'claude' });

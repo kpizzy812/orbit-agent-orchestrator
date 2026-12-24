@@ -33,6 +33,7 @@ import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
+import { treeCpu } from '../orchestra/server-health.mjs';
 import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
@@ -1963,6 +1964,8 @@ let limitPublishTimer = null;
 // How long the background commands of a session that hit the limit may go on. The leader answers people: it waits less.
 const LIMIT_BG_WAIT_MS = (Number(ENV.LIMIT_BG_WAIT_MIN) > 0 ? Number(ENV.LIMIT_BG_WAIT_MIN) : 30) * 60_000;
 const limitBgWaitMs = (task) => (task.orchestra?.leader ? Math.min(LIMIT_BG_WAIT_MS, 2 * 60_000) : LIMIT_BG_WAIT_MS);
+// Commands that still use the CPU (a render, a long test run) get longer than idle ones (a dev server, a wait loop).
+const LIMIT_BG_MAX_MS = (Number(ENV.LIMIT_BG_MAX_MIN) > 0 ? Number(ENV.LIMIT_BG_MAX_MIN) : 240) * 60_000;
 // May the task wait for the reset in its queue? Moving to a free account is a separate question, asked first (freeSeat).
 const limitParkable = (task) => LIMIT_ON && limitRepeatable(task);
 
@@ -4540,7 +4543,8 @@ async function runTaskBody(task) {
   };
   // The limit is known from the answer, the process may live on for its background commands: other work must not start on
   // this account meanwhile, and the wait for those commands is bounded.
-  const limitWait = createLimitWait({ waitMs: limitBgWaitMs(task), running: () => jobObj.activeBgTaskIds.size, stop: stopLimited });
+  const limitWait = createLimitWait({ waitMs: limitBgWaitMs(task), maxMs: task.orchestra?.leader ? limitBgWaitMs(task) : Math.max(LIMIT_BG_MAX_MS, limitBgWaitMs(task)),
+    running: () => jobObj.activeBgTaskIds.size, cpu: () => (placement ? null : treeCpu(child.pid)), stop: stopLimited });
   function noteTurnLimit(evt) {
     const text = String(evt?.result || '');
     const hit = agent.id === 'claude' && evt?.is_error && text.length < 600
@@ -4565,7 +4569,9 @@ async function runTaskBody(task) {
         { reply_markup: { inline_keyboard: [[{ text: t('⏹ Stop'), callback_data: `stopj:${jobId}` }]] } }).catch(() => null);
       return;
     }
-    if (count) {
+    if (count && !limitParkable(task)) { // nothing continues this one: no promise that it will
+      tgSend(chatId, threadId, t('⏹ [{tag}] The {agent} limit is on. The background commands did not finish within {minutes} min and were stopped. Nothing restarts them by itself.', { tag: formatTag(acc.convId), agent: agentTitle(agent.id), minutes })).catch(() => null);
+    } else if (count) {
       jobObj.limitCut = t('[The background commands of the previous run were stopped: they did not finish within {minutes} min after the limit. Check their output and start them again if they are still needed.]', { minutes });
       tgSend(chatId, threadId, t('⏹ [{tag}] The {agent} limit is on. The background commands did not finish within {minutes} min and were stopped. The session is told to check them.', { tag: formatTag(acc.convId), agent: agentTitle(agent.id), minutes })).catch(() => null);
     }
@@ -4750,7 +4756,10 @@ async function runTaskBody(task) {
     const limit = exitCode !== 0 || acc.status === 'ERROR' ? detectLimit({ exitCode, status: acc.status, stderr: quotaStderr, text: shortText.length < 600 ? shortText : '', rateLimit: acc.rateLimit, now: limitAt }) : null;
     if (limit && limitRepeatable(task)) {
       const seat = task.reserve ? null : subLease && seatable(reseatTask(task)) ? claudePool.freeSub(subLease.sub.id) : null;
-      const mayWait = LIMIT_ON && (acc.convId || convId || task.orchestra?.leader) && (limitStore(state).entries[jobKey]?.attempts || 0) < 6; // a session that keeps hitting it is an ordinary failure
+      // What was delivered to the leader exists only in this task: it waits however many limits it takes. Any other session
+      // that keeps hitting the limit is an ordinary failure.
+      const delivered = Boolean(task.orchestra?.leader && (task.orchestra.from || task.orchestra.deliveryId));
+      const mayWait = LIMIT_ON && (acc.convId || convId || task.orchestra?.leader) && (delivered || (limitStore(state).entries[jobKey]?.attempts || 0) < 6);
       if (seat || mayWait) { limitHold = limit; freeSeat = seat; }
     }
     // The account that hit its limit is skipped for new sessions until the reset; the session itself stays on it.
@@ -4968,6 +4977,7 @@ async function runTaskBody(task) {
       parallelInTopic: Boolean(parallelInTopic), jobKeyOverride: jobKey, projectKeyOverride: projectKey, agentIdOverride: agent.id, workdirOverride: cwd,
       ...(task.orchestra ? { orchestra: route } : {}),
       ...(task.movedFrom ? { movedFrom: task.movedFrom } : {}),
+      ...(task.foreign ? { foreign: true } : {}), // somebody else's words stay marked when the turn is replayed
       ...(task.orchestra?.leader || claudePool.reserveId() ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
     if (jobObj.limitCut) cont.prompt = `${jobObj.limitCut}\n\n${cont.prompt}`;

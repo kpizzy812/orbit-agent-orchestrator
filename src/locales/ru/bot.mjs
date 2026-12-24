@@ -604,6 +604,7 @@ export default {
   "⏸ {agent} limit: waiting for the background commands to finish": "⏸ Лимит {agent}: жду, пока закончатся фоновые команды",
   "⏸ [{tag}] The {agent} limit is on, and the approved operation still has a process running after {minutes} min. I am not stopping it. The Stop button ends it.": "⏸ [{tag}] Сработал лимит {agent}, а у одобренной операции через {minutes} мин ещё работает процесс. Сам я его не останавливаю. Завершить можно кнопкой «Стоп».",
   "⏹ [{tag}] The {agent} limit is on. The background commands did not finish within {minutes} min and were stopped. The session is told to check them.": "⏹ [{tag}] Сработал лимит {agent}. Фоновые команды не закончились за {minutes} мин и остановлены. Сессия получит указание их проверить.",
+  "⏹ [{tag}] The {agent} limit is on. The background commands did not finish within {minutes} min and were stopped. Nothing restarts them by itself.": "⏹ [{tag}] Сработал лимит {agent}. Фоновые команды не закончились за {minutes} мин и остановлены. Сами они не перезапустятся.",
   "[The background commands of the previous run were stopped: they did not finish within {minutes} min after the limit. Check their output and start them again if they are still needed.]": "[Фоновые команды прошлого запуска остановлены: они не закончились за {minutes} мин после лимита. Проверь их вывод и запусти снова, если они ещё нужны.]",
   "Continue after the limit reset": "Продолжение после сброса лимита",
   "Checking the limit and continuing": "Проверяю лимит и продолжаю",

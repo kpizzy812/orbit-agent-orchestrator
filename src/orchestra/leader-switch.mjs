@@ -11,8 +11,10 @@ export function canCarryLimitHold(task, entry) {
 // A worker's result the old leader had received but not finished with. It is data, not a started operation: the new
 // leader gets it again instead of losing it. Everything else that has started is never repeated.
 const isDelivery = task => Boolean(task?.orchestra?.leader && task.orchestra.deliveryId && task.orchestra.from && !task.orchestra.ownerApproval && !task.orchestra.voice);
-function redeliver(task, started) {
-  if (!isDelivery(task)) return null;
+// A worker's signal the limit cut off is kept the same way: it was parked, so nobody else has it.
+const isSignal = task => Boolean(task?.orchestra?.leader && task.orchestra.workerNotice && task.orchestra.from && !task.orchestra.ownerApproval && !task.orchestra.voice);
+function redeliver(task, started, carries = isDelivery) {
+  if (!carries(task)) return null;
   const next = { ...task, resumeAfterRestart: false };
   return started ? { ...next, prompt: `${t('[The leader was switched while handling this result. Check what was already done before repeating any action.]')}\n\n${task.prompt}` } : next;
 }
@@ -81,7 +83,7 @@ export function switchLeaderJob({
   if (!activeJob && !starting && canCarryLimitHold(heldTask, limitEntry)) candidates.push(heldTask);
   // A worker's result paused halfway by the limit is still data the new leader has not seen.
   else if (!activeJob && !starting && heldTask?.originalPrompt) {
-    const result = redeliver({ ...heldTask, quotaContinuation: false, prompt: heldTask.originalPrompt }, true);
+    const result = redeliver({ ...heldTask, quotaContinuation: false, prompt: heldTask.originalPrompt }, true, task => isDelivery(task) || isSignal(task));
     if (result) candidates.push(result);
   }
   if (activeJob?.steered && activeJob.steerTask) candidates.push(activeJob.steerTask);

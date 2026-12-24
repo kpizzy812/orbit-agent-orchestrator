@@ -90,14 +90,26 @@ export function limitNotice(task, { agent = 'Claude', reset = '' } = {}) {
 }
 
 // A CLI that hit the limit stays alive while its background commands run (a render, a build). They may finish, but not
-// for hours: after `waitMs` stop(n) is called with the number still running. Nothing running: the CLI is stuck, `idleMs`.
-export function createLimitWait({ waitMs, idleMs = Math.min(waitMs, 5 * MIN), running, stop, now = Date.now }) {
-  let timer = null, since = 0, idleSince = 0;
+// for hours: after `waitMs` stop(n) is called with the number still running. Commands that still use the CPU (cpu() reads
+// the ticks of the process tree) are left alone until `maxMs`. Nothing running: the CLI is stuck, `idleMs`.
+const BUSY_CPU = 0.03; // the share of one core that counts as work
+export function createLimitWait({ waitMs, maxMs = waitMs, idleMs = Math.min(waitMs, 5 * MIN), running, cpu = () => null, stop, now = Date.now }) {
+  let timer = null, since = 0, idleSince = 0, sample = null, busyAt = 0;
+  const sampleMs = Math.min(MIN, waitMs / 4), recentMs = Math.min(5 * MIN, waitMs / 2);
+  const measure = at => {
+    if (sample && at - sample.at < sampleMs) return;
+    const spent = cpu();
+    // Fewer ticks than before: a child of the process has ended, so something was going on.
+    if (sample && spent !== null && sample.spent !== null && Math.abs(spent - sample.spent) / 100 >= BUSY_CPU * (at - sample.at) / 1000) busyAt = at;
+    sample = { spent, at };
+  };
   const clear = () => { clearInterval(timer); timer = null; };
   const check = () => {
     const n = running(), at = now();
     idleSince = n ? 0 : idleSince || at;
-    if (n ? at - since < waitMs : at - idleSince < idleMs) return;
+    if (n) measure(at);
+    const busy = Boolean(busyAt) && at - busyAt < recentMs;
+    if (n ? at - since < waitMs || (busy && at - since < maxMs) : at - idleSince < idleMs) return;
     clear();
     stop(n);
   };
@@ -105,7 +117,8 @@ export function createLimitWait({ waitMs, idleMs = Math.min(waitMs, 5 * MIN), ru
     clear, check,
     start() { // a repeated limit answer does not prolong the wait
       if (timer) return;
-      since = now(); idleSince = 0;
+      since = now(); idleSince = 0; busyAt = 0; sample = null;
+      measure(since);
       timer = setInterval(check, Math.max(100, Math.min(5000, idleMs / 4)));
       timer.unref?.();
     },

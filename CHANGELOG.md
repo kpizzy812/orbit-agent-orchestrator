@@ -24,6 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Worktrees made by other tools are removed only with `ORBIT_FOREIGN_WORKTREE_SWEEP=1`; before, a missing setting meant yes.
 
 ### Fixed
+- At the Claude limit: forwarded text stays marked as somebody else's words when its turn is replayed; a result delivered to the orchestrator is never given up after repeated limits; background commands that still use the CPU get up to `LIMIT_BG_MAX_MIN` minutes; a paused worker signal survives a change of the orchestrator's provider.
 - Large projects: a worktree is given up only when git makes no progress, is made one at a time and tried twice, and an unfinished one is cleaned up. A parallel task no longer waits behind a busy session because its copy took too long.
 - Claude limit: a worker result, a timer or a worker signal that reached the orchestrator at its limit was lost, and the owner got the raw CLI line. Now it goes on at a free account or waits for the reset. An approved operation is not repeated and says why, and a session no longer hangs for hours after the limit because of a background command (`LIMIT_BG_WAIT_MIN`).
 - Buttons under a decision notice (confirm, reject, revoke, card) work after a restart and after a leader switch; a late press shows where the decision stands. A press on a closed approval card shows that card instead of "unavailable", and an outdated menu screen is replaced by a fresh one without running its action.

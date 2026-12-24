@@ -311,3 +311,21 @@ test('waiting for background commands: they may finish, a stuck one is stopped o
   assert.deepEqual(stops, [1, 0]);
   wait.clear();
 });
+
+test('background commands that still use the CPU are left to finish, up to a ceiling; idle ones are not', async () => {
+  const { createLimitWait } = await import('../src/bot/limit-queue.mjs');
+  const MIN = 60_000;
+  const run = (ticksPerMinute, minutes) => {
+    let at = 1000, ticks = 0, stoppedAt = null;
+    const wait = createLimitWait({ waitMs: 30 * MIN, maxMs: 240 * MIN, running: () => 1, cpu: () => ticks, now: () => at, stop: () => { stoppedAt ??= (at - 1000) / MIN; } });
+    wait.start();
+    for (let m = 1; m <= minutes; m++) { at += MIN; ticks += ticksPerMinute(m); wait.check(); }
+    wait.clear();
+    return stoppedAt;
+  };
+  assert.equal(run(() => 0, 60), 30, 'an idle server');
+  assert.equal(run(() => 3000, 200), null, 'a render at half a core goes on');
+  assert.equal(run(() => 3000, 260), 240, 'but not for ever');
+  assert.equal(run(m => (m <= 90 ? 3000 : 0), 200), 95, 'and is stopped soon after it goes quiet');
+  assert.equal(run(() => 20, 60), 30, 'a poll loop is not work');
+});

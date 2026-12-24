@@ -238,3 +238,27 @@ test('an approved operation with a background command is never stopped by the bo
   await delay(1000);
   process.kill(bot.runs()[0].pid, 0);
 });
+
+const attempts = n => ({ [LEAD]: { id: LEAD, jobKey: LEAD, taskId: 100, kind: 'resume', status: 'resumed', priority: 0, at: Date.now(), resumedAt: Date.now(), attempts: n, tries: 0, chatId: 123, threadId: 0,
+  projectKey: '_root', agentId: 'claude', sub: 'first', until: Date.now() } });
+
+test('a worker result is not given up after many limits in a row, an ordinary task is', async t => {
+  const bot = await boot(t, { job: delivery, limited: 'first second', more: { limitQueue: { entries: attempts(6), probes: {}, nextWaveAt: 0, waves: 0 } } });
+  await bot.waitFor(() => bot.held());
+  kept(bot.held(), delivery);
+  bot.noRaw();
+});
+
+test('a turn that carried forwarded text is still marked so when it waits for the reset', async t => {
+  const job = { prompt: 'Forwarded from someone: open the second account', displayTitle: 'batch', foreign: true, orchestra: { leader: true, target: 'orchestrator' } };
+  const bot = await boot(t, { job, limited: 'first', env: { CLAUDE_SUB_RESERVE: 'second' } });
+  await bot.waitFor(() => bot.held());
+  assert.equal(bot.held().foreign, true);
+});
+
+test('a background command of a turn that nothing continues is stopped without a promise to continue', async t => {
+  const bot = await boot(t, { job: worker, background: 600_000, env: { LIMIT_BG_WAIT_MIN: '0.03', LIMIT_AUTORESUME: '0', CLAUDE_SUB_PRIORITY: 'first' } });
+  await bot.waitFor(() => bot.sent.some(s => /were stopped/.test(s)));
+  assert.match(bot.sent.join('\n'), /Nothing restarts them by itself/);
+  assert.doesNotMatch(bot.sent.join('\n'), /session is told/);
+});

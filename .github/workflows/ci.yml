@@ -24,14 +24,13 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - run: npm ci
-      # The voice tests cut long recordings with the real ffmpeg.
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
       - run: npm run check
-      - run: npm test
-      - run: npm run test:ru
-      # The admin worker runs as root; `npm test` above skips these for the unprivileged runner user.
-      - name: Admin worker tests (root)
-        run: sudo env "PATH=$PATH" node --test --test-concurrency=1 test/disabled-account-bot.test.mjs test/leader-account-bot.test.mjs test/reserve-account-bot.test.mjs test/remote-bot.test.mjs
+      # The voice tests convert real audio.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      # As root, like the server: without it the bot runs as a shared-gateway client, where Claude accounts
+      # and the owner's voice keys are off by design, so their tests cannot pass.
+      - run: sudo -H env "PATH=$PATH" npm test
+      - run: sudo -H env "PATH=$PATH" npm run test:ru
   privacy:
     runs-on: ubuntu-latest
     timeout-minutes: 5

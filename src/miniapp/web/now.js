@@ -25,6 +25,10 @@ export function mountNow(root, { open, dur, rel, haptic = () => {} }) {
   offersHead.hidden = true;
   root.append(offersHead, offers);
   let sig = '';
+  // Until the first answer the screen shows placeholders, as the session list does, instead of looking empty.
+  const loading = make('div', 'list-skeleton');
+  for (let i = 0; i < 3; i++) loading.append(make('div', 'skeleton'));
+  parts.idle.append(loading);
 
   const head = (text, n, className = '') => { const node = make('div', `sec ${className}`); if (className === 'live') node.append(make('span', 'live-dot')); node.append(`${text} · ${n}`); return node; };
   function row({ item, title, sub, note, meta, className = '', onTap }) {
@@ -50,7 +54,7 @@ export function mountNow(root, { open, dur, rel, haptic = () => {} }) {
       offersHead.hidden = !offered;
       offersHead.textContent = `${t('Proposals')} · ${offered}`;
       root.dataset.decisions = decisions;
-      parts.idle.hidden = decisions > 0 || root.dataset.busy === '1' || !sig;
+      if (sig) parts.idle.hidden = decisions > 0 || root.dataset.busy === '1';
     },
     update({ sessions, now }) {
       const working = sessions.filter((s) => s.running), data = now || { questions: [], results: [], waiting: [], accounts: [] };

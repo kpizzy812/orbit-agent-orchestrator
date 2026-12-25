@@ -49,6 +49,10 @@ The style comes from **your own posts**, not from a fixed template. Send `/chann
 
 Rules live in `<data>/channel/persona.md` (who writes, voice, post shapes, topics); examples are stored apart in `<data>/channel/examples.json`. Without a custom file the generic `src/channel/persona.default.md` is used. Both are read on every rewrite, no restart. An optional fenced block named `replace` with lines `regex => text` applies small corrections to the finished post. The persona is trusted input for the model, so keep secrets and commands out of it.
 
+## Which model writes, and what happens at a limit
+
+Ratings and drafts go to Claude first (each ordinary account), then to Codex and Antigravity if installed; so post text, your persona and your facts may reach those providers. The reserve Claude account takes a draft you asked for only while you have switched new tasks to it, and never rates posts. The search for a primary source runs on Claude only. An answer is accepted only when the CLI reports success. With no executor free, the assistant tells when the limit ends and offers "Try again". `CHANNEL_CODEX_MODEL` and `CHANNEL_AGY_MODEL` choose the models.
+
 ## Data and safety
 
 - State: `<data>/channel/state.json` (mode 0600): sources, cursors, seen fingerprints, candidates, published topics, footer, target.

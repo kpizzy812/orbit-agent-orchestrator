@@ -65,7 +65,7 @@ test('opt in, owner scope, deny injection, one claim across concurrent button an
   assert.equal(tasks.length,0);
   await Promise.all([a.handleVoice('rtc','yes '+code),a.decide(result.id,true,owner),a.handleVoice('rtc',code)]);
   assert.equal(tasks.length,1);
-  assert.deepEqual(edits,['approved']);
+  assert.deepEqual(edits,['cancelled','cancelled','approved']); // the same request asked again replaces its card
   assert.equal(tasks[0].meta.ownerApproval.id,result.id);
 });
 

@@ -35,6 +35,8 @@ work fits, although other machines of the owner stand idle.
 | `ORBIT_HOST_<ID>_MAX_LOAD` | 0.7 | no new session above this load per core |
 | `ORBIT_HOST_<ID>_MIN_FREE_MB` | 4096 | no new session below this available memory |
 | `ORBIT_HOST_<ID>_MAX_HOURS` | 12 | hard time limit of one run |
+| `ORBIT_HOST_<ID>_MAX_HEAVY` | 0 | delegated and shift heavy tasks on this host at once; `ORBIT_MAX_HEAVY` is the limit of the master |
+| `ORBIT_HOST_<ID>_LACKS` | empty | words (`blender,playwright`): a task whose text has one is not placed on this host |
 
 ## 4. Placement
 
@@ -50,6 +52,19 @@ A **heavy** task (the `heavy` flag or its text) counts as 4 cores, needs load â‰
 
 *Sticky*: a resumed session goes to its host. If that host is unavailable, it continues on the master from the
 transcript copied after the previous run; from then on it is a local session.
+
+**Heavy slots are per server.** A delegated or shift task marked heavy starts when the server it can go to has a
+slot: the master (`ORBIT_MAX_HEAVY`) or a host (`_MAX_HEAVY`). The queue lets a later task pass one that only the master
+may run. A task on the reserve account, with an owner approval or a read-only scope counts on the master only. The last
+check is made at the start of the run: if the host refuses or is gone and the master is full, the task waits and tries
+again. After a restart the runs are counted as they are placed. The owner's own turns take no slot.
+
+**Order.** A night shift task, and any heavy task that finds the master full, takes the first host of `ORBIT_HOSTS` that
+can run it; the master is the last resort.
+
+**Tools** are read by the probe: `blender` (on the PATH or in the runner folder) and `browser` (a Playwright headless
+shell of the runner user that starts). A heavy task needs both; the words of a light task add to what it needs, and
+`_LACKS` remains as a manual exclusion.
 
 ## 5. One run
 
@@ -86,6 +101,7 @@ so the bridge token never leaves the master. `send_files` fetches the named file
 ## 6. One subscription
 
 * The account is chosen by the same pool, so load, limits and the ledger stay in one place.
+* A task on the reserve account may leave the master only for a host whose `_ACCOUNTS` lists that account.
 * Only a long-lived token (`claude setup-token`: `CLAUDE_CODE_OAUTH_TOKEN` or `CLAUDE_SUB_<ID>_OAUTH_TOKEN`) is used.
   `~/.claude/.credentials.json` is never copied: its refresh token rotates, and two machines would log each other out.
 * The token goes through SSH `stdin` after the host reports ready, and into the environment of that one process. It is

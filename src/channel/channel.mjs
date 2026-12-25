@@ -7,6 +7,8 @@ import { actionsFor, feedList, feedPost } from './feed.mjs';
 import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { findPrimarySource } from './primary.mjs';
+import { cliTextFailure } from '../agents/cli-failure.mjs';
+import { formatReset } from '../bot/quota-pause.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
 import { rateBatch, BATCH, FEEDBACK_KEEP } from './relevance.mjs';
@@ -57,7 +59,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
-  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null,
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null, tz = 'UTC',
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -562,10 +564,43 @@ export function createChannel({
     }
   }
 
+  // A CLI service message (limit, sign-in, API error) is never a draft: neither a new one nor one stored earlier.
+  const broken = (body) => cliTextFailure(plainText(String(body || '')));
+  const retryRow = (c) => [btn(t('🔁 Try again'), `ch:retry:${c.id}`)];
+  // Drops a stored draft that is such a message. The source post stays, the old preview keeps only "Try again".
+  async function discardBroken(c) {
+    if (!c?.draft || !broken(c.draft.body)) return false;
+    // Telegram already holds a scheduled post: only the owner can take it back, so he is told (once).
+    if (c.status === 'scheduled' && !c.brokenTold) {
+      c.brokenTold = true; store.save();
+      await post(`⚠️ ${escapeHtml(t('A scheduled post is a CLI service message. Delete it in the scheduled messages of the channel: {url}', { url: c.publishedUrl || '' }))}`, null, c.draftMsg || where()).catch(() => {});
+    }
+    if (!['draft', 'drafting', 'publishing', 'carded'].includes(c.status)) return false;
+    const shown = c.draftMsg;
+    delete c.draft; delete c.draftMsg; delete c.publishUncertain; delete c.publishWarned;
+    if (['draft', 'drafting', 'publishing'].includes(c.status)) c.status = 'carded';
+    c.retry = {}; c.updatedAt = now(); store.save();
+    if (shown) await tg('editMessageReplyMarkup', { chat_id: shown.chatId, message_id: shown.messageId, reply_markup: { inline_keyboard: [retryRow(c)] } }).catch(() => {});
+    await post(`⚠️ ${escapeHtml(t('The stored draft was a CLI service message, not a post. It is deleted and will not be published. The source post is kept.'))}`,
+      { inline_keyboard: [retryRow(c)] }, shown || where()).catch(() => {});
+    return true;
+  }
+  // Why nothing could write the draft, per executor, in the owner's words. The raw CLI text is never quoted.
+  function noExecutorText(error) {
+    const reset = (until) => formatReset(until, now(), tz);
+    const why = (f) => ({
+      limit: f.until ? t('limit until {reset}', { reset: reset(f.until) }) : t('limit reached'),
+      auth: t('sign-in failed'), empty: t('empty answer'), timeout: t('did not answer in time'),
+    }[f.code] || t('failed to run'));
+    const head = error.until ? t('All executors are busy. The nearest reset: {reset}.', { reset: reset(error.until) })
+      : t('No executor could write it right now.');
+    return [head, ...(error.failures || []).map((f) => `• ${f.label}: ${why(f)}`), t('The source post is kept.')].join('\n');
+  }
+
   async function generate(c, { instruction } = {}) {
     const p = persona();
     const facts = loadFacts(dir);
-    const recent = S.published.slice(-3).map((x) => x.preview);
+    const recent = S.published.map((x) => x.preview).filter((x) => !broken(x)).slice(-3);
     const origin = publicUrl(c) || '';
     const source = { title: c.srcTitle, url: isTelegramLink(origin) ? '' : origin, date: c.date, text: stripTelegramUrls(c.text.slice(0, 3500)) };
     const editing = Boolean(instruction && c.draft);
@@ -587,26 +622,34 @@ export function createChannel({
     const allowed = new Set([source.url, ...links, ...urlsInNote, ...keep, ...series.map((x) => x.url)].filter(Boolean).map(canonicalUrl));
     const prompt = editing
       ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
-      : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].slice(-3) : [] });
+      : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].filter((b) => !broken(b)).slice(-3) : [] });
     const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
+    // A draft is asked for on the owner's request, so the executor chain may use what he allowed for his tasks.
+    const ask = async (text) => {
+      const body = clean(await run(text, { ownerAsked: true }));
+      if (broken(body)) throw Object.assign(new Error(t('The model returned an empty post.')), { code: 'no_executor', failures: [] });
+      return body;
+    };
+    // The second and later passes only improve a good text: their failure keeps it.
+    const improve = (text) => ask(text).catch((error) => { log({ event: 'channel_improve_failed', error: String(error.message || error).slice(0, 120) }); return ''; });
     // The primary source is asked for twice and never enforced: a linkless draft is better than no draft. An edit of a draft
     // that already had no such link is left alone.
     const wants = required && (!editing || hasLink(c.draft.body, allowed));
     const sourced = (b) => !wants || hasLink(b, editing ? allowed : new Set([canonicalUrl(required)]));
-    let body = clean(await run(prompt));
+    let body = await ask(prompt);
     if (body && !sourced(body)) {
-      const again = clean(await run(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact${editing ? ', unless the owner note asks to remove it' : ''}.`));
+      const again = await improve(`${prompt}\n\nYour previous answer had no source link. Rewrite the post so that ${required} is a link on a verb or key word of the sentence with the key fact${editing ? ', unless the owner note asks to remove it' : ''}.`);
       if (again) body = again;
     }
     if (!body) throw new Error(t('The model returned an empty post.'));
     // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
     const budget = !instruction && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
     if (budget && visibleLength(body) > budget * 1.2) {
-      const short = clean(await run(shortenPrompt(body, budget)));
+      const short = await improve(shortenPrompt(body, budget));
       if (short && (sourced(short) || !sourced(body))) body = short;
     }
     if (visibleLength(body) > footerLimit()) {
-      body = clean(await run(shortenPrompt(body, footerLimit())));
+      body = await ask(shortenPrompt(body, footerLimit()));
       if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));
     }
     return body;
@@ -662,6 +705,7 @@ export function createChannel({
   const removeMessage = (m) => m && tg('deleteMessage', { chat_id: m.chatId, message_id: m.messageId }).catch(() => {});
 
   async function showDraft(c, where_) {
+    if (await discardBroken(c)) return;
     const to = c.draftMsg ? { chatId: c.draftMsg.chatId, threadId: c.draftMsg.threadId } : (where_ || where());
     const old = c.draftMsg;
     const msg = await sendPreview(c, to, draftKeyboard(c));
@@ -673,6 +717,7 @@ export function createChannel({
   async function runDraft(c, { instruction, note } = {}, ack = async () => {}, here) {
     if (busy.has(c.id)) return ack(t('Already working on it'));
     busy.add(c.id);
+    await discardBroken(c);
     const previous = c.status;
     c.status = 'drafting'; store.save();
     await ack(t('✍️ Writing…'));
@@ -682,15 +727,18 @@ export function createChannel({
       const body = await generate(c, { instruction });
       const history = [...(c.draft?.history || []), ...(c.draft ? [c.draft.body] : [])].slice(-6);
       c.draft = { body, n: (c.draft?.n || 0) + 1, history };
-      c.status = 'draft'; c.updatedAt = now(); delete c.publishUncertain;
+      c.status = 'draft'; c.updatedAt = now(); delete c.publishUncertain; delete c.retry;
       await refresh(c, escapeHtml(t('✍️ Draft below ↓'))).catch(() => {});
       await showDraft(c, here);
     } catch (error) {
       c.status = previous === 'drafting' ? 'carded' : previous;
       if (c.group) await refresh(c).catch(() => {});
-      const reason = String(error.message || error).slice(0, 300);
+      const unavailable = error.code === 'no_executor';
+      const reason = unavailable ? noExecutorText(error) : String(error.message || error).slice(0, 300);
+      if (unavailable) c.retry = instruction ? { instruction } : {};
       if (c.draft && c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: draftKeyboard(c) }).catch(() => {});
-      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, c.draft || c.group ? null : cardKeyboard(c), here || where()).catch(() => {});
+      const markup = unavailable ? { inline_keyboard: [retryRow(c)] } : c.draft || c.group ? null : cardKeyboard(c);
+      await post(`⚠️ ${escapeHtml(t('Could not write the draft: {reason}', { reason }))}`, markup, here || where()).catch(() => {});
     } finally { busy.delete(c.id); store.save(); }
   }
 
@@ -702,6 +750,7 @@ export function createChannel({
     return want === String(target.username || '').toLowerCase() || want === `-100${target.id}` || want === String(target.id);
   };
   async function publish(c, hours, ack) {
+    if (await discardBroken(c)) return ack(t('This is not a post: the draft was deleted'));
     if (!S.target) return ack(t('First choose the channel: /channel target'));
     if (c.status !== 'draft' || !c.draft) return ack(t('This draft is no longer active'));
     if (c.publishUncertain && !c.publishWarned) {
@@ -922,6 +971,12 @@ export function createChannel({
         default: break;
       }
       const c = candidateOf(arg);
+      // A draft that left the store (only the latest candidates are kept) still shows its buttons: it closes on the press.
+      if (!c && (act === 'pub' || act === 'sch')) {
+        await ack(t('This card is outdated'));
+        await clearButtons({ chatId: cq.message.chat.id, messageId: cq.message.message_id });
+        return post(escapeHtml(t('This draft is no longer stored: nothing was published. The buttons are removed.')), null, here).catch(() => {});
+      }
       if (!c) return ack(t('This card is outdated'));
       switch (act) {
         case 'tr':
@@ -929,6 +984,9 @@ export function createChannel({
           learn(c, 'pick'); store.save();
           return runDraft(c, {}, ack, c.card || here);
         case 'nop': return ack();
+        case 'retry':
+          if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise', 'draft'].includes(c.status) || !c.retry) return ack(t('Already handled'));
+          return runDraft(c, { instruction: c.retry.instruction }, ack, c.draftMsg || here);
         case 'sk':
           if (['published', 'scheduled', 'publishing'].includes(c.status)) return ack(t('Already handled'));
           c.status = 'skipped'; c.updatedAt = now(); learn(c, 'skip'); store.save(); await ack(t('Skipped'));
@@ -973,6 +1031,7 @@ export function createChannel({
   async function webAction(id, act, { instruction = '' } = {}) {
     const c = candidateOf(String(id));
     if (!c) throw apiError(t('This card is outdated'), 404);
+    if (await discardBroken(c)) throw apiError(t('This is not a post: the draft was deleted'), 409);
     if (!actionsFor(c).includes(act)) throw apiError(t('Already handled'), 409);
     let message = '';
     const ack = async (m = '') => { message = String(m || ''); };
@@ -1074,6 +1133,7 @@ export function createChannel({
       }
       if (old.status === 'drafting' || busy.has(old.id)) return post(escapeHtml(t('Already working on it')), null, at);
       await post(escapeHtml(t('♻️ This post was already a candidate, using it again.')), null, at);
+      await discardBroken(old);
       if (old.draft && old.status === 'draft') {
         if (m.note) return runDraft(old, { instruction: m.note, note: t('✏️ Applying your edit…') }, async () => {}, at);
         return showDraft(old, at);
@@ -1323,6 +1383,8 @@ export function createChannel({
     store.save();
   }
   async function tick() {
+    // Drafts stored before this check existed are cleared at once, also while the assistant is paused.
+    for (const c of Object.values(S.candidates)) if (c.draft && !busy.has(c.id)) await discardBroken(c);
     if (!S.enabled || polling) return null;
     if (!redelivered) { redelivered = true; await redeliverDrafts(); }
     // Cards must not stay in the private chat: retry the topic every 10 minutes until it exists.

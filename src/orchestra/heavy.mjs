@@ -14,7 +14,8 @@ export function defaultMaxHeavy(env = process.env, cores = cpus().length) {
   return Number.isInteger(n) && n >= 1 ? Math.min(n, 64) : Math.max(1, Math.floor((cores || 1) / 4));
 }
 
-// Slots in use: delegated heavy tasks that have started and have not reported back (and are not stale).
-export function heavyInUse(watch, now) {
-  return Object.values(watch || {}).filter(w => w.heavy && !w.queued && now - w.at < HEAVY_SLOT_TTL).length;
+// Slots in use: delegated heavy tasks that have started and have not reported back (and are not stale). A task asleep
+// until the reset of a limit (`asleep`: watch ids) runs nothing on the server and holds no slot until it wakes.
+export function heavyInUse(watch, now, asleep = new Set()) {
+  return Object.entries(watch || {}).filter(([id, w]) => w.heavy && !w.queued && !asleep.has(id) && now - w.at < HEAVY_SLOT_TTL).length;
 }

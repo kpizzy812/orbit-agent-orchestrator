@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { t } from '../i18n.mjs';
-import { spaceParagraphs } from '../channel/text.mjs';
+import { plainText, spaceParagraphs } from '../channel/text.mjs';
+import { cliTextFailure } from '../agents/cli-failure.mjs';
 
 const assert = (ok, reason) => { if (!ok) throw new Error(reason); };
 
@@ -24,6 +25,7 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 export function validatePost(text, format = 'html') {
   assert(['html','markdown'].includes(format), t('Post format: html or markdown.'));
   assert(typeof text === 'string' && text.trim(), t('The post text must not be empty.'));
+  assert(!cliTextFailure(plainText(text)), t('This is a CLI service message (limit, sign-in or error), not a post.'));
   assert(Array.from(text).length <= 32768, t('The Rich Message is longer than 32768 characters. Shorten the post.'));
 }
 

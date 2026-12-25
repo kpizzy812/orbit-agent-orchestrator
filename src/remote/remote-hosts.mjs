@@ -10,7 +10,7 @@ import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import { createGunzip } from 'node:zlib';
 import { appPath } from '../paths.mjs';
-import { choose, localProbe, refusal, RECENT_MS } from './scheduler.mjs';
+import { choose, localProbe, needs, refusal, RECENT_MS } from './scheduler.mjs';
 import * as sync from './git-sync.mjs';
 
 const READY = 'ORBIT-READY';
@@ -20,19 +20,30 @@ const MAX_FILE = 45 * 1024 * 1024;
 const quote = s => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const packed = list => Buffer.from(list.map(s => `${s}\0`).join('')).toString('base64');
 // The stdio MCP client on the host: a pipe between the CLI and the bridge that runs on the master.
-const RELAY = `import socket,sys,threading,os
-s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])
+// In the sandbox of runner/host-sandbox.py no unix stream socket opens: two FIFOs lead to the broker of the run instead.
+const RELAY = `import socket,sys,threading,os,tempfile
+def put(fd,b):
+    while b: b=b[os.write(fd,b):]
+try:
+    s=socket.socket(socket.AF_UNIX);s.connect(sys.argv[1])
+    send,recv,end=s.sendall,lambda:s.recv(65536),lambda:s.shutdown(socket.SHUT_WR)
+except PermissionError:
+    d=os.path.dirname(sys.argv[1]);t=tempfile.mkdtemp(prefix='new-',dir=d);c=os.path.join(d,'conn-'+os.path.basename(t)[4:])
+    os.mkfifo(t+'/up',0o600);os.mkfifo(t+'/down',0o600)
+    r=os.open(t+'/down',os.O_RDONLY|os.O_NONBLOCK);os.rename(t,c)
+    w=os.open(c+'/up',os.O_WRONLY);os.set_blocking(r,True)
+    send,recv,end=lambda b:put(w,b),lambda:os.read(r,65536),lambda:os.close(w)
 def up():
     while True:
         b=os.read(0,65536)
         if not b: break
-        s.sendall(b)
-    s.shutdown(socket.SHUT_WR)
+        send(b)
+    end()
 threading.Thread(target=up,daemon=True).start()
 while True:
-    b=s.recv(65536)
+    b=recv()
     if not b: break
-    while b: b=b[os.write(1,b):]
+    put(1,b)
 os._exit(0)`;
 // The only variables of the master a session may see. Everything else (keys, chat ids, paths) stays here.
 const PASS_ENV = ['CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS', 'TZ'];
@@ -111,7 +122,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     const ttl = hit.fails ? Math.min(10, 2 ** (hit.fails - 1)) * 60_000 : PROBE_TTL_MS;
     if (!fresh && hit.at && now() - hit.at < ttl) return Promise.resolve(hit.value);
     hit.task = call(host, 'probe', [], { timeout: 15_000 }).then(raw => {
-      const value = { missing: raw.missing || '', root: raw.root, claude: raw.claude || '' };
+      const value = { missing: raw.missing || '', root: raw.root, claude: raw.claude || '', tools: raw.tools || '' };
       for (const key of ['uid', 'cores', 'load', 'memMb', 'diskPct', 'diskFreeMb']) value[key] = raw[key] ? Number(raw[key]) : NaN;
       Object.assign(hit, { value, fails: 0 });
     }, error => { Object.assign(hit, { value: null, fails: hit.fails + 1 }); log(`Remote host ${host.id}: ${error.message}`); })
@@ -120,7 +131,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
   }
   const loadOf = id => {
     const list = [...leases.values()].filter(l => l.host === id);
-    return { sessions: list.length, recent: list.filter(l => now() - l.at < RECENT_MS).length };
+    return { sessions: list.length, recent: list.filter(l => now() - l.at < RECENT_MS).length, heavySessions: list.filter(l => l.counted).length };
   };
 
   async function apply(ws, key, answer) {
@@ -191,7 +202,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
    * brought in first. Returns { placement|null, notice }; notice is { kind, host, branch? } for the owner.
    */
   // `accountFor(allowed)`: the subscription a run would get on a host that allows these accounts, or null.
-  async function place({ cwd, project, repo, convId = null, eligible = false, heavy = false, busyHere = false, accountFor = () => 'default' }) {
+  async function place({ cwd, project, repo, convId = null, eligible = false, heavy = false, busyHere = false, text = '', reserve = null, counted = false, inOrder = false, localFull = false, accountFor = () => 'default' }) {
     const s = store(), key = sync.nameFor(cwd), notices = [];
     const live = [...leases.values()].filter(l => l.key === key);
     let ws = s.workspaces[key];
@@ -206,6 +217,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       if (convId && s.pins[convId]) { delete s.pins[convId]; save(); }
       return { placement: null, notices };
     };
+    const need = needs(text, heavy);
     if (!eligible || !(config.projects.has('*') || config.projects.has(project)) || !hosts.size) return stay();
     if (busyHere && !live.length) return stay('another session works in this folder');
     // A session lives where its transcript is: one that started here stays here.
@@ -213,21 +225,27 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     if (convId && !hosts.has(pinned)) return stay();
     const forced = live[0]?.host || pinned;
     if (live.length && pinned && live[0].host !== pinned) return stay('the folder is in use on another host');
-    const pool = (forced ? [hosts.get(forced)] : config.hosts).filter(host => accountFor(host.accounts));
+    const words = String(text).toLowerCase();
+    const equipped = (forced ? [hosts.get(forced)] : config.hosts).filter(host => !host.lacks?.some(word => words.includes(word)));
+    if (!equipped.length) return stay('the task needs a tool no host has');
+    // A task on the reserve account goes only where the owner allowed that account to be sent.
+    const pool = equipped.filter(host => reserve ? host.accounts.includes(reserve) : accountFor(host.accounts));
     if (!pool.length) return stay('no allowed account');
     const measured = await Promise.all(pool.map(async host => ({ host, probe: await probe(host) })));
     let host;
     if (forced) {
-      const reason = refusal(measured[0].host, measured[0].probe, { ...loadOf(forced), heavy });
+      const reason = refusal(measured[0].host, measured[0].probe, { ...loadOf(forced), heavy: heavy || counted, need });
+      // A session of that host waits for a slot there instead of moving to a master that has none either.
+      if (reason === 'heavy limit' && localFull) return { placement: null, notices, wait: true };
       if (reason) return stay({ [forced]: reason });
       host = measured[0].host;
     } else {
-      const verdict = choose({ heavy, candidates: measured.map(c => ({ ...c, ...loadOf(c.host.id) })), local: { probe: local(cwd), recent: 0 } });
+      const verdict = choose({ heavy: heavy || counted, need, inOrder: inOrder || localFull || heavy || counted || need.length > 0, candidates: measured.map(c => ({ ...c, ...loadOf(c.host.id) })), local: { probe: local(cwd), recent: 0 } });
       if (!verdict.host) return stay(verdict.why);
       host = verdict.host;
     }
     const job = randomBytes(6).toString('hex');
-    leases.set(job, { host: host.id, at: now(), key, job }); // taken before any wait, so parallel starts see it
+    leases.set(job, { host: host.id, at: now(), key, job, counted }); // taken before any wait, so parallel starts see it
     const root = measured.find(c => c.host === host).probe.root;
     const release = () => leases.delete(job);
     try {
@@ -377,6 +395,21 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
 
   return {
     enabled: hosts.size > 0, place, probe,
+    // Heavy slots: how many are taken on hosts, and how many a task of this project could still take.
+    heavyBusy: () => [...leases.values()].filter(l => l.counted).length,
+    pinnedTo: convId => hosts.size ? store().pins[convId] || null : null,
+    heavyRoom({ project = null, text = '', only = null, account = 'default' } = {}) {
+      if (project && !(config.projects.has('*') || config.projects.has(project))) return 0;
+      let free = 0;
+      for (const host of config.hosts) {
+        if ((only && host.id !== only) || !host.maxHeavy || !host.accounts.includes(account)) continue;
+        if (host.lacks?.some(word => String(text).toLowerCase().includes(word))) continue;
+        probe(host); // refreshes in the background within its own time to live
+        const load = loadOf(host.id);
+        if (!refusal(host, probes.get(host.id)?.value, { ...load, heavy: true, need: needs(text, true) })) free += host.maxHeavy - load.heavySessions;
+      }
+      return free;
+    },
     // Worktrees with work that is still on a host must not be cleaned up here.
     pendingDirs: () => hosts.size ? Object.values(store().workspaces).filter(w => w.pending).map(w => w.cwd) : [],
     async snapshot() {

@@ -19,6 +19,7 @@ import { ghRunCwd, ghRunArgs, watchBackoff } from './deploy-watch.mjs';
 import { createVoiceStream } from '../voice/voice-stream.mjs';
 import { validFishVoiceId, createFishTts, shortcutSpeech } from '../voice/fish-tts.mjs';
 import { createListen, isListenVoice } from '../voice/listen.mjs';
+import { SHORT_LIMITS, replyLimit, runOnce, shortenReply } from './short-reply.mjs';
 import { signVoicePost } from '../voice/voice-approval.mjs';
 import { createJarvis } from '../voice/jarvis.mjs';
 import { createShortcutTts } from '../voice/jarvis-tts.mjs';
@@ -54,9 +55,12 @@ import { stripEvidence } from '../orchestra/result-critic.mjs';
 import { createCoreMetrics } from '../orchestra/core-metrics.mjs';
 import { createChannel } from '../channel/channel.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
-import { claudeTextRunner, CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
+import { CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
+import { createChannelExecutors } from '../channel/executors.mjs';
+import { cliTextFailure } from '../agents/cli-failure.mjs';
 import { switchLeaderJob } from '../orchestra/leader-switch.mjs';
 import { currentMandate, mandateOf } from '../orchestra/mandate.mjs';
+import { ownerWord, ownText } from '../orchestra/owner-words.mjs';
 import { safeHtmlBody } from './telegram-html.mjs';
 import { createLeaderAccount, reseatTask, sameSeat, seatable } from '../orchestra/leader-account.mjs';
 import { topicCandidates, isDeletedTopicError, parseList, parsePurgeSpec } from './topic-sync.mjs';
@@ -95,6 +99,7 @@ import { archiveSessions, isRelayTitle, LIST_LIMITS } from '../miniapp/session-l
 import { createSessionTitles, isNoiseTitle, readRequests } from '../miniapp/session-title.mjs';
 import { accountLines, shiftNote, waitingTasks } from './now.mjs';
 import { defaultMaxHeavy } from '../orchestra/heavy.mjs';
+import { createHeavySlots } from '../remote/heavy-slots.mjs';
 import { createLiveTranscript, mergeLive } from '../miniapp/live-transcript.mjs';
 import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
@@ -144,6 +149,8 @@ const maskSecrets = createSecretMask(ENV);
 for (const key of ['ORBIT_CORE_METRICS_URL', 'ORBIT_CORE_METRICS_TOKEN_FILE']) delete process.env[key];
 // The default SOUL locale is read from process.env when the orchestrator starts.
 if (ENV.ORBIT_LANG) process.env.ORBIT_LANG = ENV.ORBIT_LANG;
+// The heavy-task limit is read from process.env too; the gateway passes only a fixed list of variables to the worker.
+if (ENV.ORBIT_MAX_HEAVY) process.env.ORBIT_MAX_HEAVY = ENV.ORBIT_MAX_HEAVY;
 const QUOTA_TZ = resolveOwnerTz({ env: ENV });
 setDefaultOwnerTz(QUOTA_TZ);
 // Do not pass speech credentials to CLI processes or their tools.
@@ -1333,8 +1340,9 @@ async function speakInto(chatId, threadId, text, replyTo) {
 }
 
 // rawText: Markdown, or a list of ready messages (foldReply).
-async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '') {
-  replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText) : replyMarkup;
+// spokenText: what "Listen" reads when it is not the whole copied text.
+async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '', spokenText = '') {
+  replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText, spokenText) : replyMarkup;
   const chunks = Array.isArray(rawText) ? rawText : splitText(rawText.trim() || t('(empty reply)'), 12000);
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
@@ -1516,6 +1524,47 @@ function ownerQuoteOf(msg, ctx) {
   return typeof text === 'string' && text.trim() ? text.slice(-600) : undefined;
 }
 
+// ---- The owner's own words (orchestra/owner-words.mjs): only these can confirm a request by word ----
+// Recorded here, at the inbound boundary, apart from the prompt, which also carries files and other people's text.
+const saidAt = msg => Math.min(Date.now(), msg.date ? msg.date * 1000 + 1000 : Date.now());
+const QUOTED_BLOCKS = new Set(['pre', 'pullquote', 'blockquote', 'block_quotation', 'expandable_blockquote', 'expandable_block_quotation', 'details', 'table']);
+const ownTextOf = msg => msg.rich_message ? richBlocksPlain((msg.rich_message.blocks || []).filter(b => !QUOTED_BLOCKS.has(b?.type))) : ownText(msg);
+const withoutCommand = text => text.replace(/^(?:\/(?:bg|p|steer)(?:@\w+)?(?=\s|$)|>>)\s*/i, '');
+function ownerSays(msg, ctx, text = withoutCommand(ownTextOf(msg))) {
+  const word = ownerWord(msg.message_id, text, 'text', { at: saidAt(msg), ...answered(msg, ctx) });
+  return word ? { ownerWords: [word] } : {};
+}
+// The message of the bot he answered. In a topic every message "replies" to the topic itself.
+function answered(msg, ctx) {
+  const to = msg.reply_to_message;
+  if (!to?.message_id || ctx.isTopic && to.message_id === ctx.threadId) return {};
+  const replyText = to.from?.is_bot ? to.text || to.caption || richBlocksPlain(to.rich_message?.blocks || []) : '';
+  return { replyTo: to.message_id, replyText };
+}
+// A voice note of the owner: its words are known once it is transcribed, its caption at once.
+const ownerVoiceNote = (msg, ctx) => msg.voice ? { ownerVoice: { id: msg.message_id, at: saidAt(msg), ...answered(msg, ctx) }, ...ownerSays(msg, ctx) } : {};
+function heardOwner(task, transcript) {
+  if (!task.ownerVoice || !transcript) return;
+  const word = ownerWord(task.ownerVoice.id, transcript, 'voice', task.ownerVoice);
+  if (!word) return;
+  task.ownerWords = [...(task.ownerWords || []).filter(w => w.id !== word.id || w.via !== 'voice'), word];
+  orchestra.words?.ownerSaid([word]);
+}
+
+// A leader that listens to the audio itself leaves the bot without the words of a voice note. They are recognized only
+// when a decision needs them (route.hear), or at once while a delegation is open, so that "enough" closes it.
+function hearOwner(route, task, agent, projectKey) {
+  if (!route.ownerAsked || !task.ownerVoice || !task.audioPath || task.ownerWords?.some(w => w.via === 'voice')) return;
+  const allowed = () => !privacy.isPrivateAgent(agent.id) && privacy.check({ project: projectKey, agent: agent.id }).ok;
+  if (!allowed()) return;
+  let heard;
+  route.hear = () => heard ||= recognizeTelegramAudio(task, task.audioPath, { allowed }).then(({ transcript }) => {
+    heardOwner(task, transcript);
+    route.ownerWords = [...route.ownerWords, ...(task.ownerWords || []).filter(w => w.via === 'voice')];
+  }).catch(() => {});
+  if (orchestra.words?.active()) void route.hear();
+}
+
 function resolveReplyTaskOpts(msg, ctx) {
   const replyId = msg?.reply_to_message?.message_id;
   if (!replyId) return null;
@@ -1590,7 +1639,7 @@ function sessionName(item) {
 // What waits and why, for the "Now" screens of Telegram and the Mini App (now.mjs).
 const nowClock = (at) => clockText(at, QUOTA_TZ);
 const nowWaiting = () => waitingTasks({
-  orchestra: state.orchestra || {}, limits: sortEntries(waitingEntries(state)), queues, maxHeavy: defaultMaxHeavy(), clock: nowClock, accountOf: limitAccount,
+  orchestra: state.orchestra || {}, limits: sortEntries(waitingEntries(state)), queues, maxHeavy: defaultMaxHeavy(), remoteHeavy: remoteHosts.heavyBusy(), clock: nowClock, accountOf: limitAccount,
   visible: (key) => key === '_root' || listProjects().includes(key),
   disk: [...startingJobs.values()].filter((j) => j.waitsForDisk).map((j) => ({ project: j.projectKey, agent: j.agentId, title: j.task?.displayTitle || j.task?.prompt, reason: j.latestAction, conv: j.task?.explicitConvId || null, chatId: j.chatId })),
 });
@@ -1647,6 +1696,8 @@ let taskSeq = Date.now();
 const activeJobs = new Map(); // jobKey -> job object
 const liveTranscript = createLiveTranscript(); // the running turn of each job, for the Mini App
 const startingJobs = new Map(); // jobKey -> { task, jobId } until the CLI is spawned
+// Heavy delegated and shift runs on this server (ORBIT_MAX_HEAVY); runs on other hosts have their own limit.
+const heavySlots = createHeavySlots({ limit: () => defaultMaxHeavy(), live: key => activeJobs.has(key) || startingJobs.has(key) });
 const queues = new Map();     // jobKey -> task[]
 const loopTimers = new Map();
 let runningJobs = 0;
@@ -1869,6 +1920,7 @@ async function keptTick() {
   for (const e of sortEntries(waitingEntries(state)).filter(keptEntry).slice(0, LIMIT_CFG.waveSize || LIMIT_DEFAULTS.waveSize)) {
     const task = limitHeld.get(e.jobKey);
     if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey) || (e.source === 'reserve' ? reserveSpentUntil() : marginFor(task, e.convId)?.until)) continue;
+    if (!orchestra.wakeSlot(task)) continue; // held work sleeps without a heavy slot: it takes one back first
     releaseLimitHold(e.jobKey);
     scheduleLimitSummary(500);
     runNextTask(task).catch((err) => console.error('Kept task start failed:', err));
@@ -1891,6 +1943,13 @@ function grantAllows(task, convId) {
   const meta = task.orchestra;
   if (!meta?.shift || meta.shift !== state.orchestra?.shift?.id || meta.leader || meta.ownerApproval || claudePool.grantUntil() - Date.now() < GRANT_TAIL_MS) return false;
   return meta.preferReserve === true || claudePool.limitFor({ convId }).until > Date.now() || Boolean(marginFor(task, convId)?.until);
+}
+// Would a delegated task with these facts start on the reserve? The same two rules as at the start of a run.
+function runsOnReserve({ convId = null, ...facts } = {}) {
+  const spare = claudePool.reserveId?.();
+  if (!spare || hasCcSwitchRoute() || claudePool.exhaustedUntil(spare)) return false;
+  const task = { orchestra: facts };
+  return manualAllows(task, convId) || grantAllows(task, convId);
 }
 // The permission is over: runs it had put on the reserve stop there and go on with the ordinary account in the same folder.
 function returnGrantedRuns() {
@@ -1973,6 +2032,22 @@ async function dropDisabledWork(task, account) {
   }
 }
 
+// What the queue of heavy tasks asks: could this task take a heavy slot on another host? Only a session that may leave
+// this server and keeps to the owner's own account can; the reserve key never leaves.
+const hostSlots = {
+  busy: () => remoteHosts.heavyBusy(),
+  free(dest, meta, text) {
+    if (!remoteHosts.enabled || hasCcSwitchRoute()) return 0;
+    if (!dest) return remoteHosts.heavyRoom();
+    if (dest.agent !== 'claude' || meta?.ownerApproval || meta?.scope) return 0;
+    const spare = claudePool.reserveId();
+    // The reserve key goes only to a host that lists it.
+    const reserve = spare && !claudePool.exhaustedUntil(spare) && (meta?.preferReserve || manualAllows({ orchestra: meta }, dest.id || null));
+    const pinned = dest.id ? remoteHosts.pinnedTo(dest.id) : null;
+    if (dest.id && !pinned) return 0; // a session that started here stays here
+    return remoteHosts.heavyRoom({ project: dest.project, text, only: pinned, account: reserve ? spare : 'default' });
+  },
+};
 const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
 const inactiveHours = Number(ENV.ORBIT_CORE_INACTIVITY_HOURS);
 const orchestra = connectOrchestra({
@@ -1983,7 +2058,10 @@ const orchestra = connectOrchestra({
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
   getCtx, getJobKey, getProjectDir, registry, trusted: TRUSTED_OWNER, listProjects,
-  activeJobs, enqueueTask, stopJob, handoffLeader, accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  activeJobs, enqueueTask, stopJob, handoffLeader, hostSlots,
+  // What waits for a limit reset (and whatever is queued behind it) runs nothing: it holds no heavy slot.
+  sleepingTasks: () => [...limitHeld].flatMap(([key, head]) => [head, ...(queues.get(key) || [])]),
+  accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant, runsOnReserve }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -1993,7 +2071,12 @@ const orchestra = connectOrchestra({
 if (coreMetrics && orchestra.enabled()) void coreMetrics.refresh().catch(() => {});
 // Channel assistant (/channel): candidate news from chosen source channels -> card -> rewrite in the author's voice -> publish on a button.
 // Owner-only and never automatic. Off until /channel on; CHANNEL_ASSISTANT=0 removes it entirely.
-const channelBin = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? findBinary(ENV.CLAUDE_BIN || 'claude') : null;
+const channelRuns = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannelExecutors({
+  env: ENV, cwd: os.tmpdir(), pool: claudePool, state, save: () => saveStateNow(), agentEnv, routed: hasCcSwitchRoute,
+  binary: (id) => findBinary(ENV[`${id.toUpperCase()}_BIN`] || id),
+  models: { claude: ENV.CHANNEL_MODEL || CHANNEL_MODEL, score: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL },
+  log: (entry) => console.error(JSON.stringify(entry)),
+}) : null;
 const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   dir: path.join(DATA_DIR, 'channel'), owner: OWNER_ID, userbot: createUserbot({ env: ENV }),
   tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
@@ -2010,16 +2093,9 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
     if (!response?.ok) throw new Error(response?.description || t('Publishing error'));
     return response.result;
   } } : {}),
-  run: (prompt) => {
-    if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
-    return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir() })(prompt);
-  },
-  runScore: (prompt, opts = {}) => {
-    if (!channelBin) throw new Error(t('The Claude CLI was not found on this server.'));
-    return claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_SCORE_MODEL || CHANNEL_SCORE_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, system: opts.system || '' })(prompt);
-  },
-  // A post without a primary source: one more model call whose only tool is web search.
-  findRun: channelBin ? (prompt) => claudeTextRunner({ bin: channelBin, env: helperClaudeEnv, model: ENV.CHANNEL_MODEL || CHANNEL_MODEL, cwd: os.tmpdir(), timeoutMs: 90_000, tools: 'WebSearch' })(prompt) : null,
+  run: channelRuns?.run, runScore: channelRuns?.score,
+  // A post without a primary source: one more model call whose only tool is web search (Claude accounts only).
+  findRun: channelRuns?.find || null, tz: QUOTA_TZ,
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
   log: (entry) => console.error(JSON.stringify(entry)),
@@ -2254,6 +2330,7 @@ async function resumeLimited(entry) {
   const task = limitHeld.get(entry.jobKey);
   if (!task || task.id !== entry.taskId || state.jobs[entry.jobKey]?.active?.id !== task.id) { limitHeld.delete(entry.jobKey); return { gone: true }; }
   if (activeJobs.has(entry.jobKey) || startingJobs.has(entry.jobKey)) return { rejected: true };
+  if (!orchestra.wakeSlot(task)) return { busy: true };
   limitHeld.delete(entry.jobKey);
   runNextTask(task).catch((err) => console.error('Limit resume failed:', err));
   return { ok: true };
@@ -2277,14 +2354,14 @@ async function limitTick() {
     // A task parked for an account that is the reserve now moves to an ordinary one: never probed, never resumed there.
     for (const e of waitingEntries(state)) {
       const task = e.agentId === 'claude' && !keptEntry(e) && e.sub && e.sub === claudePool.reserveId?.() ? limitHeld.get(e.jobKey) : null;
-      if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey)) continue;
+      if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey) || !orchestra.wakeSlot(task)) continue;
       releaseLimitHold(e.jobKey);
       runNextTask(task).catch((err) => console.error('Reserve move failed:', err));
     }
     // Shift tasks cut off by the limit go to the reserve while the owner allows it: one per tick, not all at once.
     const spare = claudePool.reserveId?.();
     const next = spare && !hasCcSwitchRoute() && !claudePool.exhaustedUntil(spare) && sortEntries(waitingEntries(state))
-      .find((e) => { const task = limitHeld.get(e.jobKey); return task?.agentId === 'claude' && !activeJobs.has(e.jobKey) && !startingJobs.has(e.jobKey) && grantAllows(task, e.convId); });
+      .find((e) => { const task = limitHeld.get(e.jobKey); return task?.agentId === 'claude' && !activeJobs.has(e.jobKey) && !startingJobs.has(e.jobKey) && grantAllows(task, e.convId) && orchestra.wakeSlot(task); });
     if (next) {
       const task = limitHeld.get(next.jobKey);
       releaseLimitHold(next.jobKey);
@@ -2450,6 +2527,35 @@ function persistJob(jobKey, active = state.jobs[jobKey]?.active || null) {
   saveState(state);
 }
 
+// The orchestrator's finished reply is kept until it is in the chat. Its tools have already run: a restart while the
+// reply is being shortened sends this text and does not run the turn again.
+function keepReply(task, reply) {
+  task.replyKey ||= randomUUID();
+  (state.pendingReplies ||= {})[task.replyKey] = reply;
+  const saved = state.jobs[task.jobKey]?.active;
+  if (saved?.id === task.id) saved.reported = true;
+  saveStateNow();
+}
+function dropKeptReply(task) {
+  if (!task.replyKey || !state.pendingReplies?.[task.replyKey]) return;
+  delete state.pendingReplies[task.replyKey];
+  saveState();
+}
+async function sendKeptReplies() {
+  for (const [key, kept] of Object.entries(state.pendingReplies || {})) {
+    try {
+      const brief = await shortenReply(kept.text, { limit: kept.limit });
+      const ids = await sendFormatted(kept.chatId, kept.threadId, brief.text, undefined, kept.replyToMsgId, kept.text, brief.spoken);
+      if (kept.convId && ids.length) recordMsgRoutes(kept.chatId, ids, kept.convId, kept.projectKey, kept.agentId, kept.workdir, kept.jobKey);
+    } catch (error) {
+      console.error(JSON.stringify({ event: 'reply.restore_failed', error: redact(String(error?.message || error)).slice(0, 200) }));
+      if ((kept.attempts = (kept.attempts || 0) + 1) < 3) { saveState(); continue; } // the next start tries again
+    }
+    delete state.pendingReplies[key];
+    saveState();
+  }
+}
+
 // A task that will not run: whoever delegated it gets "cancelled" with the reason instead of silence (mandate.mjs).
 function reportDropped(tasks, reason) {
   for (const task of tasks) {
@@ -2506,6 +2612,7 @@ function recoverJobs() {
     runNextTask(task).catch((err) => console.error('Recovery failed:', err));
   }
   for (const jobKey of Object.keys(state.loops)) scheduleLoop(jobKey);
+  sendKeptReplies().catch((err) => console.error('Kept replies:', err));
 }
 
 function findJobById(jobId) {
@@ -2579,6 +2686,18 @@ const WORKTREE_IDLE_MS = 6 * 3600e3;
 const WORKTREE_MERGED_IDLE_MS = 24 * 3600e3;
 const WORKTREE_FOREIGN_IDLE_MS = 48 * 3600e3;
 const DISK_POLL_MS = 5000;
+const HEAVY_POLL_MS = 15_000;
+
+// Wait for a heavy slot of this server. Like the wait for disk room: the task stays saved at the head of its queue.
+async function waitForHeavySlot(task, starting, ownsStart, take) {
+  for (let told = false; ;) {
+    if (await take()) return true;
+    if (drainingForRestart || !ownsStart()) return false;
+    starting.latestAction = t('Waits for other heavy tasks. Place in line: {n}', { n: 1 });
+    if (!told) { told = true; console.log(JSON.stringify({ event: 'heavy.wait', project: task.projectKey })); }
+    await new Promise((resolve) => setTimeout(resolve, HEAVY_POLL_MS));
+  }
+}
 
 const managedWorktree = (dir) => { try { return dir.startsWith(fs.realpathSync(worktreesRoot()) + path.sep); } catch { return false; } };
 
@@ -2886,6 +3005,7 @@ function triggerSteer(jobKey, task) {
     if (job.injectLiveMessage(task.prompt, task.displayTitle)) {
       const route = agentFileRoutes.get(job.fileToken);
       if (route && task.foreign) route.foreign = true; // from here the turn carries forwarded text
+      if (route?.ownerAsked && ownerTurn(task)) route.ownerWords = [...(route.ownerWords || []), ...(task.ownerWords || [])];
       return 'injected';
     }
   }
@@ -3680,7 +3800,11 @@ async function transcribeAudioViaFallback(audioPath, signal) {
       resolve(text);
     }
     signal?.addEventListener('abort', kill, { once: true });
-    child.on('close', () => finish((acc.finalText || acc.streamed).trim() || null));
+    // A failed run is not a transcript: its limit or sign-in message must not become the owner's words.
+    child.on('close', (code) => {
+      const said = (acc.finalText || acc.streamed).trim();
+      finish(code === 0 && acc.status !== 'ERROR' && !cliTextFailure(said) ? said || null : null);
+    });
     child.on('error', () => finish(null));
   });
 }
@@ -3961,7 +4085,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
         reply_markup: { inline_keyboard },
       }
     );
-    if (task.telegramVoice) prepareTelegramVoice(task, { eager: true });
+    if (task.telegramVoice) void prepareTelegramVoice(task, { eager: true }).then(p => heardOwner(task, p?.transcript));
     await sendMenu;
     return;
   }
@@ -3985,6 +4109,7 @@ async function runNextTask(task) {
   try {
     await runTaskBody(task);
   } finally {
+    dropKeptReply(task); // the turn ended in this process: whatever had to be sent was sent
     if (task.orchestra?.shortcutId) jarvis.complete(task.orchestra.shortcutId,null,false);
     runningJobs--;
     maybeFinishDrain();
@@ -4348,6 +4473,7 @@ async function runTaskBody(task) {
       task.prompt = telegramAudioPrompt(audioPath, caption);
     }
     task.hasVoice = true;
+    heardOwner(task, prepared.transcript);
     saveState(state);
     prompt = task.prompt;
   } else if (!agent.supportsAudio && (audioPath || rawTelegramAudioPromptMatch(task.prompt))) {
@@ -4448,6 +4574,10 @@ async function runTaskBody(task) {
   }
   const voiceNote = privateRun || task.orchestra?.automatic ? '' : voiceHelpNote(task.prompt, voiceKeys.status());
   if (voiceNote) prompt = `${voiceNote}\n\n${prompt}`;
+  // The last words of an automatic turn: a long report above them otherwise sets the form of the answer. A turn of the
+  // owner keeps their words last.
+  const askedLimit = replyLimit(task);
+  if (askedLimit === SHORT_LIMITS.report) prompt = `${prompt}\n\n${t('[Reply like a person in a chat: up to {limit} characters, plain sentences, no headings, bold or lists. Do not retell the report.]', { limit: askedLimit })}`;
   const useLiveStdin = Boolean(agent.supportsLiveStdin);
   const timing = meta?.voice && !meta.shortcutId ? voiceTiming(task, entry => console.log(JSON.stringify(entry))) : null;
   const spoken = meta?.shortcutId ? null : voiceTurn(task, event => {
@@ -4456,16 +4586,32 @@ async function runTaskBody(task) {
   });
   // A session that needs nothing of this machine but its worktree may run on another host (docs/specs/multi-host.md).
   const remoteNotices = [];
-  if (remoteHosts.enabled && isLinkedWorktreeDir(cwd)) {
-    const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || task.reserve || privateRun || quietAutonomy ||
-      imagePath || audioPath || prompt.includes(TMP_DIR) || hasCcSwitchRoute();
-    const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
-      eligible: agent.id === 'claude' && !local, heavy: Boolean(meta?.heavy) || looksHeavy(task.prompt),
-      accountFor: only => claudePool.accountFor({ convId, only: task.reserve || task.orchestra?.leader ? only : only.filter(id => !keptUntil(id)) }) })
-      .catch(error => { console.error('Remote hosts:', error.message); return { placement: null, notices: [] }; });
-    placement = placed.placement;
-    remoteNotices.push(...placed.notices);
-    if (!ownsStart()) { placement?.release(); closeStatus(); return; }
+  // Delegated and shift heavy tasks take a slot: on a host, or one of this server's own.
+  const counted = Boolean(meta?.heavy);
+  heavySlots.release(jobKey);
+  const movable = remoteHosts.enabled && isLinkedWorktreeDir(cwd);
+  const settled = await waitForHeavySlot(task, starting, ownsStart, async () => {
+    let wait = false;
+    if (movable) {
+      const local = meta?.leader || meta?.voice || meta?.shortcutId || meta?.ownerApproval || meta?.scope || privateRun || quietAutonomy ||
+        imagePath || audioPath || prompt.includes(TMP_DIR) || hasCcSwitchRoute();
+      const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
+        eligible: agent.id === 'claude' && !local, heavy: counted || looksHeavy(task.prompt), text: task.prompt, counted, reserve: task.reserve || null,
+        // The work of a night shift goes to the hosts first, in the order of the registry; so does anything that finds this server full.
+        inOrder: Boolean(meta?.shift), localFull: counted && !heavySlots.hasRoom(),
+        accountFor: only => claudePool.accountFor({ convId, only: task.orchestra?.leader ? only : only.filter(id => !keptUntil(id)) }) })
+        .catch(error => { console.error('Remote hosts:', error.message); return { placement: null, notices: [] }; });
+      placement = placed.placement;
+      wait = Boolean(placed.wait);
+      for (const notice of placed.notices) if (!remoteNotices.some(x => JSON.stringify(x) === JSON.stringify(notice))) remoteNotices.push(notice);
+    }
+    return Boolean(placement) || !counted || (!wait && heavySlots.claim(jobKey));
+  });
+  if (!settled || !ownsStart()) { // stopped or restarting while it waited or the host answered
+    placement?.release();
+    if (ownsStart()) startingJobs.delete(jobKey); // state.jobs keeps the task
+    closeStatus();
+    return;
   }
   // Only when the owner talks to this session: background, delegated and voice turns have nobody to press a button.
   const asks = useLiveStdin && !quietCheck && !state.loops[jobKey] && (!meta || isOwnerLeaderTurn(task)) ? promptDesk.session({
@@ -4512,7 +4658,7 @@ async function runTaskBody(task) {
   let subLease = agent.id === 'claude' ? claudePool.acquire({ convId, only: placement?.accounts || seatOnly || paceOnly, use: task.reserve }) : null;
   const launchOptions = token => ({
     cwd,
-    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
+    env: agentEnv({ AGY_BOT_SILENT:'1', AGY_FILE_SOCKET:AGENT_FILE_SOCKET, AGY_FILE_TOKEN:token, ORBIT_INBOX_DIR:TMP_DIR, ...(meta?.leader ? { ORBIT_LEADER:'1' } : {}), ...(privacy.isPrivateAgent(agent.id) ? { AGY_CLOUD_CONTRACT:'1' } : {}), ...(agent.env || {}) }, agent.id, subLease?.sub),
     stdio:[useLiveStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
   });
   const artifacts = meta?.shortcutId ? null : artifactTracker();
@@ -4527,7 +4673,8 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), ownerWords: ownerTurn(task) ? [...(task.orchestra?.ownerWords || []), ...(task.ownerWords || [])] : [], foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
+  if (agent.supportsAudio && meta?.leader) hearOwner(agentFileRoutes.get(fileToken), task, agent, projectKey);
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
   const processGroup = !warm && !CLIENT && process.platform !== 'win32';
@@ -4537,6 +4684,16 @@ async function runTaskBody(task) {
     // Only a long-lived token may leave this machine; a login folder has a rotating key and stays here.
     if (env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_BASE_URL) child = await placement.launch({ args: buildArgs(placement), env, detached: processGroup });
     else placement.release();
+    // The host did not take it: a heavy task needs a slot here, and waits for one if there is none.
+    if (!child && counted && !await waitForHeavySlot(task, starting, ownsStart, () => heavySlots.claim(jobKey))) {
+      placement.release();
+      asks?.close();
+      agentFileRoutes.delete(fileToken);
+      subLease?.release();
+      if (ownsStart()) startingJobs.delete(jobKey);
+      closeStatus();
+      return;
+    }
     if (!child && subLease) { // it runs here after all: take the account this machine would have chosen
       subLease.release();
       subLease = claudePool.acquire({ convId, only: seatOnly || paceOnly, use: task.reserve });
@@ -4576,6 +4733,7 @@ async function runTaskBody(task) {
     logBrief(convId);
   }
   const jobObj = {
+    extraWords: '', // the owner's messages added to the running turn
     jobId,
     jobKey,
     child,
@@ -4613,6 +4771,7 @@ async function runTaskBody(task) {
       if (!jobObj.canInjectLive()) return false;
       const uuid = randomUUID();
       jobObj.unackedUserMsgIds.add(uuid);
+      jobObj.extraWords += `\n${title || text}`;
       jobObj.waitingForBackground = false;
       try {
         child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: placement ? placement.toRemote(text) : text } })}\n`);
@@ -4687,6 +4846,7 @@ async function runTaskBody(task) {
         if (initialUserUuid) jobObj.unackedUserMsgIds.delete(initialUserUuid);
       }
       if ((jobObj.activeBgTaskIds.size === 0 || evt?.is_error) && jobObj.unackedUserMsgIds.size === 0) {
+        if (!evt?.is_error) keep(evt?.result || acc.finalText || acc.streamed);
         jobObj.stdinClosed = true;
         try { child.stdin.end(); } catch {}
       } else if (jobObj.activeBgTaskIds.size > 0 && jobObj.unackedUserMsgIds.size === 0) {
@@ -4696,6 +4856,11 @@ async function runTaskBody(task) {
       }
     },
   };
+  function keep(answer) {
+    const text = String(answer || '').replace(/^(?:MEMORY|CARD) \{.*\}$/gm, '').trim();
+    const limit = text && text !== '[QUIET]' && !quietAutonomy && !jobObj.steered && !jobObj.stopped ? replyLimit(task, jobObj.extraWords) : null;
+    if (limit) keepReply(task, { text, limit, chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, workdir: cwd, jobKey, replyToMsgId: replyToMsgId || null });
+  }
   // The limit is known from the answer, the process may live on for its background commands: other work must not start on
   // this account meanwhile, and the wait for those commands is bounded.
   const limitWait = createLimitWait({ waitMs: limitBgWaitMs(task), maxMs: task.orchestra?.leader ? limitBgWaitMs(task) : Math.max(LIMIT_BG_MAX_MS, limitBgWaitMs(task)),
@@ -4769,6 +4934,39 @@ async function runTaskBody(task) {
   const liveTexts = [];
   const pendingLive = new Set();
   let liveSendQueue = Promise.resolve();
+  // The orchestrator's long reply goes back to its session once (a fork: the history does not grow, and no tool can run).
+  let askedShorter = false;
+  const sayShorter = async (text) => {
+    askedShorter = true;
+    const run = { convId: acc.convId, streamed: '', finalText: '', durationSec: null, status: null, usage: null, subagents: new Map() };
+    const began = Date.now();
+    const args = agent.buildArgs({ prompt: text, convId: acc.convId, model, effort, bridgePath: usesClaudeBridge ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
+      disallowedTools: disallowedTools.length ? disallowedTools : null,
+      settings: { ...guardSettings, hooks: { ...guardSettings?.hooks, PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command: 'exit 2' }] }] } },
+      appendSystemPrompt: leaderSystem ? `${workspaceRules}\n\n${leaderSystem}` : workspaceRules, role: 'leader', liveStdin: false, forkSession: true });
+    try {
+      // A token of its own that no route knows: the bot refuses every tool call of this run.
+      return await runOnce({ bin: agent.resolvedBin, args, env: launchOptions(randomBytes(32).toString('hex')).env, cwd, acc: run,
+        parseLine: (line, into) => agent.parseLine(line, into) });
+    } finally {
+      if (USAGE_LEDGER_ON && run.usage) {
+        try {
+          usageLedger.append(buildRecord({ acc: run, startedAt: began, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
+            title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: 'claude', ok: run.status !== 'ERROR', orchestra: true }));
+        } catch (err) { console.error('Usage ledger:', err.message); }
+      }
+    }
+  };
+  // -> null when the reply goes as it is (not the orchestrator's chat turn, or the owner asked for a long one).
+  const shorten = async (body) => {
+    const limit = body === '[QUIET]' ? null : replyLimit(task, jobObj.extraWords);
+    if (!limit) return null;
+    const ask = !askedShorter && agent.id === 'claude' && acc.convId && !drainingForRestart ? sayShorter : null;
+    const brief = await shortenReply(body, { limit, ask });
+    if (brief.outcome !== 'kept') console.log(JSON.stringify({ event: 'reply.short', limit, chars: body.length, sent: brief.short.length, outcome: brief.outcome }));
+    return brief;
+  };
+
   const queueLiveReply = (text) => {
     liveSendQueue = liveSendQueue.then(async () => {
       if (jobObj.steered || jobObj.stopped) return;
@@ -4777,11 +4975,14 @@ async function runTaskBody(task) {
       const first = liveTexts.length === 0;
       const elapsed = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
       const header = liveHeader({ title: statusTitleText, project: formatTag(acc.convId), elapsedSec: elapsed });
-      const shown = voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body;
-      const folded = foldReply(body), lead = `${header}\n\n${first ? transcriptPrefix : ''}`;
-      const ids = await sendFormatted(chatId, threadId, folded ? [lead + folded[0], ...folded.slice(1)] : `${lead}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body);
+      const brief = await shorten(body);
+      const said = brief ? brief.text : body;
+      const shown = voiceTask && !transcriptPrefix && !Array.isArray(said) ? quoteVoiceLead(said) : said;
+      const folded = Array.isArray(said) ? said : brief ? null : foldReply(body), lead = `${header}\n\n${first ? transcriptPrefix : ''}`;
+      const ids = await sendFormatted(chatId, threadId, folded ? [lead + folded[0], ...folded.slice(1)] : `${lead}${shown}`, replyMarkup(true), first ? replyToMsgId : null, body, brief?.spoken);
       if (!ids.length) return;
       liveTexts.push(body);
+      if (jobObj.stdinClosed) dropKeptReply(task);
       if (acc.convId) recordMsgRoutes(chatId, ids, acc.convId, projectKey, agent.id, cwd, jobKey);
       acc.action = t('🔄 Resuming work...');
       await updateStatus(true);
@@ -4952,6 +5153,7 @@ async function runTaskBody(task) {
     const ok = !wasStopped && exitCode === 0 && (!acc.status || acc.status === 'SUCCESS') && Boolean(rawAnswer);
     if (meta?.shortcutId) jarvis.complete(meta.shortcutId,rawAnswer.replace(/^MEMORY .*$/gm,'').trim(),ok);
     let handed = false;
+    if (ok) keep(rawAnswer);
     await orchestra.finish(task, acc.convId || convId, [wasStopped ? t('Stopped') : rawAnswer || t('CLI error'), remoteText].filter(Boolean).join('\n\n'), ok, wasStopped ? 'stopped' : undefined, { streamed: acc.streamed, fileReceipt, cwd, receipts: fileReceipts, account: jobObj.subscription })
       .then(() => { handed = true; }).catch(error => console.error('Orchestra completion:', error.message));
     // The orchestrator has the result: from here a restart must not run the task again, whatever happens to its message.
@@ -4994,6 +5196,7 @@ async function runTaskBody(task) {
   const footerMarkup = replyMarkup();
 
   if (wasSteered && nextSteerTask && !wasStopped) {
+    dropKeptReply(task); // replaced by the new instruction: it never reaches the chat
     if (acc.convId && nextSteerTask.explicitConvId == null) nextSteerTask.explicitConvId = acc.convId;
     if (parallelInTopic) {
       nextSteerTask.parallelInTopic = true;
@@ -5051,15 +5254,17 @@ async function runTaskBody(task) {
     const finalText = acc.finalText.trim();
     const alreadyDelivered = liveTexts.length > 0 && (!finalText || finalText === liveTexts.at(-1) || finalText === acc.streamed.trim());
     const footer = replyFooter({ ok: statusIcon === '✅', tag, seconds: totalSec, hint: replyHint, undelivered: artifacts ? artifacts.unconfirmed + artifacts.pending : 0, alone: alreadyDelivered });
-    const shown = `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(body) : body}`;
+    const quietReply = task.orchestra?.automatic && body === '[QUIET]';
+    const brief = !alreadyDelivered && !quietReply && statusIcon === '✅' ? await shorten(body) : null;
+    const said = brief && !Array.isArray(brief.text) ? brief.text : body;
+    const shown = `${transcriptPrefix}${voiceTask && !transcriptPrefix ? quoteVoiceLead(said) : said}`;
     const withFooter = () => {
-      const folded = foldReply(body);
+      const folded = Array.isArray(brief?.text) ? [...brief.text] : brief ? null : foldReply(body);
       if (!folded) return `${shown}\n\n${footer}`;
       if (transcriptPrefix) folded[0] = `${transcriptPrefix}${folded[0]}`;
       folded[folded.length - 1] += `\n\n${footer}`;
       return folded;
     };
-    const quietReply = task.orchestra?.automatic && body === '[QUIET]';
     let sentIds = [], undelivered = false;
     // A deleted topic or a refusal of Telegram must not leave the finished task "in work": it would be run again.
     try {
@@ -5071,18 +5276,19 @@ async function runTaskBody(task) {
         if (!card.folded && !alreadyDelivered) sentIds = await sendFormatted(chatId, threadId, foldReply(body, { lead: false }) && !transcriptPrefix ? foldReply(body, { lead: false }) : shown, undefined, replyToMsgId);
         sentIds.push(...await sendProofCard(chatId, threadId, card, sentIds.length || alreadyDelivered ? null : replyToMsgId, body,
           footerMarkup.inline_keyboard.filter((row) => row.some((b) => b.callback_data === 'topic_close'))));
-      } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body);
+      } else if (!quietReply) sentIds = await sendFormatted(chatId, threadId, alreadyDelivered ? footer : withFooter(), footerMarkup, alreadyDelivered ? null : replyToMsgId, alreadyDelivered ? '' : body, brief?.spoken);
     } catch (error) {
       undelivered = true;
       console.error(JSON.stringify({ event: 'reply.undelivered', jobKey, error: redact(String(error?.message || error)).slice(0, 200) }));
     }
+    if (sentIds.length) dropKeptReply(task);
     if (acc.convId && sentIds.length) recordMsgRoutes(chatId, sentIds, acc.convId, projectKey, agent.id, cwd, jobKey);
     if ((sentIds.length || undelivered) && !staleRetry) noteResult(task, { kind: exitCode !== 0 || (acc.status && acc.status !== 'SUCCESS') ? 'failed' : 'result',
       convId: acc.convId || convId, projectKey, agentId: agent.id, messageId: sentIds[0] || null, workdir: cwd, text: body });
     // Voice in -> voice out (per chat/topic switch, off by default). The text is already delivered; the voice follows it.
     if (voiceTask && !privacy.isPrivateAgent(agent.id) && !privacy.sealed(projectKey) && listenSvc && sentIds.length && !alreadyDelivered && !task.orchestra?.automatic && !task.orchestra?.voice &&
         exitCode === 0 && voiceReplyOn(chatId, threadId) && listenSvc.available(listenVoice())) {
-      speakInto(chatId, threadId, body, sentIds[0]);
+      speakInto(chatId, threadId, brief?.spoken || body, sentIds[0]);
     }
   }
 
@@ -6404,6 +6610,7 @@ async function describeBatchMessage(m, voiceAllowed) {
   let untranscribed = false;
   const forwarded = isForwarded(m);
   const parts = [];
+  let spoken = ''; // the transcript of the owner's own voice note, never of a forwarded one
   const body = (m.text || m.caption || '').trim();
   if (body) parts.push(body);
   const photoLabel = t('photo');
@@ -6425,6 +6632,7 @@ async function describeBatchMessage(m, voiceAllowed) {
     const transcript = await transcribeAudioFile(file, { allowed: voiceAllowed });
     if (!voiceAllowed()) { parts.push(t('[{kind}, not transcribed: speech recognition is off for private work. File: {file}]', { kind, file })); return; }
     if (!transcript) untranscribed = true;
+    if (media === m.voice && !forwarded && !m.via_bot) spoken = transcript || '';
     parts.push(transcript ? t('[{kind}, transcript: {transcript}]', { kind, transcript }) : t('[{kind}, could not transcribe, listen to it: {file}]', { kind, file }));
   };
   if (m.voice) await grabAudio(m.voice, '.ogg', t('voice message'));
@@ -6436,7 +6644,7 @@ async function describeBatchMessage(m, voiceAllowed) {
   }
   const other = ['sticker', 'location', 'contact', 'poll'].find((k) => m[k]);
   if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
-  return { untranscribed, forwarded, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
+  return { untranscribed, forwarded, spoken, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
 }
 
 async function flushBatch(key) {
@@ -6466,6 +6674,10 @@ async function flushBatch(key) {
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
       ...(msgs.some((m) => isForwarded(m) || m.via_bot) ? { foreign: true } : {}), // not only the owner's own words
+      // What he wrote or said himself among the forwarded ones.
+      ownerWords: msgs.flatMap((m, i) => isForwarded(m) || m.via_bot ? [] : [
+        ownerWord(m.message_id, ownTextOf(m), 'text', { at: saidAt(m) }),
+        ownerWord(m.message_id, items[i].spoken, 'voice', { at: saidAt(m) })]).filter(Boolean),
       ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
       ...b.replyOpts,
     });
@@ -6634,7 +6846,10 @@ async function handleMessage(msg) {
   if (cmd === '/start' && cmdArg === 'voice' && chatId === OWNER_ID && TMA_URL) return sendVoiceLaunch();
   if (channel && cmd === '/channel') return channel.command({ chatId, threadId, isForum: isForumChat }, cmdArg);
   if (channel && await channel.onMessage(msg, threadId)) return;
-  if (['/orchestrator', '/o', '/memory', '/card', '/feature_launch'].includes(cmd)) return orchestra.command(ctx, cmd, cmdArg, isForumChat);
+  if (['/orchestrator', '/o', '/memory', '/card', '/feature_launch'].includes(cmd)) {
+    const said = cmd === '/o' ? ownerSays(msg, ctx, ownTextOf(msg).replace(/^\/o(?:@\w+)?/i, '').trim()).ownerWords : undefined;
+    return orchestra.command(ctx, cmd, cmdArg, isForumChat, said);
+  }
 
   if (cmd === '/git' && WORKER_MODE && msg.chat.type === 'private' && chatId === OWNER_ID) {
     const p = await githubPayload();
@@ -6847,6 +7062,7 @@ async function handleMessage(msg) {
       displayTitle: cmdArg,
       isForumChat,
       userMsgId: msg.message_id,
+      ...ownerSays(msg, ctx),
       jobKeyOverride: `par:${chatId}:${threadId}:${taskSeq}`,
       explicitConvId: null,
       parallelInTopic: true,
@@ -7132,12 +7348,12 @@ async function handleMessage(msg) {
 
   // Explicit steer: /steer <text> or >> <text>
   if (cmd === '/steer' && cmdArg) {
-    await enqueueTask(ctx, { prompt: cmdArg, displayTitle: cmdArg, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts }, true);
+    await enqueueTask(ctx, { prompt: cmdArg, displayTitle: cmdArg, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...ownerSays(msg, ctx), ...replyOpts }, true);
     return;
   }
   if (rawText.startsWith('>> ')) {
     const steerPrompt = rawText.slice(3).trim();
-    if (steerPrompt) await enqueueTask(ctx, { prompt: steerPrompt, displayTitle: steerPrompt, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts }, true);
+    if (steerPrompt) await enqueueTask(ctx, { prompt: steerPrompt, displayTitle: steerPrompt, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...ownerSays(msg, ctx), ...replyOpts }, true);
     return;
   }
 
@@ -7182,6 +7398,8 @@ async function handleMessage(msg) {
     await enqueueTask(ctx, {
       prompt: displayTitle, displayTitle, caption, voiceSenderId: msg.from?.id,
       telegramVoice: { fileId: media.file_id, ext, voice: Boolean(msg.voice) },
+      // An audio file may be anybody's recording: only a voice note is the owner speaking.
+      ...ownerVoiceNote(msg, ctx),
       isForumChat, userMsgId: msg.message_id, ...extra,
     });
     return;
@@ -7208,6 +7426,7 @@ async function handleMessage(msg) {
           displayTitle: `🖼 ${caption || t('Photo ×{length}', { length: imagePaths.length })}`,
           isForumChat,
           userMsgId: captionMessage.message_id,
+          ...ownerSays(captionMessage, ctx),
           ...extra,
         });
       } catch (err) {
@@ -7251,6 +7470,7 @@ async function handleMessage(msg) {
         displayTitle: `🎬 ${caption || video.media.file_name || t('Video')}`,
         isForumChat,
         userMsgId: msg.message_id,
+        ...ownerSays(msg, ctx),
         ...extra,
       });
     } catch (err) {
@@ -7276,6 +7496,7 @@ async function handleMessage(msg) {
         displayTitle: `📎 ${msg.document.file_name || t('File')}`,
         isForumChat,
         userMsgId: msg.message_id,
+        ...ownerSays(msg, ctx),
         ...extra,
       });
     } catch (err) {
@@ -7286,7 +7507,7 @@ async function handleMessage(msg) {
 
   // Plain text (also forwards agent slash commands like /plan, /compact, /goal, /boost, /btw)
   if (rawText) {
-    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...replyOpts });
+    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...ownerSays(msg, ctx), ...replyOpts });
   }
 }
 
@@ -7655,7 +7876,8 @@ const tmaApi = {
     if (target && typeof target === 'object') tmaApi.select({ project: target.project, agent: target.agent, conv: target.conv || undefined, newChat: !target.conv && undefined });
     const ctx = getCtx(OWNER_ID, 0);
     const media = files.length ? attachmentTask(files, text) : { prompt: text, displayTitle: text };
-    const result = await enqueueTask(ctx, { ...media, isForumChat: false, quiet: true });
+    const word = ownerWord(null, String(text || ''), 'app');
+    const result = await enqueueTask(ctx, { ...media, ...(word ? { ownerWords: [word] } : {}), isForumChat: false, quiet: true });
     return { ok: true, queued: Boolean(result?.queued), taskId: result?.taskId ?? null };
   },
   queueAction({ id, action }) {

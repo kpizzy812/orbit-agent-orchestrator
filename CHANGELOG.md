@@ -4,11 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+- Channel: a draft preview whose record is no longer stored closes on Publish or Schedule, with an explanation.
+- The orchestrator writes short chat messages: up to 300 characters after a report or a timer, up to 500 in a conversation. The bot checks it before sending: a longer reply goes back to the same session once (a fork that cannot use tools); the full text stays folded under "More". "Listen" reads only the short part, about 20 seconds. Asking for details, a list, a post or a document lifts the limit; worker topics are not touched. A rewrite has 20 seconds. A restart while a reply is being shortened sends the saved reply instead of running the turn again. A turn on a worker's report no longer carries the autonomy data and the idle sessions, only a short line.
+
 ### Fixed
+- `ORBIT_MAX_HEAVY` set in `.env` had no effect on installs that run the bot under the gateway: the limit stayed at a quarter of the cores.
 - When the reserve account hits its own limit while new tasks are switched to it, its sessions and new tasks now wait for its reset instead of moving to the ordinary account without their history. You get one message with a button to move them.
 - A new task of the orchestrator sent from its automatic turn during a night shift now follows the reserve switch; only the tasks of the shift's own list need the shift's permission.
 - The manual switch of new tasks to the reserve Claude account now holds until you turn it off. Before, only your own turns used it: a continuation or a new task sent from the orchestrator's automatic turn went back to the ordinary account in a new session.
 - While that switch is on, no task is started on an ordinary account with 3% or less of a window left (`CLAUDE_SUB_FLOOR_PCT`): the rest is for the orchestrator. A spent reserve is reported once.
+- A CLI error could also be taken for your words when a voice message was transcribed by an agent. A failed run is now ignored there; agent-prepared posts and chat titles refuse such messages too.
+- Heavy tasks asleep until a limit reset kept their slots, so a nearly idle server took no new heavy work. A sleeping task now holds no slot; it wakes when one is free.
+- With new tasks switched to the reserve Claude account, the automatic choice of an executor still counted the limit of the ordinary accounts and refused the task. It now counts the account the task will run on.
+- Channel assistant: a CLI message about a limit, a failed sign-in or an error could become the post draft, with a working "Publish" button. An answer is now accepted only when the CLI reports success. Publishing and scheduling check the text again, and such drafts stored earlier are deleted; the source post is kept.
+- Channel assistant: at a limit it goes on with the next executor (the other Claude accounts, Codex, Antigravity; the reserve account only while you have switched new tasks to it). With none free it says when the limit ends and offers "Try again".
 - A night shift started nothing while the owner's other sessions were running: the chosen number of sessions and its ceiling counted every session of every project. They now count the shift's own work. Load, disk, heavy tasks and the subscription windows still hold it back; near the end of a window every session counts.
 - A delegated task whose reply could not be sent ("message thread not found") stayed in work and was run again after a restart. Once the orchestrator has the result it is never produced again, and a reply that cannot be sent is logged.
 - The orchestrator's own timer could not read the backlog or add to it. It may now do both; what it adds is a proposal that waits for the owner, and it can neither accept nor start anything.
@@ -16,7 +26,14 @@ All notable changes to this project are documented here. The format follows [Kee
 - The note about a session leaving an account names the project and the task, and says when the task waits for the limit of the main account.
 
 ### Added
+- A shared host can be used without opening anything of its owner: `runner/host-sandbox.py`, forced on the bot's ssh key, lets sessions reach only the runner folder, the tools and the graphics card (docs/multi-host.md).
+- A task sent to the reserve Claude account may run on another host when that host's `_ACCOUNTS` lists the account.
+- Each server has its own limit of heavy tasks (`ORBIT_MAX_HEAVY` for this one, `ORBIT_HOST_<ID>_MAX_HEAVY` for a host, 0 by default), so a full main server no longer stops work that a host can take. A night shift sends its work to the hosts first. A heavy task goes only to a host where Blender and a browser were found.
+- `ORBIT_HOST_<ID>_LACKS`: words such as `blender,playwright`; a task whose text has one is not placed on that host. Empty by default.
+- Approval requests can be decided in words: "yes, do it", "confirm", "cancel it" in your own message or voice note to the orchestrator. "Decide on your own until 10" lets it confirm its requests for that time; money, deletion of data, access, secrets and publications still wait for you. "Enough" or the button stops it, and one summary follows. The buttons stay (`docs/specs/frictionless-approvals.md`, section 14).
+- One card with everything waiting for you, with "Confirm all": once a day, on `/orchestrator approvals` or when you ask. Money, deletion of data, access and unrecognized actions are never part of "all". Old cards give up their buttons, and a request that is no longer current (replaced, or its branch moved or reached main) closes itself with one line saying why.
 - Night shift: "work all night" keeps at least the chosen number of sessions busy with accepted tasks until a time you name, then sends one summary with branches, buttons, pictures and limits per account. Start it in words, in the menu or with `/orchestrator shift 08:00 5`. Approval rules are unchanged (`docs/orbit-autonomy.md`).
+- Projects can be named by their aliases when you confirm, refuse or delegate (`/card set <project> aliases …`); approval lists no longer keep dead buttons.
 - The reserve Claude account can be opened for the tasks of a shift until a given time, only by the owner; then everything returns to the ordinary account by itself.
 
 ### Security

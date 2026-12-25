@@ -32,10 +32,10 @@ export function createCopyStore({ max = 300, listen = false } = {}) {
       return (typeof listen === 'function' ? listen() : listen) && full ? { text: LISTEN_LABEL(), callback_data: `ls:${remember(full)}` } : null;
     },
     // Appends the copy button as its own last row, leaving existing rows (approvals, stop, ...) untouched.
-    withCopy(markup, text) {
+    withCopy(markup, text, spoken = '') {
       const btn = this.button(text);
       if (!btn) return markup;
-      const row = [btn, this.listenButton(text)].filter(Boolean);
+      const row = [btn, this.listenButton(spoken || text)].filter(Boolean);
       return { ...(markup || {}), inline_keyboard: [...(markup?.inline_keyboard || []), row] };
     },
     get: (data) => texts.get(String(data).replace(/^(?:cp|ls):/, '')) ?? null,

@@ -317,7 +317,7 @@ export function summaryText(state, tz, now = Date.now()) {
 
 // ---- waves -----------------------------------------------------------------------------------------------
 
-// deps: save(), probe(entry) -> { ok, until?, rateLimit? }, resume(entry) -> { ok?, rejected?, gone? },
+// deps: save(), probe(entry) -> { ok, until?, rateLimit? }, resume(entry) -> { ok?, rejected?, gone?, busy? },
 //       probeOk?(entry) (e.g. clear the exhausted mark of the account), cfg? (overrides of LIMIT_DEFAULTS)
 export async function runLimitTick(state, deps, now = Date.now()) {
   const opts = { ...LIMIT_DEFAULTS, ...(deps.cfg || {}) };
@@ -368,6 +368,7 @@ export async function runLimitTick(state, deps, now = Date.now()) {
     try { r = await deps.resume(e); } catch (err) { r = { rejected: true, error: String(err?.message || err).slice(0, 80) }; }
     if (r?.ok) { e.status = 'resumed'; e.resumedAt = now; out.resumed.push(e.id); }
     else if (r?.gone) { e.status = 'gone'; e.failedAt = now; }
+    else if (r?.busy) e.readyAt = now + 2 * MIN; // no room on the server yet: not a failed try
     else if (r?.rejected && (e.tries = (e.tries || 0) + 1) < opts.maxTries) e.readyAt = now + 10 * MIN;
     else { e.status = 'failed'; e.failedAt = now; out.failed.push(e.id); }
   }

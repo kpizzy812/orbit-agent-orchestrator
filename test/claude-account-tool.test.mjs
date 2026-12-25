@@ -30,3 +30,22 @@ test('the orchestrator switches the Claude account only in the owner\'s own turn
   await ask(leader({ ownerAsked: true }), { scope: 'orchestrator', account: 'primary' });
   assert.deepEqual(calls, [['tasks', true], ['use', 'main']]);
 });
+
+test('automatic executor: the limit is counted on the account the task would run on', async () => {
+  const facts = [], sent = [];
+  let reserveOn = false;
+  const state = { onboarding: { step: 'done' } };
+  const bus = createOrchestra({ state, owner: 42, save() {}, agents: () => ['claude', 'codex'], projects: () => ['app'], sessions: () => [],
+    memory: { context: () => '' }, submit: (dest, text, meta) => { sent.push({ agent: dest.agent, meta }); return { queued: true }; },
+    providerLimited: () => true, // Codex and the ordinary Claude accounts
+    accounts: { manual: () => null, runsOnReserve: f => { facts.push(f); return reserveOn && f.ownerDirected === true; } } });
+  bus.configure({ chatId: -100, threadId: 7, agent: 'claude' });
+  const delegate = extra => bus.tool({ generation: state.orchestra.generation, leader: true, ...extra }, { action: 'delegate', project: 'app', text: 'look at the logs' });
+  await assert.rejects(delegate(), /No automatic executor/);
+  reserveOn = true;
+  await assert.rejects(delegate({ automatic: true }), /No automatic executor/, 'an automatic turn gets no reserve');
+  const done = await delegate();
+  assert.equal(done.executor, 'claude');
+  assert.equal(sent.at(-1).agent, 'claude');
+  assert.equal(sent.at(-1).meta.ownerDirected, true);
+});

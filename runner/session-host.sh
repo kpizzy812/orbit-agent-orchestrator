@@ -78,6 +78,13 @@ probe)
   for c in git python3 flock taskset timeout setsid mkfifo base64; do command -v "$c" >/dev/null || missing="$missing $c"; done
   [ -x "$root/bin/claude" ] || missing="$missing claude"
   printf 'missing=%s\nroot=%s\n' "${missing# }" "$root"
+  # Tools a task may need. The browser must start: a download without its system libraries is no browser.
+  tools=
+  { command -v blender >/dev/null || [ -x "$root/bin/blender" ]; } && tools=blender
+  for b in "${PLAYWRIGHT_BROWSERS_PATH:-$HOME/.cache/ms-playwright}"/chromium_headless_shell-*/*/chrome-headless-shell; do
+    [ -x "$b" ] && timeout 5 "$b" --version >/dev/null 2>&1 && { tools="$tools browser"; break; }
+  done
+  printf 'tools=%s\n' "${tools# }"
   [ -x "$root/bin/claude" ] && printf 'claude=%s\n' "$("$root/bin/claude" --version 2>/dev/null | head -1)"
   exit 0 ;;
 

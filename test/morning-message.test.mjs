@@ -39,7 +39,7 @@ test('a section on a plain morning message claims the morning; decisions redraw 
   await h.ask('deploy to prod', 'Deploy app to prod');
   const section = h.digest.openSection();
   assert.match(section.text, /Waiting for you: 1/);
-  assert.match(section.text, /One by one: \/orchestrator approvals/);
+  assert.match(section.text, /1\. <b>app<\/b>: Deploy app to prod/);
   assert.deepEqual(callbacks({ inline_keyboard: section.buttons }), [`orch:dg:all:${section.id}`]);
   await h.digest.bindSection(section.id, { chatId: OWNER, threadId: 0, messageId: 77, head: 'NIGHT SUMMARY', headButtons: [[{ text: 'Pause', callback_data: 'orch:np' }]] });
   // The morning list of its own does not go out today; nothing else is sent either.
@@ -77,7 +77,7 @@ test('a section on a review card: one "accept all" also accepts the ready branch
   const review = await h.approvals.requestBatch([ready(), ready('item-2')], { digest: { key: '2026-12-22', section: section.id } });
   await h.digest.bindSection(section.id, { recordId: review.id });
   const view = h.digest.sectionView(section.id, { extraReady: 2 });
-  assert.match(view.buttons[0][0].text, /Accept all ready \(3\)/);
+  assert.match(view.buttons[0][0].text, /Confirm all \(3\)/);
   // A per-row decision changes rows, not the reviewed content: the batch still accepts the rest.
   const before = recordHash(h.approvals.get(review.id));
   await h.approvals.decideRow(review.id, 0, false, OWNER);

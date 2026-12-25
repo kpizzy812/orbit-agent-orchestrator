@@ -507,7 +507,7 @@ test('model runner sends the prompt over stdin with no tools and no session', as
     const child = new EventEmitter(); child.stdout = new PassThrough(); child.stdin = new PassThrough(); child.kill = () => {};
     let input = '';
     child.stdin.on('data', (d) => { input += d; });
-    child.stdin.on('end', () => { call = { bin, args, input, env: opts.env }; child.stdout.write('the post'); child.stdout.end(); child.emit('close', 0); });
+    child.stdin.on('end', () => { call = { bin, args, input, env: opts.env }; child.stdout.end(`${JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'the post' })}\n`, () => setImmediate(() => child.emit('close', 0))); });
     return child;
   };
   const run = claudeTextRunner({ bin: '/bin/claude', env: () => ({ A: '1' }), launch });

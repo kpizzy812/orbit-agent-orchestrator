@@ -267,7 +267,7 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
     nameCache.set(key, { at: now(), list });
     return list;
   }
-  function nameIndex() {
+  function nameRows() {
     const rows = [];
     for (const key of projects()) {
       if (!known(key)) continue;
@@ -277,6 +277,10 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
       for (const name of entry?.aliases?.list || []) rows.push({ key, name, owner: true });
       for (const name of repoNames(key)) rows.push({ key, name, owner: false });
     }
+    return rows;
+  }
+  function nameIndex() {
+    const rows = nameRows();
     const claimed = new Map();
     for (const r of rows) { const k = r.name.toLowerCase(); claimed.set(k, new Set([...(claimed.get(k) || []), r.key])); }
     const ownerOf = new Map(rows.filter(r => r.owner).map(r => [r.name.toLowerCase(), r.key]));
@@ -734,5 +738,5 @@ export function createProjectCards({ dir, now = Date.now, projects = () => [], s
   backfill();
   return { context, leaderBlock, workerBlock, observe, evidence, refresh, captureOwner, tool, related, view, boardView, rulingsView, ruling, setField, bindLeaderSession,
     addRuling, revoke: (id, by = 'owner') => changeRuling(id, 'revoke', by), restore: (id, by = 'owner') => changeRuling(id, 'restore', by),
-    confirm: (id, by = 'owner') => changeRuling(id, 'confirm', by), describeRuling, rulings: () => structuredClone(store.rulings), touch, known, match, provider };
+    confirm: (id, by = 'owner') => changeRuling(id, 'confirm', by), describeRuling, rulings: () => structuredClone(store.rulings), touch, known, match, nameRows, provider };
 }

@@ -26,7 +26,7 @@ export const contextOptions = (env = process.env) => ({
 
 // Never-changing layers. With a system channel all of them go there as one byte-stable prefix (cache-friendly);
 // without it, `dispatch` and `posts` may be left out by intent.
-export const STABLE = Object.freeze(['memoryRules', 'soul', 'turnOverride', 'posts', 'voiceCode', 'approval', 'routing', 'parallel', 'heavy', 'giveResult', 'shift', 'personaCore', 'autonomyHelp', 'agentHelp']);
+export const STABLE = Object.freeze(['memoryRules', 'soul', 'turnOverride', 'brevity', 'posts', 'voiceCode', 'approval', 'routing', 'parallel', 'heavy', 'giveResult', 'shift', 'personaCore', 'autonomyHelp', 'agentHelp']);
 const DISPATCH = new Set(['routing', 'parallel', 'heavy', 'autonomyHelp']);
 
 export const fingerprint = value => createHash('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex').slice(0, 16);

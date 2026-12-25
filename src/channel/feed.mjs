@@ -1,6 +1,7 @@
 // Read model of the channel assistant for the Mini App: candidates as a filtered, searchable, paged list.
 // Pure functions over the store state; every action goes through channel.mjs (the same code as the topic buttons).
 import { plainText, stripUrls } from './text.mjs';
+import { cliTextFailure } from '../agents/cli-failure.mjs';
 
 export const TABS = ['important', 'maybe', 'noise', 'drafts', 'published'];
 const TAB_OF = {
@@ -34,8 +35,10 @@ export function feedList(S, publicUrl, { tab = 'important', q = '', offset = 0, 
 }
 
 export function feedPost(S, publicUrl, id) {
-  const c = S.candidates[id];
+  let c = S.candidates[id];
   if (!c) return null;
+  // A stored CLI service message is not shown as a draft (the next tick removes it).
+  if (c.draft && cliTextFailure(plainText(c.draft.body))) c = { ...c, draft: null, status: 'carded' };
   return {
     ...brief(c, publicUrl), text: c.text || '', why: c.why || '', views: c.views || 0, links: (c.links || []).slice(0, 8),
     draft: c.draft ? { body: plainText(c.draft.body), n: c.draft.n, uncertain: Boolean(c.publishUncertain) } : null,

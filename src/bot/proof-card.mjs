@@ -156,11 +156,12 @@ const NEEDED = /^(?:needs? (?:from )?you|(?:needed |required )?from you|your (?:
 const ALERT = /\b(?:risks?|warning|careful|caution|fail(?:s|ed|ure|ures|ing)?|errors?|broken|not (?:fixed|done|working)|could not|couldn't|cannot|can't|blocked|approv(?:e|al)|confirm(?:ation)?|permission|data loss)\b/i;
 const CALM = /\b(?:no|without|zero|0) (?:errors?|risks?|failures?|warnings?)\b|\b(?:errors?|failures?|fail(?:ed)?): ?0\b|(?:passed|tests?)\W+0 fail|^0 fail/i;
 
+export const isAlert = (text) => (ALERT.test(text) || data('proof.alert', ALERT).test(text)) && !CALM.test(text) && !data('proof.calm', CALM).test(text);
+
 function alertLines(lines, taken) {
-  const local = data('proof.alert', ALERT), calm = data('proof.calm', CALM), out = [];
-  const hit = (text) => (ALERT.test(text) || local.test(text)) && !CALM.test(text) && !calm.test(text);
+  const out = [];
   for (let i = 0; i < lines.length; i++) {
-    if (!hit(lines[i].text)) continue;
+    if (!isAlert(lines[i].text)) continue;
     // A heading such as "Risks" only names what follows it.
     const found = lines[i].heading ? lines.slice(i + 1, i + 3).filter((l) => !l.heading) : [lines[i]];
     for (const line of found) if (!taken.has(clip(line.text, 220)) && !taken.has(clip(line.text, 300))) out.push(clip(line.text, 220));

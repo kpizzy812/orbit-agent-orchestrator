@@ -82,6 +82,7 @@ for (const [label, admin, sender, key, allowed] of [
     tg: async () => ({ file_path: 'voice/file.bin' }),
     gatewayCall: async () => Buffer.alloc(2400).toString('base64'),
     mediaParallelOpts: cleanCaption => ({ cleanCaption }),
+    ownerVoiceNote: () => ({}), heardOwner() {}, // the owner's word: test/word-approvals*.test.mjs
     enqueueTask: (_, task) => {
       assert.equal(task.audioPath, undefined);
       assert.equal(task.telegramVoice.ext, '.ogg');

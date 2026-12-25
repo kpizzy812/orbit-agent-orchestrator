@@ -43,6 +43,7 @@ export default {
   'Publishing is disabled: set TELEGRAM_POST_CHANNEL (@username or a -100… channel ID). Preview is available.': 'Публикация отключена: задайте TELEGRAM_POST_CHANNEL (@username или ID канала -100…). Предпросмотр доступен.',
   'Post format: html or markdown.': 'Формат поста: html или markdown.',
   'The post text must not be empty.': 'Нужен непустой текст поста.',
+  'This is a CLI service message (limit, sign-in or error), not a post.': 'Это служебное сообщение CLI (лимит, вход или ошибка), а не пост.',
   'The Rich Message is longer than 32768 characters. Shorten the post.': 'Rich Message длиннее 32768 символов. Сократи пост.',
   'For a cover, specify photo.': 'Для обложки cover укажи photo.',
   'Give an absolute path to a photo in the project.': 'Укажи абсолютный путь к фото в проекте.',

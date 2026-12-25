@@ -6,6 +6,7 @@ import { createScheduler } from './orchestra-scheduler.mjs';
 import { createOrchestra } from './orchestra.mjs';
 import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
+import { git as safeGit } from '../agents/safe-git.mjs';
 import { deliverCard } from './approval-card.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
@@ -44,8 +45,8 @@ async function defaultFormatOwnerReset(epochMs) {
 // Translate a stable session address back into the bot's existing job/queue model.
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
-  formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000,
-  isolate = null, uploadPhoto = null, shiftHealth = undefined, restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000, sleepingTasks = undefined,
+  hostSlots = undefined, isolate = null, uploadPhoto = null, shiftHealth = undefined, restoreWorkdir = async () => {}, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   // A large project takes minutes to copy, and the leader must not wait for it (nor for the copies of other tasks before it):
   // the task is accepted at once and makes its own worktree when it starts. Background and ticket runs need the folder first.
   const laterWorktree = isolate ? () => false : base => worktreeList(base).length > 0;
@@ -117,16 +118,21 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       save();
     },
   };
-  const bus = createOrchestra({ shiftHost, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, privacy, usage,
+  // The titles of the standing project topics, also names of their projects; a title made from a task is not one.
+  const topicNames = () => Object.values(state.contexts || {}).filter(c => c.projectKey && c.projectKey !== '_root' && !c.isTemp && !c.closed && !c.deleted && c.title && !c.title.includes('\u00b7'))
+    .map(c => ({ key: c.projectKey, name: c.title.replace(/^[^\p{L}\p{N}_]+/u, '') }));
+  const bus = createOrchestra({ shiftHost, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
+    notifyDelegation, commitExists, inspectBranch, showApprovals: () => digest.sendDigest('asked'), topicNames,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
+    hostSlots, // heavy slots on other hosts
     morningSection: { open: () => digest.openSection(), bind: (id, host) => digest.bindSection(id, host), drop: id => digest.dropSection(id) },
     metrics: client ? null : metrics, metricsJournal, inactiveHours, notifyMetrics: text => tgSend(owner, 0, text),
     stop: d => Boolean(d.running && d.jobKey && stopJob(d.jobKey, false)) });
   const s = state.orchestra;
   const digest = createApprovalDigest({ s, owner, approvals: bus.approvals, now: now ?? Date.now, save, send: tgSend, edit: editApproval,
-    updateCard, enabled: () => bus.enabled() && connected(), log,
+    updateCard, moveCard, enabled: () => bus.enabled() && connected(), log,
     morningPending: () => bus.autonomy.morningPending(),
     hostCard: id => { const a = bus.approvals.get(id); return a ? updateCard(a) : null; },
     extra: () => tickets.side() });
@@ -718,8 +724,9 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   function status() {
     if (!bus.enabled()) return t('The orchestrator is off. To start it: /orchestrator on.');
     const job = state.jobs[leadKey];
+    const delegation = bus.words.statusLine();
     return t(`Orchestrator on · {agent} · {location}
-Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agent: s.agent, location: location(), state: job?.active ? t('working') : t('idle'), queue: job?.queued?.length || 0, peers: s.peers, timers: scheduler.list().length });
+Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agent: s.agent, location: location(), state: job?.active ? t('working') : t('idle'), queue: job?.queued?.length || 0, peers: s.peers, timers: scheduler.list().length }) + (delegation ? `\n${delegation}` : '');
   }
 
   function topicPages() {
@@ -861,6 +868,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       rows.push([button(t('🤖 Agent'), 'agents'), button(t('🎛 Model'), 'model'), button(t('🔗 Agent link'), 'peers')],
         [button(t('⏱ Timers'), 'timers', 0), button(t('📚 Topics'), 'topics', 0), button(t('🧠 Memory'), 'memory', 1)]);
     }
+    if ((here(ctx) || privateChat) && bus.words.active()) rows.push([stopDeciding()]);
     rows.push([button(t('🔄 Refresh status'), 'menu'), button(t('⏹ Stop'), 'stop')]);
     const manual = accounts?.note?.();
     return payload(`${html(status())}${manual ? `\n${html(manual)}` : ''}\n${isLeader(ctx) && ctx.threadId ? t('Write right in this topic.') : t('Send a task: <code>/o question</code>')}`, rows);
@@ -1037,6 +1045,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
     const pendingRows = batch && a.status === 'pending' ? a.items.filter((_, i) => !a.rows?.[i]).length : 0;
     const morning = batch && a.digest?.section ? digest.sectionView(a.digest.section, { extraReady: pendingRows }) : null;
     const problem = a.error || (a.status === 'failed' ? t('Unknown error') : '');
+    // Who decided, when it was not a button: the owner's word, ORBIT under his delegation, or ORBIT withdrawing its own.
+    const decidedBy = a.status === 'pending' ? '' : a.by === 'word' ? (['rejected','cancelled'].includes(a.status) ? t('Rejected by your word') : t('Confirmed by your word'))
+      : a.by === 'trust' ? t('ORBIT decided under your delegation')
+        : a.by === 'orbit' ? (a.revoked ? t('Withdrawn by ORBIT') : t('Rejected by ORBIT')) : a.by === 'server' ? t('Closed by itself') : '';
     const lines = batch ? [] : [`🔐 <b>${labels[a.status]}</b> · #${a.id}`,
       t('Project: <code>{project}</code> · {agent}', { project: html(a.project), agent: html(a.agent) }),
       t('Session: <code>{session}</code>', { session: html(a.target || t('new')) }),
@@ -1056,7 +1068,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       const result = { reviewing:t('Recording the review decision'), approved:t('Review approved'), rejected:t('Review rejected'), failed:t('Review not recorded') };
       // The paged view can carry only this first line forward to the next card.
       const failure = a.status === 'failed' ? ` · ${html(problem)}` : '';
-      const rowLabel = { accepted:t('accepted'), rejected:t('rejected'), failed:t('not accepted') };
+      const rowLabel = { accepted:t('accepted'), rejected:t('rejected'), failed:t('not accepted'), closed:t('closed, no longer current') };
       const mixed = a.rows?.includes('accepted') && a.rows?.some(x => x && x !== 'accepted');
       lines.push(`🔐 <b>${mixed && a.status !== 'pending' ? t('Review recorded row by row') : result[a.status] || labels[a.status]}</b> · #${a.id}${failure}`);
       const reviewRows = a.items.map((item, i) => '\n' + `${a.items.length > 1 ? `<b>${i + 1}.</b> ` : ''}${a.rows?.[i] ? `<b>${rowLabel[a.rows[i]] || a.rows[i]}</b> · ` : ''}` + t('Project: {project} · Branch: {branch}\nCommit: {commit}\nItem: {id} · Run: {runId}',
@@ -1066,6 +1078,10 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (a.digest) lines.push(...clampLines(digestLines(a.digest, room), room), '');
       lines.push(t('Ready branches: record a review decision only. No push, merge, or deployment.'), ...reviewRows);
       if (morning) lines.push('', morning.text);
+    }
+    if (decidedBy) {
+      lines.splice(1, 0, `<b>${decidedBy}</b>${a.reason ? `: ${html(a.reason)}` : ''}`);
+      if (a.evidence) lines.splice(2, 0, t('Commit: <code>{commit}</code> · checks: {checks} · way back: {rollback}', { commit: html(a.evidence.commit.slice(0, 12)), checks: html(a.evidence.checks), rollback: html(a.evidence.rollback) }));
     }
     if (a.status === 'expired') lines.push(t('The buttons expired. Ask the orchestrator to request it again if it is still needed.'));
     if (problem && !(batch && a.status === 'failed')) lines.push(`⚠️ ${a.status === 'pending' ? t('Not started') : t('Error')}: ${html(problem)}`);
@@ -1115,9 +1131,23 @@ Applies to the leader's next text run (including /o and timers); a reply already
       strip: stripApproval && a.status !== 'pending' ? () => stripApproval(chatId,id) : null,
       sleep: cardSleep, tag:{ id:a.id, status:a.status } });
   }
+  // A card whose buttons moved to the list at the bottom: its text stays true, it has nothing to press.
+  const pastCard = (a, card) => ({ text: a.status === 'pending' ? `${card.text}\n${t('The buttons are in the list at the bottom of the chat.')}` : card.text,
+    reply_markup: { inline_keyboard: [] } });
+  async function moveCard(a) {
+    if (!editApproval) return;
+    const copies = [...(a.views || []), { chatId: a.chatId, id: a.cardId }].filter(v => v.id);
+    if (!copies.length) return;
+    a.pastCards = [...(a.pastCards || []), ...copies].slice(-12);
+    a.views = [];
+    delete a.cardId;
+    await Promise.all(copies.map(v => deliverCopy(a, v.chatId, v.id, pastCard(a, approvalCard(a)))));
+  }
   async function updateCard(a, skip = null) {
+    await digest.redraw(a.id).catch(() => {});
     if (!editApproval) return;
     const card = approvalCard(a);
+    await Promise.all((a.pastCards || []).map(v => deliverCopy(a, v.chatId, v.id, pastCard(a, card))));
     const copies = [...(a.views || []),{chatId:a.chatId,id:a.cardId}]
       .filter(v => v.id && !(skip && v.chatId === skip.chatId && v.id === skip.id));
     await Promise.all(copies.map(v => deliverCopy(a,v.chatId,v.id,card)));
@@ -1130,6 +1160,42 @@ Applies to the leader's next text run (including /o and timers); a reply already
     catch (error) { throw Object.assign(new Error(safeReason(error)), { status: 400 }); }
     if (decided.changed && decided.record) await updateCard(decided.record);
     return decided;
+  }
+  // A delegation was opened (with a button to stop it) or is over (one summary).
+  async function notifyDelegation({ kind, text }) {
+    const sent = await tgSend(s.chatId, s.threadId, html(text), { parse_mode:'HTML',
+      ...(kind === 'opened' ? { reply_markup:{ inline_keyboard:[[stopDeciding()]] } } : {}) });
+    if (!sent?.message_id) throw Error('Telegram did not accept the message.');
+    // The stop button of an ended or replaced notice would have nothing to stop: it goes.
+    const old = s.trustNotice;
+    if (old) await Promise.resolve(stripApproval?.(old.chatId, old.id)).catch(() => {});
+    s.trustNotice = kind === 'opened' ? { chatId: s.chatId, id: sent.message_id } : null;
+    save();
+  }
+  const stopDeciding = () => ({ text:t('✋ Stop deciding for me'), callback_data:'orch:trust:off' });
+  // A release confirmed by ORBIT names a commit that must exist in the project. null: it cannot be checked here.
+  async function commitExists(a, commit) {
+    const dir = a.workdir || getProjectDir(a.project);
+    if (!dir) return null;
+    try { await safeGit(dir, ['rev-parse', '--git-dir'], { timeout: 10_000 }); } catch { return null; }
+    try { await safeGit(dir, ['cat-file', '-e', `${commit}^{commit}`], { timeout: 10_000 }); return true; }
+    catch { return false; }
+  }
+  // What a branch is now. head null: no such branch; merged: all of it is in the default branch. null: cannot be told.
+  async function inspectBranch(project, workdir, branch) {
+    const dir = workdir || getProjectDir(project);
+    if (!dir || ['main', 'master', 'HEAD'].includes(branch)) return null;
+    const run = args => safeGit(dir, args, { timeout: 10_000 });
+    try { await run(['rev-parse', '--git-dir']); } catch { return null; }
+    let head = null;
+    for (const ref of [`refs/heads/${branch}`, `refs/remotes/origin/${branch}`]) {
+      try { head = String(await run(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).trim(); break; } catch {}
+    }
+    if (!head) return { head: null, merged: false };
+    for (const base of ['refs/remotes/origin/main', 'refs/heads/main', 'refs/remotes/origin/master', 'refs/heads/master']) {
+      try { await run(['merge-base', '--is-ancestor', head, base]); return { head, merged: true }; } catch {}
+    }
+    return { head, merged: false };
   }
   async function notifyApproval(a) {
     const view = approvalCard(a);
@@ -1152,6 +1218,14 @@ Applies to the leader's next text run (including /o and timers); a reply already
     if (data === 'orch:accounts') {
       if (actor !== owner || !isLeader(ctx) || !connected()) return false;
       return sendView(ctx, await accountsPage(ctx));
+    }
+    if (data === 'orch:trust:off') {
+      if (actor !== owner || !validSource(ctx) || !(ctx.chatId === owner || ctx.chatId === s.chatId)) return false;
+      const closed = bus.words.close('owner');
+      void answer?.(closed ? t('Stopped. ORBIT no longer decides for you.') : t('No delegation is open.'));
+      if (closed) await bus.words.flush();
+      else await tgSend(ctx.chatId, ctx.threadId, t('No delegation is open.')).catch(() => {});
+      return true;
     }
     // Morning digest: pause night runs (owner only); work already running is not interrupted.
     if (data === 'orch:np') {
@@ -1204,19 +1278,37 @@ Applies to the leader's next text run (including /o and timers); a reply already
       await others;
       return true;
     }
+    const line = /^orch:dg:(y|n):([a-f0-9]{12}):(\d{1,2})$/.exec(data);
+    if (line) {
+      if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
+      try {
+        const decided = await digest.decideOne(line[2], Number(line[3]), line[1] === 'y', actor);
+        if (!decided.changed) void answer?.(decided.reason || t('Already decided.'));
+        if (!decided.card) return editOrSend(payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        return decided.hosted ? true : editOrSend(decided.card);
+      } catch (error) {
+        return editOrSend(payload(t('⚠️ The decision was not accepted: {reason}', { reason: html(safeReason(error)) })));
+      }
+    }
     const batch = /^orch:dg:(all|later):([a-f0-9]{12})$/.exec(data);
     if (batch) {
       if (actor !== owner || !bus.enabled() || !connected() || !validSource(ctx) || !(here(ctx) || ctx.chatId === owner)) return false;
       if (batch[1] === 'later') {
+        // The list keeps its buttons: it may be the only place they are.
         digest.snooze(batch[2], actor);
-        return editOrSend(payload(t('⏰ Fine, I will remind you with the next morning list. The cards stay valid until they expire.')));
+        await answer?.(t('⏰ Fine, I will remind you with the next morning list.'));
+        return true;
       }
       try {
         const hosted = Boolean(digest.state().digests.find(x => x.id === batch[2])?.hosted);
         const decided = await digest.decideAll(batch[2], actor, 'telegram');
         // A list riding on the morning message was redrawn in place (with the rest of that message).
-        if (!decided.changed) return hosted ? (await answer?.(t('This list was already decided or is outdated. Open /orchestrator approvals.')), true)
-          : editOrSend(payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        if (!decided.changed) {
+          // A second press never takes away what is still waiting on the card.
+          await answer?.(decided.record?.status === 'deciding' ? t('Already in progress.') : t('This list was already decided or is outdated. Open /orchestrator approvals.'));
+          if (hosted || decided.record?.status === 'deciding') return true;
+          return editOrSend(digest.cardOf(batch[2]) || payload(t('This list was already decided or is outdated. Open /orchestrator approvals.')));
+        }
         if (decided.hosted) return true;
         return editOrSend(decided.card);
       } catch (error) {
@@ -1253,7 +1345,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         save();
         return editOrSend(menu(ctx));
       }
-      if (requests) return editOrSend(approvalList(Number(requests[1]),message));
+      if (requests) { digest.release(ctx.chatId, messageId); return editOrSend(approvalList(Number(requests[1]),message)); }
       let decided;
       try { decided = await bus.approvals.decide(vote[2],vote[1]==='yes',actor); }
       catch (error) {
@@ -1265,7 +1357,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
       // A repeated press never runs the action again (decide() consumed the status before any await);
       // it only says so and redraws the card, which may have missed its earlier update.
       if (!changed && a.status !== 'pending') {
-        void answer?.(['publishing','reviewing'].includes(a.status) ? t('Already in progress.') : t('Already decided.'));
+        void answer?.(['publishing','reviewing'].includes(a.status) ? t('Already in progress.') : a.closed ? a.reason : t('Already decided.'));
       }
       const card = approvalCard(a);
       const others = changed ? updateCard(a, message) : null;
@@ -1434,7 +1526,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
     return true;
   }
 
-  async function command(ctx, cmd, arg = '', forum = false) {
+  // said: the owner's own words of this command as the bot recorded them (owner-words.mjs).
+  async function command(ctx, cmd, arg = '', forum = false, said = []) {
     const { chatId, threadId } = ctx;
     const send = text => tgSend(chatId, threadId, String(text).slice(0,4000));
     const privateChat = chatId === owner;
@@ -1483,7 +1576,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (!bus.enabled()) return send(status());
       if (cmd === '/o') {
         if (!arg) return send(t('Usage: /o question'));
-        const result = await bus.dispatch(bus.leader(), arg);
+        if (said.length) bus.words.ownerSaid(said);
+        const result = await bus.dispatch(bus.leader(), arg, said.length ? { ownerWords: said } : {});
         if ((result?.queued && !(result?.limit && here(ctx))) || !here(ctx)) {
           await send(t('{state} · {location}', { state: result?.queued ? t('Queued') : t('Handed over'), location: location() }));
         }
@@ -1497,14 +1591,8 @@ Applies to the leader's next text run (including /o and timers); a reply already
       }
       if (arg === 'approvals') {
         if (!here(ctx) && !privateChat) return send(t('Open approvals in the orchestrator topic or in the private chat.'));
-        const a = bus.approvals.pending()[0];
-        const view = approvalList();
-        const message = await tgSend(chatId,threadId,view.text,{parse_mode:'HTML',reply_markup:view.reply_markup});
-        if (a && message?.message_id && a.status === 'pending') {
-          a.views = [...(a.views || []),{chatId,id:message.message_id}].slice(-8);
-          save();
-        }
-        return;
+        const sent = await digest.sendDigest('asked', { chatId, threadId });
+        return sent ? undefined : send(t('🔐 No pending approvals.'));
       }
       if (arg === 'tickets' || arg.startsWith('tickets ') || arg.startsWith('ticket ')) {
         if (!here(ctx) && !privateChat) return send(t('Open tickets in the orchestrator topic or in the private chat.'));

@@ -539,6 +539,9 @@ export default {
   '⏰ The limit has reset — continuing the interrupted task.': '⏰ Лимит сброшен — продолжаю прерванную задачу.',
   '⚠️ Auto-resume failed. Press "Continue now".': '⚠️ Автовозобновление не удалось. Нажмите «Продолжить сейчас».',
   'The text is outdated — copy it from the message itself': 'Текст устарел — скопируй из самого сообщения',
+  "More": "Подробнее",
+  "[Reply like a person in a chat: up to {limit} characters, plain sentences, no headings, bold or lists. Do not retell the report.]": "[Ответь как человек в чате: до {limit} знаков, обычными фразами, без заголовков, жирного и списков. Отчёт не пересказывай.]",
+  "[The bot checks the length before sending. Your reply below is {length} characters and the limit is {limit}. Say the same thing shorter, the way a person texts: plain sentences, no headings, no bold, no lists. Keep the question to the owner, what broke or is at risk, sums and links. Do not use tools, do not add anything new. Output only the new reply text.]\n\n{answer}": "[Бот проверяет длину перед отправкой. Твой ответ ниже — {length} знаков, а предел {limit}. Скажи то же короче, как человек пишет в чате: обычные фразы, без заголовков, жирного и списков. Сохрани вопрос владельцу, что сломалось или под риском, суммы и ссылки. Инструменты не вызывай, нового не добавляй. Выведи только новый текст ответа.]\n\n{answer}",
   '📋 Full reply text': '📋 Полный текст ответа',
   'The reset time is unknown': 'Срок сброса неизвестен',
   'Auto-resume scheduled': 'Автовозобновление поставлено',
@@ -663,4 +666,7 @@ export default {
   'Moving to the ordinary account': 'Переношу на основной',
   '\u23f8 The reserve account is at its limit: the task is queued and will start there by itself after the reset.': '⏸ Резервный аккаунт в лимите: задача в очереди и сама запустится там после сброса.',
   '⏸ The ordinary Claude account has {pct}% or less left; that is kept for the orchestrator. The task is queued and will start by itself after the reset.': '⏸ На основном аккаунте Claude осталось не больше {pct}%: этот запас оставлен оркестратору. Задача в очереди и запустится сама после сброса.',
+  // The owner's words that ask for a long reply: details, a list, or a text to pass on.
+  'short.asksLong': /подробнее|разв[её]рнутее|(?:расскажи|расскажите|объясни|объясните|опиши|распиши|разбери|ответь|напиши|дай|сделай|покажи)(?:\s+[^\s.!?,]+){0,4}?\s+(?:подробн|разв[её]рнут|детальн|пошагов|по пунктам|по шагам|списком|целиком|полностью)[а-яё]*|(?:подробн|разв[её]рнут|детальн|пошагов)[а-яё]*(?:\s+[^\s.!?,]+){0,2}?\s+(?:расскажи|расскажите|объясни|опиши|распиши|распишите|разбери|ответь|напиши)|(?:^|[.!?,\n])[ \t]*(?:подробно|подробности|списком|по пунктам|по шагам|пошагово)(?=[ \t]*(?:$|[.!?,\n]))|(?<![а-яё])(?:распиши|распишите|расписать|распишешь|перечисли|перечислите|перешлю|отправлю)(?![а-яё])|(?:напиши|напишите|составь|составьте|подготовь|оформи|накидай|набросай|сделай|сделайте|дай|дайте|покажи|выведи|скинь|кинь|пришли|давай|давайте|нужен|нужна|нужны|хочу)(?:\s+[^\s.!?,]+){0,3}?\s+(?:список|пост|черновик|документ|бриф|инструкци[юя]|гайд|тз|текст|письмо|сообщение|полный (?:отч[её]т|ответ))(?![а-яё])|\b(?:in (?:more )?detail|detailed|full report|step by step)\b/imu,
+  'short.notAsking': /(?<![а-яё])(?:не|ни|без|убери|уберите|убрать|удали|хватит|перестань|прекрати|меньше|слишком|зачем|почему|опять)(?![а-яё])|\b(?:no|not|without|stop)\b/iu,
 };

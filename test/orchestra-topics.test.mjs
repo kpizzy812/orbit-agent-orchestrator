@@ -351,6 +351,8 @@ test('send approvals: paging, stale buttons, cancellation, expiry and changed se
   await cmd('approvals',dm);
   let view=sent.at(-1);
   const click=name=>api.callback(dm,clickData(view,name),p=>{view=p;},owner,17);
+  assert.match(view.text,/Waiting for you: 2/); // one card with everything, the paged view is behind it
+  await click('One by one');
   await click('Next');
   assert.match(view.text,/2\/2/);
   await click('Reject');

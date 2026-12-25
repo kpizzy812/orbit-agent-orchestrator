@@ -135,7 +135,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     return { ok: true, verdict };
   }
   let starting = false, startingRun = null;
-  const heavyRuns = () => store.read().items.filter(x => x.status === 'running' && x.run?.heavy && now() - x.run.at < HEAVY_TTL).length;
+  const heavyRuns = (asleep = new Set()) => store.read().items.filter(x => x.status === 'running' && x.run?.heavy && !asleep.has(x.run.id) &&
+    now() - (x.run.wokeAt || x.run.at) < HEAVY_TTL).length;
+  const isHeavyRun = runId => store.read().items.some(x => x.status === 'running' && x.run?.id === runId && x.run.heavy);
   // Where a task of the shift runs: in a session of its own beside others of the project, on the account the pace chose,
   // or on another agent while the floor is not reached.
   function shiftPlace(item, list, plan) {
@@ -178,6 +180,9 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       if (place.reason) store.skip(item.id, place.reason);
       const { dest } = place;
       if (!dest) { reason ||= 'executors'; continue; }
+      // Where this very task may run decides whether there is a slot for it: another server, or only this one.
+      const about = `${item.title}\n${item.brief}`;
+      if (heavy && host.heavyRoom?.(dest, { from: 'orchestrator', shift: plan.id, backlogRun: item.id, ...place.meta }, about) === false) { reason ||= 'heavy'; continue; }
       const budget = budgetFor(dest, item, gate);
       if (!budget.ok) { store.skip(item.id, budget.reason); continue; }
       starting = true;
@@ -193,7 +198,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
           d.nightRuns = runs;
         });
         const meta = { automatic: true, from: 'orchestrator', noForward: true, chain: ['orchestrator'],
-          ...(dest.id ? { continueSession: true } : {}), backlogId: item.id, backlogRun: claimed.run.id, ...(plan ? { shift: plan.id, ...place.meta } : {}) };
+          ...(dest.id ? { continueSession: true } : {}), backlogId: item.id, backlogRun: claimed.run.id, ...(plan ? { shift: plan.id, ...place.meta } : {}), ...(heavy ? { heavy: true } : {}) };
         const retry = item.retryNote ? `\nThe previous attempt could not be verified (engine note, data): ${item.retryNote}` : '';
         let result;
         try {
@@ -290,7 +295,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     if (approve) { try { onAccepted(items.map(x => ({ ...x }))); } catch {} }
   }
   const previouslyOffered = new Set(['pending', 'reviewing', 'approved', 'rejected', 'expired', 'failed']);
-  const offeredRecords = () => (s.approvals || []).filter(a => a.kind === 'review_batch' && previouslyOffered.has(a.status));
+  const offeredRecords = () => (s.approvals || []).filter(a => a.kind === 'review_batch' && (previouslyOffered.has(a.status) || a.closed));
   const openReview = () => offeredRecords().some(a => ['pending', 'reviewing'].includes(a.status) && a.generation === s.generation);
   // Ready rows not yet offered on any card, oldest first.
   const unoffered = () => {
@@ -603,7 +608,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const shift = createNightShift({ s, now, save, dir: host.dir, store, visible, policy: night, load: host.load, stopRun: host.stopRun, heavyFull: host.heavyFull, grant: host.grant,
     hold: host.hold, cpu: host.cpu, disk: diskLow, launch: options => next(true, options), report: shiftSummary });
   const titleOf = id => store.read().items.find(x => x.id === id)?.title || '';
-  return { titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  return { titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, isHeavyRun, wokeRun: runId => store.woke(runId), toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.dismiss(id, visible),

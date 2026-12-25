@@ -1,17 +1,21 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
 import { analyzeApproval } from './intent.mjs';
+import { classifyRisk } from './approval-risk.mjs';
 
-// One card with every waiting approval, what each one does, and one "accept all ready" button.
+// One card with every waiting approval in plain words and one "confirm all" button; what needs its own decision is marked
+// and has its own buttons. The cards listed on it lose their buttons (moveCard), so there is one live copy.
 // The digest stores a frozen manifest (id + content hash) and decides only those records, through the same
 // decide() as the per-card buttons. Posts and ticket replies are never accepted in a batch.
 // See docs/specs/frictionless-approvals.md, section 4.
 
 const HOUR = 3_600_000;
-const MAX_READY = 8;
+const MAX_READY = 30;
+const MAX_OWN = 10;
 const TEXT_LIMIT = 3800;
 // rows (per-row review decisions) and digest (the morning text riding on a review card) are state and display, not content.
-const VOLATILE = new Set(['status', 'views', 'cardId', 'cardDirty', 'error', 'approvedAt', 'approvalMethod', 'delivery', 'queuedAt', 'taskId', 'boundKey', 'publishedId', 'rows', 'digest']);
+const VOLATILE = new Set(['status', 'views', 'cardId', 'cardDirty', 'error', 'approvedAt', 'approvalMethod', 'delivery', 'queuedAt', 'taskId', 'boundKey', 'publishedId', 'rows', 'digest',
+  'by', 'messageId', 'trustId', 'reason', 'evidence', 'outcome', 'revoked', 'closed', 'pastCards']); // who decided and how it ended
 const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value && typeof value === 'object' ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
 export const recordHash = a => createHash('sha256')
@@ -46,61 +50,100 @@ export function describe(a) {
 // hostCard(recordId): re-render a hosting review card (the bot's approvalCard shows sectionView()).
 export function createApprovalDigest({ s, owner, approvals, now, save, send, edit, updateCard, enabled = () => true,
   hour = Number(process.env.ORBIT_DIGEST_HOUR ?? 9), tz = process.env.ORBIT_TZ || undefined, log = () => {}, extra = () => ({ lines: [], rows: [], count: 0 }),
-  morningPending = () => false, hostCard = null }) {
+  morningPending = () => false, hostCard = null, moveCard = null }) {
   // Other owner cards (ticket replies, the weekly bug payout): listed with their own buttons, never part of "accept all".
   const side = () => { try { const x = extra() || {}; return { lines: x.lines || [], rows: x.rows || [], count: x.count || 0 }; } catch { return { lines: [], rows: [], count: 0 }; } };
   const state = () => (s.approvalDigest ||= { digests: [], remindersDay: '', reminders: 0, morningDay: '', lastSentAt: 0, snoozeUntil: 0 });
   // A restart during a batch decision: never replay it, show it as interrupted.
   for (const d of state().digests) if (d.status === 'deciding') { d.status = 'failed'; d.error = 'interrupted'; }
 
+  // The class the server set when the request was made: what "all" may include.
+  const blockedOf = a => (a.risk || classifyRisk(a)).blocked;
+  const kindName = kind => ({ money: t('money going out'), destroy: t('deletion of data'), access: t('access or secrets'), trust: t('the approval rules'),
+    outreach: t('messages to people'), unclear: t('the action is not recognized'), publication: t('a publication') })[kind] || kind;
+
   function view() {
     return approvals.open().map(a => {
       const info = describe(a);
+      const blocked = blockedOf(a);
       return { id: a.id, kind: a.kind || 'task', project: a.project || null, summary: a.summary || '', createdAt: a.createdAt,
-        expiresAt: a.expiresAt, ...info, ready: info.ready && a.status === 'pending' };
+        expiresAt: a.expiresAt, ...info, blocked, ready: info.ready && !blocked && a.status === 'pending' };
     });
   }
 
-  // Text and manifest together: only records fully rendered on the card can be in the batch.
-  function listLines(record, limit = TEXT_LIMIT) {
-    const at = now();
+  const what = a => a.kind === 'review_batch' ? t('ready branches: {list}', { list: a.items.map(x => x.project).join(', ') }) : a.summary || '';
+  const decided = a => a.status === 'rejected' ? t('rejected') : a.closed || a.status === 'cancelled' ? a.reason || t('closed') : a.status === 'expired' ? t('expired')
+    : a.status === 'failed' ? t('failed') : a.status === 'queued' ? t('queued, starts when the folder is free') : a.status === 'reviewing' ? t('recording') : t('confirmed');
+  const lineOf = (a, n) => `${n + 1}. ${a.project ? `<b>${html(a.project)}</b>: ` : ''}${html(what(a).slice(0, 200))}`;
+
+  // Which records stand on the list, and which of them "all" covers, is fixed at the first rendering: the card never
+  // grows under the owner's finger. Only a record fully written on the card can be decided from it.
+  function freeze(record, limit) {
     const rows = view();
-    const byId = new Map(rows.map(r => [r.id, r]));
-    const more = side();
-    const lines = [t('🔐 <b>Waiting for you: {count}</b>', { count: rows.length + more.count })];
-    const manifest = [];
+    const listed = [], items = [];
+    let size = 200, own = 0;
     for (const [index, r] of rows.entries()) {
       const a = approvals.get(r.id);
-      const head = `• <code>#${html(r.id.slice(0, 6))}</code> ${html(r.project || '')} · ${html(r.actions.join(', ') || t('task'))} · ${t('{h} h', { h: hours(at - r.createdAt) })}`;
-      const body = [`  ${html(r.summary.slice(0, 240))}`];
-      if (isTask(a) && a.text) body.push(`  <i>${html(a.text.replace(/\s+/gu, ' ').slice(0, 160))}${a.text.length > 160 ? '…' : ''}</i>`);
-      const mark = r.ready ? '' : r.why === 'post' ? t('  ⚠️ a post: open its card to see the preview') : r.why === 'hidden'
-        ? t('  ⚠️ the task text also asks for: {actions}. Open it separately.', { actions: r.hidden.join(', ') }) : t('  ⚠️ open it separately');
-      const block = [head, ...body, ...(mark ? [mark] : [])].join('\n');
-      if (lines.join('\n').length + block.length + 200 > limit) { lines.push(t('…and {count} more in the list.', { count: rows.length - index })); break; }
-      lines.push(block);
-      if (r.ready && manifest.length < MAX_READY && a) manifest.push({ id: a.id, hash: recordHash(a) });
+      if (!a) continue;
+      size += lineOf(a, index).length + 120;
+      if (size > limit) break;
+      const batch = r.ready && items.length < MAX_READY;
+      const button = !batch && a.kind !== 'post' && own < MAX_OWN;
+      if (button) own++;
+      listed.push({ id: a.id, hash: recordHash(a), batch, button });
+      if (batch) items.push({ id: a.id, hash: recordHash(a) });
     }
-    if (record) record.items = manifest;
-    for (const line of more.lines) lines.push(html(line));
-    return { lines, manifest, byId, more };
+    Object.assign(record, { listed, items, more: rows.length - listed.length });
   }
+  const waiting = d => (d.listed || []).map((e, n) => ({ ...e, n, a: approvals.get(e.id) })).filter(e => e.a?.status === 'pending');
+  const itemButtons = d => waiting(d).filter(e => e.button).map(e => [{ text: `✅ ${e.n + 1}`, callback_data: `orch:dg:y:${d.id}:${e.n}` },
+    { text: `❌ ${e.n + 1}`, callback_data: `orch:dg:n:${d.id}:${e.n}` }]);
+  // Waiting records "all" covers; a review card that hosts the list counts its own rows itself.
+  const inAll = d => (d.items || []).filter(i => i.id !== d.hostRecord && approvals.get(i.id)?.status === 'pending').length;
+
+  function listLines(record, limit = TEXT_LIMIT) {
+    if (!record.listed) freeze(record, limit);
+    const at = now();
+    const more = side();
+    const lines = [t('🔐 <b>Waiting for you: {count}</b>', { count: waiting(record).length + record.more + more.count })];
+    for (const [n, e] of record.listed.entries()) {
+      const a = approvals.get(e.id);
+      if (!a) continue;
+      if (a.status !== 'pending') { lines.push(`${lineOf(a, n)} — ${html(decided(a))}`); continue; }
+      const info = describe(a);
+      const blocked = blockedOf(a);
+      const mark = e.batch ? '' : a.kind === 'post' ? t('  ⚠️ a post: open its card to see the preview')
+        : info.why === 'hidden' ? t('  ⚠️ the task text also asks for: {actions}. Open it separately.', { actions: info.hidden.join(', ') })
+          : blocked ? t('  ⚠️ not in “all” ({kind}): decide it by itself', { kind: kindName(blocked) }) : t('  ⚠️ open it separately');
+      lines.push([`${lineOf(a, n)} · ${t('{h} h', { h: hours(at - a.createdAt) })}`, ...(mark ? [mark] : [])].join('\n'));
+    }
+    if (record.more) lines.push(t('…and {count} more in the list.', { count: record.more }));
+    for (const line of more.lines) lines.push(html(line));
+    return { lines, more };
+  }
+  const allLine = count => count ? t('"Confirm all" covers the {count} requests without a mark; anything added later is not part of it.', { count })
+    : t('Nothing can be confirmed all at once: decide one by one.');
+  const allButton = (d, count) => ({ text: t('✅ Confirm all ({count})', { count }), callback_data: `orch:dg:all:${d.id}` });
   function render(record) {
-    const { lines, manifest, byId, more } = listLines(record);
+    const { lines, more } = listLines(record);
+    const count = inAll(record);
     const buttons = [];
-    if (record && manifest.length) buttons.push([{ text: t('✅ Accept all ready ({count})', { count: manifest.length }), callback_data: `orch:dg:all:${record.id}` }]);
-    buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, ...(record ? [{ text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }] : [])]);
+    if (count) buttons.push([allButton(record, count)]);
+    buttons.push(...itemButtons(record));
+    if (view().length) buttons.push([{ text: t('🔎 One by one'), callback_data: 'orch:requests:0' }, { text: t('⏰ Later'), callback_data: `orch:dg:later:${record.id}` }]);
     buttons.push(...more.rows);
-    lines.push(manifest.length ? t('"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.', { count: manifest.length })
-      : t('Nothing can be accepted in a batch: open the cards one by one.'));
-    return { text: lines.join('\n'), reply_markup: { inline_keyboard: buttons }, byId };
+    if (view().length) lines.push(allLine(count));
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: buttons } };
   }
 
   function resultCard(d) {
     const label = { approved: t('started'), queued: t('queued, starts when the folder is free'), published: t('published'), reviewing: t('recording'), failed: t('failed') };
     const lines = [d.status === 'failed' ? t('🔐 <b>Batch decision interrupted.</b> Check the cards one by one.') : t('🔐 <b>Accepted in one tap:</b>')];
     for (const r of d.results || []) lines.push(`• <code>#${html(r.id.slice(0, 6))}</code> ${html(r.project || '')}: ${html(label[r.status] || r.status)}${r.error ? ` (${html(r.error)})` : ''}`);
-    return { text: lines.join('\n'), reply_markup: { inline_keyboard: [] } };
+    // What "all" left out stays decidable on this very card.
+    const left = d.status === 'done' ? waiting(d) : [];
+    if (left.length) lines.push(t('Still waiting for you:'), ...left.map(e => lineOf(e.a, e.n)));
+    return { text: lines.join('\n'), reply_markup: { inline_keyboard: left.length ? itemButtons(d) : [] } };
   }
 
   const outdated = () => ({ text: t('🔐 This list is outdated: a newer one was sent.'), reply_markup: { inline_keyboard: [] } });
@@ -118,10 +161,58 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
   async function retire(except) {
     for (const d of state().digests) {
       // A section that is being sent with its host right now is not retired by it.
-      if (d.id === except || d.status !== 'open' || (d.hosted && !d.messageId && !d.hostRecord)) continue;
+      const live = d.status === 'open' || (d.status === 'done' && waiting(d).some(e => e.button));
+      if (d.id === except || !live || (d.hosted && !d.messageId && !d.hostRecord)) continue;
       d.status = 'superseded';
       await refresh(d, outdated());
     }
+  }
+
+  // The cards written on a delivered list give up their buttons: the list is the one place to press now.
+  async function moveCards(d) {
+    for (const e of d.listed || []) {
+      const a = approvals.get(e.id);
+      if (a && a.status === 'pending' && isTask(a) && (e.batch || e.button)) await Promise.resolve(moveCard?.(a)).catch(() => {});
+    }
+    save();
+  }
+  // A record changed: the lists that show it are written again.
+  async function redraw(recordId) {
+    for (const d of state().digests) {
+      if (!['open', 'done'].includes(d.status) || !d.listed?.some(e => e.id === recordId)) continue;
+      // A list of an earlier orchestrator term decides nothing any more: it loses its buttons.
+      if (d.generation !== s.generation) { d.status = 'superseded'; await refresh(d, outdated()); continue; }
+      await refresh(d, d.status === 'done' ? resultCard(d) : render(d));
+    }
+  }
+  // The card as it stands now, for a repeated or late press; null when the list was replaced.
+  function cardOf(id) {
+    const d = state().digests.find(x => x.id === id);
+    if (!d || d.generation !== s.generation) return null;
+    return d.status === 'done' ? resultCard(d) : d.status === 'open' ? render(d) : null;
+  }
+  // The message now shows something else (the paged view): the list must not write over it.
+  function release(chatId, messageId) {
+    for (const d of state().digests) if (!d.hosted && d.chatId === chatId && d.messageId === messageId) d.messageId = null;
+    save();
+  }
+  // One line of a list, decided by its own button.
+  async function decideOne(id, n, approve, actor) {
+    if (actor !== owner) throw new Error(t('Owner only.'));
+    const d = state().digests.find(x => x.id === id);
+    if (!d || !['open', 'done'].includes(d.status) || d.generation !== s.generation) return { record: d || null, changed: false };
+    const e = d.listed?.[n];
+    const a = e?.button ? approvals.get(e.id) : null;
+    let outcome = { changed: false };
+    // A rejection is always safe; a confirmation is of exactly what the line showed.
+    if (a && a.status === 'pending' && (!approve || recordHash(a) === e.hash)) {
+      outcome = await approvals.decide(a.id, approve, owner, 'telegram');
+      if (outcome.record) await Promise.resolve(updateCard?.(outcome.record)).catch(() => {});
+    }
+    const card = d.status === 'done' ? resultCard(d) : render(d);
+    if (d.hosted) await refresh(d, card);
+    save();
+    return { record: d, changed: outcome.changed, reason: outcome.record?.closed ? outcome.record.reason : '', card, hosted: Boolean(d.hosted) };
   }
 
   // ---------- one morning message (section of the autonomy digest) ----------
@@ -143,8 +234,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason: 'morning', hosted: true, items: [],
       chatId: s.chatId, threadId: s.threadId };
     const { lines, more } = listLines(d, HOSTED_LIMIT);
-    // A hosting message has no room for the paged list: each request also has its own card.
-    d.text = [...lines, t('One by one: /orchestrator approvals')].join('\n');
+    d.text = lines.join('\n');
     // Side cards (the weekly payout) keep their own buttons while the list is open; their result is a message of its own.
     d.sideRows = more.rows;
     state().digests = [...state().digests.filter(x => x.status === 'open' || at - x.createdAt < 2 * 86_400_000).slice(-9), d];
@@ -166,6 +256,7 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     claimMorning();
     save();
     await retire(d.id);
+    await moveCards(d);
     return true;
   }
   // The host could not send: the section never existed.
@@ -178,30 +269,32 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     const d = findDigest(id);
     if (!d || !d.hosted) return null;
     if (d.status === 'open') {
-      const count = d.items.filter(i => i.id !== d.hostRecord).length + extraReady;
-      return { text: [d.text, count ? t('"Accept all" confirms exactly the {count} marked lines above; anything added later needs its own button.', { count })
-        : t('Nothing can be accepted in a batch: open the cards one by one.')].join('\n'),
-        buttons: [...(count ? [[{ text: t('✅ Accept all ready ({count})', { count }), callback_data: `orch:dg:all:${d.id}` }]] : []), ...(d.sideRows || [])], open: true };
+      const count = inAll(d) + extraReady;
+      d.text = listLines(d, HOSTED_LIMIT).lines.join('\n');
+      return { text: [d.text, allLine(count)].join('\n'),
+        buttons: [...(count ? [[allButton(d, count)]] : []), ...itemButtons(d), ...(d.sideRows || [])], open: true };
     }
     if (d.status === 'superseded') return { text: outdated().text, buttons: [], open: false };
     if (d.status === 'deciding') return { text: d.text, buttons: [], open: false };
-    return { text: resultCard(d).text, buttons: [], open: false };
+    const result = resultCard(d);
+    return { text: result.text, buttons: result.reply_markup.inline_keyboard, open: false };
   }
 
   async function sendDigest(reason = 'manual', where = null) {
     if (!enabled()) return null;
+    await approvals.closeStale?.({ force: true });
     const at = now();
-    const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason, items: [],
+    const d = { id: randomBytes(6).toString('hex'), owner, generation: s.generation, createdAt: at, status: 'open', reason,
       chatId: where?.chatId ?? s.chatId, threadId: where?.threadId ?? s.threadId };
     const card = render(d);
     if (!view().length && !side().count) return null;
     state().digests = [...state().digests.filter(x => x.status === 'open' || at - x.createdAt < 2 * 86_400_000).slice(-9), d];
     state().lastSentAt = at;
     save();
-    await retire(d.id);
     try {
       const message = await send(d.chatId, d.threadId, card.text, { parse_mode: 'HTML', reply_markup: card.reply_markup });
-      if (message?.message_id) d.messageId = message.message_id;
+      // Only a list that arrived takes over: until then the older one and the cards keep their buttons.
+      if (message?.message_id) { d.messageId = message.message_id; await retire(d.id); await moveCards(d); }
     } catch (error) { log({ event: 'orchestra.digest.send', error: String(error?.message || error).slice(0, 200) }); }
     save();
     return d;
@@ -274,5 +367,5 @@ export function createApprovalDigest({ s, owner, approvals, now, save, send, edi
     return null;
   }
 
-  return { view, render, sendDigest, decideAll, snooze, tick, resultCard, state, claimMorning, openSection, bindSection, dropSection, sectionView };
+  return { view, render, redraw, cardOf, release, decideOne, sendDigest, decideAll, snooze, tick, resultCard, state, claimMorning, openSection, bindSection, dropSection, sectionView };
 }

@@ -23,8 +23,17 @@ function orchestraTool(action, description, properties = {}, required = Object.k
     inputSchema:{type:'object', properties, required, additionalProperties:false}};
 }
 const approval = {...string, maxLength:240, description:'Leader only. Exact operation to confirm in Telegram before dispatch.'};
+const replaces = {...string, description:'Leader only, with approval: id of your earlier request that this one replaces; its card closes.'};
+const branch = {...string, description:'Leader only, with approval: the branch being merged or released; the request closes by itself when it moves or reaches main.'};
 const scope = {type:'string', enum:['logs','db-copy','backups'], description:'Leader only. An owner-granted read-only scope for the destination project instead of approval for reading; never for writes, push, merge or deploy.'};
 const postChannel = configuredPostChannel();
+// Only the orchestrator's own turns are offered this tool; the bot checks the right again on every call.
+const leaderTools = process.env.ORBIT_LEADER === '1' ? [orchestraTool('decide', 'Orchestrator only: decide open approval requests. op list; show (one summary card of everything waiting, when the owner asks); status (the delegation); confirm (id, or "all"; reason) when the owner\'s own message in this turn agrees, or under a delegation (a release then needs commit, checks, rollback); reject and revoke (id, reason), allowed at any time; trust (until HH:MM or hours, projects, exclude, exclude_classes) only when the owner\'s own message hands the decisions to you for a time; untrust closes it. The bot verifies the owner\'s words itself.', {
+  op:{type:'string',enum:['list','show','status','confirm','reject','revoke','trust','untrust']}, id:string, reason:{...string,maxLength:200},
+  commit:{...string,maxLength:40}, checks:{...string,maxLength:200}, rollback:{...string,maxLength:200},
+  until:{type:'string',description:'HH:MM in the time zone of the installation; only if the owner named no term'}, hours:{type:'number',minimum:0.25,maximum:24},
+  projects:{type:'array',items:string}, exclude:{type:'array',items:string}, exclude_classes:{type:'array',items:{type:'string',enum:['release','restart','read','economy','review']}},
+}, ['op'])] : [];
 const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000},
   impact:{...number,minimum:0,description:'Expected improvement of the project goal metric, in goal units (see orchestra_goal).'},
   confidence:{...number,minimum:0.1,maximum:1}, effort:{type:'string',enum:['S','M','L']},
@@ -55,11 +64,11 @@ const orchestraTools = [
   orchestraTool('metrics_journal', 'Read-only, leader only: up to three feature-launch before/after comparisons (24h and 7d). Use offset for the next page.', {project:{...string,maxLength:63},decisionId:number,offset:number}, []),
   orchestraTool('sessions', 'List available sessions and their IDs.'),
   orchestraTool('send', 'Send a message to another session or the orchestrator. A send to a session id always goes to that session: if it is busy, the message waits in its queue. For a new independent task use delegate; newSession:true is only for the rare case of a new branch (own git worktree) forked from this session.', {
-    target, text:string, approval, scope, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
+    target, text:string, approval, replaces, branch, scope, reply:{type:'boolean', description:'Request a notification when the recipient replies.'},
     newSession:{type:'boolean', description:'Rare: true starts a NEW parallel session in its own git worktree instead of queueing in the addressed busy session. Default false: the message always goes to that session. New tasks should use delegate.'},
   }, ['target','text']),
   orchestraTool('delegate', 'Delegate a new task in a project. Omit agent for quota-aware automatic executor selection.', {
-    project:string, agent:{...string, description:'Explicit provider, or omit (or use auto) to let ORBIT choose.'}, text:string, approval, scope,
+    project:string, agent:{...string, description:'Explicit provider, or omit (or use auto) to let ORBIT choose.'}, text:string, approval, replaces, branch, scope,
     effort:{type:'string', enum:delegateEfforts, description:'Requires an explicit agent. Per task: low/medium/high/xhigh. Claude and agy also accept max, agy also none.'},
     model:{...string, maxLength:80, description:'Optional model id for the new session (see /model). Requires an explicit agent.'},
     visual:{type:'boolean', description:'Set true only when the task needs to reason about actual images, screenshots or video frames; not for ordinary UI code.'},
@@ -83,7 +92,7 @@ const orchestraTools = [
 ];
 
 async function orchestra(name, args = {}) {
-  const tool = orchestraTools.find(t => t.name === name);
+  const tool = [...orchestraTools, ...leaderTools].find(t => t.name === name);
   if (!tool) throw Error('Unknown tool.');
   if (!socket || !token) throw Error('No active agent task route.');
   args = validateArgs(tool.inputSchema, args ?? {}, {tool:name});
@@ -117,7 +126,7 @@ function taskRequest(payload) {
 const contractAgentIds=contractAgents();
 const cloudContractSpec={name:'cloud_contract',description:'Private agent only (needs the owner switch for cloud workers): hand a written task and a few explicitly chosen files to a cloud agent. It works in a throwaway folder with no access to this project, its history or memory, and returns a report and a patch (git apply). You apply and verify the patch yourself; the cloud never writes to the project. Send whatever the cloud agent needs: files, whole folders (a copy of the part of the project, or all of it) and snippets; there is no size limit.',inputSchema:{type:'object',properties:{agent:{type:'string',enum:contractAgentIds},task:{type:'string',minLength:1,maxLength:MAX_TASK_CHARS,description:'Complete brief: goal, constraints, expected files, how the result will be checked. The cloud agent knows nothing else.'},files:{type:'array',items:{type:'string'},description:'Files or folders inside the current working folder to include (relative or absolute; "." is the whole project).'},snippets:{type:'array',items:{type:'object',properties:{name:{type:'string',description:'Relative file name in the contractor folder'},text:{type:'string'}},required:['name','text'],additionalProperties:false},description:'Inline text fragments to include as files.'},model:{type:'string',description:'Optional model. Codex never runs on an Astra model: a non-Astra model is chosen for it.'}},required:['agent','task'],additionalProperties:false}};
 const specs=[
-...(socket && token ? orchestraTools : []),
+...(socket && token ? [...orchestraTools, ...leaderTools] : []),
 ...(socket && token && process.env.AGY_CLOUD_CONTRACT==='1' ? [cloudContractSpec] : []),
 {name:'ask_agent',description:'Ask another installed agent for read-only review/analysis; nested peer calls are disabled.',inputSchema:{type:'object',properties:{agent:{type:'string',enum:['agy','claude','codex']},prompt:{type:'string',minLength:1,maxLength:max},workdir:{type:'string',description:'Existing directory under the configured project directory'},model:{type:'string'}},required:['agent','prompt','workdir'],additionalProperties:false}},
 {name:'generate_image',description:'Generate a PNG through Codex CLI built-in image_gen using the logged-in ChatGPT subscription. Writes only under the configured project directory.',inputSchema:{type:'object',properties:{prompt:{type:'string',minLength:1,maxLength:max},output:{type:'string',description:'PNG destination under the configured project directory'},references:{type:'array',items:{type:'string'},maxItems:8},workdir:{type:'string',description:'Existing project directory under the configured project directory'}},required:['prompt','output','workdir'],additionalProperties:false}}

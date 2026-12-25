@@ -2,6 +2,7 @@ import { voiceApprovals } from '../voice/voice-approval.mjs';
 import { randomBytes } from 'node:crypto';
 import { t } from '../i18n.mjs';
 import { redact } from '../redact.mjs';
+import { classifyRisk } from './approval-risk.mjs';
 
 const DAY = 86400000;
 const check = (ok, message) => { if (!ok) throw new Error(message); };
@@ -27,7 +28,9 @@ function freezeManifest(a) {
 }
 
 // State belongs to one worker. Both human confirmation paths use the same claim.
-export function createApprovals({ s, owner, posts, enabled, save, now, notify, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents, reviewBatch, log = entry => console.error(JSON.stringify(entry)) }) {
+export function createApprovals({ s, owner, posts, enabled, save, now, notify, updateCard, deliverChallenge, resolve, dispatch, projects, getProjectDir, agents, reviewBatch, log = entry => console.error(JSON.stringify(entry)),
+  // inspectBranch(project, workdir, branch): { head, merged } of a branch, head null when it does not exist; null: unknown.
+  inspectBranch = null }) {
   const records = s.approvals ||= [];
   const activeReviews = new Set();
   for (const a of records) if (a.kind === 'review_batch') freezeManifest(a);
@@ -46,7 +49,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
         a.status = a.expiresAt <= now() ? 'expired' : 'cancelled';
         if (a.status === 'cancelled' && isTask(a)) a.unreported = true; // the orchestrator tells the new leader
         // The Telegram card still shows buttons: the orchestrator tick edits it (sweep()).
-        if (a.cardId || a.views?.length) a.cardDirty = true;
+        if (a.cardId || a.views?.length || a.pastCards?.length) a.cardDirty = true;
         changed = true;
       }
     }
@@ -97,12 +100,90 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     if (!folder) return null;
     return pending().find(a => isTask(a) && a.id !== exceptId && folderOf(a) === folder) || null;
   }
-  async function request(dest, text, summary, meta, origin) {
+  // ---------- requests that are no longer current close themselves ----------
+  const inspect = async (project, workdir, branch) => inspectBranch ? inspectBranch(project, workdir, branch).catch(() => null) : null;
+  // The branch a request is about: declared, else the only existing "group/name" branch its summary names.
+  async function refOf(project, workdir, branch, summary) {
+    if (branch) {
+      const seen = await inspect(project, workdir, branch);
+      check(!seen || seen.head, t('There is no branch {branch} in the project.', { branch }));
+      return seen ? { branch, ...seen } : null;
+    }
+    const named = [...new Set((summary.match(/[\w.-]+(?:\/[\w.-]+)+/g) || []).map(x => x.replace(/\.+$/, '')))].slice(0, 4);
+    const found = [];
+    for (const name of named) {
+      const seen = await inspect(project, workdir, name);
+      if (seen?.head) found.push({ branch: name, ...seen });
+    }
+    return found.length === 1 ? found[0] : null;
+  }
+  // Why the branch seen at creation is no longer what the request was about, or ''.
+  async function moved(project, workdir, ref) {
+    if (!ref?.head) return '';
+    const seen = await inspect(project, workdir, ref.branch);
+    if (!seen) return '';
+    if (seen.merged && !ref.merged) return t('The branch {branch} is already in main.', { branch: ref.branch });
+    if (!seen.head) return t('The branch {branch} no longer exists.', { branch: ref.branch });
+    return seen.head === ref.head ? '' : t('The branch {branch} has changed since this request.', { branch: ref.branch });
+  }
+  const watched = a => Boolean(inspectBranch && (a.ref || a.refs));
+  // Closes a waiting request (or the rows of a review card) whose branch has moved on. true: nothing is left to decide.
+  async function closeIfStale(a) {
+    if (a.status !== 'pending' && !(a.status === 'queued' && isTask(a))) return false;
+    if (a.kind === 'review_batch') {
+      const open = a.items.map((item, i) => [item, i]).filter(([, i]) => !a.rows?.[i]);
+      const why = await Promise.all(open.map(([item, i]) => moved(item.project, null, a.refs?.[i])));
+      if (a.status !== 'pending' || !why.some(Boolean)) return false;
+      a.rows ||= a.items.map(() => null);
+      open.forEach(([, i], n) => { if (why[n] && !a.rows[i]) a.rows[i] = 'closed'; });
+      const left = !a.rows.every(Boolean);
+      a.cardDirty = true;
+      if (!left) Object.assign(a, { status: a.rows.includes('accepted') ? 'approved' : 'cancelled', closed: true, by: 'server', reason: why.find(Boolean) });
+      journal({ ...a, by: 'server', reason: why.find(Boolean) }, 'closed');
+      save();
+      return !left;
+    }
+    const why = await moved(a.project, a.workdir, a.ref);
+    if (!why || (a.status !== 'pending' && a.status !== 'queued')) return false;
+    withdraw(a.id, { status: 'cancelled', by: 'server', reason: why });
+    // The orchestrator hears about it and can ask again for what is current.
+    Object.assign(a, { closed: true, cardDirty: true, unreported: true });
+    save();
+    return true;
+  }
+  let checkedAt = 0, checking = false;
+  async function closeStale({ force = false } = {}) {
+    if (!inspectBranch || checking || (!force && now() - checkedAt < 60_000)) return;
+    checking = true;
+    checkedAt = now();
+    try {
+      for (const a of records.filter(x => watched(x) && (x.status === 'pending' || x.status === 'queued'))) await closeIfStale(a);
+    } finally { checking = false; }
+  }
+  const sameAsk = value => String(value || '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+  // turn: the leader turn that asked, so that the owner's order given in it can confirm the request at once.
+  // replaces: the id of an earlier request this one takes the place of. branch: the branch it is about.
+  async function request(dest, text, summary, meta, origin, turn = null, { replaces = null, branch = null } = {}) {
     check(Number.isSafeInteger(owner) && notify, t('Approvals are not configured.'));
     check(validSummary(summary), t('Give the action as a single line of up to 240 characters.'));
     check(typeof text === 'string' && text.trim() && text.length <= 2400 && !/[\p{Cf}\r\u0000]/u.test(text), t('Approval needs the full text, up to 2400 characters.'));
     check(!dest.id?.startsWith('new:') && agents().includes(dest.agent), t('Needs an available session with a persistent ID, or delegate.'));
-    return store({project:dest.project, agent:dest.agent, target:dest.id, workdir:dest.workdir || null, text, summary:summary.trim(), meta},origin);
+    check(branch == null || (typeof branch === 'string' && branch.length <= 200 && /^[\w.][\w./-]*$/.test(branch) && !branch.includes('..')), t('Give the branch name as it is in git.'));
+    let named = null;
+    if (replaces != null && replaces !== '') {
+      const mine = x => x.owner === owner && x.generation === s.generation;
+      named = records.find(x => mine(x) && typeof replaces === 'string' && replaces.length >= 8 && x.id.startsWith(replaces));
+      check(named, t('There is no request {id} to replace.', { id: String(replaces).slice(0, 20) }));
+    }
+    const ref = await refOf(dest.project, dest.workdir || null, branch, summary);
+    // Exactly the same request asked again takes the place of the earlier card, said or not. A different action, task
+    // or recipient is another request: replaces says so when it is meant.
+    const replaced = pending().filter(x => x === named || (isTask(x) && x.project === dest.project && x.agent === dest.agent &&
+      x.target === dest.id && x.text === text && sameAsk(x.summary) === sameAsk(summary)));
+    if (named && named.status === 'queued') replaced.push(named);
+    return store({project:dest.project, agent:dest.agent, target:dest.id, workdir:dest.workdir || null, text, summary:summary.trim(), meta,
+      ...(turn ? { turn } : {}), ...(ref ? { ref } : {})},origin,replaced);
   }
   function requestPost(post,origin) {
     check(posts && post.channel && post.previewId && Number.isSafeInteger(owner) && notify,t('No preview.'));
@@ -127,6 +208,10 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     }
     expire();
     const manifest = [...byId.values()];
+    const refs = await Promise.all(manifest.map(async row => {
+      const seen = await inspect(row.project, null, row.branch);
+      return seen ? { branch: row.branch, ...seen } : null;
+    }));
     const key = manifestKey(manifest);
     const at = now();
     const current = records.filter(a => a.kind === 'review_batch' && a.owner === owner && a.generation === s.generation);
@@ -136,38 +221,44 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     check(!current.some(isOpen), t('A branch review is already open.'));
     const digestJson = extra?.digest && typeof extra.digest === 'object' ? JSON.stringify(extra.digest) : '';
     const digest = digestJson && digestJson.length <= 8000 ? JSON.parse(digestJson) : null;
-    return store({ kind:'review_batch',items:manifest,rows:manifest.map(() => null),...(digest && Object.keys(digest).length ? {digest} : {}) });
+    return store({ kind:'review_batch',items:manifest,rows:manifest.map(() => null),...(refs.some(Boolean) ? {refs} : {}),...(digest && Object.keys(digest).length ? {digest} : {}) });
   }
-  async function store(fields,origin) {
-    check(pending().length < 30, t('Too many open approvals.'));
+  async function store(fields,origin,replaced=[]) {
+    check(pending().length - replaced.length < 30, t('Too many open approvals.'));
     const createdAt = now();
     const a = { ...fields,id:randomBytes(10).toString('hex'),owner,generation:s.generation,chatId:s.chatId,threadId:s.threadId,
       status:'pending',createdAt,expiresAt:createdAt+DAY };
+    a.risk = classifyRisk(a);
     if (a.kind === 'review_batch') freezeManifest(a);
     // Never evict live approvals. Keep recent terminal states for old buttons.
     for (let i=records.length-1, kept=0; i>=0; i--) {
       if (!isOpen(records[i]) && ++kept > 100 && records[i].expiresAt <= createdAt) records.splice(i,1);
     }
     records.push(a);
+    // Replaced in the same step, before anything can be pressed.
+    const gone = replaced.filter(old => withdraw(old.id, { status: 'cancelled', by: 'server', reason: t('Replaced by #{id}.', { id: a.id.slice(0, 8) }) }).changed);
+    for (const old of gone) old.closed = true;
+    const replacedIds = gone.length ? { replaced: gone.map(old => old.id) } : {};
     save();
+    for (const old of gone) await Promise.resolve(updateCard?.(old)).catch(() => {});
     try {
       const message = await notify(a);
       if (message?.message_id) { a.cardId = message.message_id; save(); }
     } catch {
-      return {id:a.id,status:a.status,warning:t('The card was not delivered. Open /orchestrator approvals.')};
+      return {id:a.id,status:a.status,...replacedIds,warning:t('The card was not delivered. Open /orchestrator approvals.')};
     }
     if (origin && a.cardId && a.generation === s.generation && a.status==='pending' && deliverChallenge) {
       const challenge = codes.issue(a,origin.scope);
-      if (challenge && deliverChallenge(origin,challenge.text)) return {id:a.id,status:a.status,voicePrompted:true,expiresAt:a.expiresAt};
+      if (challenge && deliverChallenge(origin,challenge.text)) return {id:a.id,status:a.status,...replacedIds,voicePrompted:true,expiresAt:a.expiresAt};
       codes.remove(origin.scope);
     }
-    return {id:a.id,status:a.status,expiresAt:a.expiresAt};
+    return {id:a.id,status:a.status,...replacedIds,expiresAt:a.expiresAt};
   }
   async function launch(a) {
     const dest = a.target ? resolve({leader:true}, a.target) : {project:a.project,agent:a.agent,id:null};
     check(dest.agent === a.agent && dest.project === a.project && (dest.workdir || null) === a.workdir &&
       (a.target || projects().includes(a.project)), t('The recipient changed.'));
-    const ownerApproval = {id:a.id,summary:a.summary,approvedAt:a.approvedAt};
+    const ownerApproval = {id:a.id,summary:a.summary,approvedAt:a.approvedAt,...(a.by==='trust'?{delegated:true}:{})};
     const result = await dispatch(dest, a.text, {...a.meta, ownerApproval});
     delete a.error;
     if (result?.delivery) a.delivery = result.delivery;
@@ -192,6 +283,8 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     try {
       expire();
       for (const a of records.filter(x => x.status === 'queued' && isTask(x))) {
+        if (watched(a) && await closeIfStale(a)) continue;
+        if (a.status !== 'queued') continue;
         a.status = 'approved'; // verify() needs it while the task is bound
         try { await launch(a); } catch (error) { fail(a, error); }
         save();
@@ -199,7 +292,51 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       }
     } finally { draining = false; }
   }
-  async function decideBatch(a, approve, method) {
+  // Who decided and on what grounds: on the record and in a journal that outlives it.
+  function sign(a, approve, method, basis) {
+    a.by = basis?.by || (method === 'voice' ? 'code' : 'button');
+    for (const key of ['messageId','trustId','reason','evidence']) if (basis?.[key] != null && basis[key] !== '') a[key] = basis[key];
+    journal(a, approve ? 'confirmed' : 'rejected');
+  }
+  function journal(a, decision) {
+    const entry = { at: now(), id: a.id, decision, by: a.by, ...(a.messageId != null ? { messageId: a.messageId } : {}),
+      ...(a.trustId ? { trustId: a.trustId } : {}), ...(a.reason ? { reason: a.reason } : {}), ...(a.evidence ? { commit: a.evidence.commit } : {}) };
+    s.approvalLog = [...(s.approvalLog || []), entry].slice(-300);
+    log({ event: 'orchestra.approval.decided', ...entry, reason: undefined });
+  }
+  // Rejecting or withdrawing gives no right to anything, so it needs none. status: rejected | cancelled.
+  function withdraw(id, { status = 'rejected', by = 'orbit', reason = '' } = {}) {
+    expire();
+    const a = records.find(x => x.id === id && x.owner === owner && x.generation === s.generation);
+    // A grant that was confirmed but not carried out yet, or whose task has not reported, is taken back as well.
+    const held = a && status === 'cancelled' && (a.status === 'queued' || (a.status === 'approved' && isTask(a) && !a.outcome));
+    if (!a || (a.status !== 'pending' && !held)) return { record: a, changed: false };
+    const running = a.status === 'approved' && a.taskId != null;
+    Object.assign(a, { status, by, reason, ...(status === 'cancelled' ? { revoked: true } : {}) });
+    delete a.queuedAt;
+    delete a.unreported;
+    journal(a, status === 'cancelled' ? 'revoked' : 'rejected');
+    save();
+    return { record: a, changed: true, running };
+  }
+  // A delegation stopped by hand: what it confirmed and has not started goes back to the owner, buttons included.
+  function requeue(trustId) {
+    const back = records.filter(a => a.status === 'queued' && a.by === 'trust' && a.trustId === trustId);
+    for (const a of back) {
+      a.status = 'pending';
+      for (const key of ['approvedAt','approvalMethod','queuedAt','by','trustId','messageId','reason','evidence']) delete a[key];
+    }
+    if (back.length) save();
+    return back;
+  }
+  // What came of a confirmed request: done, failed or stopped.
+  function outcome(id, result) {
+    const a = records.find(x => x.id === id);
+    if (!a) return;
+    a.outcome = result;
+    save();
+  }
+  async function decideBatch(a, approve, method, basis) {
     if (method === 'voice') return {record:a,changed:false};
     // Claim both yes and no before the callback or another surface can process the same card.
     a.status = 'reviewing';
@@ -207,6 +344,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     try {
       if (approve) a.approvedAt = now();
       a.approvalMethod = method;
+      sign(a, approve, method, basis);
       save();
       try {
         check(typeof reviewBatch === 'function', t('Approvals are not configured.'));
@@ -227,6 +365,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     check(Number.isSafeInteger(owner) && actor === owner, t('Owner only.'));
     expire();
     const a = records.find(x => x.id === id && x.owner === actor && x.generation === s.generation);
+    if (approve && a && watched(a) && a.status === 'pending') await closeIfStale(a);
     if (!a || a.kind !== 'review_batch' || a.status !== 'pending' || method === 'voice') return {record:a, changed:false};
     if (!Number.isSafeInteger(index) || index < 0 || index >= a.items.length) return {record:a, changed:false};
     a.rows ||= a.items.map(() => null);
@@ -235,6 +374,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     activeReviews.add(a.id);
     try {
       a.approvalMethod = method;
+      sign(a, Boolean(approve), method);
       save();
       try {
         check(typeof reviewBatch === 'function', t('Approvals are not configured.'));
@@ -252,14 +392,18 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       return {record:a, changed:true};
     } finally { activeReviews.delete(a.id); }
   }
-  async function decide(id, approve, actor, method='telegram') {
+  // basis: { by: 'word' | 'trust', messageId, trustId, reason, evidence }; without it the owner pressed or said a code.
+  async function decide(id, approve, actor, method='telegram', basis=null) {
     check(Number.isSafeInteger(owner) && actor === owner, t('Owner only.'));
     expire();
     const a = records.find(x => x.id === id && x.owner === actor && x.generation === s.generation);
+    // Looked at only for a request tied to a branch: any other one is claimed without waiting for anything.
+    if (approve && a && watched(a) && a.status === 'pending') await closeIfStale(a);
     if (!a || a.status !== 'pending') return {record:a, changed:false};
-    if (a.kind === 'review_batch') return decideBatch(a, Boolean(approve), method);
+    if (a.kind === 'review_batch') return decideBatch(a, Boolean(approve), method, basis);
     if (!approve) {
       a.status = 'rejected';
+      sign(a, false, method, basis);
       save();
       return {record:a, changed:true};
     }
@@ -267,6 +411,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     a.status = a.kind === 'post' ? 'publishing' : 'approved';
     a.approvedAt = now();
     a.approvalMethod = method;
+    sign(a, true, method, basis);
     save();
     try {
       if (a.kind === 'post') {
@@ -294,7 +439,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
         a.summary !== proof.summary || a.approvedAt !== proof.approvedAt || a.target !== meta.target ||
         a.project !== task.projectKey || a.agent !== task.agentId || a.text !== task.prompt ||
         (a.workdir && a.workdir !== task.workdir) || a.taskId !== task.id || task.id == null || a.boundKey !== task.jobKey || (a.target && a.target !== task.explicitConvId)) return null;
-    return {id:a.id,summary:a.summary,approvedAt:a.approvedAt,...(a.approvalMethod==='voice'||a.approvalMethod==='miniapp'?{method:a.approvalMethod}:{})};
+    return {id:a.id,summary:a.summary,approvedAt:a.approvedAt,...(['voice','miniapp','word','trust'].includes(a.approvalMethod)?{method:a.approvalMethod}:{})};
   }
   function bind(task) {
     if (!task.orchestra?.ownerApproval) return;
@@ -310,5 +455,5 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
     s.voiceCodes = value === true;
     save();
   }
-  return {request, requestPost, requestBatch, decideRow, pending, open, get, sweep, list, holder, decide, expire, verify, bind, enableVoice, drain, handleVoice:codes.handle};
+  return {request, requestPost, requestBatch, decideRow, pending, open, get, sweep, list, holder, decide, withdraw, requeue, outcome, expire, verify, bind, enableVoice, drain, closeStale, handleVoice:codes.handle};
 }

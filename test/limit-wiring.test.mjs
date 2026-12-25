@@ -82,7 +82,7 @@ async function glue(over = {}) {
     tgSend: async (chat, thread, text) => { log.sent.push(text); return { message_id: 100 + log.sent.length }; },
     t, ...lq, registry: { getExact: () => ({ resolvedBin: '/bin/true' }) },
     claudePool: { get: () => null, clearExhausted() {}, disabled: () => false }, spawn: () => { throw new Error('no spawn in tests'); }, agentEnv: () => ({}),
-    runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {}, reseatHeldLeader() {}, remindPrimaryFree() {}, keptTick() {},
+    runNextTask: async (task) => { log.started.push(task.id); }, clearQuotaHold() {}, reseatHeldLeader() {}, remindPrimaryFree() {}, keptTick() {}, orchestra: { wakeSlot: () => true },
     ...over,
   };
   const names = Object.keys(deps);
@@ -171,4 +171,24 @@ test('glue: worker results, timers and signals are paused too; calls, Siri, appr
     assert.equal(api.limitParkable(T(1, { orchestra: m })), false, JSON.stringify(m));
   }
   assert.equal(api.limitParkable(T(1, { loopRun: true })), false);
+});
+
+test('a kept task takes its heavy slot back before it starts, or keeps waiting', async () => {
+  const from = src.indexOf('async function keptTick()');
+  const code = src.slice(from, src.indexOf('\n}\n', from) + 2);
+  const started = [];
+  let room = false;
+  const task = { id: 1, jobKey: 'k1' };
+  const deps = {
+    claudePool: {}, usageLogins: {}, noteReserveSpent() {}, sortEntries: (list) => list, state: { loops: {} },
+    waitingEntries: () => [{ jobKey: 'k1', source: 'floor' }], keptEntry: () => true, LIMIT_CFG: {}, LIMIT_DEFAULTS: { waveSize: 5 },
+    limitHeld: new Map([['k1', task]]), activeJobs: new Map(), startingJobs: new Set(), reserveSpentUntil: () => 0, marginFor: () => null,
+    orchestra: { wakeSlot: () => room }, releaseLimitHold() {}, scheduleLimitSummary() {}, runNextTask: async (t) => { started.push(t.id); },
+  };
+  const keptTick = Function(...Object.keys(deps), `${code}\nreturn keptTick;`)(...Object.values(deps));
+  await keptTick();
+  assert.deepEqual(started, []);
+  room = true;
+  await keptTick();
+  assert.deepEqual(started, [1]);
 });

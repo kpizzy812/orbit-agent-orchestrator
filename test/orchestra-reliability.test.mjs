@@ -9,13 +9,13 @@ import { defaultMaxHeavy, looksHeavy } from '../src/orchestra/heavy.mjs';
 
 process.env.ORBIT_LANG = 'en';
 
-function fixture({ maxHeavy = () => 2, failLeader = 0 } = {}) {
+function fixture({ maxHeavy = () => 2, failLeader = 0, hostSlots } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orch-rel-'));
   const state = { onboarding: { step: 'done' } };
   const clock = { at: 1_000_000 };
   const sent = [];
   let leaderFailures = failLeader;
-  const bus = createOrchestra({ state, dir, owner: 42, save() {}, now: () => clock.at, maxHeavy, agents: () => ['agy'], projects: () => ['app'],
+  const bus = createOrchestra({ state, dir, owner: 42, save() {}, now: () => clock.at, maxHeavy, hostSlots, agents: () => ['agy'], projects: () => ['app'],
     sessions: () => [], memory: { context: () => '', finish() {} },
     scheduler: { list: () => [], observe() {}, tick: async () => {}, schedule: () => ({ id: 'x' }), cancel() {} },
     notifyApproval: async () => ({ message_id: 9 }),
@@ -147,5 +147,27 @@ test('heavy tasks beyond MAX_HEAVY queue and start by themselves when a slot fre
   const overridden = await f.delegate('open chromium and check', { heavy: false });
   assert.equal(overridden.reason, undefined);
   assert.ok(f.sent.some(x => x.text === 'open chromium and check'), 'explicit heavy:false is a light task and starts at once');
+  f.close();
+});
+
+test('a full master does not hold back a task a host has room for; a task bound to the master waits', async () => {
+  const hosts = { busyNow: 0, room: 0 };
+  const f = fixture({ maxHeavy: () => 1, hostSlots: { busy: () => hosts.busyNow, free: (dest, meta, text) => String(text).includes('here only') ? 0 : hosts.room } });
+  await f.delegate('render one');
+  const stays = await f.delegate('render here only');
+  assert.equal(stays.queued, true, 'no slot anywhere');
+  const movable = await f.delegate('render two');
+  assert.equal(movable.queued, true);
+  hosts.room = 1;
+  await f.bus.tick([]);
+  assert.deepEqual(f.sent.map(x => x.text), ['render one', 'render two'], 'the later task goes to the host, the bound one keeps waiting');
+  assert.equal(f.state.orchestra.heavyQueue.length, 1);
+  // It now runs there, so this server has only its first task; the bound one still waits for that slot.
+  hosts.busyNow = 1; hosts.room = 0;
+  await f.bus.tick([]);
+  assert.equal(f.sent.length, 2);
+  await f.finish(f.sent[0], 1, 'done');
+  await f.bus.tick([]);
+  assert.ok(f.sent.some(x => x.text === 'render here only'));
   f.close();
 });

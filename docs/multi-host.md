@@ -49,14 +49,37 @@ Connect once by hand (`ssh alpha-runner true`) and compare the host key: ORBIT r
 `git`, `python3` and the usual Linux tools.
 
 The runner user can read whatever is world-readable on the host, including the `.env` files of other applications. Check
-it before the first run, and close such folders to this one user; nobody else notices the change:
+it before the first run:
 
 ```bash
 sudo -u orbit-runner find / -xdev -name '.env*' -type f -readable 2>/dev/null   # must print nothing foreign
-setfacl -m u:orbit-runner:--- /path/to/applications
 ```
 
+If it prints something, confine the sessions (next section) and leave the permissions of other people's folders alone.
 Do not add the user to the `docker` group: that equals root.
+
+## A shared host: the sandbox
+
+`runner/host-sandbox.py` closes everything else from the runner user's own side, without root and without changes to the
+host (Linux 6.7 or newer with Landlock, x86_64). Every login with the bot's key goes through it:
+
+```bash
+ssh alpha-runner 'mkdir -m 700 -p sandbox && cat > sandbox/enter.py' < runner/host-sandbox.py
+# then, in ~orbit-runner/.ssh/authorized_keys, in front of the bot's key (keep a root session open while doing it):
+# restrict,port-forwarding,permitopen="127.0.0.1:1",command="/usr/bin/python3 -I <runner home>/sandbox/enter.py" ssh-ed25519 ...
+```
+
+`ORBIT_HOST_<ID>_ROOT` must then be `<runner home>/orbit-runner`. Inside, a session can write the runner folder;
+read the system folders, `~/tools` and `~/.cache/ms-playwright` of the runner user; use the NVIDIA card. It cannot open
+or list anything else (`/data`, `/opt`, `/tmp`, the rest of the home folder, `~/.ssh`), inspect processes of the host or
+of other sessions, reach the user's service manager or Docker, or connect to the TCP ports in `BLOCKED_PORTS`; edit that
+list for the services of your host. Unix stream sockets are refused, so the full Chrome build does not start: use the
+headless shell that Playwright launches by default.
+
+What it does not hide: the existence and size of a file whose path is already known, the command lines of running
+processes, UDP, and TCP ports that are not in the list. Root on the host can read a running session's token.
+
+To turn it off, remove the `command=` part of the line in `authorized_keys`.
 
 ## Configure
 
@@ -67,6 +90,7 @@ ORBIT_HOST_ALPHA_SSH=alpha-runner
 ORBIT_HOST_ALPHA_MAX_SESSIONS=3
 ORBIT_HOST_ALPHA_CPUS=4                 # cores for all sessions together
 ORBIT_HOST_ALPHA_DISK_MAX=80            # percent used
+ORBIT_HOST_ALPHA_MAX_HEAVY=2            # heavy tasks there at once (default 0); the master keeps ORBIT_MAX_HEAVY
 CLAUDE_CODE_OAUTH_TOKEN=...             # from `claude setup-token`; accounts with a login folder stay on this server
 ```
 
@@ -77,6 +101,9 @@ node scripts/hosts.mjs install alpha    # claude and node into the runner folder
 
 Restart the bot. `/status` lists the hosts with their load and the reason when one takes no work; a running session shows
 🖥 and the host. Repeat `install` after an update of the Claude CLI.
+
+Blender and the Playwright browser belong to the runner user. A host where the probe does not find both takes no heavy
+task.
 
 ## Turn it off
 

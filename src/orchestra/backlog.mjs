@@ -192,6 +192,10 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       return item;
     });
   }
+  // A heavy run that slept until a limit reset takes its slot again from now.
+  function woke(runId) {
+    write(d => { const row = d.items.find(x => x.run?.id === runId); if (row) row.run.wokeAt = now(); });
+  }
   // Records a skip reason once per item and reason, so a two-minute heartbeat does not flood the activity log.
   function skip(id, reason) {
     const item = read().items.find(x => x.id === id);
@@ -395,5 +399,5 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
     const entries = read().decisions.filter(x => visible(x.project) && (!project || x.project === project) && (!due || x.actual === undefined && !x.expired && x.checkAt <= now())).reverse();
     return structuredClone({ total: entries.length, entries: entries.slice((page - 1) * MAX_LIST, page * MAX_LIST) });
   }
-  return { add, update, list, candidates, claim, skip, guard, retry, requeue, ingest, prune, tidy, dismiss, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
+  return { add, update, list, candidates, claim, woke, skip, guard, retry, requeue, ingest, prune, tidy, dismiss, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
 }

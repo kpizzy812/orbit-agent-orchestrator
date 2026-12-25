@@ -388,3 +388,57 @@ An independent reviewer read the v1 draft against the code (3 blockers, 6 majors
   repo-root paths) now give `verified` or `noted`. A worker that claims an unrelated existing branch tip on an
   ordinary hop gets `noted`, not `mismatch`: this is a deliberate trade, since the old check was wrong on almost
   every report. A stricter time-and-files check is the next step.
+
+## 14. Decisions by the owner's word and by delegation
+
+The orchestrator has one tool, `orchestra_decide` (`list`, `status`, `confirm`, `reject`, `revoke`, `trust`, `untrust`).
+Worker sessions do not get it and are refused if they call it. Every confirmation goes through `approvals.decide()`,
+the same path as the button. The model says which request is meant; the server decides whether there is a right.
+
+**The owner's word** (`owner-words.mjs`). The bot records it at the inbound boundary, apart from the prompt: typed
+text and captions with quote and code blocks cut, the transcript of the owner's own voice note, the owner's line in a
+call. Never a forwarded or inline-bot message, a file, an audio file, a worker's report or a page. Typed text over
+700 characters is not read. It confirms only in a turn the owner started, only requests that were already waiting
+(or one created in that turn by the owner's direct order), one request per "yes" unless "all" is said. A "yes" answers
+the last reply or the replied-to message; an order confirms only what it names. With voice codes on, a word said in
+a call does not confirm a sensitive or unclear action. When in doubt the server refuses and
+the orchestrator asks.
+
+**Delegation** (`word-approvals.mjs`, `state.orchestra.trust`). Opened or extended only by the owner's own words, for
+a term (at most 72 h) or until taken back; the model can narrow the projects and the term, not widen them. It survives
+a restart and a change of the leader, and ends with the orchestrator's mandate. It never confirms a request of class
+money, destroy, access, trust, outreach, publication or unclear (`approval-risk.mjs`, set when the request is
+created), nor an action the owner rejected within the last day. A release needs the commit, the check results and the
+way back. "Enough" or the button closes it at once; what it confirmed and has not started goes back to the owner.
+
+**Every visible button is safe to press.** The same request asked again, or one with `replaces`, closes the earlier one
+in the same step. A request tied to a branch (`branch`, or the only branch its summary names) closes itself when that
+branch changes, disappears or reaches main: checked every minute and again at the moment of the press. Review rows close
+one by one.
+
+**One list.** The card of section 4 now holds every open request. "Confirm all" and "yes to all" never include a
+blocked class; those are marked and keep their own buttons. The cards written on a delivered list lose their buttons, so
+there is one live copy. The list comes once a day, on `/orchestrator approvals` and when the owner asks the orchestrator
+(`op show`). It replaces the paged view and the limit of 8.
+
+Rejecting and withdrawing need no right. Who decided, on what grounds and the message or delegation id are kept on the
+request and in `state.orchestra.approvalLog` (last 300).
+
+Limits of this design:
+
+- The class is read from the text of the request. What a script named in the brief does is not seen.
+- A pasted line cannot be told from a typed one, beyond quote and code blocks and the length limit.
+- A voice note confirms only when speech recognition can transcribe it. For a leader that hears audio itself the
+  bot recognizes it when a decision needs it (at once while a delegation is open).
+- After a task is continued because of a subscription limit the words are not carried over: say it again.
+- A message steered into an automatic turn does not make it the owner's turn: say it again when it has finished.
+
+**Project names.** The owner does not use project keys. A project is also found by the title and aliases on its card
+(`/card set <project> title …`, `/card set <project> aliases …`) and its topic title, compared by word stems
+(`project-names.mjs`). Names read from a repository are not used: a worker session can rewrite them. The names work the same in a confirmation, a refusal, an exception
+("except …", "leave … alone") and a delegation. A name that fits two projects, an unrecognized exception and a
+project that is meant but not recognized are refusals: the orchestrator asks.
+
+**No dead or harmful buttons.** A repeated press redraws the list instead of replacing it with text; a list of an
+earlier orchestrator term loses its buttons; a list opened one by one is no longer redrawn; the "stop deciding"
+button leaves a notice once the delegation is over or replaced.

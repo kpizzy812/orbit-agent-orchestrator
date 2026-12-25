@@ -14,7 +14,7 @@ const MIN = 60_000, HOUR = 60 * MIN, START = Date.UTC(2026, 6, 1, 22, 0);
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]), Buffer.alloc(40, 1)]);
 const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { stdio: ['ignore', 'pipe', 'pipe'] }).toString().trim();
 
-function harness(t, { accounts = null, projects = ['app', 'shop', 'site'], agents = ['claude'] } = {}) {
+function harness(t, { accounts = null, projects = ['app', 'shop', 'site'], agents = ['claude'], hostSlots } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'night-shift-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, 'repo');
@@ -33,7 +33,7 @@ function harness(t, { accounts = null, projects = ['app', 'shop', 'site'], agent
     memory: { context: () => '', tool: () => ({ items: [] }), finish() {} }, scheduler: { list: () => [], tick() {}, observe() {} }, leaderIdle: () => h.idle,
     notifyApproval: async a => { h.cards.push(a); return { message_id: h.cards.length }; }, notifyDigest: async d => { h.digests.push(d); return true; },
     notifyAutonomy: async () => { h.alerts = (h.alerts || 0) + 1; return true; }, maxHeavy: () => 1,
-    providerLimited: id => Boolean(h.limited?.includes(id)),
+    providerLimited: id => Boolean(h.limited?.includes(id)), hostSlots,
     accounts: { shift: () => h.accounts?.() || null, grant: { reserve: () => 'spare', until: () => grant, set: v => { grant = v || 0; return true; } } },
     shiftHost: { hold: () => h.hold, cpu: () => h.cpu, stopRun: id => { h.stopped.push(id); for (const [k, j] of Object.entries(h.state.jobs)) if (j.active.orchestra.backlogRun === id) delete h.state.jobs[k]; },
       pictures: async x => { h.pictures.push(...x.pictures); },
@@ -139,6 +139,22 @@ test('heavy tasks of the shift share the slots of the delegated ones; light ones
   await h.start();
   await h.settle();
   assert.deepEqual(h.launches.map(x => /Backlog objective: (.*)/.exec(x.text)[1]), ['Run the playwright suite', 'Rename a helper']);
+});
+
+test('the slot of this server is taken and a host is free: the heavy work of the shift starts; without the host it waits', async t => {
+  let room = 0;
+  const asked = [];
+  const h = harness(t, { hostSlots: { busy: () => 0, free: (dest, meta) => { if (dest) asked.push([dest.project, meta.from]); return room; } } });
+  await h.add('Run the playwright suite', { impact: 9 });
+  await h.add('Render with blender', { impact: 8 });
+  await h.start();
+  await h.settle();
+  assert.equal(h.launches.length, 1, 'one slot here, no host');
+  assert.equal(h.launches[0].meta.heavy, true);
+  room = 1;
+  await h.tick();
+  assert.equal(h.launches.length, 2);
+  assert.deepEqual(asked.at(-1), ['app', 'orchestrator']);
 });
 
 test('pace: both windows are seen; the limit stops new starts, another agent takes over, a reset resumes', async t => {

@@ -9,7 +9,7 @@ const line = (value, max) => { const text = String(value ?? '').replace(/^↪\s*
 
 // Tasks that have been accepted but do not run, each with one plain reason and, when it is known, the time.
 // limits: entries of the subscription-limit queue; queues: Map(jobKey -> tasks) behind a running session.
-export function waitingTasks({ orchestra = {}, limits = [], queues = new Map(), disk = [], maxHeavy = 0, clock = at => new Date(at).toISOString().slice(11, 16), accountOf = () => null, visible = () => true, now = Date.now() }) {
+export function waitingTasks({ orchestra = {}, limits = [], queues = new Map(), disk = [], maxHeavy = 0, remoteHeavy = 0, clock = at => new Date(at).toISOString().slice(11, 16), accountOf = () => null, visible = () => true, now = Date.now() }) {
   const out = [];
   const add = (kind, project, agent, title, reason, extra = {}) => { if (project && visible(project)) out.push({ kind, project, agent, title: line(title, 90) || t('Task'), reason, ...extra }); };
   for (const x of disk) add('disk', x.project, x.agent, x.title, line(x.reason, 160), { conv: x.conv, chatId: x.chatId });
@@ -17,7 +17,7 @@ export function waitingTasks({ orchestra = {}, limits = [], queues = new Map(), 
     const account = accountOf(e.agentId, e.sub);
     add('limit', e.projectKey, e.agentId, e.title, account ? t('The limit of account {account} is used up until {time}', { account, time: clock(e.until) }) : t('The limit is used up until {time}', { time: clock(e.until) }), { until: e.until, conv: e.convId, chatId: e.chatId, account });
   }
-  const heavy = orchestra.heavyQueue || [], busy = heavyInUse(orchestra.watch, now);
+  const heavy = orchestra.heavyQueue || [], busy = Math.max(0, heavyInUse(orchestra.watch, now) - remoteHeavy);
   heavy.forEach((x, i) => add('heavy', x.dest?.project, x.dest?.agent, x.text, maxHeavy
     ? t('Heavy tasks run {max} at a time, {busy} now. Place in line: {n}', { max: maxHeavy, busy, n: i + 1 }) : t('Waits for other heavy tasks. Place in line: {n}', { n: i + 1 }), { conv: x.dest?.id || null }));
   for (const x of orchestra.usageDefer ? waitingDeferred(orchestra) : []) add('window', x.dest.project, x.dest.agent, x.text, t('Not enough of the limit is left for it. Starts at {time}', { time: clock(x.wakeAt) }), { until: x.wakeAt });

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { parseHosts } from '../src/remote/hosts.mjs';
-import { choose, refusal } from '../src/remote/scheduler.mjs';
+import { choose, needs, refusal } from '../src/remote/scheduler.mjs';
 import { createRemoteHosts } from '../src/remote/remote-hosts.mjs';
 import { snapshot } from '../src/remote/git-sync.mjs';
 import { fakeHost } from './fixtures/remote-host.mjs';
@@ -104,7 +104,7 @@ function world(t, { hostEnv = {}, load = 90 } = {}) {
     run.done = new Promise(resolve => child.once('close', resolve));
     return run;
   }
-  return { dir, base, cwd, root, state, logs, service, make, place, start, claudeDir };
+  return { dir, base, cwd, root, env, state, logs, service, make, place, start, claudeDir };
 }
 const SID = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
 
@@ -232,6 +232,64 @@ test('the agent may switch branches; an unfinished merge, a foreign project or a
   fs.writeFileSync(path.join(g(w.cwd, 'rev-parse', '--absolute-git-dir'), 'MERGE_HEAD'), g(w.cwd, 'rev-parse', 'HEAD'));
   assert.equal((await w.place()).placement, null);
   assert.match(w.logs.join('\n'), /unfinished merge/);
+});
+
+test('a task that names a tool the host lacks stays on the master', { timeout: 60_000 }, async t => {
+  const w = world(t, { hostEnv: { ORBIT_HOST_ALPHA_LACKS: 'Blender, playwright' } });
+  assert.equal((await w.place({ text: 'bake the model in blender' })).placement, null);
+  const placed = await w.place({ text: 'fix the typo' });
+  assert.ok(placed.placement);
+  placed.placement.release();
+});
+
+test('a task on the reserve account goes only to a host that may receive it', { timeout: 60_000 }, async t => {
+  const own = world(t);
+  assert.equal((await own.place({ reserve: 'spare' })).placement, null);
+  const both = world(t, { hostEnv: { ORBIT_HOST_ALPHA_ACCOUNTS: 'default,spare' } });
+  const placed = await both.place({ reserve: 'spare' });
+  assert.ok(placed.placement);
+  placed.placement.release();
+});
+
+test('heavy slots: each host has its own limit, and a tool it lacks is found by the probe', () => {
+  const [a, b] = parseHosts({ ORBIT_HOSTS: 'a,b', ORBIT_HOST_A_MAX_HEAVY: '2', ORBIT_HOST_B_MAX_HEAVY: '2' }).hosts;
+  const probe = { uid: 1000, cores: 16, load: 1, memMb: 64_000, diskPct: 20, tools: 'blender browser' };
+  assert.equal(refusal(a, probe, { heavy: true, heavySessions: 1 }), null);
+  assert.equal(refusal(a, probe, { heavy: true, heavySessions: 2 }), 'heavy limit');
+  assert.equal(refusal(a, { ...probe, tools: 'browser' }, { heavy: true, need: needs('', true) }), 'no blender');
+  assert.equal(refusal(a, { ...probe, tools: '' }, { need: needs('open it in chromium') }), 'no browser');
+  assert.equal(refusal(a, { ...probe, tools: '' }, { need: needs('fix the typo') }), null);
+  assert.equal(refusal(parseHosts({ ORBIT_HOSTS: 'c' }).hosts[0], probe, { heavy: true }), 'heavy limit', 'a host takes heavy tasks only when told to');
+  // In order: the first host that can, even when this server is idle.
+  const candidates = [{ host: a, probe: { ...probe, tools: '' }, sessions: 0 }, { host: b, probe, sessions: 0 }];
+  const local = { probe: { cores: 64, load: 0, diskPct: 0 } };
+  assert.equal(choose({ candidates, local, heavy: true, need: ['blender'] }).host, null);
+  assert.equal(choose({ candidates, local, heavy: true, need: ['blender'], inOrder: true }).host.id, 'b');
+});
+
+test('a full master: a free host takes the task, a lost one leaves it waiting, the count is rebuilt after a restart', { timeout: 60_000 }, async t => {
+  const w = world(t, { hostEnv: { ORBIT_HOST_ALPHA_MAX_HEAVY: '1' }, load: 0 });
+  fs.writeFileSync(path.join(w.root, 'bin', 'blender'), '#!/bin/sh\n', { mode: 0o755 });
+  const home = path.join(path.dirname(w.root), '.cache', 'ms-playwright', 'chromium_headless_shell-1', 'linux');
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, 'chrome-headless-shell'), '#!/bin/sh\n', { mode: 0o755 });
+  const heavy = { heavy: true, counted: true, localFull: true };
+  await w.service.probe(parseHosts(w.env).hosts[0]);
+  assert.equal(w.service.heavyRoom({ project: 'demo' }), 1);
+  const first = await w.place(heavy);
+  assert.ok(first.placement, w.logs.join('\n'));
+  assert.deepEqual([w.service.heavyBusy(), w.service.heavyRoom({ project: 'demo' })], [1, 0]);
+  first.placement.release();
+  // A restarted bot knows of no run; the one that goes on is counted again when it is placed.
+  const restarted = w.make();
+  assert.equal(restarted.heavyBusy(), 0);
+  const again = await w.place(heavy, restarted);
+  assert.equal(restarted.heavyBusy(), 1);
+  again.placement.release();
+  fs.writeFileSync(path.join(w.dir, 'down'), '');
+  const gone = w.make();
+  assert.equal((await w.place(heavy, gone)).placement, null);
+  assert.equal(gone.heavyBusy(), 0);
 });
 
 test('a host that is down, full or cannot forward the bridge leaves the task on the master', { timeout: 60_000 }, async t => {

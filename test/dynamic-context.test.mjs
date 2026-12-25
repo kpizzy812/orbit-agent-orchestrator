@@ -309,3 +309,27 @@ test('flags parse with safe defaults', () => {
   assert.equal(contextOptions({ ORBIT_DYNAMIC_CONTEXT: 'weird' }).mode, 'on');
   assert.equal(contextOptions({ ORBIT_CONTEXT_SYSTEM: 'off' }).system, false);
 });
+
+test('a turn on a delivered report carries no autonomy data and no idle sessions, only a short line', t => {
+  withEnv(t, {});
+  const { bus, leader } = fixture(t);
+  const meta = { automatic: true, deliveryId: 'd1', from: 'app1', sourceProject: 'app' };
+  const report = bus.context(leader('Result (CLI finished): app done', meta), 'app done', null, 'c1', { system: true });
+  const timer = bus.context(leader('Wake-up: check', { automatic: true, deliveryId: 'd2', wake: true }), 'check', null, 'c1', { system: true });
+  assert.match(report, /Background now \(data\): sessions running 1, tasks queued 2; waiting for the owner: approval requests 1,/);
+  assert.doesNotMatch(report, /Autonomy data/);
+  assert.match(timer, /Autonomy data/);
+  // running, queued and the author of the report stay; the idle ones are only counted
+  for (const id of ['run1', 'que1', 'app1']) assert.ok(report.includes(`"${id}"`), id);
+  assert.ok(!report.includes('"old0"') && /18 more idle sessions/.test(report));
+  // requests and limits are not lost
+  assert.match(report, /ap7/);
+  assert.match(report, /Usage window: 10% used/);
+  assert.match(bus.stableContext(), /pass approval[\s\S]*MAX_HEAVY|MAX_HEAVY[\s\S]*pass approval/);
+  assert.match(bus.stableContext(), /Autonomy tools:/);
+  // without a system channel the tool rules travel with the turn
+  const plain = bus.context(leader('Result (CLI finished): app done', meta), 'app done', null, 'c1');
+  assert.match(plain, /Autonomy tools:/);
+  assert.match(plain, /pass approval/);
+  assert.doesNotMatch(plain, /"backlog":/);
+});

@@ -2,7 +2,8 @@
 //   ORBIT_HOSTS=alpha,beta                    ids, comma-separated ([a-z0-9_-], up to 24 characters)
 //   ORBIT_REMOTE_PROJECTS=project-a,project-b projects whose sessions may leave this machine, or *
 //   ORBIT_HOST_<ID>_SSH=alias                 alias from ~/.ssh/config (default: the id)
-//   ORBIT_HOST_<ID>_ROOT, _MAX_SESSIONS, _CPUS, _DISK_MAX, _MAX_LOAD, _MIN_FREE_MB, _MAX_HOURS
+//   ORBIT_HOST_<ID>_LACKS=blender,playwright  words of a task that keep it off this host
+//   ORBIT_HOST_<ID>_ROOT, _MAX_SESSIONS, _CPUS, _DISK_MAX, _MAX_LOAD, _MIN_FREE_MB, _MAX_HOURS, _MAX_HEAVY
 // <ID> is the id in upper case with "-" replaced by "_".
 const ID = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const ALIAS = /^[A-Za-z0-9_][\w.@-]{0,99}$/; // never starts with "-": it must not become an ssh option
@@ -17,6 +18,7 @@ const NUMBERS = { // suffix: [field, default, min, max, integer]
   MIN_FREE_MB: ['minFreeMb', 4096, 256, 4_194_304, true],
   MAX_HOURS: ['maxHours', 12, 1, 168, true],
   HEAVY_CPUS: ['heavyCpus', 0, 0, 512, true], // 0 = the same as CPUS
+  MAX_HEAVY: ['maxHeavy', 0, 0, 64, true],     // delegated and shift heavy tasks at once; 0 = none
   RUN_AS: ['runAs', 0, 0, 999_999_999, true],  // uid for sessions when the ssh user is root; 0 = as the ssh user
 };
 
@@ -40,6 +42,8 @@ export function parseHosts(env = {}) {
     }
     // Accounts whose token may be sent to this host; the others stay on this machine.
     host.accounts = list(env[hostKey(id, 'ACCOUNTS')] || 'default');
+    // Tools this host does not have: a task whose text names one of them is not placed there.
+    host.lacks = list(env[hostKey(id, 'LACKS')]).map(word => word.toLowerCase());
     host.hide = list(env[hostKey(id, 'HIDE')] ?? '/root,/home,/data,/srv,/opt,/mnt,/media');
     if (host.hide.some(d => !/^(?:\/[\w.-]+)+$/.test(d))) errors.push(`${hostKey(id, 'HIDE')}: absolute folders expected`);
     if (host.runAs && (host.runAs < 1000 || !host.root.startsWith('/') || host.hide.some(d => `${host.root}/`.startsWith(`${d}/`)))) {

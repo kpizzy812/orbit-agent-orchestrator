@@ -80,11 +80,14 @@ export function placeVoiceTask(queue, task, { onMerge } = {}) {
     task.prompt = [...folded.map(x => x.prompt), task.prompt].join('\n');
     if (task.displayTitle) task.displayTitle = task.prompt.slice(0, 100);
     if (folded.some(x => x.foreign)) task.foreign = true; // forwarded text stays somebody else's words
+    const said = [...folded, task].flatMap(x => x.ownerWords || []);
+    if (said.length) task.ownerWords = said; // the owner's own words of the whole burst
+    const called = [...folded, task].flatMap(x => x.orchestra.ownerWords || []);
     const first = folded.map(x => x.queuedAt).find(Number.isFinite);
     if (Number.isFinite(first)) task.queuedAt = first;
     const rcv = folded.map(x => x.orchestra.receivedAt).find(Number.isFinite);
     if (Number.isFinite(rcv)) task.orchestra = { ...task.orchestra, receivedAt: rcv };
-    task.orchestra = { ...task.orchestra, merged: folded.length + (task.orchestra.merged || 0), mergedIds: folded.map(x => x.id) };
+    task.orchestra = { ...task.orchestra, merged: folded.length + (task.orchestra.merged || 0), mergedIds: folded.map(x => x.id), ...(called.length ? { ownerWords: called } : {}) };
     onMerge?.(task, folded);
   }
   // A folded turn keeps the place of the earliest fragment, so owner order is preserved.

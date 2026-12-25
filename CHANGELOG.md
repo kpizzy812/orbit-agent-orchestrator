@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Fixed
+- The manual switch of new tasks to the reserve Claude account now holds until you turn it off. Before, only your own turns used it: a continuation or a new task sent from the orchestrator's automatic turn went back to the ordinary account in a new session.
+- While that switch is on, no task is started on an ordinary account with 3% or less of a window left (`CLAUDE_SUB_FLOOR_PCT`): the rest is for the orchestrator. A spent reserve is reported once.
 - A night shift started nothing while the owner's other sessions were running: the chosen number of sessions and its ceiling counted every session of every project. They now count the shift's own work. Load, disk, heavy tasks and the subscription windows still hold it back; near the end of a window every session counts.
 - A delegated task whose reply could not be sent ("message thread not found") stayed in work and was run again after a restart. Once the orchestrator has the result it is never produced again, and a reply that cannot be sent is logged.
 - The orchestrator's own timer could not read the backlog or add to it. It may now do both; what it adds is a proposal that waits for the owner, and it can neither accept nor start anything.

@@ -169,6 +169,19 @@ export function isCurrentUsage(w, now, at = w?.at) {
     && now - at < USAGE_MAX_AGE && (!Number.isFinite(w.resetsAt) || w.resetsAt > now);
 }
 
+// The margin kept on an account: until when at most `pct` percent is left of its 5-hour or weekly window, else 0.
+// Usage only grows inside a window, so an old reading still counts until the reset it names.
+export function floorUntil(usage, pct, now = Date.now()) {
+  if (!(pct > 0)) return 0;
+  let until = 0;
+  for (const w of [usage?.fiveHour, usage?.week]) {
+    if (!Number.isFinite(w?.used) || w.used < 1 - pct / 100 - 1e-9) continue;
+    const end = Number.isFinite(w.resetsAt) ? w.resetsAt : (w.at ?? usage.at) + USAGE_MAX_AGE;
+    if (end > now) until = Math.max(until, end);
+  }
+  return until;
+}
+
 export function usageBlocks(usage, now = Date.now(), opts = LIMIT_DEFAULTS) {
   for (const [field, window, max] of [['fiveHour', 'five_hour', opts.maxUtil], ['week', 'week', opts.maxUtilWeek]]) {
     const w = usage?.[field];
@@ -286,6 +299,8 @@ export function summaryText(state, tz, now = Date.now()) {
       agent, label, reset, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })
     : t('⏸ {agent} limit{label} (reset time unknown): {n} tasks on pause. I will continue them myself after the reset, {size} at a time, with a pause between waves.', {
       agent, label, n: s.waiting, size: LIMIT_DEFAULTS.waveSize })];
+  const kept = waitingEntries(state).filter(e => e.source === 'floor').length;
+  if (kept) lines.push(t('{n} of them wait because the rest of the ordinary Claude account is kept for the orchestrator.', { n: kept }));
   if (s.resumed) lines.push(t('Already continued: {n}.', { n: s.resumed }));
   if (s.deferred) lines.push(t('Waiting: the {window} window is {used} full.', { window: s.deferred.window === 'week' ? t('weekly') : t('5-hour'), used: `${Math.round(s.deferred.used * 100)}%` }));
   else if (s.nextWaveAt) {
@@ -307,7 +322,7 @@ export async function runLimitTick(state, deps, now = Date.now()) {
   const out = { probed: [], resumed: [], failed: [], deferred: null };
   prune(q, now, opts);
   if (now < q.nextWaveAt) return out;
-  const ready = sortEntries(waitingEntries(state).filter(e => e.readyAt <= now));
+  const ready = sortEntries(waitingEntries(state).filter(e => e.source !== 'floor' && e.readyAt <= now));
   if (!ready.length) return out;
   const okKeys = new Set();
   let deferred = null;

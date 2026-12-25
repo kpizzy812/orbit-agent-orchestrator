@@ -39,6 +39,8 @@ fs.appendFileSync(${JSON.stringify(runsFile)}, JSON.stringify({ account, resume,
 const session_id = resume || 'conv-' + account + '-' + process.pid;
 const off = fs.existsSync(${JSON.stringify(limited)}) && fs.readFileSync(${JSON.stringify(limited)}, 'utf8').includes(account);
 console.log(JSON.stringify({ type: 'system', subtype: 'init', session_id }));
+while (/SLOW-TASK/.test(stdin) && !fs.existsSync(${JSON.stringify(path.join(home, 'go'))})) await new Promise(r => setTimeout(r, 50));
+const relay = /RELAY-([A-Za-z0-9+\\/=]+)-RELAY/.exec(stdin + args.join(' '));
 // CALL-<n> <base64> END: the run calls the orchestrator tool once, as an agent would.
 for (const [, n, body] of (stdin + args.join(' ')).matchAll(/CALL-(\\d+) ([A-Za-z0-9+\\/=]+) END/g)) {
   const done = ${JSON.stringify(path.join(home, 'called-'))} + n;
@@ -50,7 +52,7 @@ for (const [, n, body] of (stdin + args.join(' ')).matchAll(/CALL-(\\d+) ([A-Za-
 // A delegated FENCE task asks, in its result, for one more message to itself and one new task.
 const call = (n, x) => 'CALL-' + n + ' ' + Buffer.from(JSON.stringify(x)).toString('base64') + ' END';
 const then = /FENCE-TASK/.test(stdin) && !fs.existsSync(${JSON.stringify(path.join(home, 'called-2'))}) ? ' ' + call(2, { action: 'send', target: session_id, text: 'FOLLOWUP-WORD' }) + ' ' + call(3, { action: 'delegate', project: 'other', agent: 'claude', text: 'GATE-TASK', heavy: false }) : '';
-console.log(JSON.stringify({ type: 'result', is_error: off, result: off ? "You've hit your 5-hour limit · resets 11:59pm (UTC)" : 'answer from ' + account + then, session_id }));
+console.log(JSON.stringify({ type: 'result', is_error: off, result: off ? "You've hit your 5-hour limit · resets 11:59pm (UTC)" : 'answer from ' + account + then + (relay && !stdin.includes('CALL-1 ') ? ' ' + Buffer.from(relay[1], 'base64').toString() : ''), session_id }));
 process.exit(off ? 1 : 0);
 `, { mode: 0o700 });
   fs.writeFileSync(path.join(home, 'admin.env'), '');
@@ -92,7 +94,10 @@ process.exit(off ? 1 : 0);
   const click = async label => { await waitFor(() => labelled(label)); press(labelled(label).callback_data); };
 
   const calls = () => (fs.existsSync(path.join(home, 'calls')) ? fs.readFileSync(path.join(home, 'calls'), 'utf8').trim().split('\n') : []);
-  return { home, calls, sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
+  const other = (data, text) => child.send({ type: 'update', update: data
+    ? { callback_query: { id: 'x' + data, from: { id: 999 }, data, message: { chat: { id: 123, type: 'private' }, message_id: 500 } } }
+    : { message: { chat: { id: 123, type: 'private' }, from: { id: 999 }, text, message_id: 900 } } });
+  return { other, home, calls, sendText, press, click, labelled, runs, sent, waitFor, read, button, limited, on: id => runs().filter(r => r.account === id) };
 }
 
 test('the reserve account: nothing goes there by itself; the button sends one task, the next ones stay on the ordinary account', { skip }, async (t) => {
@@ -242,7 +247,7 @@ test('new tasks switched by hand start on the reserve; after the return the same
   assert.equal(bot.on('second').length, 2);
 });
 
-test('a session the owner sent to the reserve stays there for agent messages; a new one without the owner does not get it', async (t) => {
+test('from an automatic turn: a continuation of a reserve session and a new task of the orchestrator both go to the reserve', { skip }, async (t) => {
   const bot = await boot(t);
   bot.sendText('/orchestrator on', 9);
   await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
@@ -256,9 +261,10 @@ test('a session the owner sent to the reserve stays there for agent messages; a 
   await bot.waitFor(() => worker('FOLLOWUP-WORD').length && worker('GATE-TASK').length, 40000).catch(e => { throw new Error(JSON.stringify(bot.calls()) + '\n' + e.message.slice(0, 200)); });
   const [first] = worker('FENCE-TASK'), [next] = worker('FOLLOWUP-WORD'), [fresh] = worker('GATE-TASK');
   assert.equal(first.account, 'second');
-  assert.equal(next.account, 'second', `an agent message keeps the session on the reserve: ${bot.calls()}`);
+  assert.equal(next.account, 'second', `the session stays on the reserve: ${bot.calls()}`);
   assert.ok(next.resume, 'in the same session');
-  assert.equal(fresh.account, 'first', 'nobody sent the new task to the reserve');
+  // Both were sent by the orchestrator's turn that the worker's report woke, not by a turn of the owner.
+  assert.equal(fresh.account, 'second', 'a new task of the orchestrator goes to the reserve while the switch is on');
   assert.doesNotMatch(bot.sent.join('\n'), /This session was on/);
 });
 
@@ -277,7 +283,7 @@ test('under the switch a timer goes on at the reserve, waiting work and a new se
   assert.equal(of('held request'), 'second');
   assert.equal(of('waited request'), 'first');
   assert.equal(of('fresh request'), 'first');
-  assert.equal(bot.on('second').length, 1, 'only the session itself, nothing picked from a list');
+  assert.equal(bot.on('second').length, 1);
 });
 
 test('the note about leaving the reserve names the project, the task and the wait for the main account', async (t) => {
@@ -291,14 +297,123 @@ test('the note about leaving the reserve names the project, the task and the wai
   assert.equal(bot.on('second').length, 0);
 });
 
-test('switching new tasks back releases the sessions: the next switch does not take them', () => {
-  const state = { claudePool: { pins: { old: 'second' }, manual: { tasks: true } } };
-  const pool = createClaudePool({ subs: [{ id: 'first' }, { id: 'second' }], reserve: 'second', getState: () => state });
-  assert.equal(pool.heldByOwner('old'), true);
-  pool.setManual({ tasks: false });
-  assert.equal(pool.heldByOwner('old'), false);
-  pool.setManual({ tasks: true });
-  assert.equal(pool.heldByOwner('old'), false);
-  pool.holdOnReserve('old');
-  assert.equal(pool.heldByOwner('old'), true);
+
+const call = (n, x) => `CALL-${n} ${Buffer.from(JSON.stringify(x)).toString('base64')} END`;
+const worker = (bot, word) => bot.runs().filter(r => r.input.includes(word) && !r.input.includes('CALL-') && !r.input.includes('RELAY-'));
+const idle = bot => !Object.keys(bot.read().jobs || {}).length;
+const reading = (week, five = 0.1) => ({ sub: 'first', at: Date.now(), fiveHour: { used: five, resetsAt: Date.now() + 3600_000, at: Date.now() }, week: { used: week, resetsAt: Date.now() + 3 * 3600_000, at: Date.now() } });
+const waitingOf = bot => Object.values(bot.read().limitQueue?.entries || {}).filter(e => e.status === 'waiting');
+const on = { tasks: true };
+
+test('after a restart the switch holds: an interrupted task of the orchestrator and a reserve session stay on the reserve', { skip }, async (t) => {
+  const bot = await boot(t, { seed: home => ({
+    jobs: { again: parked(home, 'again', { id: 1, prompt: 'resumed request', explicitConvId: 'conv-again', quiet: false }) },
+    claudePool: { pins: { 'conv-again': 'second' }, exhausted: {}, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => bot.on('second').length === 1 && idle(bot));
+  assert.equal(bot.on('second')[0].resume, 'conv-again');
+  assert.equal(bot.read().claudePool.manual.tasks, true);
+});
+
+test('switching off while a task runs on the reserve: it finishes there, the next message goes to the ordinary account', { skip }, async (t) => {
+  const bot = await boot(t);
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.press('orch:accounts');
+  await bot.click(/New tasks \u2192 second/);
+  await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+  bot.sendText('SLOW-TASK one', 1);
+  await bot.waitFor(() => bot.on('second').length === 1);
+  bot.press('lq:primary');
+  await bot.waitFor(() => !bot.read().claudePool?.manual);
+  fs.writeFileSync(path.join(bot.home, 'go'), '');
+  await bot.waitFor(() => bot.sent.some(s => /answer from second/.test(s)) && idle(bot));
+  bot.sendText('two', 2);
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('two')));
+  assert.equal(bot.on('second').length, 1);
+});
+
+test('the margin: with 3% left nothing is started on the ordinary account, the orchestrator still works there; switching off releases', { skip }, async (t) => {
+  const bot = await boot(t, { seed: home => ({
+    jobs: { kept: parked(home, 'kept', { id: 1, prompt: 'kept request', explicitConvId: 'conv-kept' }) },
+    limitQueue: { usageBySub: { first: reading(0.97) } },
+    claudePool: { pins: { 'conv-kept': 'first' }, exhausted: {}, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => waitingOf(bot).some(e => e.source === 'floor' && e.sub === 'first'));
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.sendText('/o hello', 2);
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('hello')));
+  bot.sendText('brand new task', 3);
+  await bot.waitFor(() => bot.on('second').some(r => r.input.includes('brand new task')));
+  bot.press('lq:now');
+  await delay(1500);
+  assert.equal(bot.on('first').filter(r => r.input.includes('kept request')).length, 0, '"Continue now" does not spend the margin');
+  assert.match(bot.sent.join('\n'), /kept for the orchestrator/);
+  bot.press('lq:primary');
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('kept request')));
+  assert.equal(bot.on('first').find(r => r.input.includes('kept request')).resume, 'conv-kept');
+});
+
+for (const [name, env, week, held] of [['4% left is not the margin yet', {}, 0.96, false], ['the margin is one setting', { CLAUDE_SUB_FLOOR_PCT: '5' }, 0.96, true], ['0 turns the margin off', { CLAUDE_SUB_FLOOR_PCT: '0' }, 0.99, false]]) {
+  test(name, { skip }, async (t) => {
+    const bot = await boot(t, { env, seed: home => ({
+      jobs: { kept: parked(home, 'kept', { id: 1, prompt: 'kept request', explicitConvId: 'conv-kept' }) },
+      limitQueue: { usageBySub: { first: reading(week) } },
+      claudePool: { pins: { 'conv-kept': 'first' }, exhausted: {}, cursor: 0, manual: on } }) });
+    await bot.waitFor(() => (held ? waitingOf(bot).some(e => e.source === 'floor') : bot.on('first').length === 1));
+    assert.equal(bot.on('first').length, held ? 0 : 1);
+  });
+}
+
+test('without the switch the margin does not apply', { skip }, async (t) => {
+  const bot = await boot(t, { seed: home => ({ jobs: { kept: parked(home, 'kept', { id: 1, prompt: 'kept request' }) }, limitQueue: { usageBySub: { first: reading(0.99, 0.99) } } }) });
+  await bot.waitFor(() => bot.on('first').length === 1);
+});
+
+test('the reserve is at its limit and the ordinary account has only the margin: tasks wait, the owner is told once', { skip }, async (t) => {
+  const until = Date.now() + 2 * 3600_000;
+  const bot = await boot(t, { seed: home => ({
+    jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request' }), b: parked(home, 'b', { id: 2, prompt: 'beta request' }) },
+    limitQueue: { usageBySub: { first: reading(0.2, 0.98) } },
+    claudePool: { pins: {}, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => waitingOf(bot).length === 2);
+  await delay(1500);
+  assert.equal(bot.runs().length, 0);
+  assert.equal(bot.sent.filter(s => /reserve account second is at its limit until/.test(s)).length, 1);
+  assert.ok(bot.read().claudePool.manual.told >= until, 'remembered across restarts');
+});
+
+test('the reserve is at its limit, the ordinary account is healthy: the task runs there; a notice already given is not repeated', { skip }, async (t) => {
+  const until = Date.now() + 2 * 3600_000;
+  const bot = await boot(t, { seed: home => ({ jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request' }) },
+    claudePool: { pins: {}, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: { tasks: true, told: until } } }) });
+  await bot.waitFor(() => bot.on('first').length === 1 && idle(bot));
+  assert.equal(bot.sent.filter(s => /reserve account second is at its limit until/.test(s)).length, 0);
+});
+
+test('only the owner switches: another sender, a worker and an automatic turn change nothing', { skip }, async (t) => {
+  const bot = await boot(t);
+  bot.sendText('/orchestrator on', 9);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.press('orch:accounts');
+  await bot.waitFor(() => bot.labelled(/New tasks \u2192 second/));
+  const data = bot.labelled(/New tasks \u2192 second/).callback_data;
+  bot.other(data);
+  bot.other(null, '/orchestrator account tasks reserve');
+  const ask = call(2, { action: 'account', scope: 'tasks', account: 'reserve' });
+  bot.sendText(`/o ${call(1, { action: 'delegate', project: 'app', agent: 'claude', text: `RELAY-${Buffer.from(ask).toString('base64')}-RELAY`, heavy: false })}`, 1);
+  await bot.waitFor(() => bot.calls().length === 2, 40000);
+  assert.match(bot.calls()[1], /only on the owner/);
+  assert.equal(bot.read().claudePool?.manual, undefined);
+  assert.equal(bot.on('second').length, 0);
+});
+
+test('a loop pass is put off while only the margin is left, and starts when the owner switches back', { skip }, async (t) => {
+  const bot = await boot(t, { seed: home => ({
+    loops: { again: { chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), convId: null, goal: 'LOOP-GOAL', revision: 1, runCount: 0, nextAt: 0 } },
+    limitQueue: { usageBySub: { first: reading(0.98) } },
+    claudePool: { pins: {}, exhausted: { second: { until: Date.now() + 3600_000, at: Date.now() } }, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => bot.read().loops?.again?.floorWait);
+  assert.equal(bot.runs().length, 0);
+  bot.press('lq:primary');
+  await bot.waitFor(() => bot.on('first').some(r => r.input.includes('LOOP-GOAL')));
 });

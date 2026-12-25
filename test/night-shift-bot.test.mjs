@@ -183,3 +183,14 @@ test('switching new tasks to the reserve by hand in the middle of a shift does n
   assert.equal(bot.read().claudePool.manual.tasks, true, 'and stays as the owner set it');
   assert.equal(Object.keys(bot.read().jobs).length, 1);
 });
+
+test('new tasks switched to the reserve by hand do not open it to a night shift: that takes its own permission', async t => {
+  const bot = await boot(t, { items: ['alpha'] });
+  bot.say('/orchestrator');
+  await bot.click(/Claude account/);
+  await bot.click(/New tasks → second/);
+  await bot.waitFor(() => bot.read().claudePool.manual?.tasks === true, 'switched by hand');
+  bot.say(`/orchestrator shift ${bot.clock(5)} 1`);
+  await bot.waitFor(() => bot.on('first').some(r => /Task alpha/.test(r.input)), 'the shift task starts on the ordinary account');
+  assert.equal(bot.on('second').length, 0);
+});

@@ -329,3 +329,16 @@ test('background commands that still use the CPU are left to finish, up to a cei
   assert.equal(run(m => (m <= 90 ? 3000 : 0), 200), 95, 'and is stopped soon after it goes quiet');
   assert.equal(run(() => 20, 60), 30, 'a poll loop is not work');
 });
+
+test('floorUntil: the margin lasts until the reset of the window that has it', async () => {
+  const { floorUntil } = await import('../src/bot/limit-queue.mjs');
+  const now = 1_000_000_000_000, hour = 3_600_000;
+  const usage = (five, week) => ({ at: now - 2 * hour, fiveHour: { used: five, resetsAt: now + hour }, week: { used: week, resetsAt: now + 50 * hour } });
+  assert.equal(floorUntil(usage(0.5, 0.96), 3, now), 0);
+  assert.equal(floorUntil(usage(0.97, 0.5), 3, now), now + hour);
+  assert.equal(floorUntil(usage(0.99, 0.98), 3, now), now + 50 * hour);
+  assert.equal(floorUntil(usage(0.99, 0.99), 0, now), 0);
+  assert.equal(floorUntil(usage(0.99, 0.5), 3, now + 2 * hour), 0, 'the window has reset');
+  assert.equal(floorUntil({ at: now - 2 * hour, week: { used: 0.99, resetsAt: null } }, 3, now), 0, 'an old reading without a reset proves nothing');
+  assert.equal(floorUntil(null, 3, now), 0);
+});

@@ -920,7 +920,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         : button(t('\ud83c\udd95 New tasks \u2192 {account}', { account: manual.reserve }), 'atasks', true)]);
       lines.push(html(manual.line),
         t('Now: orchestrator on {leader}, new tasks on {tasks}.', { leader: html(manual.leader ? manual.reserve : manual.primary), tasks: html(manual.tasks ? manual.reserve : manual.primary) }),
-        t('\u2022 Orchestrator: only its dialog moves (a new session with the recent lines), its automatic wake-ups included.\n\u2022 New tasks: new sessions you start yourself. Waiting and old sessions stay.\n\u2022 One waiting task: the Urgent button under it.\nThe choice holds until you switch back.'));
+        t('\u2022 Orchestrator: only its dialog moves (a new session with the recent lines), its automatic wake-ups included.\n\u2022 New tasks: every new task, yours and the orchestrator\u2019s, also from its automatic turns; sessions already on the reserve go on there. Waiting and old sessions stay. A night shift needs its own permission.\n\u2022 While this is on and {pct}% or less is left on the ordinary account, no new task starts there: the rest is for the orchestrator.\n\u2022 One waiting task: the Urgent button under it.\nThe choice holds until you switch back.', { pct: manual.floor }));
     }
     const text = rows.length
       ? t('Pick the Claude account of the leader. Switching starts a new leader session with the recent dialog; waiting messages stay in the queue.')

@@ -340,4 +340,5 @@ export default {
   'sessions.noiseTitle': /^(?:продолжить после сброса лимита|лимит (?:сброшен|исчерпан)|ошибка cli|чат$|новый чат$)/iu,
   'sessions.leadIn': /^(?:пожалуйста|задача|цель|контекст|please|task|goal|context)\s*[:,]?\s+/iu,
   'sessions.preamble': /^(?:поручение оркестратора|выполняй в рамках|само поручение|оркестратор:|контекст:|цель:|рабочее пространство)/iu,
+  '{n} of them wait because the rest of the ordinary Claude account is kept for the orchestrator.': '{n} из них ждут: остаток основного аккаунта Claude оставлен оркестратору.',
 };

@@ -34,7 +34,7 @@ import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
 import { treeCpu } from '../orchestra/server-health.mjs';
-import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, floorUntil, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries, LIMIT_DEFAULTS } from './limit-queue.mjs';
+import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, floorUntil, keptEntry, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries, LIMIT_DEFAULTS } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -1705,7 +1705,7 @@ const usageHooks = {
   forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
   plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
   // The limit queue (paused sessions) goes first: deferred tasks wait while it still has sessions to bring back.
-  hold: (now) => { const q = limitStore(state); return waitingEntries(state).some((e) => e.source !== 'floor') ? Math.max(q.nextWaveAt || 0, now + 5 * 60_000) : 0; },
+  hold: (now) => { const q = limitStore(state); return waitingEntries(state).some((e) => !keptEntry(e)) ? Math.max(q.nextWaveAt || 0, now + 5 * 60_000) : 0; },
   get waveCfg() { return { waveSize: LIMIT_CFG.waveSize, wavePauseMs: LIMIT_CFG.wavePauseMs }; },
   deferred: () => waitingDeferred(state.orchestra || {}),
   describe: (f) => forecastText(f, { tz: QUOTA_TZ }),
@@ -1759,7 +1759,7 @@ const primaryBusy = () => claudePool.limitFor({}).until > Date.now();
 const primaryMark = () => (claudePool.manual().leader || claudePool.manual().tasks ? {} : { sawBusy: primaryBusy(), reminded: false });
 function setReserveTasks(on) {
   if (!claudePool.reserveId() || (on && claudePool.exhaustedUntil(claudePool.reserveId()))) return false;
-  const done = claudePool.setManual(on ? { tasks: true, told: 0, ...primaryMark() } : { tasks: false });
+  const done = claudePool.setManual(on ? { tasks: true, told: 0, spill: 0, ...primaryMark() } : { tasks: false });
   if (done && !on) recheckKept();
   return done;
 }
@@ -1798,15 +1798,17 @@ function remindPrimaryFree() {
 // of the orchestrator starts there, from automatic turns too. A session of the ordinary account stays where it is.
 function manualAllows(task, convId) {
   const m = claudePool.manual?.() || {};
-  if (task.waited || task.quotaContinuation) return false;
+  // What waited for the reset of the reserve itself goes back there; what waited for another limit never does.
+  if ((task.waited || task.quotaContinuation) && !task.reserveWait) return false;
   const meta = task.orchestra;
   if (meta?.leader) return Boolean(m.leader);
   if (!m.tasks || meta?.ticket) return false; // a ticket carries the words of other people
   const shiftItem = Boolean(meta?.shift && meta.backlogRun); // the list work of a night shift has a permission of its own
-  if (convId) return !shiftItem && claudePool.reservedFor(convId);
+  if (shiftItem) return false;
+  if (convId) return claudePool.reservedFor(convId);
   if (!meta) return !task.loopRun && !task.quiet;
   if (ownerTurn(task) || meta.ownerDirected === true) return true;
-  return meta.from === 'orchestrator' && !meta.shift; // a worker's own message never opens a session there
+  return meta.from === 'orchestrator'; // a worker's own message never opens a session there
 }
 
 // ---- The margin of the ordinary account (CLAUDE_SUB_FLOOR_PCT, percent left; 0 turns it off) ----
@@ -1832,6 +1834,17 @@ function marginFor(task, convId) {
   if (free.length) return { only: free };
   return ids.map((sub) => ({ sub, until: Math.max(keptUntil(sub), claudePool.exhaustedUntil(sub)) })).sort((a, b) => a.until - b.until)[0];
 }
+// Under the switch nothing leaves the spent reserve by itself: until when its work waits, or 0. The owner's "move to the
+// ordinary account" button lifts the wait for that one limit (manual.spill).
+function reserveSpentUntil() {
+  const m = claudePool.manual?.() || {};
+  const account = claudePool.reserveId?.();
+  if (!m.tasks || !account || hasCcSwitchRoute() || m.spill > Date.now()) return 0;
+  return claudePool.exhaustedUntil(account);
+}
+// Would this run have gone to the reserve, were it not spent? Then it waits for the reset there.
+const waitsForReserve = (task, convId) => Boolean(LIMIT_ON && !task.reserve && !task.orchestra?.leader &&
+  (task.loopRun || limitRepeatable(task)) && reserveSpentUntil() && manualAllows(task, convId));
 // The reserve ran out under the switch: the owner hears it once per limit, not once per task.
 function noteReserveSpent() {
   const m = claudePool.manual?.() || {};
@@ -1840,8 +1853,11 @@ function noteReserveSpent() {
   if (!until) return false;
   if (m.told > Date.now()) return true;
   claudePool.setManual({ told: until });
-  tgSend(OWNER_ID, 0, t('\u23f8 The reserve account {account} is at its limit until {reset}. Until then tasks go to the ordinary account or wait; {pct}% of it is kept for the orchestrator.',
-    { account, reset: clockText(until, QUOTA_TZ), pct: FLOOR_PCT })).catch(() => null);
+  const values = { account, reset: clockText(until, QUOTA_TZ) };
+  tgSend(OWNER_ID, 0, LIMIT_ON
+    ? t('\u23f8 The reserve account {account} is at its limit until {reset}. Its sessions and new tasks wait for the reset; nothing is moved without your word.', values)
+    : t('\u23f8 The reserve account {account} is at its limit until {reset}.', values),
+    LIMIT_ON ? { reply_markup: { inline_keyboard: [[{ text: t('\u21aa\ufe0f Move to the ordinary account'), callback_data: 'lq:spill' }]] } } : {}).catch(() => null);
   return true;
 }
 
@@ -1850,15 +1866,15 @@ async function keptTick() {
   if (claudePool.manual?.().tasks) await usageLogins.refresh();
   noteReserveSpent();
   // A few at a time, like the waves after a limit.
-  for (const e of sortEntries(waitingEntries(state)).filter((x) => x.source === 'floor').slice(0, LIMIT_CFG.waveSize || LIMIT_DEFAULTS.waveSize)) {
+  for (const e of sortEntries(waitingEntries(state)).filter(keptEntry).slice(0, LIMIT_CFG.waveSize || LIMIT_DEFAULTS.waveSize)) {
     const task = limitHeld.get(e.jobKey);
-    if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey) || marginFor(task, e.convId)?.until) continue;
+    if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey) || (e.source === 'reserve' ? reserveSpentUntil() : marginFor(task, e.convId)?.until)) continue;
     releaseLimitHold(e.jobKey);
     scheduleLimitSummary(500);
     runNextTask(task).catch((err) => console.error('Kept task start failed:', err));
   }
   for (const [key, loop] of Object.entries(state.loops)) {
-    if (!loop.floorWait || marginFor({ loopRun: true }, loop.convId || null)?.until) continue;
+    if (!loop.floorWait || waitsForReserve({ loopRun: true }, loop.convId || null) || marginFor({ loopRun: true }, loop.convId || null)?.until) continue;
     delete loop.floorWait;
     loop.nextAt = Date.now();
     clearTimeout(loopTimers.get(key));
@@ -2074,9 +2090,12 @@ const LIMIT_BG_MAX_MS = (Number(ENV.LIMIT_BG_MAX_MIN) > 0 ? Number(ENV.LIMIT_BG_
 const limitParkable = (task) => LIMIT_ON && limitRepeatable(task);
 
 function holdForLimit(task, { convId, until, limitKind, source, sub, kind, label, title = null }) {
-  // Neither the held task nor what already queued behind it goes to the reserve by itself.
-  task.waited = true;
-  for (const next of state.jobs?.[task.jobKey]?.queued || []) next.waited = true;
+  // Neither the held task nor what already queued behind it goes to the reserve by itself, unless it waits for the reserve.
+  if (source !== 'reserve') {
+    delete task.reserveWait;
+    task.waited = true;
+    for (const next of state.jobs?.[task.jobKey]?.queued || []) next.waited = true;
+  }
   limitHeld.set(task.jobKey, task);
   startingJobs.delete(task.jobKey);
   persistJob(task.jobKey, task);
@@ -2257,7 +2276,7 @@ async function limitTick() {
     }
     // A task parked for an account that is the reserve now moves to an ordinary one: never probed, never resumed there.
     for (const e of waitingEntries(state)) {
-      const task = e.agentId === 'claude' && e.sub && e.sub === claudePool.reserveId?.() ? limitHeld.get(e.jobKey) : null;
+      const task = e.agentId === 'claude' && !keptEntry(e) && e.sub && e.sub === claudePool.reserveId?.() ? limitHeld.get(e.jobKey) : null;
       if (!task || activeJobs.has(e.jobKey) || startingJobs.has(e.jobKey)) continue;
       releaseLimitHold(e.jobKey);
       runNextTask(task).catch((err) => console.error('Reserve move failed:', err));
@@ -3868,7 +3887,7 @@ async function enqueueTask(ctx, taskData, immediateSteer = false) {
       return;
     }
     const q = getQueue(jobKey);
-    if (limitHeld.has(jobKey)) task.waited = true;
+    if (limitHeld.has(jobKey) && !limitHeld.get(jobKey).reserveWait) task.waited = true;
     if (ownerTurn(task)) task.queuedAt = Date.now();
     placeVoiceTask(q, task, { onMerge: (t, folded) => console.log(JSON.stringify({ event:'orchestra.owner_merge', task:t.id, merged:folded.length, queue:q.length })) });
     persistJob(jobKey);
@@ -4127,6 +4146,7 @@ async function runTaskBody(task) {
     const successor = claudePool.movedTo(convId);
     if (successor) { convId = successor; task.explicitConvId = successor; }
   }
+  let reserveWaits = false;
   // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
   if (agent.id === 'claude') {
     // A run is on the reserve for one of three reasons, all the owner's: the button under it, his manual switch, or his
@@ -4138,7 +4158,9 @@ async function runTaskBody(task) {
       if (manualAllows(task, convId)) task.reserve = spare;
       else if (grantAllows(task, convId)) { task.reserve = spare; task.byGrant = true; }
     } else if (spare && claudePool.exhaustedUntil(spare)) noteReserveSpent();
-    const move = Boolean(convId) && (task.reserve ? claudePool.pinnedTo(convId) !== task.reserve : claudePool.reservedFor(convId));
+    reserveWaits = waitsForReserve(task, convId);
+    if (reserveWaits) task.reserveWait = true; else delete task.reserveWait;
+    const move = Boolean(convId) && !reserveWaits && (task.reserve ? claudePool.pinnedTo(convId) !== task.reserve : claudePool.reservedFor(convId));
     if (move) {
       const tail = seatable(task) ? [] : loadTranscript(convId, DATA_DIR).slice(-4);
       // The leader gets its recent dialog from context(); a move back also forgets the reserve session.
@@ -4189,7 +4211,7 @@ async function runTaskBody(task) {
   if (task.orchestra?.leader) task.orchestra.seat = state.orchestra.seat || 0;
   if (agent.id === 'claude' && claudePool.manual().tasks) usageLogins.refresh(); // the margin is judged by these readings
   // A loop pass is not queued for a limit: with only the margin left it is put off to the reset.
-  const passMargin = agent.id === 'claude' && task.loopRun && !task.reserve ? marginFor(task, convId)?.until : 0;
+  const passMargin = agent.id === 'claude' && task.loopRun && !task.reserve ? (reserveWaits ? reserveSpentUntil() : marginFor(task, convId)?.until) : 0;
   if (passMargin && state.loops[jobKey]) {
     Object.assign(state.loops[jobKey], { nextAt: passMargin, floorWait: true });
     startingJobs.delete(jobKey);
@@ -4202,7 +4224,8 @@ async function runTaskBody(task) {
   if (LIMIT_ON && agent.id === 'claude' && limitParkable(task) && !task.reserve) {
     let lim = claudePool.limitFor({ convId }), source = 'event';
     const margin = marginFor(task, convId);
-    if (margin?.until > Math.max(lim.until, Date.now())) { lim = { subId: margin.sub, until: margin.until }; source = 'floor'; }
+    if (reserveWaits) { lim = { subId: claudePool.reserveId(), until: reserveSpentUntil() }; source = 'reserve'; }
+    else if (margin?.until > Math.max(lim.until, Date.now())) { lim = { subId: margin.sub, until: margin.until }; source = 'floor'; }
     if (lim.until > Date.now()) {
       holdForLimit(task, { convId, until: lim.until, limitKind: 'usage', source, sub: lim.subId, kind: task.quotaContinuation ? 'resume' : 'task', label });
       if (task.orchestra?.leader && !task.resumeAfterRestart) {
@@ -4223,7 +4246,9 @@ async function runTaskBody(task) {
         const reset = formatOwnerReset(lim.until, QUOTA_TZ);
         const LIMIT_AGENT = agentTitle(agent.id);
         const urgent = reserveOffer([limitStore(state).entries[jobKey]]);
-        await tgSend(chatId, threadId, [source === 'floor'
+        await tgSend(chatId, threadId, [source === 'reserve'
+          ? t('\u23f8 The reserve account is at its limit: the task is queued and will start there by itself after the reset.')
+          : source === 'floor'
           ? t('⏸ The ordinary Claude account has {pct}% or less left; that is kept for the orchestrator. The task is queued and will start by itself after the reset.', { pct: FLOOR_PCT })
           : reset
           ? t('⏸ {agent} limit until {reset}: the task is queued and will start by itself after the reset.', { agent: LIMIT_AGENT, reset })
@@ -5085,7 +5110,10 @@ async function runTaskBody(task) {
   }
   // The reserve ran out too: the task goes back to waiting for an ordinary account, it is never resumed on the reserve.
   // The same when the owner's permission for the shift ended in the middle of a run.
-  if ((limitHold || handover) && task.reserve) {
+  // Under the switch a run cut off on the reserve waits there with its session.
+  const waitsOnReserve = Boolean(limitHold && task.reserve && !task.byGrant && !task.button && !task.orchestra?.leader &&
+    claudePool.manual().tasks && !(claudePool.manual().spill > Date.now()));
+  if ((limitHold || handover) && task.reserve && !waitsOnReserve) {
     const { reserve: account, button, byGrant, ...rest } = task;
     const retry = { ...reseatTask({ ...rest, id: taskSeq++, quotaContinuation: true }), waited: true };
     // From here the ordinary account goes first again.
@@ -5124,7 +5152,8 @@ async function runTaskBody(task) {
       ...(task.orchestra?.leader || claudePool.reserveId() ? { originalPrompt: task.originalPrompt || task.prompt } : {}),
     };
     if (jobObj.limitCut) cont.prompt = `${jobObj.limitCut}\n\n${cont.prompt}`;
-    holdForLimit(cont, { convId: anew ? state.orchestra.convId || null : resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: limitHold.source,
+    if (waitsOnReserve) { cont.reserveWait = true; noteReserveSpent(); }
+    holdForLimit(cont, { convId: anew ? state.orchestra.convId || null : resumeConv, until: limitHold.until, limitKind: limitHold.kind, source: waitsOnReserve ? 'reserve' : limitHold.source,
       sub: subLease?.sub.id || null, kind: 'resume', label: safeProject(projectKey), title: task.displayTitle || task.prompt });
     console.log(JSON.stringify({ event: 'limit.hold', jobKey, until: limitHold.until, source: limitHold.source, kind: limitHold.kind }));
     if (task.orchestra?.leader && !task.resumeAfterRestart) {
@@ -5459,6 +5488,15 @@ async function handleCallback(cq) {
     return;
   }
   if (data === 'lq:primary') { backToPrimary(); saveStateNow(); return answer(t('New work uses the ordinary account again')); }
+  if (data === 'lq:spill') {
+    const account = claudePool.reserveId();
+    const until = claudePool.manual().tasks && account ? claudePool.exhaustedUntil(account) : 0;
+    if (!until) return answer(t('Nothing waits for the reserve account'));
+    claudePool.setManual({ spill: until });
+    saveStateNow();
+    recheckKept();
+    return answer(t('Moving to the ordinary account'));
+  }
   if (data.startsWith('lq:res:')) return runOnReserve(Number(data.slice(7)), answer);
   if (data === 'lq:now' || data === 'lq:drop') {
     if (data === 'lq:now') {

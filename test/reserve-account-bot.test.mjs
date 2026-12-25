@@ -247,13 +247,17 @@ test('new tasks switched by hand start on the reserve; after the return the same
   assert.equal(bot.on('second').length, 2);
 });
 
-test('from an automatic turn: a continuation of a reserve session and a new task of the orchestrator both go to the reserve', { skip }, async (t) => {
-  const bot = await boot(t);
+for (const shift of [false, true]) test(`from an automatic turn${shift ? ' during a night shift' : ''}: a continuation of a reserve session and a new task of the orchestrator both go to the reserve`, { skip }, async (t) => {
+  const bot = await boot(t, { env: { ORBIT_TZ: 'UTC' } });
   bot.sendText('/orchestrator on', 9);
   await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
   bot.press('orch:accounts');
   await bot.click(/New tasks \u2192 second/);
   await bot.waitFor(() => bot.read().claudePool?.manual?.tasks);
+  if (shift) { // no list of its own: only what the orchestrator delegates
+    bot.sendText(`/orchestrator shift ${new Date(Date.now() + 5 * 3600_000).toISOString().slice(11, 16)} 1`, 8);
+    await bot.waitFor(() => bot.read().orchestra.shift && !bot.read().orchestra.shift.endedAt);
+  }
   const order = { action: 'delegate', project: 'app', agent: 'claude', text: 'FENCE-TASK', heavy: false };
   bot.sendText(`/o CALL-1 ${Buffer.from(JSON.stringify(order)).toString('base64')} END`, 1);
   // The leader's own turns carry these words too: a worker run is one on a delegated prompt.
@@ -266,6 +270,7 @@ test('from an automatic turn: a continuation of a reserve session and a new task
   // Both were sent by the orchestrator's turn that the worker's report woke, not by a turn of the owner.
   assert.equal(fresh.account, 'second', 'a new task of the orchestrator goes to the reserve while the switch is on');
   assert.doesNotMatch(bot.sent.join('\n'), /This session was on/);
+  if (shift) assert.ok(!bot.read().orchestra.shift.endedAt, 'the shift was on all along');
 });
 
 const parked = (home, key, extra) => ({ active: { id: extra.id, jobKey: key, chatId: 123, threadId: 0, projectKey: 'app', agentId: 'claude', workdir: path.join(home, 'projects/app'), quiet: true, ...extra }, queued: [] });
@@ -369,25 +374,53 @@ test('without the switch the margin does not apply', { skip }, async (t) => {
   await bot.waitFor(() => bot.on('first').length === 1);
 });
 
-test('the reserve is at its limit and the ordinary account has only the margin: tasks wait, the owner is told once', { skip }, async (t) => {
+const notices = bot => bot.sent.filter(s => /reserve account second is at its limit until/.test(s)).length;
+
+test('the reserve is at its limit under the switch: its session and a new task wait, one message, nothing moves', { skip }, async (t) => {
   const until = Date.now() + 2 * 3600_000;
   const bot = await boot(t, { seed: home => ({
-    jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request' }), b: parked(home, 'b', { id: 2, prompt: 'beta request' }) },
-    limitQueue: { usageBySub: { first: reading(0.2, 0.98) } },
-    claudePool: { pins: {}, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: on } }) });
-  await bot.waitFor(() => waitingOf(bot).length === 2);
+    jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request', explicitConvId: 'conv-alpha' }), b: parked(home, 'b', { id: 2, prompt: 'beta request', quiet: false }) },
+    claudePool: { pins: { 'conv-alpha': 'second' }, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => waitingOf(bot).filter(e => e.source === 'reserve').length === 2);
+  bot.press('lq:now');
   await delay(1500);
   assert.equal(bot.runs().length, 0);
-  assert.equal(bot.sent.filter(s => /reserve account second is at its limit until/.test(s)).length, 1);
+  assert.equal(notices(bot), 1);
+  assert.ok(bot.labelled(/Move to the ordinary account/));
   assert.ok(bot.read().claudePool.manual.told >= until, 'remembered across restarts');
+  assert.doesNotMatch(bot.sent.join('\n'), /This session was on/);
 });
 
-test('the reserve is at its limit, the ordinary account is healthy: the task runs there; a notice already given is not repeated', { skip }, async (t) => {
+test('"Move to the ordinary account" moves what waits and nothing else; the switch stays on', { skip }, async (t) => {
   const until = Date.now() + 2 * 3600_000;
-  const bot = await boot(t, { seed: home => ({ jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request' }) },
-    claudePool: { pins: {}, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: { tasks: true, told: until } } }) });
+  const bot = await boot(t, { seed: home => ({ jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request', explicitConvId: 'conv-alpha' }) },
+    claudePool: { pins: { 'conv-alpha': 'second' }, exhausted: { second: { until, at: Date.now() } }, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => bot.labelled(/Move to the ordinary account/));
+  bot.other('lq:spill');
+  await delay(1000);
+  assert.equal(bot.runs().length, 0, 'a stranger moves nothing');
+  await bot.click(/Move to the ordinary account/);
   await bot.waitFor(() => bot.on('first').length === 1 && idle(bot));
-  assert.equal(bot.sent.filter(s => /reserve account second is at its limit until/.test(s)).length, 0);
+  assert.match(bot.on('first')[0].input, /alpha request/);
+  assert.equal(bot.read().claudePool.manual.tasks, true);
+});
+
+test('what waited for the reserve goes on there, in the same session, after its reset', { skip }, async (t) => {
+  const bot = await boot(t, { seed: home => ({ jobs: { a: parked(home, 'a', { id: 1, prompt: 'alpha request', explicitConvId: 'conv-alpha' }) },
+    claudePool: { pins: { 'conv-alpha': 'second' }, exhausted: { second: { until: Date.now() + 8000, at: Date.now() } }, cursor: 0, manual: on } }) });
+  await bot.waitFor(() => waitingOf(bot).length === 1);
+  await bot.waitFor(() => bot.on('second').length === 1, 60000);
+  assert.equal(bot.on('second')[0].resume, 'conv-alpha');
+  assert.equal(bot.on('first').length, 0);
+});
+
+test('a run cut off by the limit of the reserve waits there with its session', { skip }, async (t) => {
+  const bot = await boot(t, { limitedAtStart: 'second', seed: () => ({ claudePool: { pins: {}, exhausted: {}, cursor: 0, manual: on } }) });
+  bot.sendText('gamma task', 1);
+  await bot.waitFor(() => waitingOf(bot).some(e => e.source === 'reserve' && e.sub === 'second' && e.convId));
+  await delay(1500);
+  assert.equal(bot.on('first').length, 0);
+  assert.equal(notices(bot), 1);
 });
 
 test('only the owner switches: another sender, a worker and an automatic turn change nothing', { skip }, async (t) => {

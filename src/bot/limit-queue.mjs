@@ -182,6 +182,9 @@ export function floorUntil(usage, pct, now = Date.now()) {
   return until;
 }
 
+// Entries the bot releases itself (the margin of an account, a spent reserve): nothing to probe.
+export const keptEntry = (e) => e.source === 'floor' || e.source === 'reserve';
+
 export function usageBlocks(usage, now = Date.now(), opts = LIMIT_DEFAULTS) {
   for (const [field, window, max] of [['fiveHour', 'five_hour', opts.maxUtil], ['week', 'week', opts.maxUtilWeek]]) {
     const w = usage?.[field];
@@ -322,7 +325,7 @@ export async function runLimitTick(state, deps, now = Date.now()) {
   const out = { probed: [], resumed: [], failed: [], deferred: null };
   prune(q, now, opts);
   if (now < q.nextWaveAt) return out;
-  const ready = sortEntries(waitingEntries(state).filter(e => e.source !== 'floor' && e.readyAt <= now));
+  const ready = sortEntries(waitingEntries(state).filter(e => !keptEntry(e) && e.readyAt <= now));
   if (!ready.length) return out;
   const okKeys = new Set();
   let deferred = null;

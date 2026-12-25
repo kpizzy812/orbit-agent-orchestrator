@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Fixed
+- When the reserve account hits its own limit while new tasks are switched to it, its sessions and new tasks now wait for its reset instead of moving to the ordinary account without their history. You get one message with a button to move them.
+- A new task of the orchestrator sent from its automatic turn during a night shift now follows the reserve switch; only the tasks of the shift's own list need the shift's permission.
 - The manual switch of new tasks to the reserve Claude account now holds until you turn it off. Before, only your own turns used it: a continuation or a new task sent from the orchestrator's automatic turn went back to the ordinary account in a new session.
 - While that switch is on, no task is started on an ordinary account with 3% or less of a window left (`CLAUDE_SUB_FLOOR_PCT`): the rest is for the orchestrator. A spent reserve is reported once.
 - A night shift started nothing while the owner's other sessions were running: the chosen number of sessions and its ceiling counted every session of every project. They now count the shift's own work. Load, disk, heavy tasks and the subscription windows still hold it back; near the end of a window every session counts.

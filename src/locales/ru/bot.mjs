@@ -656,6 +656,11 @@ export default {
   "Now: what needs you, what runs, what waits": "Сейчас: что ждёт тебя, что в работе, что в очереди",
   "The limit is reached. Press \"Continue\" in the chat of this session": "Лимит исчерпан. Нажми «Продолжить» в чате этой сессии",
   'the reserve, now at its limit': 'резервный и сейчас упёрся в лимит',
-  '\u23f8 The reserve account {account} is at its limit until {reset}. Until then tasks go to the ordinary account or wait; {pct}% of it is kept for the orchestrator.': '⏸ Резервный аккаунт {account} в лимите до {reset}. До этого задачи идут на основной или ждут; {pct}% основного оставлено оркестратору.',
+  '\u23f8 The reserve account {account} is at its limit until {reset}. Its sessions and new tasks wait for the reset; nothing is moved without your word.': '⏸ Резервный аккаунт {account} в лимите до {reset}. Его сессии и новые задачи ждут сброса; без твоего слова ничего не переносится.',
+  '\u23f8 The reserve account {account} is at its limit until {reset}.': '⏸ Резервный аккаунт {account} в лимите до {reset}.',
+  '\u21aa\ufe0f Move to the ordinary account': '↪️ Перенести на основной',
+  'Nothing waits for the reserve account': 'Резервный аккаунт никто не ждёт',
+  'Moving to the ordinary account': 'Переношу на основной',
+  '\u23f8 The reserve account is at its limit: the task is queued and will start there by itself after the reset.': '⏸ Резервный аккаунт в лимите: задача в очереди и сама запустится там после сброса.',
   '⏸ The ordinary Claude account has {pct}% or less left; that is kept for the orchestrator. The task is queued and will start by itself after the reset.': '⏸ На основном аккаунте Claude осталось не больше {pct}%: этот запас оставлен оркестратору. Задача в очереди и запустится сама после сброса.',
 };

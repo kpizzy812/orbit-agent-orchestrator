@@ -52,7 +52,7 @@ console.log(JSON.stringify({ type: 'result', session_id: 'life-session', result:
     stderr = ''; sent = [];
     child = spawn(process.execPath, [botPath], { cwd: home, stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
       env: { HOME: home, PATH: process.env.PATH, ORBIT_LANG: 'en', AGY_WORKER_MODE: '1', AGY_ADMIN_MODE: '1', AGY_ADMIN_ENV_FILE: envFile, AGY_BOT_DATA_DIR: data,
-        OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), DEFAULT_AGENT: 'claude', ORBIT_WORKTREE_GRACE_MIN: '0', ...extra } });
+        OWNER_ID: '123', PROJECTS_DIR: path.join(home, 'projects'), DEFAULT_AGENT: 'claude', ORBIT_WORKTREE_GRACE_MIN: '0', ORBIT_DISK_WATCH: '0', ...extra } });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     child.on('message', (request) => {
       if (request.type !== 'request') return;

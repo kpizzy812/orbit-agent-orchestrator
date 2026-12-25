@@ -34,6 +34,7 @@ import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
+import { diskParts, diskWarning, growthLines, readHistory, sampleDisk } from '../agents/disk-watch.mjs';
 import { treeCpu } from '../orchestra/server-health.mjs';
 import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, floorUntil, keptEntry, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries, LIMIT_DEFAULTS } from './limit-queue.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
@@ -108,7 +109,7 @@ import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { humanDuration, renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
-import { folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
+import { expireArchives, folderSize, inspectWorktree, prepareWorktree, pruneScratch, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
 import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
 import {
@@ -2708,11 +2709,17 @@ async function openBranch(ctx, branch, createNew = false) {
   return dir;
 }
 
-// Folders some running, waiting or paused work will come back to.
+// Folders a task runs in right now.
+function worktreesRunning() {
+  const running = new Set(remoteHosts.pendingDirs()); // pending: work still on another host
+  for (const job of activeJobs.values()) running.add(job.cwd);
+  for (const start of startingJobs.values()) { running.add(start.cwd); running.add(start.task.workdir); }
+  return running;
+}
+// Folders some running, waiting or paused work will come back to. A result waiting for review does not hold its folder:
+// the review reads the branch, and a continuation puts the folder back.
 function worktreesInUse() {
-  const inUse = new Set([...(orchestra.workspaces?.() || []), ...remoteHosts.pendingDirs()]); // pending: work still on another host
-  for (const job of activeJobs.values()) inUse.add(job.cwd);
-  for (const start of startingJobs.values()) { inUse.add(start.cwd); inUse.add(start.task.workdir); }
+  const inUse = worktreesRunning();
   for (const q of queues.values()) for (const task of q) inUse.add(task.workdir);
   for (const job of Object.values(state.jobs)) for (const task of [job.active, job.steer, ...(job.queued || [])]) inUse.add(task?.workdir);
   for (const pause of Object.values(quotaPauses(state))) if (['waiting', 'pending'].includes(pause.status)) inUse.add(pause.workdir);
@@ -2732,6 +2739,61 @@ function rememberReclaimed(dir, { branch, head }) {
   for (const old of Object.keys(all).sort((x, y) => all[x].at - all[y].at).slice(0, -500)) delete all[old];
   if (state.finishedWorktrees) delete state.finishedWorktrees[dir];
   saveState(state);
+}
+
+// Short of space (below twice the minimum a new copy needs, or ORBIT_DISK_RELIEF_GB): first copies nobody refers to, then
+// clean copies of tasks that only wait (put back before they start), then build output and old scratch in the others.
+// Running work, open files and uncommitted changes are never touched.
+const RELIEF_IDLE_MS = 30 * 60e3;
+const RELIEF_AGAIN_MS = 10 * 60e3;
+const reliefNeeded = () => { const room = diskRoom(); return room.free < positive(ENV.ORBIT_DISK_RELIEF_GB, (room.min * 2) / 1024 ** 3) * 1024 ** 3; };
+let relieving = null, relievedAt = 0;
+function relieveDisk() {
+  if (!reliefNeeded() || Date.now() - relievedAt < RELIEF_AGAIN_MS) return relieving;
+  relievedAt = Date.now();
+  relieving = (async () => {
+    await collectWorktrees();
+    const trees = () => ['_root', ...listProjects()].flatMap((projectKey) => {
+      const base = getProjectDir(projectKey);
+      return worktreeList(base).filter((tree) => managedWorktree(tree.dir) && !worktreeSelected(tree.dir)).map((tree) => ({ ...tree, base }));
+    });
+    for (const held of [false, true]) {
+      for (const tree of trees()) {
+        if (!reliefNeeded()) return;
+        const skip = () => worktreeSelected(tree.dir) || (held ? worktreesRunning() : worktreesInUse()).has(tree.dir);
+        if (skip() || worktreeIdleMs(tree.dir) < RELIEF_IDLE_MS) continue;
+        const result = await reclaimWorktree(tree.base, tree.dir, { kept: skip });
+        if (!result.removed) continue;
+        rememberReclaimed(tree.dir, result);
+        console.log(`Worktree released (low disk${held ? ', task waits' : ''}): ${tree.dir}`);
+      }
+    }
+    for (const tree of trees()) {
+      if (!reliefNeeded()) return;
+      if (worktreeIdleMs(tree.dir) < RELIEF_IDLE_MS) continue;
+      const pruned = await pruneScratch(tree.dir, { kept: () => worktreesRunning().has(tree.dir) });
+      if (pruned.length) console.log(`Scratch removed (low disk): ${tree.dir}: ${pruned.join(', ')}`);
+    }
+  })().catch((err) => console.error('Disk relief failed:', err.message)).finally(() => { relieving = null; });
+  return relieving;
+}
+
+// Hourly record of what fills the disk; /status shows the growth, the owner is warned a day ahead.
+const DISK_HISTORY = path.join(DATA_DIR, 'disk-history.jsonl');
+const diskWatched = () => !clientMode() && ENV.ORBIT_DISK_WATCH !== '0';
+let sampling = false;
+async function watchDisk() {
+  if (sampling || !diskWatched() || Date.now() - (readHistory(DISK_HISTORY).at(-1)?.at || 0) < 55 * 60e3) return;
+  sampling = true;
+  try {
+    const history = await sampleDisk(DISK_HISTORY, diskParts({ worktrees: worktreesRoot(), projects: PROJECTS_DIR }));
+    const memo = (state.diskWatch ||= {});
+    const before = memo.warned;
+    const text = diskWarning(history, diskRoom().min, memo);
+    if (text && (await tgSend(OWNER_ID, 0, text).catch(() => null))?.message_id) memo.warned = true;
+    if (memo.warned !== before) saveState(state);
+  } catch (err) { console.error('Disk watch:', err.message); }
+  finally { sampling = false; }
 }
 
 // Worktrees of finished sessions. With little disk space left the grace period is skipped.
@@ -2785,6 +2847,8 @@ async function sweepManagedWorktrees() {
       }
     }
     await reportStaleWorktrees(stale);
+    const expired = await expireArchives({ keepMs: positive(ENV.ORBIT_ARCHIVE_KEEP_DAYS, 30) * 24 * 3600e3 });
+    if (expired) console.log(`Expired archives of removed worktrees deleted: ${expired}`);
   } finally { sweeping = false; }
 }
 
@@ -2816,7 +2880,7 @@ async function waitForDiskRoom(task, starting, ownsStart) {
   const chat = makeCtxKey(task.chatId, task.threadId);
   for (let round = 0; ; round++) {
     let room = diskRoom();
-    if (!room.ok && round % 12 === 0) { await collectWorktrees(); room = diskRoom(); }
+    if (!room.ok && round % 12 === 0) { await collectWorktrees(); await relieveDisk(); room = diskRoom(); }
     if (drainingForRestart || !ownsStart()) return false;
     if (room.ok) { diskTold.clear(); return true; }
     starting.latestAction = diskLowText(room);
@@ -2884,6 +2948,9 @@ discardUnfinishedWorktrees().then((dirs) => { for (const dir of dirs) console.lo
 setTimeout(sweepSafely, 15000).unref();
 setInterval(sweepSafely, 30 * 60e3).unref();
 setInterval(collectWorktrees, 2 * 60e3).unref();
+setInterval(relieveDisk, 2 * 60e3).unref();
+setTimeout(watchDisk, 90_000).unref();
+setInterval(watchDisk, 10 * 60e3).unref(); // samples once an hour, also across restarts
 
 function clearQueuedTasksInContext(chatId, threadId) {
   for (const [key, loop] of Object.entries(state.loops)) {
@@ -3720,6 +3787,7 @@ async function statusPayload(ctx) {
     t('🔔 tmux pushes: {state}', { state: state.tmuxNotify !== false ? t('ON') : t('OFF') }),
     memOut ? `🧠 RAM: <code>${escapeHtml(memOut)}</code>` : '',
     diskOut ? t('💾 Disk: <code>{diskOut}</code>', { diskOut: escapeHtml(diskOut) }) : '',
+    ...(diskWatched() ? growthLines(readHistory(DISK_HISTORY)).map(escapeHtml) : []),
     '',
     t('🖥 <b>tmux sessions:</b>\n<pre>{tmuxOut}</pre>', { tmuxOut: escapeHtml(tmuxOut) }),
   ].filter(Boolean).join('\n');

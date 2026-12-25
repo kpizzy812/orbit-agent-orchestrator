@@ -278,7 +278,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     return issues;
   }
   reloadAutonomyConfig();
-  const autonomy = createAutonomy({ s, state, now, save,
+  const autonomy = createAutonomy({ s, state, now, save, repoDir: key => { try { return getProjectDir?.(key) || null; } catch { return null; } },
     visible: key => typeof key === 'string' && key !== '_root' && leaderProjects().includes(key),
     projects: leaderProjects, sessions: () => visible({ leader: true }), agents,
     // reserve: the owner allowed the shift the second account, so the limit of the ordinary ones does not count.

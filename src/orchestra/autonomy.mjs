@@ -1,8 +1,9 @@
+import { existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { git } from '../agents/safe-git.mjs';
 import { createBacklog, triageOf } from './backlog.mjs';
 import { guardCategory } from './autonomy-guard.mjs';
-import { evidenceInstruction, readyBranch } from './result-critic.mjs';
+import { evidenceInstruction, readyBranch, releasedBranch } from './result-critic.mjs';
 import { shiftReport } from './shift-view.mjs';
 import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
 import { nightWindow, normalizeNight, sameTime, validTime, validZone } from './night.mjs';
@@ -47,8 +48,15 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
   morningSection = null,
+  // The project's main folder: a ready result is checked there once its working copy has been released.
+  repoDir = () => null,
   // Night shift: shift = { dir, load, stopRun, heavyFull, heavyRoom, grant, pictures(rows) } from the orchestrator (see night-shift.mjs).
   shift: host = {} }) {
+  const released = x => !existsSync(x.result.workspace) && repoDir(x.project);
+  const verifiedBranch = x => (released(x)
+    ? releasedBranch(repoDir(x.project), x.result.branch, x.result.baseline, x.result.commit)
+    : readyBranch(x.result.workspace, x.result.baseline, x.result.commit));
+  const changes = x => shortstat(released(x) || x.result.workspace, x.result.baseline, x.result.commit);
   const fileGoals = () => config()?.goals || {};
   const goalOf = project => resolveGoal(project, { state: store.read().goals || {}, file: fileGoals() });
   const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
@@ -275,7 +283,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     requireThat(rows.every(Boolean), 'The review batch has changed or is no longer visible.');
     const valid = approve ? await Promise.all(rows.map(async x => {
       if (flight().some(task => task.workdir === x.result.workspace)) return false;
-      const branch = await readyBranch(x.result.workspace, x.result.baseline, x.result.commit);
+      const branch = await verifiedBranch(x);
       return branch === x.result.branch && !flight().some(task => task.workdir === x.result.workspace);
     })) : [];
     requireThat(generation === s.generation, 'The orchestrator changed.');
@@ -307,7 +315,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   async function readyRows() {
     const inUse = x => flight().some(task => task.workdir === x.result.workspace);
     const candidates = unoffered().filter(x => !inUse(x)).slice(0, BATCH_LIMIT);
-    const branches = await Promise.all(candidates.map(x => readyBranch(x.result.workspace, x.result.baseline, x.result.commit)));
+    const branches = await Promise.all(candidates.map(verifiedBranch));
     const rows = [];
     for (const [i, x] of candidates.entries()) {
       if (inUse(x) || !visible(x.project)) continue;
@@ -375,7 +383,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       const waiting = pendingApprovals();
       const rows = openReview() ? [] : await readyRows();
       if (generation !== s.generation || !on()) return;
-      const stats = await Promise.all(rows.map(x => shortstat(x.result.workspace, x.result.baseline, x.result.commit)));
+      const stats = await Promise.all(rows.map(changes));
       const decide = owner.length + blocked.length + waiting;
       const ran = store.read().nightRuns?.key === w.key ? store.read().nightRuns.runs : 0;
       const finish = (fields) => store.write(d => {
@@ -584,7 +592,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const rows = openReview() ? [] : await readyRows();
     if (generation !== s.generation) return false;
     const items = shift.items().filter(i => visible(i.project));
-    const stats = new Map(await Promise.all(items.filter(i => i.status === 'ready').map(async i => [i.id, await shortstat(i.result.workspace, i.result.baseline, i.result.commit)])));
+    const stats = new Map(await Promise.all(items.filter(i => i.status === 'ready').map(async i => [i.id, await changes(i)])));
     const all = store.read().items.filter(i => visible(i.project));
     const data = shiftReport({ record: x, items, stats, offered: rows.map(i => i.id), after: shift.readings(), now: now(), tz: shift.tz(),
       owner: all.filter(i => triageOf(i) === 'owner' && i.status === 'todo'), proposals: all.filter(i => triageOf(i) === 'proposed' && i.status === 'todo').length,

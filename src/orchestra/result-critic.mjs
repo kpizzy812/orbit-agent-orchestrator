@@ -48,6 +48,15 @@ export async function readyBranch(cwd, baseline, commit) {
   } catch { return null; }
 }
 
+// The same question for a working copy that was released to save disk space: the branch still stands for it.
+export async function releasedBranch(repo, branch, baseline, commit) {
+  if (!repo || !branch || !oid.test(baseline) || !oid.test(commit) || baseline === commit) return null;
+  try {
+    const [tip] = await Promise.all([git(repo, 'rev-parse', '--verify', `refs/heads/${branch}^{commit}`), git(repo, 'merge-base', '--is-ancestor', baseline, commit)]);
+    return String(tip).trim() === commit ? branch : null;
+  } catch { return null; }
+}
+
 // A path inside root (after symlinks), never .git, and a regular file.
 async function fileIn(root, path) {
   try {

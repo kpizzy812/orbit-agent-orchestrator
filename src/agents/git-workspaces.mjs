@@ -282,7 +282,7 @@ export async function createTopicWorktree(base, _projectsDir, projectKey, option
 }
 
 // Output that can be produced again. `tmp` is on the list because the brief tells agents to put builds and profiles there.
-const REGENERABLE = /(^|\/)(node_modules|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.vercel|dist|build|out|coverage|target|tmp|\.tmp|\.orbit-tmp|test-results|playwright-report|\.playwright-mcp|\.nyc_output|\.pnpm-store|\.venv|venv|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.gradle|\.dart_tool|\.godot)\/?$|\.tsbuildinfo$|(^|\/)next-env\.d\.ts$|\.pyc$|\.log$|(^|\/)\.DS_Store$/;
+const REGENERABLE = /(^|\/)(node_modules|\.next|\.nuxt|\.svelte-kit|\.turbo|\.cache|\.parcel-cache|\.vite|\.vercel|dist|build|out|coverage|target|tmp|\.tmp|\.orbit-tmp|test-results|playwright-report|\.playwright-mcp|\.nyc_output|\.pnpm-store|\.venv|venv|\.phpstan-cache|__pycache__|\.pytest_cache|\.mypy_cache|\.ruff_cache|\.gradle|\.dart_tool|\.godot)\/?$|\.tsbuildinfo$|(^|\/)next-env\.d\.ts$|\.pyc$|\.log$|(^|\/)\.DS_Store$/;
 export const isRegenerable = (file) => REGENERABLE.test(file);
 
 export function usedByProcess(dir) {
@@ -291,6 +291,22 @@ export function usedByProcess(dir) {
     let cwd;
     try { cwd = fs.readlinkSync(`/proc/${pid}/cwd`); } catch { continue; }
     if (cwd === dir || cwd.startsWith(`${dir}${path.sep}`)) return true;
+  }
+  return false;
+}
+/**
+ * The stricter question asked right before files are removed: a process may work in a folder it did not start in (an open
+ * database, a path on its command line). Asynchronous: every descriptor of every process is looked at.
+ */
+export async function heldByProcess(dir) {
+  const inside = (p) => p === dir || p.startsWith(`${dir}${path.sep}`);
+  const link = (p) => fs.promises.readlink(p).catch(() => '');
+  if (usedByProcess(dir)) return true;
+  for (const pid of await fs.promises.readdir('/proc')) {
+    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+    const args = await fs.promises.readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
+    if (args.split('\0').some((arg) => inside(arg.slice(arg.indexOf('=') + 1)))) return true;
+    for (const fd of await fs.promises.readdir(`/proc/${pid}/fd`).catch(() => [])) if (inside(await link(`/proc/${pid}/fd/${fd}`))) return true;
   }
   return false;
 }

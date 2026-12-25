@@ -218,7 +218,10 @@ builds, profiles and other bulky output there; it is deleted with the worktree.
 in it is unsaved; the branch stays. If the session continues later (also in a reopened or old topic), the worktree is put back at the same path first, so the dialog is kept. Other idle
 managed worktrees are removed after 6 h, and one selected by a chat when its branch is merged into `origin`'s default branch and it has
 been idle for 24 h. Never removed: uncommitted or untracked files, an unfinished merge or rebase, commits outside any branch, a folder
-some process works in, a branch waiting for review, and ignored files that may be data (e.g. `.env`). Regenerable output (`node_modules`, `tmp`,
+some process works in or holds a file open in. A result waiting for review does not hold its folder: the review reads the branch.
+Ignored files that may be data (a test database, `.env`, logs) do not keep a copy when they are small (up to 64 MB): they are packed
+into `<worktrees>/.released/`, compared with the originals, and unpacked when the folder comes back; larger ones stay where they are. The folder is mode 0700 and its files 0600 (the bot's user
+only). An archive is deleted after 30 days (`ORBIT_ARCHIVE_KEEP_DAYS`): the folder then still comes back, without those files. Regenerable output (`node_modules`, `tmp`,
 `dist`, `build`, caches) and ignored files identical to the main copy do not count. To declare another ignored folder of a project
 disposable: `git config --add orbit.scratch <folder>/` in the project. Worktrees kept for any of these reasons and untouched for 24 h
 (`ORBIT_WORKTREE_REPORT_HOURS`) are listed to the owner in one message, each at most once a week.
@@ -226,6 +229,14 @@ disposable: `git config --add orbit.scratch <folder>/` in the project. Worktrees
 **Disk guard.** Below `ORBIT_DISK_MIN_FREE_GB` (default 10 GB, or a tenth of a smaller disk; 0 = off) no worktree is created. Finished
 worktrees are collected at once, a delegated task waits in the queue and says why, backlog items stay in the backlog, and agents'
 own `git worktree add` is refused.
+
+**Low space.** Below twice that minimum (`ORBIT_DISK_RELIEF_GB`) Orbit also releases clean copies of tasks that only wait (for a limit
+or in a queue; the folder is put back before they start), then removes git-ignored `dist` and `tmp` entries older than 6 h from copies
+where nothing runs. Uncommitted work and running tasks are never touched.
+
+**Disk history.** Once an hour free space and the size of working copies by project, docker, containerd, projects and `/tmp` are
+recorded in `disk-history.jsonl` in the data folder (30 days). `/status` shows the growth over a day and a week with the main culprit,
+and the owner gets one warning when at the current pace the room ends within 24 h. `ORBIT_DISK_WATCH=0` turns it off.
 
 In the Mini App, tap the branch chip in the chat header to switch or create a branch.
 

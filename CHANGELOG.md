@@ -4,11 +4,15 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- **Disk history**: once an hour free space and the size of the large parts are recorded for 30 days; `/status` shows the growth over a day and a week and the main culprit, and the owner is warned once when the room will end within 24 hours.
+
 ### Changed
 - Channel: a draft preview whose record is no longer stored closes on Publish or Schedule, with an explanation.
 - The orchestrator writes short chat messages: up to 300 characters after a report or a timer, up to 500 in a conversation. The bot checks it before sending: a longer reply goes back to the same session once (a fork that cannot use tools); the full text stays folded under "More". "Listen" reads only the short part, about 20 seconds. Asking for details, a list, a post or a document lifts the limit; worker topics are not touched. A rewrite has 20 seconds. A restart while a reply is being shortened sends the saved reply instead of running the turn again. A turn on a worker's report no longer carries the autonomy data and the idle sessions, only a short line.
 
 ### Fixed
+- Working copies no longer fill the disk: a result waiting for review releases its folder, small ignored data is archived with it and comes back, and short of space the clean copies of waiting tasks and old build output are released early. A removed folder comes back on the branch and commit it had, whoever removed it. A ready result whose folder was already gone is verified against its branch instead of being rejected. The archives are readable by the bot's user only and are deleted after 30 days (`ORBIT_ARCHIVE_KEEP_DAYS`).
 - `ORBIT_MAX_HEAVY` set in `.env` had no effect on installs that run the bot under the gateway: the limit stayed at a quarter of the cores.
 - When the reserve account hits its own limit while new tasks are switched to it, its sessions and new tasks now wait for its reset instead of moving to the ordinary account without their history. You get one message with a button to move them.
 - A new task of the orchestrator sent from its automatic turn during a night shift now follows the reserve switch; only the tasks of the shift's own list need the shift's permission.

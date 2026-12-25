@@ -9,7 +9,7 @@ import { t } from '../i18n.mjs';
 import { git as safeGit } from './safe-git.mjs';
 import { AUTO_TOPIC_BRANCH } from '../brand.mjs';
 import {
-  assertDiskRoom, branchSlug, inWorktreeLine, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
+  assertDiskRoom, branchSlug, heldByProcess, inWorktreeLine, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
   worktreeList, worktreesRoot,
 } from './git-workspaces.mjs';
 
@@ -94,7 +94,7 @@ export async function inspectWorktree(base, dir) {
     const submodule = (await git(dir, ['ls-files', '--stage', '-z'])).split('\0').filter((l) => l.startsWith('160000 '))
       .map((l) => l.slice(l.indexOf('\t') + 1)).find((p) => fs.existsSync(path.join(dir, p, '.git')));
     if (submodule) return { state: 'local', reason: t('there is a checked-out submodule: {name}', { name: submodule }) };
-    if (local.length) return { state: 'local', reason: t('there are ignored files that cannot be restored automatically: {names}', { names: nameList(local) }) };
+    if (local.length) return { state: 'local', reason: t('there are ignored files that cannot be restored automatically: {names}', { names: nameList(local) }), files: local };
     if (!fs.readFileSync(path.join(admin, 'HEAD'), 'utf8').startsWith('ref: ') &&
         !(await git(dir, ['for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/heads', 'refs/remotes', 'refs/tags'])).trim()) {
       return { state: 'detached', reason: t('there are commits outside any branch') };
@@ -105,20 +105,158 @@ export async function inspectWorktree(base, dir) {
   }
 }
 
-/** Remove a clean worktree; the branch stays. kept() is asked right before the removal: a task may have arrived meanwhile. */
+// ---------- what a removed worktree leaves behind ----------
+
+// One note per released folder, next to the worktrees: whoever removed it, it comes back on the same branch and commit.
+const releasedDir = () => path.join(worktreesRoot(), '.released');
+const releasedName = (dir) => path.join(releasedDir(), `${path.basename(path.dirname(dir))}--${path.basename(dir)}`);
+export const releaseNote = (dir) => readJson(`${releasedName(dir)}.json`);
+
+// Ignored files that may be data (a test database, logs) travel in an archive when they are small.
+const ARCHIVE_BYTES = 64 * 1024 * 1024, ARCHIVE_FILES = 5000;
+/** Archives may hold keys and .env files: the folder and what is in it are for the bot's user (root on a server) only. */
+async function privateReleasedDir() {
+  await fsp.mkdir(releasedDir(), { recursive: true, mode: 0o700 });
+  await fsp.chmod(releasedDir(), 0o700); // mkdir leaves the mode of an existing folder
+}
+const writeNote = async (dir, note) => {
+  await privateReleasedDir();
+  await fsp.writeFile(`${releasedName(dir)}.json`, JSON.stringify(note), { mode: 0o600 });
+};
+async function smallEnough(dir, names) {
+  let bytes = 0, files = 0;
+  const walk = async (name) => {
+    const st = lstat(path.join(dir, name));
+    if (!st) return true;
+    if (++files > ARCHIVE_FILES) return false;
+    if (st.isDirectory()) {
+      for (const entry of await fsp.readdir(path.join(dir, name))) if (!await walk(path.join(name, entry))) return false;
+      return true;
+    }
+    if (st.isSymbolicLink()) return true;
+    return st.isFile() && (bytes += st.size) <= ARCHIVE_BYTES; // sockets and pipes cannot be brought back
+  };
+  for (const name of names) if (!await walk(name.replace(/\/$/, ''))) return false;
+  return true;
+}
+/** Packs the files and compares the archive with them. Returns the archive path, or null when they have to stay where they are. */
+async function archiveFiles(dir, names) {
+  if (!await smallEnough(dir, names)) return null;
+  const file = `${releasedName(dir)}-${Date.now()}.tar.gz`;
+  try {
+    await privateReleasedDir();
+    await fsp.writeFile(file, '', { mode: 0o600 });
+    const list = names.map((name) => `./${name.replace(/\/$/, '')}`);
+    await run('tar', ['-czf', file, '-C', dir, '--', ...list], { timeout: 5 * MIN });
+    await run('tar', ['-dzf', file, '-C', dir], { timeout: 5 * MIN }); // fails when anything differs
+    return file;
+  } catch {
+    await fsp.rm(file, { force: true });
+    return null;
+  }
+}
+async function unpack(dir) {
+  const note = releaseNote(dir);
+  if (!note) return;
+  if (note.archive && fs.existsSync(note.archive)) { // an expired or deleted archive does not keep the folder from coming back
+    await run('tar', ['-xzf', note.archive, '--skip-old-files', '-C', dir], { timeout: 5 * MIN });
+    await fsp.rm(note.archive, { force: true });
+  }
+  await fsp.rm(`${releasedName(dir)}.json`, { force: true });
+}
+
+/**
+ * Remove a clean worktree; the branch stays. kept() is asked right before the removal: a task may have arrived meanwhile.
+ * A managed worktree whose only obstacle is a few small ignored files is removed too, after they are archived.
+ */
 export function reclaimWorktree(base, dir, { kept = () => false } = {}) {
   return locked(dir, async () => {
     const branch = worktreeList(base).find((item) => item.dir === dir)?.branch || null;
     const verdict = await inspectWorktree(base, dir);
-    if (verdict.state !== 'clean') return { removed: false, branch, ...verdict };
+    let root = null;
+    try { root = fs.realpathSync(worktreesRoot()); } catch {}
+    const managed = Boolean(root) && dir.startsWith(root + path.sep);
+    const archivable = managed && verdict.state === 'local' && verdict.files;
+    if (verdict.state !== 'clean' && !archivable) return { removed: false, branch, ...verdict, files: undefined };
+    let archive = null, noted = false;
+    const giveUp = async (result) => {
+      if (archive) await fsp.rm(archive, { force: true });
+      if (noted) await fsp.rm(`${releasedName(dir)}.json`, { force: true });
+      return { removed: false, branch, ...result };
+    };
+    const busy = () => ({ state: 'busy', reason: t('the directory is in use by a process') });
     try {
+      if (await heldByProcess(dir)) return giveUp(busy());
       const head = (await git(dir, ['rev-parse', 'HEAD'])).trim();
-      if (kept()) return { removed: false, branch, state: 'busy', reason: t('the task is still running') };
+      if (archivable) {
+        // A detached copy with commits no branch holds would lose them: the archive does not carry commits.
+        if (!(await git(dir, ['for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/heads', 'refs/remotes', 'refs/tags'])).trim()) return giveUp(verdict);
+        archive = await archiveFiles(dir, verdict.files);
+        if (!archive) return giveUp({ state: 'local', reason: verdict.reason });
+      }
+      if (managed) {
+        await writeNote(dir, { branch, head, archive, at: Date.now() });
+        noted = true;
+      }
+      if (kept() || usedByProcess(dir)) return giveUp({ state: 'busy', reason: t('the task is still running') });
       await git(base, ['worktree', 'remove', '--force', dir], 15 * MIN);
-      return { removed: true, branch, head, state: 'clean', reason: null };
+      return { removed: true, branch, head, state: 'clean', reason: null, ...(archive ? { archive } : {}) };
     } catch (err) {
-      return { removed: false, branch, state: 'error', reason: t('Git refused to remove it: {error}', { error: gitError(err) }) };
+      const failed = { state: 'error', reason: t('Git refused to remove it: {error}', { error: gitError(err) }) };
+      return fs.existsSync(path.join(dir, '.git')) ? giveUp(failed) : { removed: false, branch, ...failed }; // half removed: keep what was saved
     }
+  });
+}
+
+/** Archives are kept for a limited time; the note with the branch and commit stays. Returns how many were deleted. */
+export async function expireArchives({ keepMs, now = Date.now() }) {
+  let names = [], deleted = 0;
+  try { names = await fsp.readdir(releasedDir()); } catch { return deleted; }
+  for (const name of names.filter((n) => n.endsWith('.tar.gz'))) {
+    const file = path.join(releasedDir(), name), st = lstat(file);
+    if (!st || now - st.mtimeMs <= keepMs) continue;
+    await fsp.rm(file, { force: true });
+    deleted++;
+  }
+  return deleted;
+}
+
+/**
+ * A folder somebody removed without a note (by hand, an older version): record the branch it had, so that it does not come
+ * back on the branch its name suggests. Returns false when the folder is there, already has a note or the branch is gone.
+ */
+export async function noteReleased(base, dir, { branch, head }) {
+  if (lstat(dir) || releaseNote(dir) || !localBranches(base).includes(branch)) return false;
+  await writeNote(dir, { branch, head, archive: null, at: Date.now() });
+  return true;
+}
+
+// ---------- scratch inside a living copy ----------
+
+const SCRATCH = ['tmp', '.orbit-tmp', 'dist'];
+/**
+ * Short of disk space: drop build output and old scratch files of a copy nobody works in. Only what git ignores and nothing
+ * tracks; the copy itself and its uncommitted work stay. Returns the folders touched.
+ */
+export function pruneScratch(dir, { kept = () => false, olderMs = 6 * 3600e3, now = Date.now() } = {}) {
+  return locked(dir, async () => {
+    const pruned = [];
+    if (kept() || await heldByProcess(dir)) return pruned;
+    for (const name of SCRATCH) {
+      if (!lstat(path.join(dir, name))?.isDirectory()) continue;
+      try {
+        if ((await git(dir, ['ls-files', '--', name])).trim()) continue;
+        if (!await git(dir, ['check-ignore', '-q', `${name}/x`]).then(() => true, () => false)) continue;
+        for (const entry of await fsp.readdir(path.join(dir, name))) {
+          const file = path.join(dir, name, entry), st = lstat(file);
+          if (!st || entry === '.gitignore' || (name !== 'dist' && now - st.mtimeMs < olderMs)) continue;
+          if (kept()) return pruned;
+          await fsp.rm(file, { recursive: true, force: true });
+          if (!pruned.includes(name)) pruned.push(name);
+        }
+      } catch (err) { console.error('Scratch cleanup:', err.message); }
+    }
+    return pruned;
   });
 }
 
@@ -128,7 +266,7 @@ export function reclaimWorktree(base, dir, { kept = () => false } = {}) {
  */
 export function restoreWorktree(base, dir, { branch = null, head = null }) {
   return locked(dir, async () => {
-    if (registeredWorktree(base, dir) === dir) return dir;
+    if (registeredWorktree(base, dir) === dir) { await unpack(dir); return dir; }
     if (lstat(dir)) throw new Error(t('Could not create the worktree: {error}', { error: `${dir} exists` }));
     assertDiskRoom();
     const named = Boolean(branch) && !branch.startsWith('(');
@@ -146,6 +284,7 @@ export function restoreWorktree(base, dir, { branch = null, head = null }) {
       } else if (named && AUTO_TOPIC_BRANCH.test(branch)) await add('-b', branch, dir, head || 'HEAD'); // the janitor deletes merged auto-named branches
       else if (head) await add('--detach', dir, head);
       else throw new Error(t('Branch not found. For a new branch choose "New branch + worktree".'));
+      await unpack(dir); // on failure the note and the archive stay for the next attempt
       return fs.realpathSync(dir);
     } catch (err) { throw new Error(t('Could not create the worktree: {error}', { error: gitError(err) })); }
   });
@@ -158,7 +297,8 @@ export function restoreWorktree(base, dir, { branch = null, head = null }) {
 export function reclaimedWorktree(base, projectKey, dir, records = {}) {
   if (typeof dir !== 'string' || !path.isAbsolute(dir) || lstat(dir)) return null;
   try { if (path.dirname(dir) !== path.join(fs.realpathSync(worktreesRoot()), projectKey)) return null; } catch { return null; }
-  if (records[dir]) return records[dir];
+  const known = records[dir] || releaseNote(dir);
+  if (known) return known;
   const name = /^(.+)-[0-9a-f]{6}$/.exec(path.basename(dir))?.[1];
   if (!name || !worktreeList(base).length) return null;
   const found = localBranches(base).filter((branch) => branchSlug(branch) === name);

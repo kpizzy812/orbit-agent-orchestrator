@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { execFileSync, spawn } from 'node:child_process';
 process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_DISK_MIN_FREE_GB = '0';
 const { createTopicWorktree, diskRoom, selectBranch, worktreeList } = await import('../src/agents/git-workspaces.mjs');
-const { inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
+const { expireArchives, inspectWorktree, noteReleased, prepareWorktree, pruneScratch, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
+const { createAutonomy } = await import('../src/orchestra/autonomy.mjs');
+const { readyBranch, releasedBranch } = await import('../src/orchestra/result-critic.mjs');
 const { evaluate } = await import('../scripts/worktree-guard.mjs');
 
 const write = (file, text) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
@@ -109,7 +112,7 @@ test('only a worktree without unsaved work is removed', async (t) => {
   assert.match((await check()).reason, /uncommitted.*new\.txt/);
   fs.rmSync(path.join(dir, 'new.txt'));
   write(path.join(dir, 'data/db.sqlite'), 'rows');
-  assert.deepEqual([(await check()).state], ['local']);
+  assert.equal((await inspectWorktree(repo, dir)).state, 'local');
   // The same bytes in the main copy: nothing to lose.
   write(path.join(repo, 'data/db.sqlite'), 'rows');
   assert.equal((await inspectWorktree(repo, dir)).state, 'clean');
@@ -214,9 +217,141 @@ test('a missing worktree without a record is found by its folder name', async (t
   const branch = git(dir, 'branch', '--show-current');
   assert.equal(reclaimedWorktree(repo, 'demo', dir), null); // still there
   await reclaimWorktree(repo, dir);
+  const note = reclaimedWorktree(repo, 'demo', dir);
+  assert.deepEqual([note.branch, note.head], [branch, git(repo, 'rev-parse', branch)]);
+  fs.rmSync(path.join(home, 'wt/.released'), { recursive: true }); // removed before notes were kept
   assert.deepEqual(reclaimedWorktree(repo, 'demo', dir), { branch, head: null });
   git(repo, 'branch', '-qD', branch);
   assert.deepEqual(reclaimedWorktree(repo, 'demo', dir), { branch, head: null }); // merged topic branches are deleted
   assert.equal(reclaimedWorktree(repo, 'other', dir), null);
   assert.equal(reclaimedWorktree(repo, 'demo', path.join(home, 'elsewhere-abc123')), null);
+});
+
+test('small ignored data is archived with the removal and comes back with the folder, on the branch it had', async (t) => {
+  const { repo } = setup(t);
+  const topic = await createTopicWorktree(repo, null, 'demo'); // the folder is named after the topic branch
+  git(topic, 'checkout', '-qb', 'swarm/work');
+  git(topic, 'commit', '-q', '--allow-empty', '-m', 'work');
+  const head = git(topic, 'rev-parse', 'HEAD');
+  write(path.join(topic, 'data/db.sqlite'), 'rows');
+  write(path.join(topic, 'data/logs/server.log'), 'log');
+  const gone = await reclaimWorktree(repo, topic);
+  assert.equal(gone.removed, true);
+  assert.equal(fs.existsSync(topic), false);
+  assert.equal(fs.statSync(gone.archive).mode & 0o777, 0o600);
+  // No record in the bot's state: the note next to the worktrees answers, whoever removed the folder.
+  const found = reclaimedWorktree(repo, 'demo', topic);
+  assert.deepEqual([found.branch, found.head], ['swarm/work', head]);
+  await restoreWorktree(repo, topic, found);
+  assert.deepEqual([git(topic, 'branch', '--show-current'), git(topic, 'rev-parse', 'HEAD')], ['swarm/work', head]);
+  assert.deepEqual([read(path.join(topic, 'data/db.sqlite')), read(path.join(topic, 'data/logs/server.log'))], ['rows', 'log']);
+  assert.equal(fs.existsSync(gone.archive), false);
+});
+
+test('large data, open files and uncommitted work keep the folder', async (t) => {
+  const { repo } = setup(t);
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  write(path.join(dir, 'data/big.bin'), '');
+  fs.truncateSync(path.join(dir, 'data/big.bin'), 65 * 1024 * 1024);
+  assert.equal((await reclaimWorktree(repo, dir)).state, 'local');
+  write(path.join(dir, 'data/big.bin'), 'small');
+  // A process elsewhere holds the database open: the current folder alone would not show it.
+  const holder = spawn('sleep', ['30'], { cwd: os.tmpdir(), stdio: ['ignore', fs.openSync(path.join(dir, 'data/big.bin'), 'a'), 'ignore'] });
+  t.after(() => holder.kill('SIGKILL'));
+  await new Promise((resolve) => holder.once('spawn', resolve));
+  assert.equal((await reclaimWorktree(repo, dir)).state, 'busy');
+  assert.deepEqual(await pruneScratch(dir), []);
+  holder.kill('SIGKILL');
+  await new Promise((resolve) => holder.once('exit', resolve));
+  write(path.join(dir, 'draft.txt'), 'work');
+  assert.equal((await reclaimWorktree(repo, dir)).state, 'dirty');
+  assert.ok(fs.existsSync(path.join(dir, 'data/big.bin')));
+});
+
+test('short of space only old scratch and build output leave a living copy', async (t) => {
+  const { repo } = setup(t, 'node_modules/\ndist/\ntmp/\n');
+  write(path.join(repo, 'keep/tmp.txt'), 'x');
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  await prepareWorktree(repo, dir);
+  const old = new Date(Date.now() - 12 * 3600e3);
+  write(path.join(dir, 'tmp/old/a'), 'x');
+  write(path.join(dir, 'tmp/fresh'), 'x');
+  write(path.join(dir, 'dist/app.js'), 'x');
+  write(path.join(dir, 'draft.txt'), 'work');
+  fs.utimesSync(path.join(dir, 'tmp/old'), old, old);
+  assert.deepEqual(await pruneScratch(dir, { kept: () => true }), []);
+  assert.deepEqual(await pruneScratch(dir), ['tmp', 'dist']);
+  assert.deepEqual(['tmp/old', 'tmp/fresh', 'dist/app.js', 'draft.txt'].map((f) => fs.existsSync(path.join(dir, f))), [false, true, false, true]);
+});
+
+test('a result waiting for review is still verified after its folder is released', async (t) => {
+  const { repo } = setup(t);
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  const baseline = git(dir, 'rev-parse', 'HEAD');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'result');
+  const commit = git(dir, 'rev-parse', 'HEAD'), branch = git(dir, 'branch', '--show-current');
+  assert.equal(await readyBranch(dir, baseline, commit), branch);
+  await reclaimWorktree(repo, dir);
+  assert.equal(await releasedBranch(repo, branch, baseline, commit), branch);
+  git(repo, 'branch', '-qf', branch, baseline); // the branch moved: the card is stale
+  assert.equal(await releasedBranch(repo, branch, baseline, commit), null);
+});
+
+test('archives with secrets are private, never printed and deleted after their term', async (t) => {
+  const { repo, home } = setup(t);
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  const secret = ['planted', 'value', 'for', 'this', 'test'].join('-'); // put together: nothing here looks like a key
+  write(path.join(dir, '.env'), `KEY=${secret}`);
+  write(path.join(dir, 'data/id_key'), secret);
+  const released = path.join(home, 'wt/.released');
+  fs.mkdirSync(released, { recursive: true });
+  fs.chmodSync(released, 0o755); // a folder that was already there is closed too
+  const printed = [];
+  for (const name of ['log', 'error', 'warn']) t.mock.method(console, name, (...args) => printed.push(args.join(' ')));
+  const gone = await reclaimWorktree(repo, dir);
+  assert.equal(gone.removed, true);
+  assert.equal(fs.statSync(released).mode & 0o777, 0o700);
+  for (const name of fs.readdirSync(released)) {
+    const file = path.join(released, name);
+    assert.equal(fs.statSync(file).mode & 0o777, 0o600, name);
+    if (name.endsWith('.json')) assert.equal(read(file).includes(secret), false);
+  }
+  assert.equal(await expireArchives({ keepMs: 30 * 24 * 3600e3 }), 0);
+  assert.equal(await expireArchives({ keepMs: 30 * 24 * 3600e3, now: Date.now() + 31 * 24 * 3600e3 }), 1);
+  assert.equal(fs.existsSync(gone.archive), false);
+  await restoreWorktree(repo, dir, reclaimedWorktree(repo, 'demo', dir)); // the folder still comes back
+  assert.deepEqual([git(dir, 'rev-parse', 'HEAD'), fs.existsSync(path.join(dir, '.env'))], [gone.head, false]);
+  assert.equal(JSON.stringify([printed, gone]).includes(secret), false);
+});
+
+test('a folder removed by hand: the ready result is accepted by branch and commit, the continuation gets that branch', async (t) => {
+  const { repo, home } = setup(t);
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  const branch = git(dir, 'branch', '--show-current');
+  const baseline = git(dir, 'rev-parse', 'HEAD');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'result');
+  const commit = git(dir, 'rev-parse', 'HEAD');
+  git(repo, 'worktree', 'remove', dir); // no note, no record
+  const item = { id: 'i1', project: 'demo', title: 'x', status: 'ready', run: { id: 'r1' }, result: { workspace: dir, baseline, branch, commit } };
+  const s = { generation: 'g', autonomy: { items: [item], decisions: [] } };
+  const autonomy = createAutonomy({ s, state: { jobs: {} }, now: Date.now, save() {}, visible: () => true, projects: () => ['demo'],
+    sessions: () => [], agents: () => [], canRun: () => true, leaderIdle: () => true, repoDir: () => repo });
+  await autonomy.reviewBatch([{ id: 'i1', runId: 'r1', project: 'demo', branch, commit }], true);
+  assert.equal(s.autonomy.items[0].status, 'done');
+  await restoreWorktree(repo, dir, reclaimedWorktree(repo, 'demo', dir));
+  assert.deepEqual([git(dir, 'branch', '--show-current'), git(dir, 'rev-parse', 'HEAD')], [branch, commit]);
+
+  // The session had switched to another branch: the name of the folder would lead to the wrong one, a note does not.
+  git(dir, 'checkout', '-qb', 'swarm/story');
+  git(dir, 'commit', '-q', '--allow-empty', '-m', 'story');
+  const head = git(dir, 'rev-parse', 'HEAD');
+  git(repo, 'worktree', 'remove', dir);
+  assert.equal(reclaimedWorktree(repo, 'demo', dir).branch, branch);
+  const list = path.join(home, 'HEADS.txt');
+  write(list, `${path.basename(dir)} swarm/story ${head}\n`);
+  const script = fileURLToPath(new URL('../scripts/worktree-note.mjs', import.meta.url));
+  assert.match(execFileSync(process.execPath, [script, repo, path.dirname(dir), list], { encoding: 'utf8' }), /^recorded/);
+  assert.equal(await noteReleased(repo, dir, { branch, head: commit }), false); // the first note stands
+  await restoreWorktree(repo, dir, reclaimedWorktree(repo, 'demo', dir));
+  assert.deepEqual([git(dir, 'branch', '--show-current'), git(dir, 'rev-parse', 'HEAD')], ['swarm/story', head]);
 });

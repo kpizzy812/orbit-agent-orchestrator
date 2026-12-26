@@ -1,3 +1,4 @@
+import { setVolume } from '../src/miniapp/web/volume.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { eventReader, readStream, speech, turnReader, validTargets } from '../src/miniapp/web/voice.js';
@@ -377,4 +378,25 @@ test('live draft is on by default only when the browser can recognize speech', (
   class R { start() {} abort() {} }
   assert.equal(speech({ SpeechRecognition:R }, () => {}, () => {}, null).drafting, true);
   assert.equal(speech({}, () => {}, () => {}, null).drafting, false);
+});
+
+test('native volume changes resume from the current word and never mute the microphone', async t => {
+  const {voice, spoken, listeners, sent} = setup();
+  t.after(() => { voice.stop(); setVolume(100); });
+  voice.start();
+  voice.say('First second third', 0);
+  assert.equal(spoken[0].volume,1);
+  spoken[0].onboundary({name:'word', charIndex:6});
+  setVolume(40);
+  voice.adjustSpeech();
+  await new Promise(resolve => setTimeout(resolve,110));
+  assert.equal(spoken[1].text,'second third');
+  assert.equal(spoken[1].volume,.4);
+  setVolume(0);
+  voice.adjustSpeech();
+  await new Promise(resolve => setTimeout(resolve,110));
+  assert.equal(spoken[2].volume,0);
+  assert.equal(voice.muted,false);
+  listeners[0].result('another question');
+  assert.deepEqual(sent,['another question']);
 });

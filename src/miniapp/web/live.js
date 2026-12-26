@@ -1,3 +1,4 @@
+import { remoteVoice } from './volume.js';
 import { t } from './i18n.js';
 
 // GPT-Live client: one WebRTC connection straight to OpenAI (audio both ways, optional video up).
@@ -75,7 +76,7 @@ export function liveClient(browser, api, { voice, video = false, fileTurn, ready
     stream?.getTracks().forEach(item => item.stop());
     shared?.getTracks().forEach(item => item.stop());
     shared = null; sharing = null;
-    if (audio) { audio.pause(); audio.srcObject = null; }
+    audio?.close();
     open = false;
   }
   function teardown() {
@@ -193,6 +194,7 @@ export function liveClient(browser, api, { voice, video = false, fileTurn, ready
   }
 
   async function connect() {
+    audio = remoteVoice(browser);
     stream = await browser.navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false });
     if (closed) return stream.getTracks().forEach(item => item.stop());
     [track] = stream.getAudioTracks();
@@ -202,12 +204,9 @@ export function liveClient(browser, api, { voice, video = false, fileTurn, ready
     pc = new browser.RTCPeerConnection();
     pc.addTrack(track, stream);
     if (video) videoTx = pc.addTransceiver('video', { direction: 'sendonly' }); // negotiated now, camera stays off until asked
-    audio = new browser.Audio();
-    audio.autoplay = true;
     pc.ontrack = event => {
       if (closed || event.track.kind !== 'audio') return;
-      audio.srcObject = event.streams?.[0] || new browser.MediaStream([event.track]);
-      audio.play().catch(() => fail({ name: 'PlaybackBlocked' }));
+      audio.play(event.streams?.[0] || new browser.MediaStream([event.track])).catch(() => fail({ name: 'PlaybackBlocked' }));
     };
     pc.onconnectionstatechange = () => { if (['failed', 'closed'].includes(pc.connectionState)) fail({ name: 'ConnectionLost' }); };
     channel = pc.createDataChannel('oai-events');

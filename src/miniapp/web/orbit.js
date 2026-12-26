@@ -4,6 +4,8 @@ const paths = {
   settings:'<path d="M4 7h3m5 0h8M4 17h8m5 0h3"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/>',
   add:'<circle cx="9" cy="8" r="4"/><path d="M2 20v-1a7 6 0 0 1 14 0v1m0-11h6m-3-3v6"/>',
   external:'<path d="M13 4h7v7m0-7L10 14m-1-9H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/>',
+  speaker:'<path d="M3 9h4l5-4v14l-5-4H3zM16 8a6 6 0 0 1 0 8M19 5a10 10 0 0 1 0 14"/>',
+  silent:'<path d="M3 9h4l5-4v14l-5-4H3zM16 9l6 6m0-6-6 6"/>',
   mic:'<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11v1a7 7 0 0 0 14 0v-1M12 19v3"/>',
   muted:'<path d="M9 5a3 3 0 0 1 6 0v6m4 0v1a7 7 0 0 1-.5 2.5M5 11v1a7 7 0 0 0 11 5.7M12 19v3M3 3l18 18"/>',
   interrupt:'<path d="M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4"/>',

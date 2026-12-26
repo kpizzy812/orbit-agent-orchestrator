@@ -228,6 +228,83 @@ test('voice deep link stays open during session refresh on narrow and wide layou
   }
 });
 
+test('call volume changes live audio, survives reopening and fits small screens', {skip:!process.env.TMA_TEST_PLAYWRIGHT}, async t => {
+  const { chromium } = await import(process.env.TMA_TEST_PLAYWRIGHT);
+  const server = createTmaServer({webDir:'src/miniapp/web',api:{},botToken:'test',ownerId:1});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const browser = await chromium.launch({executablePath:process.env.TMA_TEST_CHROME});
+  t.after(()=>browser.close());
+  const page = await browser.newPage({locale:'ru-RU', isMobile:true, hasTouch:true});
+  page.setDefaultTimeout(5000);
+  await page.route('**/api/**', r=>r.fulfill({ json:{ token:'test', enabled:true, events:[], sessions:[] } }));
+  const url = `http://127.0.0.1:${server.address().port}/call.html#${'a'.repeat(43)}`;
+  await page.goto(url);
+  await page.click('.voice-choice');
+  const slider = page.locator('.sound-level input');
+  assert.equal(await slider.inputValue(), '100');
+  await slider.press('ArrowRight');
+  assert.equal(await slider.inputValue(), '101');
+  await page.selectOption('.quick-speed', '1.25');
+  assert.equal(await page.inputValue('.speed'), '1.25');
+  for (const [width,height] of [[320,568],[360,640],[390,844]]) {
+    await page.setViewportSize({width,height});
+    for (const selector of ['.voice-choice','.call-attach','.sound-level input','.quick-speed','.silence-output','.voice form button']) {
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height, `${width}: ${selector}`);
+    }
+  }
+  // Feed a real MediaStream into the same renderer as both RTC clients. Meter
+  // the graph at the speaker, not the slider, the element volume or a mock gain.
+  await page.evaluate(async () => {
+    const { remoteVoice } = await import('/volume.js');
+    const producer = new AudioContext();
+    const stream = producer.createMediaStreamDestination();
+    const tone = producer.createOscillator(), amp = producer.createGain();
+    amp.gain.value = .2;
+    tone.connect(amp).connect(stream);
+    tone.start();
+    const output = new AudioContext();
+    const meter = output.createAnalyser();
+    meter.connect(output.destination);
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (node, ...ports) {
+      return connect.call(this, node === output.destination ? meter : node, ...ports);
+    };
+    const audio = new Audio();
+    const renderer = remoteVoice({document, Audio:class {constructor(){return audio;}}, AudioContext:class {constructor(){return output;}}});
+    await renderer.play(stream.stream);
+    window.probe = { connect, output, amp, audio, renderer, producer, peak() {
+      const data = new Float32Array(meter.fftSize);
+      meter.getFloatTimeDomainData(data);
+      return Math.max(...data.map(Math.abs));
+    } };
+  });
+  for (const [value, expected] of [[100,.2],[50,.1],[0,0],[150,.3]]) {
+    await slider.fill(String(value));
+    await page.waitForFunction(expected => Math.abs(probe.peak() - expected) < .0001, expected);
+    t.diagnostic(`${value}%: peak ${await page.evaluate(()=>probe.peak())}`);
+  }
+  await page.evaluate(()=>{ probe.amp.gain.value = 1; });
+  await page.waitForFunction(()=>probe.peak() > .95);
+  await page.waitForFunction(()=>probe.peak() > .999);
+  assert.ok(await page.evaluate(()=>probe.peak() < 1 && probe.audio.muted));
+  t.diagnostic(`150% on full-scale input: peak ${await page.evaluate(()=>probe.peak())}`);
+  await page.evaluate(()=>probe.output.suspend());
+  await page.waitForFunction(()=>probe.output.state === 'running' && probe.audio.muted && probe.peak() > .95);
+  await page.click('.silence-output');
+  await page.waitForFunction(()=>probe.peak() === 0);
+  await page.click('.silence-output');
+  assert.equal(await slider.inputValue(),'150');
+  await slider.press('Escape');
+  assert.equal(await slider.isVisible(),false);
+  await page.evaluate(()=>{ AudioNode.prototype.connect = probe.connect; probe.renderer.close(); return probe.producer.close(); });
+  await page.goto('about:blank');
+  await page.goto(url);
+  await page.click('.voice-choice');
+  assert.equal(await slider.inputValue(),'150');
+});
+
 test('fullscreen: the top row controls exist, hide the header duplicates only in fullscreen and keep a windowed fallback', () => {
   const web = new URL('../src/miniapp/web/', import.meta.url);
   const html = readFileSync(new URL('index.html', web), 'utf8');

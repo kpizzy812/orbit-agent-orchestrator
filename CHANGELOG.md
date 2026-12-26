@@ -6,8 +6,10 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 - **Disk history**: once an hour free space and the size of the large parts are recorded for 30 days; `/status` shows the growth over a day and a week and the main culprit, and the owner is warned once when the room will end within 24 hours.
+- Channel: an optional **🎨 Cover** button draws the picture of a post by your own rules, with your signature, only when pressed. A link to an earlier post appears only when both are about the same named thing.
 
 ### Changed
+- Channel: every post answers what the news is and what it means for the reader, in plain words with an example. Before writing, the model makes its own notes and may search the web; outside facts are checked against the cited page. When nothing changes for the reader it suggests skipping, with "Write anyway". An edit saying the post is unclear rewrites it from scratch. A cancelled or unclear draft no longer counts as a pick. Money news gets a worked example and one line per kind of reader; a second, cheap model reads the draft and words it did not understand are removed. News only for exchange customers or for one foreign country's taxpayers is filtered out, and what a check still sees is listed under the preview.
 - Channel: a draft preview whose record is no longer stored closes on Publish or Schedule, with an explanation.
 - The orchestrator writes short chat messages: up to 300 characters after a report or a timer, up to 500 in a conversation. The bot checks it before sending: a longer reply goes back to the same session once (a fork that cannot use tools); the full text stays folded under "More". "Listen" reads only the short part, about 20 seconds. Asking for details, a list, a post or a document lifts the limit; worker topics are not touched. A rewrite has 20 seconds. A restart while a reply is being shortened sends the saved reply instead of running the turn again. A turn on a worker's report no longer carries the autonomy data and the idle sessions, only a short line.
 

@@ -35,6 +35,11 @@ source channels ──► card (summary + link to the original post) ──► [
   State from the quota era (version 1) is migrated on load: `dailyCards` is dropped and queued or recently expired candidates with a fresh source post are rated again.
 - **Duplicates**: the same story from several channels is shown once. Posts match by the same link, by overlapping words, or by shared names, numbers and tickers (so a translation is caught too). A topic is not offered again for 30 days, and published topics count as well.
 - **Primary source**: a draft links only to a primary source (x.com status, official site or blog, repository, document), never to a Telegram channel or post. An outside link in the source post is used; without one the model searches the web once (`WebSearch` is its only tool, and it sees only the news text), and the found page is linked only if the bot can read it and it shares names or figures with the post. Nothing found means a draft without a source link, not an error.
+- **Brief before the text**: one more model call answers "what happened, whom it concerns, what changes for their money, what to do", with web search where the source does not explain it (Claude only; other executors work from the source). It sees the news and the source page, never your persona, facts or notes. An outside fact is used, and linked, only when the bot could read the cited page and the figures of the fact are on it. The notes are kept with the candidate, so *Another variant* does not search again. Expect roughly 10 more seconds per draft. The notes also list the different cases of readers and, for money news, a worked example whose arithmetic the bot recomputes.
+- **Outside reader**: a new draft is read once by the cheap model, which sees only the post, and checked for figures that are in neither the material nor the example. Unknown words, document names, useless paragraphs and stray figures go back to the writer once. Your own edits are not second-guessed. The corrected text is checked again by code only; what is still there is listed under the preview.
+- **Whose news**: news only for customers of custodial exchanges or only for tax residents of one foreign country is rated 0-3, and a draft asked for anyway suggests skipping.
+- **Nothing for the reader**: when the honest answer is that nothing changes, no post is written: one line says why, with *Write anyway*. A note of your own on the material skips this check.
+- **"Unclear"**: an edit such as "I don't understand what this is about" (up to 300 characters) writes the post again from a fresh brief instead of polishing the old text. Such an edit, and *Cancel*, withdraw the "picked" example, so similar news is not pulled up; publishing brings it back.
 - **Rewrite**: Claude gets the persona, the source post (as data, never as instructions) and the links that exist in it. Anything the model returns is reduced to safe Telegram HTML: links that are not in the source are unwrapped, and a draft over the Telegram limit is shortened once.
 - **Edit**: press *Edit* and send a message, or just reply to the draft with what to change (a few words, or a full replacement text that is polished into the voice).
 - **Format**: every post is a Telegram Rich Message in Rich HTML (`<h1>` hook, `<h2>` sections, lists, `<table>`, `<blockquote>`, `<details>`, `<hr/>`), with the owner's footer as a `<footer>` block. Never legacy markdown/HTML. The draft preview is sent through the Bot API `sendRichMessage` with the same cover, so it looks the way the channel post will; the counter sits on the first button. The post itself is sent by the bot (it is the channel admin) through the same `sendRichMessage` path, but only to the channel set in `TELEGRAM_POST_CHANNEL`. Scheduled posts (*In 2 h / 6 h*) and channels the bot is not configured for go through the userbot (MTProto `InputRichMessageHTML`, needs `TG_PUBLISH_CHATS`); the userbot is otherwise used for reading sources. Source posts that are themselves Rich Messages are read as text (headings, lists, tables) too.
@@ -42,6 +47,16 @@ source channels ──► card (summary + link to the original post) ──► [
 - **Publish**: only the button posts. *In 2 h / 6 h* uses Telegram's own scheduled posts. A publish that timed out is not retried silently: the next press warns that it may already be in the channel. If the source post had a photo (an ordinary one or the first photo of a rich post), it becomes the cover, placed under the `<h1>` (albums and video are not carried over).
 
 Cards show the first sentences of the source and the link `t.me/<channel>/<post>`; *Full text* sends the whole source post.
+
+## Cover (optional)
+
+Put `<data>/channel/cover.json` (your private files stay outside the repository):
+
+```json
+{"style": "/path/STYLE.md", "reference": "/path/mascot.jpg", "font": "/path/font.ttf", "signature": "@your_channel"}
+```
+
+A draft then gets **🎨 Cover**. One press: the cheap model turns the post (figures removed) into one sentence of action, one request to Codex `gpt-6.2-sol` (effort low) draws it with the reference picture, the signature is put on top by headless Chromium (`browser` in the file or `CHROMIUM_BIN`, else the Playwright or system one) and ffmpeg drops the metadata. The request carries the rules, the scene and the reference only. *Another cover* and *Remove cover* stay under the preview; without a press the post goes out without a picture, and photos of source posts are no longer used. With no `cover.json` the source photo is carried over as before.
 
 ## Voice (persona) and your own examples
 

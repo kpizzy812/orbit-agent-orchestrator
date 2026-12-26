@@ -121,6 +121,16 @@ class ChannelFeedTests(unittest.TestCase):
             os.environ.pop('TG_PUBLISH_CHATS', None)
             sys.modules.pop('tg_mcp', None)
 
+    def test_own_cover_is_a_picture_or_nothing(self):
+        import base64
+        sys.modules.pop('tg_mcp', None)
+        mcp = __import__('tg_mcp')
+        jpeg = b'\xff\xd8\xff\x00'
+        self.assertEqual(mcp._own_cover(base64.b64encode(jpeg).decode()), jpeg)
+        self.assertIsNone(mcp._own_cover(None))
+        with self.assertRaises(RuntimeError):
+            mcp._own_cover(base64.b64encode(b'<html>').decode())
+
 
 class MultiAccountTests(unittest.TestCase):
     def cfg(self, accounts, env_extra=None, mode=0o600):

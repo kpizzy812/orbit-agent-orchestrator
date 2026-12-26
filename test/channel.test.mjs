@@ -31,9 +31,11 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '', reader = '', draw, finishCover, coverDir, scene = 'The mascot checks one of the ropes holding a glass floor' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [];
+  if (coverDir) coverDir(dir);
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [], reads = [], scenes = [];
+  const briefed = (prompt) => { briefs.push(prompt); return typeof brief === 'function' ? brief(prompt) : typeof brief === 'string' ? brief : JSON.stringify(brief); };
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
   let topicFails = failTopic;
@@ -66,8 +68,11 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    alertGapMs, ...(findRun ? { findRun } : {}),
+    alertGapMs, ...(draw ? { draw, finishCover } : {}), ...(findRun ? { findRun: async (p) => (p.startsWith('BRIEF') ? briefed(p) : findRun(p)) } : {}),
     run: async (prompt) => {
+      if (prompt.startsWith('BRIEF')) return briefed(prompt);
+      if (prompt.startsWith('COVER_SCENE')) { scenes.push(prompt); return scene; }
+      if (prompt.startsWith('READER')) { reads.push(prompt); return typeof reader === 'function' ? reader(prompt) : reader; }
       if (prompt.startsWith('RELEVANCE_RATING')) {
         ratings.push(prompt);
         const rows = [...prompt.matchAll(/^\[(\d+)\] \([^)]*\) (.*)$/gm)].map((m) => ({ n: Number(m[1]), ...rate(m[2], Number(m[1])) }));
@@ -78,7 +83,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
       sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, gw, ratings, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, ratings, briefs, reads, scenes, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
@@ -878,7 +883,7 @@ test('the prompt writes for a broad audience: no technical padding from the link
   assert.match(prompt, /Do NOT carry its technical details/);
   assert.doesNotMatch(prompt, /Take advice, settings and details from it/, 'the linked page is not a quarry for details');
   assert.match(prompt, new RegExp(`Length: about ${lengthBudget(src.text)} visible characters`));
-  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 500);
+  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 900);
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src, ownerNote: 'a long analysis please' }), /Length: about/, 'an owner note may ask for more');
 });
 
@@ -1246,4 +1251,249 @@ test('restart: a draft whose preview never arrived is sent once, with no duplica
   h.tick(60_000);
   await h.channel.tick();
   assert.equal(h.rich.length, 1);
+});
+
+// ---- the brief: "what is this and what is it to me" ----
+const { parseBrief, verifyFacts, isUnclearNote } = await import('../src/channel/brief.mjs');
+const BRIEF = (over = {}) => ({ what: 'Morpho got money to build lending', who: 'people who lend there', effect: 'nothing yet', action: 'nothing', example: 'you lend USDC', facts: [], skip: false, why_skip: '', ...over });
+const press = (h, data) => h.channel.callback(cbq(data, { chat: { id: -100 }, message_id: 1 }), async () => {});
+
+test('the brief is made before the text, reused by another variant and passed to the writer', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF() });
+  const { cid } = await rewrite(h);
+  assert.match(h.briefs[0], /search the web/);
+  assert.match(h.prompts[0], /<brief>\nWhat happened: Morpho got money/);
+  assert.match(h.prompts[0], /first sentence says what happened and why it matters/);
+  await press(h, `ch:alt:${cid}`);
+  assert.equal(h.briefs.length, 1);
+});
+
+test('an outside fact survives only when its page was read and carries the figures', async () => {
+  const fetchImpl = pageFetch({ 'irs.example': '<html><article><p>Withholding of 30% may apply to 10,000 foreign holders of staking rewards.</p></article></html>' });
+  const kept = await verifyFacts([
+    { text: 'Withholding can reach 30% for 10000 holders', url: 'https://irs.example/a' },
+    { text: 'Withholding can reach 45%', url: 'https://irs.example/a' },
+    { text: 'Seen nowhere', url: 'https://gone.example/a' },
+    { text: 'The round was 175 million', url: '' },
+    { text: 'The round was 900 million', url: '' },
+  ], { known: 'Morpho raised $175M', fetchImpl });
+  assert.deepEqual(kept, [{ text: 'Withholding can reach 30% for 10000 holders', url: 'https://irs.example/a' }, { text: 'The round was 175 million', url: '' }]);
+  assert.equal(parseBrief('no json here'), null);
+  assert.equal(parseBrief('{"what":""}'), null);
+});
+
+test('nothing for the reader: no draft, one line with "write anyway", the pick is withdrawn until then', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF({ skip: true, why_skip: 'only a procedure' }) });
+  const { cid, c } = await rewrite(h);
+  assert.equal(h.prompts.length, 0, 'no post is written');
+  assert.equal(c.status, 'carded');
+  assert.equal(h.channel.state.feedback.length, 0);
+  assert.match(tail(h).body, /I suggest skipping this one: only a procedure/);
+  assert.equal(tail(h).extra.reply_markup.inline_keyboard[0][0].callback_data, `ch:force:${cid}`);
+  await press(h, `ch:force:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.briefs.length, 1);
+  assert.deepEqual(h.channel.state.feedback.map((f) => f.v), ['pick']);
+});
+
+test('"unclear" rewrites from scratch without the old text; cancel withdraws the pick', async () => {
+  let n = 0;
+  const h = harness({ feed: [post()], brief: BRIEF(), draft: () => `<p>variant${++n} ${SRC}</p>` });
+  const { cid, c } = await rewrite(h);
+  await h.channel.webAction(cid, 'rw', { instruction: "I don't understand what is this about" });
+  for (let i = 0; i < 600 && c.draft.n < 2; i++) await new Promise((r) => setTimeout(r, 25));   // the edit runs on after the answer
+  assert.equal(h.briefs.length, 2);
+  assert.doesNotMatch(h.briefs[1], /don't understand/, 'the note of the owner never reaches the searching call');
+  assert.match(h.prompts.at(-1), /<owner_note>/);
+  assert.doesNotMatch(h.prompts.at(-1), /variant1|<current_draft>/);
+  assert.equal(c.draft.n, 2);
+  assert.equal(h.channel.state.feedback.length, 0);
+  await press(h, `ch:cx:${cid}`);
+  assert.equal(h.channel.state.feedback.length, 0);
+  assert.equal(isUnclearNote('make it shorter'), false);
+  assert.equal(isUnclearNote(`unclear ${'x'.repeat(400)}`), false, 'a long note is a replacement text');
+  const plain = harness({ feed: [post()], brief: BRIEF() });
+  const other = await rewrite(plain);
+  assert.equal(plain.channel.state.feedback.length, 1);
+  await press(plain, `ch:cx:${other.cid}`);
+  assert.equal(plain.channel.state.feedback.length, 0);
+});
+
+// ---- worked example, cases and the outside reader ----
+const { arithmetic, backedCalc, strayFigures, readerComplaints, documentNames } = await import('../src/channel/brief.mjs');
+const CALC = (result = 0.28) => ({ assume: [10, 0.04], lines: [{ label: 'full reward', expr: '10*0.04', result: 0.4, unit: 'ETH' }, { label: 'after withholding', expr: '0.4*(1-0.30)', result, unit: 'ETH' }] });
+
+test('the arithmetic of the example is recomputed and its rates must come from the material', () => {
+  assert.equal(arithmetic('(2+3)*4/10'), 2);
+  for (const bad of ['process.exit(1)', '2**3', '1+', '(1', '']) assert.ok(Number.isNaN(arithmetic(bad)), bad);
+  const parsed = (calc) => parseBrief(JSON.stringify(BRIEF({ calc }))).calc;
+  assert.equal(parsed(CALC(0.25)), null, 'a wrong sum drops the example');
+  assert.equal(backedCalc(parsed(CALC()), 'nothing about any rate'), null, 'the 30% is nowhere');
+  assert.equal(backedCalc(parsed(CALC()), 'withholding of 30% applies').lines.length, 2);
+});
+
+test('figures from nowhere and document names are noticed, decimal commas count as figures', () => {
+  assert.deepEqual(strayFigures('0,21 ETH from 10 ETH, $1 470, 2 cases, 3% and $5', '10 0.21 1,470'), ['3', '5']);
+  assert.deepEqual(documentNames('ask about Notice 2027-4 today'), ['Notice 2027-4']);
+  assert.deepEqual(documentNames('a notice to all users'), []);
+  assert.deepEqual(readerComplaints('{"gets":"nothing changes","unclear":[],"useless":[],"wrong":""}'), []);
+  assert.deepEqual(readerComplaints('broken'), []);
+  assert.deepEqual(readerComplaints('{"gets":"x","unclear":["#tag"],"useless":["#tag"]}'), []);
+});
+
+test('the cases and the example reach the writer; what the reader did not understand goes back once', async () => {
+  let n = 0;
+  const h = harness({
+    feed: [post({ text: NEWS('Withholding of 30% is lifted.') })],
+    brief: BRIEF({ calc: CALC(), cases: [{ who: 'holds only bitcoin', effect: 'for you nothing' }] }),
+    draft: () => (++n === 1 ? `<p>IRS ${SRC} Notice 2027-4</p>` : `<p>US tax office ${SRC} so</p>`),
+    reader: '{"gets":"","unclear":["IRS"],"useless":[],"wrong":""}',
+  });
+  const { c } = await rewrite(h);
+  assert.match(h.prompts[0], /- holds only bitcoin: for you nothing/);
+  assert.match(h.prompts[0], /0\.4\*\(1-0\.30\) = 0\.28 ETH/);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.prompts.length, 2);
+  assert.match(h.prompts[1], /did not understand these words[^\n]*IRS/);
+  assert.match(h.prompts[1], /remove from the text: Notice 2027-4/);
+  assert.match(c.draft.body, /US tax office/);
+});
+
+test('what survives the correction is found by code and listed under the preview, with no third model call', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF(), draft: () => `<p>Custody ${SRC} news</p>`, reader: '{"gets":"nothing changes","unclear":["Custody"],"useless":[],"wrong":""}' });
+  const { c } = await rewrite(h);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.prompts.length, 2);
+  assert.deepEqual(c.doubts, ['Custody']);
+  assert.match(tail(h).body, /Check before publishing, still in the text: Custody/);
+});
+
+test('an input and a result next to each other are not read as one number', async () => {
+  const calc = { assume: [12], lines: [{ label: 'a year', expr: '20*12', result: 240, unit: 'USD' }] };
+  const h = harness({ feed: [post({ text: NEWS('A plan costs $20 a month.') })], brief: BRIEF({ calc }), draft: () => `<p>A year is $240 ${SRC}</p>`, reader: '{"gets":"240 a year","unclear":[],"useless":[],"wrong":""}' });
+  const { c } = await rewrite(h);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(c.doubts, undefined);
+});
+
+test('news only for exchange customers or one foreign country is not for this reader', async () => {
+  const { ratingParts } = await import('../src/channel/relevance.mjs');
+  assert.match(ratingParts({ items: [] }).system, /only customers of custodial exchanges, or only tax residents/);
+  const h = harness({ feed: [post()], brief: BRIEF({ skip: true, why_skip: 'exchange customers only' }) });
+  const { cid, c } = await rewrite(h);
+  assert.match(h.briefs[0], /only tax residents of one particular foreign country/);
+  await press(h, `ch:force:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.match(h.prompts.at(-1), /this changes nothing: say so honestly/);
+  assert.match(h.prompts.at(-1), /PRIVACY \(absolute\)/);
+});
+
+// ---- links to earlier posts ----
+const relatedIn = async (news, old) => {
+  const h = harness({ feed: [post({ text: news, links: [] })] });
+  await started(h);
+  await h.channel.poll();
+  h.channel.state.published.push({ at: h.clock, url: 'https://t.me/demo_channel/1478', preview: old, fp: fingerprint(old, []) });   // published after the card
+  await press(h, `ch:tr:${cidOf(lastCard(h))}`);
+  return h.prompts[0].includes('https://t.me/demo_channel/1478');
+};
+
+test('an earlier post is offered only when both are about the same named thing', async () => {
+  const multisig = 'How to protect a service from hacks: keep the main funds on a multisig wallet with five devices, and automatic payouts behind a smart contract that blocks sudden withdrawals.';
+  const memecoins = 'TON memecoins crash 80-90%: a smart contract bot drained funds through sudden withdrawals, the main devices of the service were hacked.';
+  assert.equal(await relatedIn(multisig, memecoins), false, 'shared words are not a shared subject');
+  assert.equal(await relatedIn(NEWS(), '<h1>Quantum protection</h1><p>Morpho and Paradigm are mentioned for the open credit network of lenders</p>'), false, 'a mention in passing is not the subject');
+  assert.equal(await relatedIn(NEWS(), 'Morpho announced that its lenders get an open credit network with Paradigm'), true);
+});
+
+// ---- the cover button ----
+const { loadCoverSettings, scenePrompt, parseScene, finishCover, COVER_MODEL, COVER_EFFORT } = await import('../src/channel/cover.mjs');
+const { mkdirSync, readdirSync } = await import('node:fs');
+const { codexImageRunner } = await import('../src/channel/rewriter.mjs');
+const setUp = (dir) => {
+  writeFileSync(join(dir, 'style.md'), 'RULES: dark studio');
+  writeFileSync(join(dir, 'ref.jpg'), 'ref');
+  writeFileSync(join(dir, 'facts.md'), 'PRIVATE HOLDINGS');
+  writeFileSync(join(dir, 'cover.json'), JSON.stringify({ style: join(dir, 'style.md'), reference: join(dir, 'ref.jpg'), signature: '@demo_channel' }));
+};
+const painter = ({ fail, empty } = {}) => {
+  const asked = [];
+  const draw = async (prompt, reference) => {
+    asked.push({ prompt, reference });
+    if (fail) throw Object.assign(new Error('boom'), { code: fail });
+    const folder = mkdtempSync(join(tmpdir(), 'drawn-'));
+    if (!empty) writeFileSync(join(folder, 'a.png'), 'png');
+    return folder;
+  };
+  return { draw, asked, finishCover: async () => Buffer.from([0xff, 0xd8, 0xff, 1]) };
+};
+
+test('cover: one request per press, only the rules, the scene and the reference; remove and publish', async () => {
+  const p = painter();
+  const h = harness({ coverDir: setUp, ...p, feed: [post({ has_media: true, photo: true })], draft: () => `<p>Staked 10 ETH worth $31 000 ${SRC}</p>`, postChannel: '@demo_channel' });
+  const { cid, c } = await rewrite(h);
+  const keys = () => h.rich.at(-1).reply_markup.inline_keyboard.flat().map((b) => b.callback_data.split(':')[1]);
+  assert.equal(h.rich.at(-1).cover, undefined, 'no picture without a press, not even the source photo');
+  assert.ok(keys().includes('cv') && !keys().includes('cvx'));
+  assert.equal(p.asked.length, 0);
+  await press(h, `ch:cv:${cid}`);
+  assert.equal(p.asked.length, 1);
+  assert.match(p.asked[0].prompt, /RULES: dark studio[\s\S]*checks one of the ropes/);
+  assert.doesNotMatch(p.asked[0].prompt, /PRIVATE|31 000|Staked|Morpho/);
+  assert.doesNotMatch(h.scenes[0], /31|10 ETH|PRIVATE/);
+  assert.equal(c.cover, true);
+  assert.ok(h.rich.at(-1).cover, 'the preview carries the cover');
+  assert.ok(keys().includes('cvx'));
+  await press(h, `ch:cv:${cid}`);
+  assert.equal(p.asked.length, 2);
+  assert.match(h.scenes[1], /The last covers[\s\S]*ropes/);
+  await press(h, `ch:cvx:${cid}`);
+  assert.equal(c.cover, undefined);
+  assert.equal(h.rich.at(-1).cover, undefined);
+});
+
+test('cover: a failure leaves the draft as it was and says why', async () => {
+  for (const [options, why] of [[{ empty: true }, /no picture came out/], [{ fail: 'auth' }, /sign-in failed/]]) {
+    const p = painter(options);
+    const h = harness({ coverDir: setUp, ...p, feed: [post()] });
+    const { cid, c } = await rewrite(h);
+    const before = c.draft.body, previews = h.rich.length;
+    await press(h, `ch:cv:${cid}`);
+    assert.equal(p.asked.length, 1);
+    assert.deepEqual([c.status, c.draft.body, c.cover, h.rich.length], ['draft', before, undefined, previews]);
+    assert.match(tail(h).body, why);
+    assert.match(tail(h).body, /The draft is unchanged/);
+  }
+});
+
+test('cover: a scheduled post hands the drawn picture to the userbot; without settings there is no button', async () => {
+  const h = harness({ coverDir: setUp, ...painter(), feed: [post({ has_media: true, photo: true })] });
+  const { cid } = await rewrite(h);
+  h.channel.state.target = { id: 99, hash: '999', username: 'demo_channel', title: 'My Channel' };
+  await press(h, `ch:cv:${cid}`);
+  await press(h, `ch:sch:${cid}:2`);
+  const sent = h.calls.find((x) => x.tool === 'tg_publish');
+  assert.equal(sent.args.cover, Buffer.from([0xff, 0xd8, 0xff, 1]).toString('base64'));
+  assert.equal(sent.args.media_from, undefined);
+  const plain = harness({ feed: [post()], ...painter() });
+  await rewrite(plain);
+  assert.doesNotMatch(JSON.stringify(plain.rich.at(-1).reply_markup), /ch:cv:/);
+  assert.equal(loadCoverSettings(plain.dir), null);
+});
+
+test('cover: codex is called with the named model and low effort, one reference, and its own folder is answered', async () => {
+  let call;
+  const launch = (bin, args) => {
+    call = args;
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stdin = new PassThrough(); child.kill = () => {};
+    setImmediate(() => { child.stdout.write('{"type":"thread.started","thread_id":"abcd1234-x"}\n{"type":"turn.completed"}\n'); child.emit('close', 0); });
+    return child;
+  };
+  const folder = await codexImageRunner({ bin: 'codex', env: () => ({ HOME: '/h' }), model: COVER_MODEL, effort: COVER_EFFORT, launch })('draw', '/ref.jpg');
+  assert.equal(folder, '/h/.codex/generated_images/abcd1234-x');
+  assert.equal(call[call.indexOf('--model') + 1], 'gpt-6.2-sol');
+  assert.ok(call.includes('model_reasoning_effort="low"'));
+  assert.deepEqual(call.slice(call.indexOf('--image'), call.indexOf('--image') + 3), ['--image', '/ref.jpg', '--json']);
+  assert.equal(parseScene('"The mascot lifts 3 coins, $500"\nmore'), 'The mascot lifts coins,');
+  assert.match(scenePrompt('x', []), /one English sentence/);
 });

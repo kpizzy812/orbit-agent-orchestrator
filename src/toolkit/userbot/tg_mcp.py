@@ -92,6 +92,7 @@ if PUBLISH_ALLOW:
     TOOLS.append(("tg_publish", "WRITE: post a Rich Message (Rich HTML: h1-h3, p, ul/ol, table, blockquote, details, hr, footer) to ONE channel from TG_PUBLISH_CHATS (nothing else). Optional schedule_ts = unix time for a delayed post.",
                   {"chat": S("channel @username or numeric id"), "hash": S("access hash from tg_folders, optional"), "html": S("Rich HTML of the post"),
                    "schedule_ts": I("unix seconds, optional"),
+                   "cover": S("base64 of the cover picture (jpeg or png), optional; wins over media_from"),
                    "media_from": MEDIA_FROM}, ["chat", "html"]))
 
 
@@ -255,6 +256,16 @@ def _message_id(result):
     raise RuntimeError("Telegram accepted the post but returned no message id.")
 
 
+def _own_cover(value):
+    import base64
+    if not value:
+        return None
+    data = base64.b64decode(value, validate=True)
+    if len(data) > 10 * 1024 * 1024 or not (data.startswith(b"\xff\xd8\xff") or data.startswith(b"\x89PNG")):
+        raise RuntimeError("The cover is not a jpeg or png picture.")
+    return data
+
+
 async def publish(c, acct, a):
     import io
     import os as _os
@@ -273,7 +284,7 @@ async def publish(c, acct, a):
         raise RuntimeError("Post text is empty or far too long.")
     when = datetime.fromtimestamp(int(a["schedule_ts"]), timezone.utc) if a.get("schedule_ts") else None
     files = []
-    data = await _source_photo(c, acct, a.get("media_from"))
+    data = _own_cover(a.get("cover")) or await _source_photo(c, acct, a.get("media_from"))
     if data:
         up = await call(acct, lambda: c.upload_file(io.BytesIO(data), file_name="cover.jpg"))
         media = await call(acct, lambda: c(functions.messages.UploadMediaRequest(peer=entity, media=types.InputMediaUploadedPhoto(file=up))))

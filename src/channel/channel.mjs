@@ -7,7 +7,7 @@ import { actionsFor, feedList, feedPost } from './feed.mjs';
 import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { findPrimarySource } from './primary.mjs';
-import { briefPrompt, isUnclearNote, parseBrief, verifyFacts } from './brief.mjs';
+import { backedCalc, briefPrompt, documentNames, isUnclearNote, parseBrief, readerComplaints, readerPrompt, strayFigures, verifyFacts } from './brief.mjs';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
 import { formatReset } from '../bot/quota-pause.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
@@ -617,12 +617,33 @@ export function createChannel({
       if (!brief) return null;
       const known = `${source.text}\n${sourcePage}`;
       brief.facts = await verifyFacts(brief.facts, { known, knownUrls: [source.url, ...(c.links || [])], fetchImpl });
+      brief.calc = backedCalc(brief.calc, [known, ...brief.facts.map((f) => f.text)].join('\n'));
       c.brief = brief;
       return brief;
     } catch (error) {
       log({ event: 'channel_brief_failed', error: String(error.message || error).slice(0, 120) });
       return null;
     }
+  }
+
+  // A new post is read once by an outsider and checked for figures from nowhere; what fails goes back to the writer once.
+  async function readerPass(body, { prompt, improve, known, accept }) {
+    const faults = async (text) => {
+      const shown = plainText(text.replace(/<\/(p|h1|h2|h3|li|tr)>/g, '\n'));
+      const list = [];
+      const docs = documentNames(shown);
+      if (docs.length) list.push(`Official document names stay only inside the link address, remove from the text: ${docs.join(', ')}`);
+      const stray = strayFigures(shown, known);
+      if (stray.length) list.push(`These figures are in neither the source, the checked facts nor the worked example, drop or correct them: ${stray.join(', ')}`);
+      try {
+        list.push(...readerComplaints(await (runScore || run)(readerPrompt(shown), { ownerAsked: true })));
+      } catch (error) { log({ event: 'channel_reader_failed', error: String(error.message || error).slice(0, 120) }); }
+      return list;
+    };
+    const found = await faults(body);
+    if (!found.length) return body;
+    const better = await improve(`${prompt}\n\nYour previous answer:\n<current_draft>\n${body}\n</current_draft>\nAn outside reader checked it. Fix exactly this, keep the rest, and return the whole post:\n- ${found.join('\n- ')}`);
+    return better && accept(better) ? better : body;
   }
 
   async function generate(c, { instruction } = {}) {
@@ -678,6 +699,11 @@ export function createChannel({
       if (again) body = again;
     }
     if (!body) throw new Error(t('The model returned an empty post.'));
+    if (brief && !editing) {
+      const known = [c.text, c.note, facts, ownerNote, c.date, ...series.map((x) => plainText(x.preview)), ...brief.facts.map((f) => f.text),
+        ...(brief.calc ? [brief.calc.assume.join(' '), brief.calc.assume.map((n) => n * 100).join(' '), ...brief.calc.lines.map((x) => `${x.expr} ${x.result}`)] : [])].join('\n');
+      body = await readerPass(body, { prompt, improve, known, accept: (text) => sourced(text) || !sourced(body) });
+    }
     // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
     const budget = (!instruction || unclear) && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
     if (budget && visibleLength(body) > budget * 1.2) {

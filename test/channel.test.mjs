@@ -31,9 +31,9 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '' } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '', reader = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [];
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [], reads = [];
   const briefed = (prompt) => { briefs.push(prompt); return typeof brief === 'function' ? brief(prompt) : typeof brief === 'string' ? brief : JSON.stringify(brief); };
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
@@ -70,6 +70,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
     alertGapMs, ...(findRun ? { findRun: async (p) => (p.startsWith('BRIEF') ? briefed(p) : findRun(p)) } : {}),
     run: async (prompt) => {
       if (prompt.startsWith('BRIEF')) return briefed(prompt);
+      if (prompt.startsWith('READER')) { reads.push(prompt); return typeof reader === 'function' ? reader(prompt) : reader; }
       if (prompt.startsWith('RELEVANCE_RATING')) {
         ratings.push(prompt);
         const rows = [...prompt.matchAll(/^\[(\d+)\] \([^)]*\) (.*)$/gm)].map((m) => ({ n: Number(m[1]), ...rate(m[2], Number(m[1])) }));
@@ -80,7 +81,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
       sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, gw, ratings, briefs, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, ratings, briefs, reads, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
@@ -880,7 +881,7 @@ test('the prompt writes for a broad audience: no technical padding from the link
   assert.match(prompt, /Do NOT carry its technical details/);
   assert.doesNotMatch(prompt, /Take advice, settings and details from it/, 'the linked page is not a quarry for details');
   assert.match(prompt, new RegExp(`Length: about ${lengthBudget(src.text)} visible characters`));
-  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 700);
+  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 900);
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src, ownerNote: 'a long analysis please' }), /Length: about/, 'an owner note may ask for more');
 });
 
@@ -1314,4 +1315,43 @@ test('"unclear" rewrites from scratch without the old text; cancel withdraws the
   assert.equal(plain.channel.state.feedback.length, 1);
   await press(plain, `ch:cx:${other.cid}`);
   assert.equal(plain.channel.state.feedback.length, 0);
+});
+
+// ---- worked example, cases and the outside reader ----
+const { arithmetic, backedCalc, strayFigures, readerComplaints, documentNames } = await import('../src/channel/brief.mjs');
+const CALC = (result = 0.28) => ({ assume: [10, 0.04], lines: [{ label: 'full reward', expr: '10*0.04', result: 0.4, unit: 'ETH' }, { label: 'after withholding', expr: '0.4*(1-0.30)', result, unit: 'ETH' }] });
+
+test('the arithmetic of the example is recomputed and its rates must come from the material', () => {
+  assert.equal(arithmetic('(2+3)*4/10'), 2);
+  for (const bad of ['process.exit(1)', '2**3', '1+', '(1', '']) assert.ok(Number.isNaN(arithmetic(bad)), bad);
+  const parsed = (calc) => parseBrief(JSON.stringify(BRIEF({ calc }))).calc;
+  assert.equal(parsed(CALC(0.25)), null, 'a wrong sum drops the example');
+  assert.equal(backedCalc(parsed(CALC()), 'nothing about any rate'), null, 'the 30% is nowhere');
+  assert.equal(backedCalc(parsed(CALC()), 'withholding of 30% applies').lines.length, 2);
+});
+
+test('figures from nowhere and document names are noticed, decimal commas count as figures', () => {
+  assert.deepEqual(strayFigures('0,21 ETH from 10 ETH, $1 470, 2 cases, 3% and $5', '10 0.21 1,470'), ['3', '5']);
+  assert.deepEqual(documentNames('ask about Notice 2027-4 today'), ['Notice 2027-4']);
+  assert.deepEqual(documentNames('a notice to all users'), []);
+  assert.deepEqual(readerComplaints('{"gets":"nothing changes","unclear":[],"useless":[],"wrong":""}'), []);
+  assert.deepEqual(readerComplaints('broken'), []);
+});
+
+test('the cases and the example reach the writer; what the reader did not understand goes back once', async () => {
+  let n = 0;
+  const h = harness({
+    feed: [post({ text: NEWS('Withholding of 30% is lifted.') })],
+    brief: BRIEF({ calc: CALC(), cases: [{ who: 'holds only bitcoin', effect: 'for you nothing' }] }),
+    draft: () => (++n === 1 ? `<p>IRS ${SRC} Notice 2027-4</p>` : `<p>US tax office ${SRC} so</p>`),
+    reader: '{"gets":"","unclear":["IRS"],"useless":[],"wrong":""}',
+  });
+  const { c } = await rewrite(h);
+  assert.match(h.prompts[0], /- holds only bitcoin: for you nothing/);
+  assert.match(h.prompts[0], /0\.4\*\(1-0\.30\) = 0\.28 ETH/);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.prompts.length, 2);
+  assert.match(h.prompts[1], /did not understand these words[^\n]*IRS/);
+  assert.match(h.prompts[1], /remove from the text: Notice 2027-4/);
+  assert.match(c.draft.body, /US tax office/);
 });

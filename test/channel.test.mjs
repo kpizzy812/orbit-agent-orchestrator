@@ -31,9 +31,10 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '', reader = '' } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '', reader = '', draw, finishCover, coverDir, scene = 'The mascot checks one of the ropes holding a glass floor' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [], reads = [];
+  if (coverDir) coverDir(dir);
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [], reads = [], scenes = [];
   const briefed = (prompt) => { briefs.push(prompt); return typeof brief === 'function' ? brief(prompt) : typeof brief === 'string' ? brief : JSON.stringify(brief); };
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
@@ -67,9 +68,10 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    alertGapMs, ...(findRun ? { findRun: async (p) => (p.startsWith('BRIEF') ? briefed(p) : findRun(p)) } : {}),
+    alertGapMs, ...(draw ? { draw, finishCover } : {}), ...(findRun ? { findRun: async (p) => (p.startsWith('BRIEF') ? briefed(p) : findRun(p)) } : {}),
     run: async (prompt) => {
       if (prompt.startsWith('BRIEF')) return briefed(prompt);
+      if (prompt.startsWith('COVER_SCENE')) { scenes.push(prompt); return scene; }
       if (prompt.startsWith('READER')) { reads.push(prompt); return typeof reader === 'function' ? reader(prompt) : reader; }
       if (prompt.startsWith('RELEVANCE_RATING')) {
         ratings.push(prompt);
@@ -81,7 +83,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
       sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, gw, ratings, briefs, reads, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, ratings, briefs, reads, scenes, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
@@ -1384,4 +1386,114 @@ test('news only for exchange customers or one foreign country is not for this re
   assert.equal(c.status, 'draft');
   assert.match(h.prompts.at(-1), /this changes nothing: say so honestly/);
   assert.match(h.prompts.at(-1), /PRIVACY \(absolute\)/);
+});
+
+// ---- links to earlier posts ----
+const relatedIn = async (news, old) => {
+  const h = harness({ feed: [post({ text: news, links: [] })] });
+  await started(h);
+  await h.channel.poll();
+  h.channel.state.published.push({ at: h.clock, url: 'https://t.me/demo_channel/1478', preview: old, fp: fingerprint(old, []) });   // published after the card
+  await press(h, `ch:tr:${cidOf(lastCard(h))}`);
+  return h.prompts[0].includes('https://t.me/demo_channel/1478');
+};
+
+test('an earlier post is offered only when both are about the same named thing', async () => {
+  const multisig = 'How to protect a service from hacks: keep the main funds on a multisig wallet with five devices, and automatic payouts behind a smart contract that blocks sudden withdrawals.';
+  const memecoins = 'TON memecoins crash 80-90%: a smart contract bot drained funds through sudden withdrawals, the main devices of the service were hacked.';
+  assert.equal(await relatedIn(multisig, memecoins), false, 'shared words are not a shared subject');
+  assert.equal(await relatedIn(NEWS(), '<h1>Quantum protection</h1><p>Morpho and Paradigm are mentioned for the open credit network of lenders</p>'), false, 'a mention in passing is not the subject');
+  assert.equal(await relatedIn(NEWS(), 'Morpho announced that its lenders get an open credit network with Paradigm'), true);
+});
+
+// ---- the cover button ----
+const { loadCoverSettings, scenePrompt, parseScene, finishCover, COVER_MODEL, COVER_EFFORT } = await import('../src/channel/cover.mjs');
+const { mkdirSync, readdirSync } = await import('node:fs');
+const { codexImageRunner } = await import('../src/channel/rewriter.mjs');
+const setUp = (dir) => {
+  writeFileSync(join(dir, 'style.md'), 'RULES: dark studio');
+  writeFileSync(join(dir, 'ref.jpg'), 'ref');
+  writeFileSync(join(dir, 'facts.md'), 'PRIVATE HOLDINGS');
+  writeFileSync(join(dir, 'cover.json'), JSON.stringify({ style: join(dir, 'style.md'), reference: join(dir, 'ref.jpg'), signature: '@demo_channel' }));
+};
+const painter = ({ fail, empty } = {}) => {
+  const asked = [];
+  const draw = async (prompt, reference) => {
+    asked.push({ prompt, reference });
+    if (fail) throw Object.assign(new Error('boom'), { code: fail });
+    const folder = mkdtempSync(join(tmpdir(), 'drawn-'));
+    if (!empty) writeFileSync(join(folder, 'a.png'), 'png');
+    return folder;
+  };
+  return { draw, asked, finishCover: async () => Buffer.from([0xff, 0xd8, 0xff, 1]) };
+};
+
+test('cover: one request per press, only the rules, the scene and the reference; remove and publish', async () => {
+  const p = painter();
+  const h = harness({ coverDir: setUp, ...p, feed: [post({ has_media: true, photo: true })], draft: () => `<p>Staked 10 ETH worth $31 000 ${SRC}</p>`, postChannel: '@demo_channel' });
+  const { cid, c } = await rewrite(h);
+  const keys = () => h.rich.at(-1).reply_markup.inline_keyboard.flat().map((b) => b.callback_data.split(':')[1]);
+  assert.equal(h.rich.at(-1).cover, undefined, 'no picture without a press, not even the source photo');
+  assert.ok(keys().includes('cv') && !keys().includes('cvx'));
+  assert.equal(p.asked.length, 0);
+  await press(h, `ch:cv:${cid}`);
+  assert.equal(p.asked.length, 1);
+  assert.match(p.asked[0].prompt, /RULES: dark studio[\s\S]*checks one of the ropes/);
+  assert.doesNotMatch(p.asked[0].prompt, /PRIVATE|31 000|Staked|Morpho/);
+  assert.doesNotMatch(h.scenes[0], /31|10 ETH|PRIVATE/);
+  assert.equal(c.cover, true);
+  assert.ok(h.rich.at(-1).cover, 'the preview carries the cover');
+  assert.ok(keys().includes('cvx'));
+  await press(h, `ch:cv:${cid}`);
+  assert.equal(p.asked.length, 2);
+  assert.match(h.scenes[1], /The last covers[\s\S]*ropes/);
+  await press(h, `ch:cvx:${cid}`);
+  assert.equal(c.cover, undefined);
+  assert.equal(h.rich.at(-1).cover, undefined);
+});
+
+test('cover: a failure leaves the draft as it was and says why', async () => {
+  for (const [options, why] of [[{ empty: true }, /no picture came out/], [{ fail: 'auth' }, /sign-in failed/]]) {
+    const p = painter(options);
+    const h = harness({ coverDir: setUp, ...p, feed: [post()] });
+    const { cid, c } = await rewrite(h);
+    const before = c.draft.body, previews = h.rich.length;
+    await press(h, `ch:cv:${cid}`);
+    assert.equal(p.asked.length, 1);
+    assert.deepEqual([c.status, c.draft.body, c.cover, h.rich.length], ['draft', before, undefined, previews]);
+    assert.match(tail(h).body, why);
+    assert.match(tail(h).body, /The draft is unchanged/);
+  }
+});
+
+test('cover: a scheduled post hands the drawn picture to the userbot; without settings there is no button', async () => {
+  const h = harness({ coverDir: setUp, ...painter(), feed: [post({ has_media: true, photo: true })] });
+  const { cid } = await rewrite(h);
+  h.channel.state.target = { id: 99, hash: '999', username: 'demo_channel', title: 'My Channel' };
+  await press(h, `ch:cv:${cid}`);
+  await press(h, `ch:sch:${cid}:2`);
+  const sent = h.calls.find((x) => x.tool === 'tg_publish');
+  assert.equal(sent.args.cover, Buffer.from([0xff, 0xd8, 0xff, 1]).toString('base64'));
+  assert.equal(sent.args.media_from, undefined);
+  const plain = harness({ feed: [post()], ...painter() });
+  await rewrite(plain);
+  assert.doesNotMatch(JSON.stringify(plain.rich.at(-1).reply_markup), /ch:cv:/);
+  assert.equal(loadCoverSettings(plain.dir), null);
+});
+
+test('cover: codex is called with the named model and low effort, one reference, and its own folder is answered', async () => {
+  let call;
+  const launch = (bin, args) => {
+    call = args;
+    const child = new EventEmitter(); child.stdout = new PassThrough(); child.stdin = new PassThrough(); child.kill = () => {};
+    setImmediate(() => { child.stdout.write('{"type":"thread.started","thread_id":"abcd1234-x"}\n{"type":"turn.completed"}\n'); child.emit('close', 0); });
+    return child;
+  };
+  const folder = await codexImageRunner({ bin: 'codex', env: () => ({ HOME: '/h' }), model: COVER_MODEL, effort: COVER_EFFORT, launch })('draw', '/ref.jpg');
+  assert.equal(folder, '/h/.codex/generated_images/abcd1234-x');
+  assert.equal(call[call.indexOf('--model') + 1], 'gpt-6.2-sol');
+  assert.ok(call.includes('model_reasoning_effort="low"'));
+  assert.deepEqual(call.slice(call.indexOf('--image'), call.indexOf('--image') + 3), ['--image', '/ref.jpg', '--json']);
+  assert.equal(parseScene('"The mascot lifts 3 coins, $500"\nmore'), 'The mascot lifts coins,');
+  assert.match(scenePrompt('x', []), /one English sentence/);
 });

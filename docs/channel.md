@@ -48,6 +48,16 @@ source channels ──► card (summary + link to the original post) ──► [
 
 Cards show the first sentences of the source and the link `t.me/<channel>/<post>`; *Full text* sends the whole source post.
 
+## Cover (optional)
+
+Put `<data>/channel/cover.json` (your private files stay outside the repository):
+
+```json
+{"style": "/path/STYLE.md", "reference": "/path/mascot.jpg", "font": "/path/font.ttf", "signature": "@your_channel"}
+```
+
+A draft then gets **🎨 Cover**. One press: the cheap model turns the post (figures removed) into one sentence of action, one request to Codex `gpt-6.2-sol` (effort low) draws it with the reference picture, the signature is put on top by headless Chromium (`browser` in the file or `CHROMIUM_BIN`, else the Playwright or system one) and ffmpeg drops the metadata. The request carries the rules, the scene and the reference only. *Another cover* and *Remove cover* stay under the preview; without a press the post goes out without a picture, and photos of source posts are no longer used. With no `cover.json` the source photo is carried over as before.
+
 ## Voice (persona) and your own examples
 
 The style comes from **your own posts**, not from a fixed template. Send `/channel examples` (or **🎭 Voice**), press **➕ Add my posts**, then forward your posts to the bot or paste their text, one message per post (links and formatting are kept; duplicates and tiny texts are refused). Press **✅ Done** when finished. While collecting is open, forwarded messages are taken as examples instead of going to an agent. `/channel example <text>` adds one directly, **🗑 Clear examples** empties the list. Up to 40 examples are kept, the newest 16 000 characters go into every rewrite.

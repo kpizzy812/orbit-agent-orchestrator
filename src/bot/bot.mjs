@@ -2096,6 +2096,7 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   run: channelRuns?.run, runScore: channelRuns?.score,
   // A post without a primary source: one more model call whose only tool is web search (Claude accounts only).
   findRun: channelRuns?.find || null, tz: QUOTA_TZ,
+  draw: channelRuns?.draw || null,
   createTopic: async (chatId, name) => (await tg('createForumTopic', { chat_id: chatId, name })).message_thread_id,
   orchestraChat: () => state.orchestra?.chatId || null,
   log: (entry) => console.error(JSON.stringify(entry)),

@@ -9,6 +9,7 @@ import { fetchSourcePage } from './sourcepage.mjs';
 import { findPrimarySource } from './primary.mjs';
 import { backedCalc, briefPrompt, documentNames, isUnclearNote, leftovers, parseBrief, readerComplaints, readerPrompt, readerUnclear, strayFigures, verifyFacts } from './brief.mjs';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
+import { drawCover as paintCover, loadCoverSettings, parseScene, scenePrompt } from './cover.mjs';
 import { formatReset } from '../bot/quota-pause.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, forwardSender, isForwarded } from '../bot/forward-batch.mjs';
@@ -38,6 +39,13 @@ const NOISE_SHOWN = 15;
 const FRESH_MS = 24 * 3_600_000;   // a source post older than this is never turned into a card
 const STALE_CARD_MS = 36 * 3_600_000;
 
+// Names too general to tell what a post is about.
+const COMMON_NAMES = new Set(['btc', 'bitcoin', 'eth', 'ethereum', 'sol', 'solana', 'ton', 'usdt', 'usdc', 'crypto', 'defi', 'web3', 'token', 'wallet', 'smart',
+  'github', 'telegram', 'windows', 'macos', 'linux', 'google', 'openai', 'pdf', 'api', 'app', 'kpeezymoves',
+  'the', 'and', 'how', 'why', 'what', 'when', 'here', 'this', 'that', 'for', 'you', 'new', 'just', 'breaking', 'keep']);
+// A name is written like one: a ticker, a capitalised word or a word with a digit ("$ZEC", "Morpho", "gpt5").
+const namesIn = (text) => new Set((plainText(String(text ?? '')).replace(/https?:\/\/\S+|[#@]\w+/g, ' ').match(/\$[A-Za-z][A-Za-z0-9]+|\b(?=[A-Za-z0-9]*(?:[A-Z]|\d))[A-Za-z][A-Za-z0-9]{2,}/g) || [])
+  .map((w) => w.toLowerCase().replace(/^\$/, '')).filter((w) => !COMMON_NAMES.has(w)));
 const adWords = () => data('channel.ad_words', ['#ad', '#promo', '#sponsored', 'sponsored', 'advertisement', 'promo code']);
 const digestWords = () => data('channel.digest_words', ['today in crypto', 'weekly recap', 'monthly recap', 'news roundup', 'daily digest', 'this week in']);
 const boostWords = () => data('channel.boost_words', ['claude', 'anthropic', 'openai', 'gemini', 'chatgpt', 'agent', 'bitcoin', 'btc', 'ethereum', 'solana',
@@ -60,7 +68,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
-  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null, tz = 'UTC',
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null, draw = null, finishCover = undefined, tz = 'UTC',
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -551,12 +559,19 @@ export function createChannel({
   }
 
   // ---- drafts -------------------------------------------------------------------------------------------------
-  // The author's own earlier posts on the same theme (shared word stems), newest first: the draft may continue that series.
+  // Earlier posts the draft may continue, newest first. Shared words alone join any two crypto posts ("smart contract"),
+  // so the headline of the old post must name what the news is about: a project, a product, a ticker. In doubt: no link.
   function relatedPosts(c) {
     const fp = fingerprint(c.text, []);
-    const mine = new Set(fp.w);
-    return S.published.filter((p) => p.url && p.fp?.w?.filter((w) => mine.has(w)).length >= 3)
-      .sort((a, b) => b.at - a.at).slice(0, 3);
+    const words = new Set(fp.w);
+    const names = namesIn(c.text);
+    return S.published.filter((p) => {
+      if (!p.url || !p.fp?.w) return false;
+      const headline = String(p.preview).split(/<\/h1>|<\/p>|\n/)[0];       // what the old post is about, not what it mentions
+      if (![...namesIn(headline)].some((a) => names.has(a))) return false;
+      const shared = [...namesIn(p.preview)].filter((a) => names.has(a)).length;
+      return shared >= 2 || (shared === 1 && p.fp.w.filter((w) => words.has(w)).length >= 3);
+    }).sort((a, b) => b.at - a.at).slice(0, 3);
   }
   // A post that came without a primary source gets one search (when a search runner is wired). The answer, found or not,
   // is kept with the candidate; a failed search is tried again with the next variant.
@@ -737,17 +752,24 @@ export function createChannel({
       [btn(t('📝 Draft {n} · {len} characters', { n: c.draft.n, len }), `ch:nop:${c.id}`)],
       [btn(c.publishUncertain ? t('⚠️ Publish anyway') : t('✅ Publish'), `ch:pub:${c.id}`)],
       [btn(t('🔁 Another variant'), `ch:alt:${c.id}`), btn(t('✏️ Edit (text)'), `ch:ed:${c.id}`)],
+      ...(coversOn() ? [c.cover ? [btn(t('🎨 Another cover'), `ch:cv:${c.id}`), btn(t('🗑 Remove cover'), `ch:cvx:${c.id}`)] : [btn(t('🎨 Cover'), `ch:cv:${c.id}`)]] : []),
       [btn(t('🕒 In 2 h'), `ch:sch:${c.id}:2`), btn(t('🕒 In 6 h'), `ch:sch:${c.id}:6`), btn(t('Cancel'), `ch:cx:${c.id}`)],
     ] };
   }
 
   const coverFile = (c) => join(dir, 'covers', `${c.id}.jpg`);
+  // With covers set up, a post carries the picture the owner asked for or none: a stranger's photo is never taken.
+  const coversOn = () => (draw ? loadCoverSettings(dir) : null);
+  const drawnFile = (c) => join(dir, 'covers', `${c.id}.gen.jpg`);
+  const drawnCover = (c) => { try { return c.cover ? readFileSync(drawnFile(c)).toString('base64') : ''; } catch { return ''; } };
   const mediaFrom = (c) => {
+    if (c.cover || coversOn()) return null;
     const src = S.sources[c.key];
     if (c.mediaRef) return c.hasPhoto ? c.mediaRef : null;
     return c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
   };
-  async function coverOf(c) {                    // base64 of the source photo, fetched once per candidate
+  async function coverOf(c) {                    // base64: the drawn cover, or the source photo, fetched once per candidate
+    if (c.cover || coversOn()) return drawnCover(c);
     try { if (existsSync(coverFile(c))) return readFileSync(coverFile(c)).toString('base64'); } catch { /* fetch again */ }
     const media = mediaFrom(c);
     if (!media) return '';
@@ -759,9 +781,10 @@ export function createChannel({
       return res.data;
     } catch (error) { log({ event: 'channel_cover_failed', error: String(error.message).slice(0, 160) }); return ''; }
   }
-  const dropCover = (c) => { try { unlinkSync(coverFile(c)); } catch { /* none */ } };
+  const dropCover = (c) => { for (const f of [coverFile(c), drawnFile(c)]) { try { unlinkSync(f); } catch { /* none */ } } delete c.cover; };
   try {                                           // covers of old candidates are not kept
-    for (const f of readdirSync(join(dir, 'covers'))) if (now() - statSync(join(dir, 'covers', f)).mtimeMs > 3 * DAY) unlinkSync(join(dir, 'covers', f));
+    const waiting = new Set(Object.values(S.candidates).filter((c) => c.cover && c.status === 'draft').map((c) => `${c.id}.gen.jpg`));
+    for (const f of readdirSync(join(dir, 'covers'))) if (!waiting.has(f) && now() - statSync(join(dir, 'covers', f)).mtimeMs > 3 * DAY) unlinkSync(join(dir, 'covers', f));
   } catch { /* no covers yet */ }
 
   async function sendPreview(c, to, markup) {
@@ -785,6 +808,37 @@ export function createChannel({
     c.draftMsg = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id };
     store.save();
     await removeMessage(old);                     // the new variant replaces the previous preview
+  }
+
+  // One press, one picture. Whatever fails, the draft and the cover it already had stay as they were.
+  async function makeCover(c, ack) {
+    const settings = coversOn();
+    if (!settings) return ack(t('Covers are not set up'));
+    if (busy.has(c.id)) return ack(t('Already working on it'));
+    busy.add(c.id);
+    await ack(t('🎨 Drawing…'));
+    const at = c.draftMsg || where();
+    const buttons = (markup) => c.draftMsg && tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: markup }).catch(() => {});
+    try {
+      await buttons({ inline_keyboard: [[btn(t('🎨 Drawing…'), `ch:nop:${c.id}`)]] });
+      const scene = parseScene(await (runScore || run)(scenePrompt(c.draft.body, (S.coverScenes || []).slice(-3)), { ownerAsked: true }));
+      if (!scene) throw Object.assign(new Error('no scene'), { code: 'empty' });
+      const picture = await paintCover({ settings, scene, generate: draw, ...(finishCover ? { finish: finishCover } : {}) });
+      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
+      writeFileSync(drawnFile(c), picture, { mode: 0o600 });
+      c.cover = true; c.updatedAt = now();
+      S.coverScenes = [...(S.coverScenes || []), scene].slice(-6);
+      store.save();
+      await showDraft(c);
+    } catch (error) {
+      log({ event: 'channel_cover_draw_failed', code: error.code || '', error: String(error.message || error).slice(0, 160) });
+      const why = {
+        limit: error.until ? t('limit until {reset}', { reset: formatReset(error.until, now(), tz) }) : t('limit reached'),
+        auth: t('sign-in failed'), timeout: t('did not answer in time'), no_image: t('no picture came out'), no_executor: t('No executor could write it right now.'),
+      }[error.code] || t('failed to run');
+      await buttons(draftKeyboard(c));
+      await post(`⚠️ ${escapeHtml(t('Could not draw the cover: {reason}. The draft is unchanged.', { reason: why }))}`, null, at).catch(() => {});
+    } finally { busy.delete(c.id); store.save(); }
   }
 
   async function runDraft(c, { instruction, note } = {}, ack = async () => {}, here) {
@@ -840,6 +894,7 @@ export function createChannel({
       return ack(t('The previous attempt may have gone through. Check the channel, then press again to publish anyway.'));
     }
     if (busy.has(c.id)) return ack(t('Already working on it'));
+    if (c.cover && !drawnCover(c)) return ack(t('The cover file is gone: draw it again or remove it'));
     busy.add(c.id);
     c.status = 'publishing'; store.save();
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
@@ -863,11 +918,14 @@ export function createChannel({
         res = { id: sent.message_id, url: target.username ? `https://t.me/${target.username}/${sent.message_id}` : `https://t.me/c/${target.id}/${sent.message_id}` };
       } else {
         const media = mediaFrom(c);
+        const own = drawnCover(c);
         res = await userbot.call('tg_publish', {
-          ...(media ? { media_from: media } : {}),
-          chat: target.username || String(target.id), hash: target.hash || undefined, html: withCover(html),
+          ...(media ? { media_from: media } : {}), ...(own ? { cover: own } : {}),
+          chat: target.username || String(target.id), hash: target.hash || undefined, html: !own && coversOn() ? html : withCover(html),
           ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
         }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
+        // An older userbot server ignores the picture: the owner must know the post went out bare.
+        if (own && res.cover === false) await post(`⚠️ ${escapeHtml(t('The post went out without the cover: the userbot server did not take it.'))}`, null, c.draftMsg || where()).catch(() => {});
       }
       c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
       if (c.learned === 'retracted') learn(c, 'pick');
@@ -1090,6 +1148,13 @@ export function createChannel({
         case 'alt':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           return runDraft(c, { note: t('🔁 Writing another variant…') }, ack, c.draftMsg || here);
+        case 'cv':
+          if (c.status !== 'draft') return ack(t('This draft is no longer active'));
+          return makeCover(c, ack);
+        case 'cvx':
+          if (c.status !== 'draft' || busy.has(c.id)) return ack(t('This draft is no longer active'));
+          dropCover(c); c.updatedAt = now(); store.save(); await ack(t('Cover removed'));
+          return showDraft(c);
         case 'ed':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           S.pending = { kind: 'edit', cid: c.id, ...(c.draftMsg || here), at: now() }; store.save(); await ack();

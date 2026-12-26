@@ -1,7 +1,11 @@
 // Who runs a channel model call, in order: the ordinary Claude accounts, then Codex and Antigravity. The reserve Claude
 // account comes first only while the owner has switched new tasks to it, and only for a draft he asked for himself:
 // background rating never spends it, and nothing here ever switches it on.
-import { agyTextRunner, claudeTextRunner, codexTextRunner, createFallbackRunner } from './rewriter.mjs';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { CliRunError, agyTextRunner, claudeTextRunner, codexImageRunner, codexTextRunner, createFallbackRunner } from './rewriter.mjs';
+import { COVER_EFFORT, COVER_MODEL } from './cover.mjs';
 import { CODEX_CODE_MODEL } from '../agents/agents.mjs';
 import { quotaHeldUntil, recordQuotaHold } from '../bot/quota-pause.mjs';
 
@@ -45,7 +49,22 @@ export function createChannelExecutors({ env = {}, cwd, pool, state, save = () =
     if (!found.length) log({ event: 'channel_no_cli' });
     return found;
   } });
+  // A cover is one request to one model: no fallback and no second try, the owner presses again if he wants to.
+  async function draw(prompt, reference) {
+    const bin = binary('codex');
+    if (!bin) throw new CliRunError('no_cli');
+    const until = quotaHeldUntil(state, 'codex', now());
+    if (until > now()) throw new CliRunError('limit', { until });
+    const empty = mkdtempSync(join(tmpdir(), 'cover-run-'));
+    try {
+      return await codexImageRunner({ bin, cwd: empty, ...extra, model: COVER_MODEL, effort: COVER_EFFORT, env: () => agentEnv({}, 'codex') })(prompt, reference);
+    } catch (error) {
+      if (error.code === 'limit' && recordQuotaHold(state, 'codex', error.until, now())) save();
+      throw error;
+    } finally { rmSync(empty, { recursive: true, force: true }); }
+  }
   return {
+    draw,
     run: runner((o) => chain({ model: models.claude, timeoutMs: 180_000 }, o.ownerAsked)),
     score: runner((o) => chain({ model: models.score, timeoutMs: 90_000 }, o.ownerAsked)),
     // Web search is the only tool it gets, so only Claude can take it.

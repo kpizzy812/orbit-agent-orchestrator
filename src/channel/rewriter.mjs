@@ -3,6 +3,8 @@
 // An answer is accepted only when the CLI itself says the turn succeeded: exit code 0, a success result and no error
 // event. Anything else (limit, sign-in failure, crash, empty answer, timeout) is a CliRunError, never a text.
 import { spawn } from 'node:child_process';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
 import { detectLimit } from '../bot/limit-queue.mjs';
 
@@ -91,6 +93,24 @@ export function codexTextRunner({ bin, env = () => ({}), model, effort = 'medium
     const detail = failed.map((e) => e.error?.message ?? e.message ?? '').join('\n');
     throw failure({ exitCode: code, stderr: `${stderr}\n${detail}`, said: '' });
   } });
+}
+
+// One image from Codex with a reference picture. Nothing but image generation is wanted from it, so shell, search and
+// helpers are off and it starts in an empty folder. Answers the folder the CLI saved the picture to.
+export function codexImageRunner({ bin, env = () => ({}), model, effort, timeoutMs = 300_000, launch = spawn, cwd = '/tmp' }) {
+  return (prompt, reference) => {
+    const own = typeof env === 'function' ? env() : env;
+    const args = ['exec', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--sandbox', 'read-only',
+      '--disable', 'shell_tool', '--disable', 'multi_agent', '-c', 'web_search="disabled"', '-c', 'approval_policy="never"',
+      '-c', `model_reasoning_effort="${effort}"`, '--model', model, '--image', reference, '--json', '-'];
+    const home = own.CODEX_HOME || join(own.HOME || homedir(), '.codex');
+    return runCli({ bin, args, env: own, cwd, input: prompt, timeoutMs, launch, read: ({ code, events, stderr }) => {
+      const thread = events.find((e) => e.type === 'thread.started')?.thread_id || '';
+      if (code === 0 && /^[\w-]{8,}$/.test(thread) && events.some((e) => e.type === 'turn.completed') && !events.some((e) => e.type === 'turn.failed')) return join(home, 'generated_images', thread);
+      const detail = events.filter((e) => e.type === 'turn.failed' || e.type === 'error').map((e) => e.error?.message ?? e.message ?? '').join('\n');
+      throw failure({ exitCode: code, stderr: `${stderr}\n${detail}`, said: '' });
+    } });
+  };
 }
 
 export function agyTextRunner({ bin, env = () => ({}), model = '', timeoutMs = 180_000, launch = spawn, cwd = '/tmp', maxChars = 20_000 }) {

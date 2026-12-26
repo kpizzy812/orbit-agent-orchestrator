@@ -4,6 +4,9 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+- Channel: an optional **🎨 Cover** button draws the picture of a post by your own rules, with your signature, only when pressed. A link to an earlier post appears only when both are about the same named thing.
+
 ### Changed
 - Channel: every post answers what the news is and what it means for the reader, in plain words with an example. Before writing, the model makes its own notes and may search the web; outside facts are checked against the cited page. When nothing changes for the reader it suggests skipping, with "Write anyway". An edit saying the post is unclear rewrites it from scratch. A cancelled or unclear draft no longer counts as a pick. Money news gets a worked example and one line per kind of reader; a second, cheap model reads the draft and words it did not understand are removed. News only for exchange customers or for one foreign country's taxpayers is filtered out, and what a check still sees is listed under the preview.
 - Channel: a draft preview whose record is no longer stored closes on Publish or Schedule, with an explanation.

@@ -646,7 +646,9 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         dest = { project: args.project, agent: auto ? autoWorker(route, args.project, runFacts(args.project)) : args.agent, id: null };
       } else {
         dest = notice ? leader() : resolve(route, target);
-        requireThat(!chain.includes(target), t('Circular delivery is not allowed.'));
+        requireThat(!chain.includes(target), notice
+          ? t('Not delivered: this task came from the orchestrator, so your final report returns to it automatically. If something is missing, finish now and say in the report what you need.')
+          : t('Circular delivery is not allowed.'));
       }
       if (notice) requireThat(privacy.mayNotify({ leaderAgent: s.agent, project: route.projectKey }), t('Project {project} is private: its worker cannot notify a cloud orchestrator.', { project: route.projectKey }));
       if (!notice) {

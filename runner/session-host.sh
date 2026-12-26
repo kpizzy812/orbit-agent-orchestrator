@@ -56,6 +56,13 @@ state_of() { # <checkout>
   printf 'snapshot=%s\nbranch=%s\n' "$s" "$(git symbolic-ref -q --short HEAD)"
 }
 
+# The bases a task names, as refs/orbit/base/<name> of the session checkout. Fails unless every expected commit is there.
+take_bases() { # <repository> <key> <commits...> (in the checkout)
+  local repo=$1 key=$2 sha; shift 2
+  git fetch -q --no-tags "$repo" "+refs/orbit/named/$key/*:refs/orbit/base/*" || die "cannot read the named bases"
+  for sha in "$@"; do git cat-file -e "$sha^{commit}" 2>/dev/null || die "a named commit did not arrive"; done
+}
+
 # Everything the job started, even what left its process group.
 marked() { grep -lzx "ORBIT_REMOTE_JOB=$1" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3; }
 end_job() { # <pid> <job>
@@ -92,7 +99,13 @@ open) # <project> <key> <job> [keys of removed worktrees...]
   project=$1 key=$2 job=$3; shift 3
   for n in "$project" "$key" "$job" "$@"; do name_ok "$n"; done
   mkdir -p "$root"/{repos,work,run,locks,claude} "$root/run/$job" || die "cannot write to the runner folder"
-  for n in "$@"; do rm -rf -- "${root:?}/work/$n"; done
+  for n in "$@"; do
+    rm -rf -- "${root:?}/work/$n"
+    # And what was sent for it. Only the refs of that session: anything else under refs/ is not ours to remove.
+    for r in "$root"/repos/*.git; do
+      [ -d "$r" ] && git -C "$r" for-each-ref --format='delete %(refname)' "refs/orbit/in/$n" "refs/orbit/named/$n/" | git -C "$r" update-ref --stdin
+    done
+  done
   # Remains of runs whose collection never came. A held lock means the run is still alive.
   find "$root/run" "$root/locks" -mindepth 1 -maxdepth 1 -mtime +2 -printf '%f\n' 2>/dev/null | sort -u | while IFS= read -r n; do
     [ "$n" != "$job" ] && flock -n "$root/locks/$n" true && rm -rf -- "${root:?}/run/$n" "${root:?}/locks/$n"
@@ -102,7 +115,7 @@ open) # <project> <key> <job> [keys of removed worktrees...]
   [ -e "$root/work/$key/.git" ] && state_of "$root/work/$key"
   exit 0 ;;
 
-prepare) # <project> <key> <branch> <snapshot> <author name> <author email>
+prepare) # <project> <key> <branch> <snapshot> <author name> <author email> [commits the task names...]
   project=$1 key=$2 branch=$3 snap=$4
   name_ok "$project"; name_ok "$key"
   repo=$root/repos/$project.git wt=$root/work/$key
@@ -123,7 +136,13 @@ prepare) # <project> <key> <branch> <snapshot> <author name> <author email>
   git update-ref --no-deref HEAD "$snap^" && git read-tree --reset -u "$snap" || die "cannot check out the sent state"
   git for-each-ref --format='delete %(refname)' refs/heads | git update-ref --stdin
   git update-ref "refs/heads/$branch" "$snap^" && git symbolic-ref HEAD "refs/heads/$branch" && git reset -q || die "cannot select the branch"
+  take_bases "$repo" "$key" "${@:7}"
   printf 'cwd=%s\n' "$wt" ;;
+
+bases) # <project> <key> <commits...>: more bases for a session that is running
+  name_ok "$1"; name_ok "$2"
+  cd "$root/work/$2" || die "the session checkout is missing"
+  take_bases "$root/repos/$1.git" "$2" "${@:3}" ;;
 
 run) # <key> <job> <cores> <hours>
   key=$1 job=$2 cores=$3 hours=$4

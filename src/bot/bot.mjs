@@ -2935,6 +2935,7 @@ async function taskWorkspace(task, base, starting, ownsStart) {
         console.log(`Worktree restored: ${dir}`);
       } else {
         const dir = await createTopicWorktree(registeredWorktree(base, task.workdir) || base, PROJECTS_DIR, task.projectKey, {
+          text: task.prompt,
           cancelled: () => !ownsStart() || drainingForRestart,
           onProgress: (percent) => { starting.latestAction = t('Preparing a working copy: {percent}%', { percent }); },
         });
@@ -4706,10 +4707,13 @@ async function runTaskBody(task) {
     onCard: (id) => recordMsgRoutes(chatId, [id], acc.convId, projectKey, agent.id, cwd, jobKey),
     onChange: (open) => { acc.action = open ? t('❓ Waiting for your answer') : t('Thinking...'); updateStatus(true).catch(() => {}); },
   }) : null;
+  // On another host the task starts with what git has there.
+  const outbound = (remote, value) => remote ? [remote.note, remote.toRemote(value)].filter(Boolean).join('\n\n') : value;
+  let remoteSends = Promise.resolve(); // further messages keep their order while their bases travel
   const buildArgs = (remote) => {
     const rules = remote ? `${t(REMOTE_RULES, { host: remote.host, cwd: remote.cwd })}\n${checkRules()}` : workspaceRules;
     const text = value => remote ? remote.toRemote(value) : value;
-    const list = agent.buildArgs({ prompt: text(prompt), convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
+    const list = agent.buildArgs({ prompt: outbound(remote, prompt), convId, imagePath: task.resumeAfterRestart && convId ? null : imagePath,
       model, effort, bridgePath: usesClaudeBridge && !remote ? path.join(BOT_DIR, 'scripts', 'agent-bridge.mjs') : null,
       ...(remote ? { extraMcpServers: { [bridgeServerName(ENV)]: remote.mcpServer } } : {}),
       disallowedTools: disallowedTools.length ? disallowedTools : null, settings: remote ? null : guardSettings, // the hooks are scripts of this machine
@@ -4856,11 +4860,18 @@ async function runTaskBody(task) {
       jobObj.unackedUserMsgIds.add(uuid);
       jobObj.extraWords += `\n${title || text}`;
       jobObj.waitingForBackground = false;
-      try {
-        child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content: placement ? placement.toRemote(text) : text } })}\n`);
-      } catch {
-        jobObj.unackedUserMsgIds.delete(uuid);
-        return false;
+      const send = content => child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content } })}\n`);
+      if (placement) {
+        const remote = placement;
+        remoteSends = remoteSends.then(async () => {
+          const line = await remote.update(text);
+          send([line, remote.toRemote(text)].filter(Boolean).join('\n\n'));
+        }).catch(error => { jobObj.unackedUserMsgIds.delete(uuid); console.error('Remote message:', error.message); });
+      } else {
+        try { send(text); } catch {
+          jobObj.unackedUserMsgIds.delete(uuid);
+          return false;
+        }
       }
       if (acc.convId) appendLocalTranscript(DATA_DIR, acc.convId, 'user', title || text);
       acc.action = t('Thinking...');
@@ -4985,7 +4996,7 @@ async function runTaskBody(task) {
   if (useLiveStdin && initialUserUuid) {
     jobObj.unackedUserMsgIds.add(initialUserUuid);
     try {
-      child.stdin.write(`${JSON.stringify({ type: 'user', uuid: initialUserUuid, message: { role: 'user', content: placement ? placement.toRemote(prompt) : prompt } })}\n`);
+      child.stdin.write(`${JSON.stringify({ type: 'user', uuid: initialUserUuid, message: { role: 'user', content: outbound(placement, prompt) } })}\n`);
     } catch {}
   }
 

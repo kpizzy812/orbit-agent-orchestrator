@@ -60,12 +60,21 @@ export async function blocker(cwd) {
 }
 
 const refs = key => ({ sync: `refs/orbit/sync/${key}`, out: `refs/orbit/out/${key}`, heads: `refs/orbit/heads/${key}/` });
+// Bases the task names travel under a name of their own session, never as branches.
+const baseSpecs = (key, bases) => bases.map(({ name, sha }) => {
+  if (!SHA.test(sha) || !BRANCH.test(name)) throw new Error('unexpected base');
+  return `+${sha}:refs/orbit/named/${key}/${name}`;
+});
+const push = ({ cwd, url, env, pack }, specs) =>
+  git(cwd, ['push', '-q', '--no-verify', ...(pack ? [`--receive-pack=${pack}`] : []), url, ...specs], { env, timeout: 10 * 60_000 });
+export const sendBases = ({ key, bases, ...to }) => push(to, baseSpecs(key, bases));
+export const hasCommit = async (cwd, sha) => Boolean(await quiet(cwd, ['rev-parse', '--verify', '-q', `${sha}^{commit}`]));
 
-export async function send({ cwd, key, url, env, snap, pack }) {
+export async function send({ cwd, key, url, env, snap, pack, bases = [] }) {
   await git(cwd, ['update-ref', refs(key).sync, snap]); // keeps the sent state from being garbage-collected
   const main = (await quiet(cwd, ['symbolic-ref', '-q', 'refs/remotes/origin/HEAD'])) ||
     (await quiet(cwd, ['for-each-ref', '--count=1', '--format=%(refname)', 'refs/remotes/origin/main', 'refs/remotes/origin/master']));
-  await git(cwd, ['push', '-q', '--no-verify', ...(pack ? [`--receive-pack=${pack}`] : []), url, `+${snap}:refs/orbit/in/${key}`, ...(main ? [`+${main}:${main}`] : [])], { env, timeout: 10 * 60_000 });
+  await push({ cwd, url, env, pack }, [`+${snap}:refs/orbit/in/${key}`, ...(main ? [`+${main}:${main}`] : []), ...baseSpecs(key, bases)]);
 }
 
 // Brings the state `snap` (on `branch`) from the host into the worktree. `sent` is what the host started from.

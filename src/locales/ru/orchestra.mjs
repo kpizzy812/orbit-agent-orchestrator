@@ -112,6 +112,7 @@ export default {
   "No sender address, or the chain limit was reached.": "Нет адреса отправителя или достигнут лимит цепочки.",
   "Delegation is only possible from the orchestrator into an existing project.": "Делегировать можно только из оркестратора в существующий проект.",
   "Circular delivery is not allowed.": "Циклическая доставка запрещена.",
+  "Not delivered: this task came from the orchestrator, so your final report returns to it automatically. If something is missing, finish now and say in the report what you need.": "Не доставлено: эта задача пришла от оркестратора, и ваш итоговый отчёт вернётся ему сам. Если чего-то не хватает, завершите работу и напишите в отчёте, что нужно.",
   "For voice, pick Antigravity or Codex.": "Для голоса выбери Antigravity или Codex.",
   "Siri: {project} — the operation needs confirmation": "Siri: {project} — операция требует подтверждения",
   "Orchestrator only.": "Только оркестратор.",

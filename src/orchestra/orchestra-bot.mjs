@@ -50,7 +50,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   // A large project takes minutes to copy, and the leader must not wait for it (nor for the copies of other tasks before it):
   // the task is accepted at once and makes its own worktree when it starts. Background and ticket runs need the folder first.
   const laterWorktree = isolate ? () => false : base => worktreeList(base).length > 0;
-  isolate ||= (base, project) => createTopicWorktree(base, null, project);
+  isolate ||= (base, project, text) => createTopicWorktree(base, null, project, { text });
   const memory = createMemory(dir);
   const metricsJournal = !client && metrics ? createMetricsJournal({ memory, metrics, now }) : null;
   const scheduler = createScheduler(dir);
@@ -340,7 +340,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
           throw Error('Backlog continuation needs an idle session in its own worktree.');
         }
       } else {
-        workdir = await isolate(base, dest.project);
+        workdir = await isolate(base, dest.project, text);
         if (!workdir) throw Error('Backlog execution requires an isolated Git worktree.');
         key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       }
@@ -353,7 +353,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       meta = { ...meta, backlogBase: initial.head, backlogBranch: initial.branch };
     } else if (meta.ticket) {
       // Ticket triage always runs in a fresh worktree: a fix lands on its own branch, never in the project folder.
-      workdir = await isolate(getProjectDir(dest.project), dest.project);
+      workdir = await isolate(getProjectDir(dest.project), dest.project, text);
       if (!workdir) throw Error('Ticket triage requires an isolated Git worktree.');
       key = `orchestra:${dest.project}:${dest.agent}:wt:${randomBytes(6).toString('hex')}`;
       conv = null;
@@ -370,7 +370,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
           later = laterWorktree(source);
           const room = later ? workspaceRoom() : null;
           if (room && !room.ok) diskWait = diskLowText(room);
-          if (!later) isolated = await isolate(source, dest.project);
+          if (!later) isolated = await isolate(source, dest.project, text);
         } catch (error) {
           log({event:'orchestra.worktree.error', project:dest.project, error:safeReason(error)});
           // No room for a new worktree: the task is accepted and creates its worktree itself once space is freed.

@@ -6,7 +6,7 @@ server {
   gzip_types text/css text/javascript application/javascript application/json image/svg+xml;
   add_header Cache-Control "private, no-store, max-age=0, must-revalidate" always;
   add_header X-Content-Type-Options nosniff always;
-  add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
 
   location /api/ {
     proxy_pass ${API_UPSTREAM};
@@ -16,6 +16,10 @@ server {
     proxy_buffering off;
     proxy_read_timeout 90s;
     client_max_body_size 512k;
+    location = /api/attach {
+      proxy_pass ${API_UPSTREAM};
+      client_max_body_size 20m;
+    }
   }
   # Never serve the SPA shell in place of a missing module.
   # The folder name is the hash of its content (build-assets.sh), so a file in it never changes.
@@ -23,7 +27,7 @@ server {
     try_files $uri =404;
     add_header Cache-Control "private, max-age=604800, immutable" always;
     add_header X-Content-Type-Options nosniff always;
-    add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org" always;
   }
   location / {
     try_files $uri /index.html;

@@ -54,7 +54,7 @@ export function liveRows(open) {
 
 const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-export function liveClient(browser, api, { voice, video = false, ready, row, phase = () => {}, failed, usage = () => {}, settleMs = 700, nudgeMs = 6000, beatMs = 30000 }) {
+export function liveClient(browser, api, { voice, video = false, fileTurn, ready, row, phase = () => {}, failed, usage = () => {}, settleMs = 700, nudgeMs = 6000, beatMs = 30000 }) {
   let pc, channel, stream, track, audio, videoTx, shared, id, deadlineTimer, beatTimer, ackTimer, closeTimer, speakTimer;
   let closed = false, open = false, muted = false, offered = false, seconds = 0, sharing = null, latest = null, ended = false;
   const transcript = liveTranscript();
@@ -108,6 +108,14 @@ export function liveClient(browser, api, { voice, video = false, ready, row, pha
     speakTimer = setTimeout(() => { if (!closed && !latest) phase('listening'); }, 1800);
   }
 
+  // Live may answer directly instead of delegating. In both cases send only the
+  // new user transcript to the file-capable call lane, at most once per turn.
+  let userText = '', handledFile = false;
+  function flushFile() {
+    if (userText.trim() && fileTurn?.(userText.trim())) handledFile = true;
+    userText = '';
+    return handledFile;
+  }
   async function delegation(event) {
     const delegationId = event.delegation?.id;
     if (event.delegation?.target !== 'client' || typeof delegationId !== 'string') return;
@@ -118,6 +126,11 @@ export function liveClient(browser, api, { voice, video = false, ready, row, pha
     const text = transcript.request(event.offset_ms);
     if (!text) {
       send('session.commentary.append', { delegation_id: delegationId, content: t('The request text was not captured. Ask the owner to repeat it.') });
+      if (latest === delegationId) { latest = null; phase('listening'); }
+      return;
+    }
+    // A file needs the normal call lane with file access, not the text-only fast brain.
+    if (flushFile()) {
       if (latest === delegationId) { latest = null; phase('listening'); }
       return;
     }
@@ -151,10 +164,13 @@ export function liveClient(browser, api, { voice, video = false, ready, row, pha
         ready();
         return;
       case 'session.input_transcript.delta':
+        handledFile = false;
+        userText = (userText + (event.delta || '')).slice(-1500);
         transcript.add('user', event.delta, event.start_ms, event.end_ms);
         rows.push('user', event.delta);
         return;
       case 'session.output_transcript.delta':
+        flushFile();
         transcript.add('assistant', event.delta, event.start_ms, event.end_ms);
         rows.push('assistant', event.delta);
         say('assistant');

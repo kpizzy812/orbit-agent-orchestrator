@@ -390,12 +390,14 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
       }
       // Not a git project and the folder is free: keep the old behaviour and wait in the queue.
     }
+    const { media, ...route } = meta;
     entry.queued = true;
     const result = await enqueueTask(ctx, {
       prompt:text, displayTitle:meta.automatic ? relayTitle(meta.from || t('Orchestrator'), text) : text.slice(0,100),
       jobKeyOverride:key, explicitConvId:conv, projectKeyOverride:dest.project, agentIdOverride:dest.agent,
       workdirOverride:workdir, preserveMainConv:true, quiet:true, ...(diskWait || later ? { needsWorktree:true } : {}),
-      orchestra:{ ...meta, target, delivery },
+      ...(media && { ...media, attachments:true }),
+      orchestra:{ ...route, target, delivery },
     });
     // Tell the leader the task went to a new parallel session, not the busy one it addressed.
     const waits = diskWait && result && !result.rejected;

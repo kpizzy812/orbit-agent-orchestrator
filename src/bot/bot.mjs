@@ -7867,7 +7867,11 @@ const tmaApi = {
     return transcribeVoice(req);
   },
   setSoulMode: orchestra.setSoulMode,
-  talk: orchestra.talk,
+  talk(body, claim, scope) {
+    const ids = body.attachments;
+    return orchestra.talk(body, claim, ids == null || (Array.isArray(ids) && !ids.length) ? undefined
+      : text => attachmentTask(tmaAttachments.take(ids, scope), text));
+  },
   snapshot() {
     const ctx = getCtx(OWNER_ID, 0);
     const agent = registry.get(ctx.agentId);
@@ -7952,8 +7956,8 @@ const tmaApi = {
     }
     return tmaApi.snapshot();
   },
-  attach(file) { return tmaAttachments.save(file); },
-  discardAttachments(ids) { tmaAttachments.discard(Array.isArray(ids) ? ids.slice(0, 40) : []); return { ok: true }; },
+  attach(file, scope) { return tmaAttachments.save(file, scope); },
+  discardAttachments(ids, scope) { tmaAttachments.discard(Array.isArray(ids) ? ids.slice(0, 40) : [], scope); return { ok: true }; },
   async send(text, target, attachments) {
     const files = Array.isArray(attachments) && attachments.length ? tmaAttachments.take(attachments) : [];
     if (target && typeof target === 'object') tmaApi.select({ project: target.project, agent: target.agent, conv: target.conv || undefined, newChat: !target.conv && undefined });

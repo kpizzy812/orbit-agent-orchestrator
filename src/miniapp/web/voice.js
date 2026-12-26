@@ -1,3 +1,4 @@
+import { composerTray, renderTray } from './attach.js';
 import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcClient, rtcSupported, rtcVoice } from './rtc.js';
@@ -388,7 +389,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     issue = t('Connecting GPT-Live…');
     status(issue);
     liveSession = liveClient(browser, api, {
-      ...liveOptions,
+      ...liveOptions, fileTurn:hooks.fileTurn,
       ready() {
         capturing = true;
         issue = '';
@@ -551,6 +552,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     synth.speak(line);
   }
   return {
+    filePicker(open) { listener?.filePicker?.(open); },
     silence() { interrupt(false, true); },
     get supported() { return !!Recognition || server || useRtc || useLive; },
     get canSpeak() { return canSpeak || useRtc || useLive; },
@@ -745,7 +747,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
       <figure class="visual"><div class="halo">${orb()}<span class="mute-badge">${icon('muted')}</span></div><figcaption><span class="state" role="status"></span><span class="repeat-status" role="status">${t('Replaying · microphone is off')}</span></figcaption></figure>
     </div>
     <div class="voice-dock">
+      <div class="call-files" aria-live="polite" hidden></div>
       <div class="modes">
+        <input type="file" multiple hidden>
+        <button class="call-attach" title="${t('Attach a photo or file')}">${icon('attach')}${t('Send a file')}</button>
         <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
       </div>
       <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="share-screen" hidden aria-pressed="false" aria-label="${t('Share screen')}" title="${t('Share screen')}">${icon('screen')}</button><button class="share-camera" hidden aria-pressed="false" aria-label="${t('Camera')}" title="${t('Camera')}">${icon('camera')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
@@ -790,6 +795,30 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   let targets = [initial || ''], names = new Map(), ready = false, disposed = false, timer, generation = 0;
   let controller, retry, callId, requestId, seq = 0;
+  const picker = find('input[type=file]'), attach = find('.call-attach'), files = find('.call-files');
+  let waiting = '';
+  const tray = composerTray(api, t, {
+    error: message => playbackOptions().error(message),
+    change() {
+      renderTray(files, tray, { t });
+      if (!waiting || tray.busy) return;
+      const text = waiting;
+      waiting = '';
+      if (tray.failed || !tray.items.length) input.value = [text, input.value].filter(Boolean).join(' ');
+      else send(text);
+    },
+  });
+  attach.onclick = () => { voice.filePicker(true); picker.click(); };
+  picker.oncancel = () => voice.filePicker(false);
+  picker.onchange = () => {
+    voice.filePicker(false);
+    if (!disposed && leaderOnly()) tray.add(picker.files);
+    picker.value = '';
+  };
+  function discardFiles() {
+    waiting = '';
+    for (const item of [...tray.items]) tray.remove(item.key);
+  }
   function interruptTurn(provisional = false) {
     turns.interrupt(provisional);
     // Noise or an unfinished phrase must not supersede the reply on the server.
@@ -800,6 +829,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   function endCall() {
     if (!callId) return;
+    if (waiting) { input.value = [waiting, input.value].filter(Boolean).join(' '); waiting = ''; }
     const id = callId;
     callId = null;
     api(`${endpoint}/end`, {callId:id}, {keepalive:true}).catch(()=>{});
@@ -854,6 +884,11 @@ export function mountVoice(body, api, initial, tg, reopen) {
     if (!voice.active && minimized) dispose();
     else controls();
   }, api, interruptTurn, hidden, liveBox.set, createKaraoke(), {
+    fileTurn(text) {
+      if (!tray.items.length) return false;
+      send(text);
+      return true;
+    },
     row: role => append(role === 'user' ? t('Me') : t('Orchestrator'), ''),
     usage: info => liveUsage(info),
   });
@@ -1001,6 +1036,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     // The way to cut in is prominent exactly while the assistant is answering.
     panel.classList.toggle('replying-now', replyingNow && !interrupt.hidden);
+    attach.hidden = !leaderOnly();
+    attach.disabled = !valid;
     find('form button').disabled = !valid;
     add.disabled = !valid || targets.length >= Math.min(4, names.size);
   }
@@ -1012,6 +1049,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     read = watermark();
     ready = false;
     voice.stop();
+    discardFiles();
     targets = ids;
     log.replaceChildren(visual);
     input.value = '';
@@ -1074,21 +1112,33 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   async function send(text) {
     if (!ready || disposed || !text || !validTargets(targets, names)) return;
+    if (tray.failed) {
+      input.value = [text, input.value].filter(Boolean).join(' ');
+      return playbackOptions().error(t('Remove or retry the files that failed'));
+    }
+    if (tray.busy) {
+      waiting = [waiting, text].filter(Boolean).join(' ');
+      return playbackOptions().error(t('Wait for the upload to finish'));
+    }
+    // Claim this batch synchronously: another speech final can arrive before the POST returns.
+    const attachments = tray.ids();
+    const namesSent = tray.ready.map(item => item.name);
+    if (attachments.length) tray.clear();
     const turn = generation;
     stopReplay();
     voice.interrupt(true);
     const latest = ++seq;
     requestId = callId && targets.length === 1 ? window.crypto.randomUUID() : null;
     turns.select(requestId);
-    append(t('Me'), text);
+    append(t('Me'), namesSent.length ? `${text} · 📎 ${namesSent.join(', ')}` : text);
     try {
-      const result = await api(endpoint, { targets, text, callId, seq:latest, requestId });
-      if (!result.ok) throw new Error();
+      const result = await api(endpoint, { targets, text, callId, seq:latest, requestId, attachments });
+      if (!result.ok || (attachments.length && result.superseded)) throw new Error();
       if (result.event && !disposed && generation === turn && seq === latest) deliver(result.event);
     } catch {
-      if (disposed || generation !== turn || seq !== latest) return;
-      voice.stop();
-      append(t('Error'), t('Sending was not confirmed. Check the session before retrying.'));
+      if (disposed || generation !== turn || (seq !== latest && !attachments.length)) return;
+      if (!attachments.length) voice.stop();
+      append(t('Error'), t('Sending was not confirmed. Check the session before retrying.') + (attachments.length ? ' ' + t('Attach the files again before retrying.') : ''));
       if (!input.value) input.value = text;
     }
   }
@@ -1255,7 +1305,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
   poll();
   // Minimising or hiding only updates the indicator. Telegram may still shrink the sheet from the header;
   // swipes inside the content stay disabled so a gesture cannot collapse a live call.
-  function visibility() { tg?.disableVerticalSwipes?.(); controls(); }
+  function visibility() {
+    if (!inBackground()) voice.filePicker(false);
+    tg?.disableVerticalSwipes?.(); controls();
+  }
   const deactivate = () => { deactivated = true; visibility(); };
   const activate = () => { deactivated = false; visibility(); };
   document.addEventListener('visibilitychange', visibility);
@@ -1264,6 +1317,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    discardFiles();
     stopReplay();
     clearTimeout(errorTimer);
     disconnect();

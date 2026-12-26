@@ -239,6 +239,8 @@ export default {
   'Do not interrupt · 5 s': 'Не перебивать · 5 с',
   'Simplified mode: two-way audio is unavailable.': 'Упрощённый режим: двустороннее аудио недоступно.',
   'interrupted': 'прервано',
+  'Send a file': 'Прислать файл',
+  'Attach the files again before retrying.': 'Перед повторной отправкой прикрепите файлы заново.',
   'Attach a photo or file': 'Прикрепить фото или файл',
   'Upload failed': 'Не удалось загрузить',
   'Remove': 'Убрать',

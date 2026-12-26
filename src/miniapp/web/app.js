@@ -8,7 +8,7 @@ import { mountChannel } from './channel.js';
 import { hue, mountNow } from './now.js';
 import { renderMarkdown } from './markdown.js';
 import { createCards } from './cards.js';
-import { createTray, renderTray } from './attach.js';
+import { composerTray, renderTray, uploadFile } from './attach.js';
 
 const tg = window.Telegram?.WebApp;
 const $ = (id) => document.getElementById(id);
@@ -130,7 +130,8 @@ function setupTelegram() {
 const syncBackButton = () => { if (!tg) return; (S.sheet || (S.chatOpen && !wide())) ? tg.BackButton.show() : tg.BackButton.hide(); };
 
 /* ---------- API ---------- */
-async function api(path, body, { stream = false, audio = false, signal, keepalive = false } = {}) {
+async function api(path, body, { upload, stream = false, audio = false, signal, keepalive = false } = {}) {
+  if (upload) return uploadFile(body, upload, `tma ${tg?.initData || ''}`, t);
   const res = await fetch(path, {
     method: body === undefined ? 'GET' : 'POST',
     signal, keepalive, redirect:'error',
@@ -587,31 +588,9 @@ el.listScroll.addEventListener('scroll', () => el.listBar.classList.toggle('scro
 el.jump.onclick = () => { haptic(); S.stick = true; scrollBottom(true); };
 
 /* ---------- actions ---------- */
-function uploadFile(file, { name, progress, signal }) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', '/api/attach');
-    xhr.setRequestHeader('authorization', `tma ${tg?.initData || ''}`);
-    xhr.setRequestHeader('x-file-name', encodeURIComponent(name));
-    xhr.setRequestHeader('content-type', 'application/octet-stream');
-    xhr.upload.onprogress = (e) => { if (e.lengthComputable) progress(e.loaded / e.total); };
-    xhr.onload = () => {
-      let data = {};
-      try { data = JSON.parse(xhr.responseText); } catch { /* not json */ }
-      if (xhr.status === 200 && data.id) return resolve(data);
-      reject(new Error(data.error || (xhr.status === 413 ? t('The file is too large (limit {mb} MB)', { mb: 20 }) : t('Error {status}', { status: xhr.status }))));
-    };
-    xhr.onerror = () => reject(new Error(t('Upload failed')));
-    signal?.addEventListener('abort', () => { xhr.abort(); reject(new Error('aborted')); });
-    xhr.send(file);
-  });
-}
-const tray = createTray({
-  upload: uploadFile, t,
-  discard: (ids) => { api('/api/attach/discard', { ids }).catch(() => {}); },
+const tray = composerTray(api, t, {
   change: () => { renderTray($('att-tray'), tray, { t }); autosize(); },
   error: (message) => { toast(message); haptic('heavy'); },
-  preview: (file) => URL.createObjectURL(file), release: (url) => URL.revokeObjectURL(url),
 });
 function attachFiles(files) { if (S.cur && files?.length) { haptic('light'); tray.add(files); } }
 $('attach').onclick = () => $('file').click();

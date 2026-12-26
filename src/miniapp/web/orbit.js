@@ -8,6 +8,7 @@ const paths = {
   muted:'<path d="M9 5a3 3 0 0 1 6 0v6m4 0v1a7 7 0 0 1-.5 2.5M5 11v1a7 7 0 0 0 11 5.7M12 19v3M3 3l18 18"/>',
   interrupt:'<path d="M4 10v4m4-8v12m4-15v18m4-14v10m4-7v4"/>',
   stop:'<rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor" stroke="none"/>',
+  attach:'<path d="M20 11.5l-7.8 7.8a4.6 4.6 0 01-6.5-6.5l8.2-8.2a3 3 0 014.3 4.3l-8.3 8.3a1.4 1.4 0 01-2-2l7.6-7.6"/>',
   send:'<path d="M12 19V5M5 12l7-7 7 7"/>',
   screen:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
   camera:'<path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/>',

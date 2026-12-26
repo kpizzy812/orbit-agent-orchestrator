@@ -78,6 +78,34 @@ export function createTray({ upload, discard = () => {}, change = () => {}, erro
   };
 }
 
+export function uploadFile(file, { name, progress, signal }, authorization, t) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/attach');
+    xhr.setRequestHeader('authorization', authorization);
+    xhr.setRequestHeader('x-file-name', encodeURIComponent(name));
+    xhr.setRequestHeader('content-type', 'application/octet-stream');
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable) progress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status === 200 && data.id) return resolve(data);
+      reject(new Error(data.error || (xhr.status === 413 ? t('The file is too large (limit {mb} MB)', { mb: MAX_FILE / 1_048_576 }) : t('Error {status}', { status: xhr.status }))));
+    };
+    xhr.onerror = () => reject(new Error(t('Upload failed')));
+    signal?.addEventListener('abort', () => { xhr.abort(); reject(new Error('aborted')); });
+    xhr.send(file);
+  });
+}
+
+export function composerTray(api, t, { change, error }) {
+  return createTray({ t, change, error,
+    upload: (file, upload) => api('/api/attach', file, { upload }),
+    discard: ids => { api('/api/attach/discard', { ids }).catch(() => {}); },
+    preview: file => URL.createObjectURL(file), release: url => URL.revokeObjectURL(url),
+  });
+}
+
 // Draws the chips. Plain DOM calls only so it works with a small fake in tests.
 export function renderTray(root, tray, { doc = document, t = (s) => s } = {}) {
   root.replaceChildren(...tray.items.map((item) => {

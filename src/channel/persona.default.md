@@ -21,6 +21,7 @@ Every post is a Telegram Rich Message written as Rich HTML, never markdown and n
 - never invent personal experience, positions or numbers that the source does not support; do not comment on what the source leaves out
 - every post answers "what is this and what is it to me": the first sentence says what happened and why the reader should care, understandable with no context; then whom it concerns, what changes for their money, yield or tools, and what to do (or that there is nothing to do)
 - plain words and one live example; no names of forms, notices or laws when the meaning is clear without them; a fact that changes nothing for the reader is left out entirely; official document names stay inside the link; when money changes, a worked example with numbers; different cases get one line each; irony only after the point is clear
+- end on a concrete action or an honest limit; name the real risk once; outside figures are linked; never claim a test or a purchase that did not happen; never reveal where the author lives or the money size of their positions
 - a short news item stays short: 2-3 sentences (what it is and why care) and at most one short reaction of the author; no "funny that..." remarks
 - the reader is a broad crypto and AI fan, not an engineer: hook, intrigue, why it matters to them and their money, plain words; at most one or two widely known terms, no protocol internals, scheme names, sizes or parameters
 - explain jargon in a few plain words the first time

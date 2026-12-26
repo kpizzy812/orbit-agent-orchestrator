@@ -1336,6 +1336,7 @@ test('figures from nowhere and document names are noticed, decimal commas count 
   assert.deepEqual(documentNames('a notice to all users'), []);
   assert.deepEqual(readerComplaints('{"gets":"nothing changes","unclear":[],"useless":[],"wrong":""}'), []);
   assert.deepEqual(readerComplaints('broken'), []);
+  assert.deepEqual(readerComplaints('{"gets":"x","unclear":["#tag"],"useless":["#tag"]}'), []);
 });
 
 test('the cases and the example reach the writer; what the reader did not understand goes back once', async () => {
@@ -1354,4 +1355,33 @@ test('the cases and the example reach the writer; what the reader did not unders
   assert.match(h.prompts[1], /did not understand these words[^\n]*IRS/);
   assert.match(h.prompts[1], /remove from the text: Notice 2027-4/);
   assert.match(c.draft.body, /US tax office/);
+});
+
+test('what survives the correction is found by code and listed under the preview, with no third model call', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF(), draft: () => `<p>Custody ${SRC} news</p>`, reader: '{"gets":"nothing changes","unclear":["Custody"],"useless":[],"wrong":""}' });
+  const { c } = await rewrite(h);
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.prompts.length, 2);
+  assert.deepEqual(c.doubts, ['Custody']);
+  assert.match(tail(h).body, /Check before publishing, still in the text: Custody/);
+});
+
+test('an input and a result next to each other are not read as one number', async () => {
+  const calc = { assume: [12], lines: [{ label: 'a year', expr: '20*12', result: 240, unit: 'USD' }] };
+  const h = harness({ feed: [post({ text: NEWS('A plan costs $20 a month.') })], brief: BRIEF({ calc }), draft: () => `<p>A year is $240 ${SRC}</p>`, reader: '{"gets":"240 a year","unclear":[],"useless":[],"wrong":""}' });
+  const { c } = await rewrite(h);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(c.doubts, undefined);
+});
+
+test('news only for exchange customers or one foreign country is not for this reader', async () => {
+  const { ratingParts } = await import('../src/channel/relevance.mjs');
+  assert.match(ratingParts({ items: [] }).system, /only customers of custodial exchanges, or only tax residents/);
+  const h = harness({ feed: [post()], brief: BRIEF({ skip: true, why_skip: 'exchange customers only' }) });
+  const { cid, c } = await rewrite(h);
+  assert.match(h.briefs[0], /only tax residents of one particular foreign country/);
+  await press(h, `ch:force:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.match(h.prompts.at(-1), /this changes nothing: say so honestly/);
+  assert.match(h.prompts.at(-1), /PRIVACY \(absolute\)/);
 });

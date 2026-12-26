@@ -87,6 +87,7 @@ export default {
   "channel.reason_language": "Russian",
   "channel.unclear_note": "(?:непонятн|не понятн|не понима|не понял|не поняла|не пойму|неясн|не ясн|к чему (?:это|эт[ао] всё)|о ч[её]м (?:это|речь)|ни о ч[её]м|что это значит|и что с того|unclear|not clear)",
   "channel.doc_name": "(?:notice|revenue ruling|form|уведомлени[ея]|форм[аеуы]|разъяснени[ея])\\s+(?:№\\s*)?\\d{3,}[\\d-]*",
+  "Check before publishing, still in the text: {what}": "Проверьте перед публикацией, в тексте осталось: {what}",
   "I suggest skipping this one: {why}": "Советую пропустить: {why}",
   "✍️ Write anyway": "✍️ Всё равно написать",
   "The Telegram userbot is not configured on this server (see docs/channel.md).": "Юзербот Telegram не настроен на этом сервере (см. docs/channel.md).",

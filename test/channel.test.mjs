@@ -993,7 +993,7 @@ test('group card: each item rewrites and skips on its own, Skip all closes the r
   await h.channel.poll();
   const prompt = h.ratings.at(-1);
   assert.match(prompt, /<owner_picked_these>\n- Tether/);
-  assert.match(prompt, /<owner_skipped_these>[\s\S]*Alphabet[\s\S]*Nvidia/);
+  assert.match(prompt, /<owner_skipped_these>(?=[\s\S]*Alphabet)(?=[\s\S]*Nvidia)/); // order follows random ids
 });
 
 test('rating failures retry, then the reach-and-keywords score decides the tier instead of losing the news', async () => {

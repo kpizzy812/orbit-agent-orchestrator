@@ -689,5 +689,6 @@ export default {
   'No other bases were sent: branches of the main server are not here.': 'Других основ не передано: веток основного сервера здесь нет.',
   'Bases available as git refs: {list}.': 'Основы доступны как git-ссылки: {list}.',
   'Named in the task but not found in the repository: {names}. Do not substitute another base silently: say so.': 'Названо в задании, но не найдено в репозитории: {names}. Не подменяйте основу молча: сообщите об этом.',
+  'Not sent to this host (not on any branch or tag, or the history adds files that look like secrets): {names}. Do not substitute another base silently: say so.': 'Не передано на этот сервер (нет ни в одной ветке или теге, либо история добавляет файлы, похожие на секреты): {names}. Не подменяйте основу молча: сообщите об этом.',
   'The git bases this message names could not be sent to this host. Say so before doing work that needs them.': 'Основы git из этого сообщения не удалось передать на сервер. Сообщите об этом до работы, которой они нужны.',
 };

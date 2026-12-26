@@ -9,8 +9,10 @@ import { fakeHost } from './fixtures/remote-host.mjs';
 const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
 
 // The whole path through the real bot process: a topic with its own worktree, a run on the other host, files, stop, fallback.
-test('the bot runs a topic session on another host and falls back to its own machine', { skip: process.getuid?.() !== 0, timeout: 100_000 }, async t => {
-  const { dir: home, sshBin } = fakeHost(t);
+// A real bot process whose own machine is busy, with one host behind a fake ssh.
+function botWorld(t, { hostClaude = null } = {}) {
+  const { dir: home, sshBin, root } = fakeHost(t);
+  if (hostClaude) fs.writeFileSync(path.join(root, 'bin', 'claude'), hostClaude, { mode: 0o755 });
   const projects = path.join(home, 'projects'), repo = path.join(projects, 'demo'), data = path.join(home, 'data');
   fs.mkdirSync(repo, { recursive: true }); fs.mkdirSync(data);
   const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim();
@@ -61,6 +63,11 @@ ORBIT_HOST_ALPHA_MAX_LOAD=8
   const chat = { id: -987, type: 'supergroup', is_forum: true };
   const say = (text, id) => child.send({ type: 'update', update: { message: { chat, from: { id: 123 }, text, message_id: ++messageId, is_topic_message: true, message_thread_id: id } } });
   const answered = text => sent.some(s => s.text.includes(text));
+  return { home, repo, data, git, child, sent, until, stateFile, context, chat, say, answered, log: () => stderr, nextId: () => ++messageId };
+}
+
+test('the bot runs a topic session on another host and falls back to its own machine', { skip: process.getuid?.() !== 0, timeout: 100_000 }, async t => {
+  const { home, repo, data, git, child, sent, until, stateFile, context, say, answered, log } = botWorld(t);
 
   await until('start', () => fs.existsSync(stateFile));
   say('/parallel one', 10);
@@ -95,6 +102,53 @@ ORBIT_HOST_ALPHA_MAX_LOAD=8
   await until('second topic', () => context(21)?.workdir);
   say('hello', 21);
   await until('local run', () => fs.existsSync(path.join(home, 'ran-here'))); // the answer itself may wait for the group rate limit
-  assert.match(stderr, /"alpha":"(unreachable|start failed)"/); // which one depends on the age of the last probe
-  assert.doesNotMatch(fs.readFileSync(path.join(home, 'ssh.log'), 'utf8') + stderr, /fake-token/);
+  assert.match(log(), /"alpha":"(unreachable|start failed)"/); // which one depends on the age of the last probe
+  assert.doesNotMatch(fs.readFileSync(path.join(home, 'ssh.log'), 'utf8') + log(), /fake-token/);
+});
+
+// A CLI that keeps a background command running, so that a further message of the owner goes into the live session.
+const WAITING_CLAUDE = `#!/usr/bin/env python3
+import json, subprocess, sys
+if '--version' in sys.argv: print('9.9.9 (fake)'); sys.exit()
+say = lambda o: print(json.dumps(o), flush=True)
+say({'type': 'system', 'session_id': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'})
+count = 0
+for line in sys.stdin:
+    msg = json.loads(line); text = msg['message']['content']; count += 1
+    say({'type': 'user', 'isReplay': True, 'uuid': msg.get('uuid'), 'message': msg['message']})
+    open('message%d.txt' % count, 'w').write(text)
+    for cmd in text.split('\\n'):
+        if cmd.startswith('sh '): subprocess.run(cmd[3:], shell=True, check=True, stdout=subprocess.DEVNULL)
+    if count == 1: say({'type': 'system', 'subtype': 'task_started', 'task_id': 'bg1'})
+    if count == 3: say({'type': 'system', 'subtype': 'task_notification', 'task_id': 'bg1'})
+    say({'type': 'result', 'session_id': 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee', 'result': 'TURN %d' % count})
+`;
+
+test('a message into a running remote session brings the branch it names before the agent reads it', { skip: process.getuid?.() !== 0, timeout: 150_000 }, async t => {
+  const w = botWorld(t, { hostClaude: WAITING_CLAUDE });
+  await w.until('start', () => fs.existsSync(w.stateFile));
+  w.say('/parallel one', 10);
+  await w.until('worktree', () => w.context(20)?.workdir);
+  const cwd = w.context(20).workdir;
+  w.say('start the long job', 20);
+  await w.until('a background task keeps the session open', () => w.answered('Waiting for background'), 30_000);
+  // The branch appears only now: nothing but the further message can bring it.
+  const late = w.git(w.repo, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'late');
+  w.git(w.repo, 'branch', 'swarm/late', late);
+  const send = async text => {
+    const seen = w.sent.length;
+    w.say(text, 20);
+    const button = () => w.sent.slice(seen).map(s => /"callback_data":"(steer:\d+)"[^]*/.exec(s.text)?.[1]).find(Boolean);
+    await w.until('the button', button, 60_000);
+    w.child.send({ type: 'update', update: { callback_query: { id: String(w.nextId()), from: { id: 123 }, data: button(), message: { chat: w.chat, message_id: w.nextId(), message_thread_id: 20 } } } });
+  };
+  await send('take swarm/late\nsh git rev-parse orbit/base/swarm/late > late.txt');
+  await send('and finish');
+  await w.until('the session ended and its files are here', () => fs.existsSync(path.join(cwd, 'message3.txt')), 90_000);
+  const read = file => fs.readFileSync(path.join(cwd, file), 'utf8');
+  assert.match(read('message1.txt'), /^\[Git on this host: your folder is branch /);
+  assert.equal(read('late.txt').trim(), late, 'the branch was there when the agent read the message');
+  assert.match(read('message2.txt'), new RegExp(`^\\[Bases available as git refs: orbit/base/swarm/late \\(${late.slice(0, 8)}\\)\\.\\]\\n\\ntake swarm/late`));
+  assert.match(read('message3.txt'), /^and finish/, 'order is kept');
+  assert.equal(w.git(w.repo, 'rev-parse', 'swarm/late'), late);
 });

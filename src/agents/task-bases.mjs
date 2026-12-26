@@ -1,4 +1,5 @@
 // Which git bases a task names: where a new working copy starts from, and what another host must receive for it.
+import { secretLookingFile } from '../bot/agent-artifacts.mjs';
 import { data } from '../i18n.mjs';
 import { git } from './safe-git.mjs';
 
@@ -92,23 +93,43 @@ export async function startPoint(repo, { text = '', opened = false } = {}) {
   return result(await commitOf(repo, 'HEAD'), 'HEAD');
 }
 
-/** Branches, tags and commits of this repository that the text mentions, and named bases it does not have. */
+// A host may get committed history only: not a stash, an internal snapshot or a commit no branch or tag holds.
+const published = (repo, sha) => ask(repo, ['for-each-ref', '--count=1', '--format=%(refname)', '--contains', sha, 'refs/heads', 'refs/tags', 'refs/remotes']);
+const TEMPLATE_OR_SOURCE = /\.(example|sample|template|dist|[cm]?[jt]sx?|py|go|rs|rb|java|kt|swift|php|md|css|html)$/i;
+// Whether the history that only this base would bring (beyond what every run sends) ever adds a file that looks like a secret.
+async function bringsSecrets(repo, sha) {
+  const sentAnyway = ['HEAD', await defaultRemote(repo)].filter(Boolean);
+  try {
+    const files = await git(repo, ['log', '--format=', '--name-only', '--no-renames', '--diff-merges=m', '--diff-filter=AMT', '-z', sha, '--not', ...sentAnyway],
+      { timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
+    return files.split('\0').some(file => file && secretLookingFile(file.trim()) && !TEMPLATE_OR_SOURCE.test(file));
+  } catch { return true; } // unknown is not sent
+}
+
+/**
+ * Branches, tags and commits of this repository that the text mentions. `held`: those that may not leave (why: 'unpublished'
+ * or 'secrets'); `missing`: named bases it does not have; `blocked`: the base the task asks for is among the held ones.
+ */
 export async function mentioned(repo, text) {
   const tokens = [...new Set(lines(text).match(new RegExp(TOKEN, 'g')) || [])];
-  const { missing } = await namedBase(repo, text);
-  if (!tokens.length) return { refs: [], missing };
-  const names = await refNames(repo), refs = new Map();
+  const { commit: base, missing } = await namedBase(repo, text);
+  const refs = new Map(), held = [], seen = new Set();
+  const names = tokens.length ? await refNames(repo) : null;
+  const take = async (name, sha, isCommit) => {
+    const why = isCommit && !await published(repo, sha) ? 'unpublished' : await bringsSecrets(repo, sha) ? 'secrets' : null;
+    if (why) held.push({ name, sha, why }); else refs.set(name, sha);
+  };
   let commits = 0;
   for (const token of tokens) {
-    if (refs.size >= MAX_NAMED) break;
+    if (refs.size + held.length >= MAX_NAMED) break;
     const full = refFor(names, token);
     if (full) {
       const sha = await commitOf(repo, full);
-      if (sha) refs.set(token, sha);
+      if (sha) { seen.add(sha); await take(token, sha, false); }
     } else if (SHA.test(token) && commits++ < 2 * MAX_NAMED) {
       const sha = await commitOf(repo, token);
-      if (sha && ![...refs.values()].includes(sha)) refs.set(`commit-${sha.slice(0, 12)}`, sha);
+      if (sha && !seen.has(sha)) { seen.add(sha); await take(`commit-${sha.slice(0, 12)}`, sha, true); }
     }
   }
-  return { refs: [...refs].map(([name, sha]) => ({ name, sha })), missing };
+  return { refs: [...refs].map(([name, sha]) => ({ name, sha })), missing, held, blocked: held.some(h => h.sha === base) };
 }

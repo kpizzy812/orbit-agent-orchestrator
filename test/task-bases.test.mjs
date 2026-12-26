@@ -76,7 +76,33 @@ test('what a text mentions: branches, tags, remote branches and commits that exi
   assert.deepEqual(found.refs, [{ name: 'swarm/lab', sha: r.lab }, { name: 'release-1.0', sha: r.first }, { name: 'only/there', sha: r.first },
     { name: `commit-${r.busy.slice(0, 12)}`, sha: r.busy }]);
   assert.deepEqual(found.missing, []);
-  assert.deepEqual(await mentioned(r.base, ''), { refs: [], missing: [] });
+  assert.deepEqual(await mentioned(r.base, ''), { refs: [], missing: [], held: [], blocked: false });
+});
+
+test('pasted text takes nothing to a host that is not committed history, and no secret files', async t => {
+  const r = repo(t);
+  g(r.base, 'switch', '-q', 'main');
+  const put = (file, body = 'x') => { fs.mkdirSync(path.dirname(path.join(r.base, file)), { recursive: true }); fs.writeFileSync(path.join(r.base, file), body); g(r.base, 'add', '-f', file); };
+  put('tracked.txt'); g(r.base, 'commit', '-qm', 'tracked');
+  fs.writeFileSync(path.join(r.base, 'tracked.txt'), 'uncommitted'); fs.writeFileSync(path.join(r.base, '.env'), 'KEY=1');
+  g(r.base, 'stash', 'push', '-u', '-q');
+  const stash = g(r.base, 'rev-parse', 'stash'), untracked = g(r.base, 'rev-parse', 'stash^3');
+  const hidden = g(r.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'snapshot of another session');
+  g(r.base, 'update-ref', 'refs/orbit/sync/other', hidden);
+  const dangling = g(r.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'dangling');
+  const text = `stash ${stash} ${untracked.slice(0, 12)}, refs/orbit/sync/other, ${hidden.slice(0, 10)}, from ${dangling.slice(0, 10)}`;
+  const found = await mentioned(r.base, text);
+  assert.deepEqual(found.refs, []);
+  assert.equal(found.held.length, 4);
+  // A branch whose own history adds a secret file, even one removed later, is not sent; templates and source files are.
+  g(r.base, 'switch', '-qc', 'leaky'); put('conf/.env', 'KEY=1'); g(r.base, 'commit', '-qm', 'oops'); g(r.base, 'rm', '-q', 'conf/.env'); g(r.base, 'commit', '-qm', 'removed');
+  g(r.base, 'switch', '-qc', 'fine', 'main'); put('.env.example'); put('src/credentials.ts'); g(r.base, 'commit', '-qm', 'templates');
+  g(r.base, 'switch', '-q', 'main');
+  const branches = await mentioned(r.base, 'Branch: x from leaky; also fine');
+  assert.deepEqual(branches.refs.map(x => x.name), ['fine']);
+  assert.deepEqual(branches.held.map(x => [x.name, x.why]), [['leaky', 'secrets']]);
+  assert.equal(branches.blocked, true, 'the base of the task itself is held');
+  assert.equal((await mentioned(r.base, 'look at leaky')).blocked, false);
 });
 
 test('a topic worktree: the named base, the default branch, or the branch of the copy it continues', async t => {

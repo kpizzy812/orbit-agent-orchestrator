@@ -156,16 +156,17 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
 
   // The bases of a session: those sent before plus what the new text names. Commits gone from the repository are dropped.
   async function basesFor(cwd, known, text, branch) {
-    const { refs, missing } = await mentioned(cwd, text);
+    const { refs, missing, held, blocked } = await mentioned(cwd, text);
     const fresh = refs.filter(r => r.name !== branch);
     const all = { ...known };
     for (const { name, sha } of fresh) { delete all[name]; all[name] = sha; }
     for (const [name, sha] of Object.entries(all)) if (!await sync.hasCommit(cwd, sha)) delete all[name];
     for (const old of Object.keys(all).slice(0, -50)) delete all[old];
-    return { all, list: Object.entries(all).map(([name, sha]) => ({ name, sha })), fresh, missing };
+    return { all, list: Object.entries(all).map(([name, sha]) => ({ name, sha })), fresh, missing, held, blocked };
   }
   const named = list => list.map(({ name, sha }) => `orbit/base/${name} (${sha.slice(0, 8)})`).join(', ');
-  const absent = missing => missing.length ? ` ${t('Named in the task but not found in the repository: {names}. Do not substitute another base silently: say so.', { names: missing.join(', ') })}` : '';
+  const absent = ({ missing, held }) => (missing.length ? ` ${t('Named in the task but not found in the repository: {names}. Do not substitute another base silently: say so.', { names: missing.join(', ') })}` : '') +
+    (held.length ? ` ${t('Not sent to this host (not on any branch or tag, or the history adds files that look like secrets): {names}. Do not substitute another base silently: say so.', { names: held.map(h => h.name).join(', ') })}` : '');
 
   // The transcript comes home after every run: the history works, and the session can go on here if the host is lost.
   function fetchTranscript(host, convId, cwd, remoteCwd, claudeDir) {
@@ -286,12 +287,14 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
         const [snap, branch, name, email] = await Promise.all([sync.snapshot(cwd), sync.currentBranch(cwd),
           sync.git(cwd, ['config', 'user.name']).catch(() => ''), sync.git(cwd, ['config', 'user.email']).catch(() => '')]);
         const bases = await basesFor(cwd, ws?.repo === repo ? ws.bases : null, text, branch);
+        // The base the task itself asks for may not leave: here the task has it.
+        if (bases.blocked) throw new Error('the base the task names may not be sent to a host');
         await sync.send({ cwd, key, snap, bases: bases.list, url: urlOf(host, `${root}/repos/${repoName}.git`), env: gitEnv, pack: remoteCommand(host, 'git', ['git-receive-pack']) });
         await call(host, 'prepare', [repoName, key, branch, snap, name, email, ...bases.list.map(b => b.sha)], { timeout: 300_000 });
         ws = s.workspaces[key] = { host: host.id, cwd, repo, project, root, branch, sent: snap, pending: false, bases: bases.all };
         note = t('[Git on this host: your folder is branch {branch} at {head}.', { branch, head: (await sync.git(cwd, ['rev-parse', 'HEAD'])).slice(0, 8) }) +
           (bases.list.length ? ` ${t('Other bases available as git refs: {list}.', { list: named(bases.list) })}` : ` ${t('No other bases were sent: branches of the main server are not here.')}`) +
-          `${absent(bases.missing)}]`;
+          `${absent(bases)}]`;
         save();
       });
     } catch (error) {
@@ -312,7 +315,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       ws.bases = bases.all;
       save();
     }
-    const line = `${bases.fresh.length ? t('Bases available as git refs: {list}.', { list: named(bases.fresh) }) : ''}${absent(bases.missing)}`.trim();
+    const line = `${bases.fresh.length ? t('Bases available as git refs: {list}.', { list: named(bases.fresh) }) : ''}${absent(bases)}`.trim();
     return line ? `[${line}]` : '';
   }
 

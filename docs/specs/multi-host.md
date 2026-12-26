@@ -83,7 +83,8 @@ git fetch ◀──────────────────────�
 * Each session has its own checkout on the host, sharing objects with the bare cache (`clone --shared`, not
   `git worktree`: the branches of parallel sessions must not mix). It has no `origin`, so nothing can be pushed from there.
 * **Named bases.** Branches, tags and commits the task (and every further message) mentions, and that exist in the
-  repository, are pushed to `refs/orbit/named/<key>/*` and appear in the session checkout as `refs/orbit/base/*`. The
+  repository (committed history only: a commit must be on a branch or tag; history that adds secret-looking files is held
+  back, and a task whose own base is held stays on the master), are pushed to `refs/orbit/named/<key>/*` and appear in the session checkout as `refs/orbit/base/*`. The
   first message starts with a line that lists them and what was not found. If a commit does not arrive, the task stays on
   the master; for a running session the line says so. The refs of a session leave the host with its checkout.
 * **Base of a new working copy** (also on the master): the one the task names (`Branch: x from y`, `from y <sha>`); else

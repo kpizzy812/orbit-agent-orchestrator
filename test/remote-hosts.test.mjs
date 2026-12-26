@@ -336,14 +336,17 @@ test('bases the task names reach the host, later messages too; they leave with t
     return sha;
   };
   const lab = branch('swarm/lab'), two = branch('swarm/two'), three = branch('swarm/three');
-  const loose = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'loose');
+  const loose = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'loose'); // behind the tip of a branch nobody names
+  g(w.base, 'branch', 'side', g(w.base, 'commit-tree', 'main^{tree}', '-p', loose, '-m', 'side tip'));
+  const dangling = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'on no branch');
   const before = g(w.base, 'for-each-ref', 'refs/heads', 'refs/tags');
-  const { placement } = await w.place({ text: `Branch: x from swarm/lab ${lab.slice(0, 8)}; also ${loose.slice(0, 10)} and from swarm/absent` });
+  const { placement } = await w.place({ text: `Branch: x from swarm/lab ${lab.slice(0, 8)}; also ${loose.slice(0, 10)} and ${dangling.slice(0, 10)}, and from swarm/absent` });
   assert.ok(placement, w.logs.join('\n'));
   assert.match(placement.note, /branch topic at [0-9a-f]{8}/);
   assert.match(placement.note, new RegExp(`orbit/base/swarm/lab \\(${lab.slice(0, 8)}\\)`));
   assert.match(placement.note, new RegExp(`orbit/base/commit-${loose.slice(0, 12)}`));
   assert.match(placement.note, /not found in the repository: swarm\/absent/);
+  assert.match(placement.note, new RegExp(`Not sent to this host[^:]*: commit-${dangling.slice(0, 12)}`));
   const run = await w.start(placement);
   run.say(`sh git rev-parse orbit/base/swarm/lab ${loose} > got.txt && ! git rev-parse -q --verify orbit/base/swarm/two`);
   assert.ok(await until(() => run.events.some(e => e.type === 'result')), run.err);

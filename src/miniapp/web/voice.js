@@ -1,3 +1,5 @@
+import { volume, setVolume, voiceOutput } from './volume.js';
+import { composerTray, renderTray } from './attach.js';
 import { icon, orb } from './orbit.js';
 import { replayButton, stopReplay } from './replay.js';
 import { isFishVoice, rtcClient, rtcSupported, rtcVoice } from './rtc.js';
@@ -228,6 +230,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   const Recognition = browser.SpeechRecognition || browser.webkitSpeechRecognition;
   const synth = browser.speechSynthesis;
   const canSpeak = !!(synth && browser.SpeechSynthesisUtterance);
+  let boostedOutput, boostedSource, renderAbort, volumeTimer, resumePart;
   let active = false, listener, timer, current, echo = '', echoUntil = 0;
   // While the user is talking no reply is started: phrases wait in the queue
   // and are discarded if the utterance turns into a new request.
@@ -336,6 +339,10 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
   }
   function detach() {
     clearTimeout(recoverTimer);
+    clearTimeout(volumeTimer);
+    volumeTimer = null;
+    boostedOutput?.close();
+    boostedOutput = null;
     capturing = false;
     issue = '';
     userVoice = false;
@@ -388,7 +395,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
     issue = t('Connecting GPT-Live…');
     status(issue);
     liveSession = liveClient(browser, api, {
-      ...liveOptions,
+      ...liveOptions, fileTurn:hooks.fileTurn,
       ready() {
         capturing = true;
         issue = '';
@@ -447,6 +454,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
         if (!server && !Recognition) return pause(t('Could not connect'));
         useRtc = false;
         fellBack = true;
+        if (volume() > 100) boostedOutput ||= voiceOutput(browser);
         status(t('Simplified mode · {state}', { state: idle() }));
         listen();
         next(); // Only phrases not yet handed to the channel remain queued.
@@ -508,7 +516,38 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       rec.start();
     } catch { stop(t('Could not turn on the microphone. You can type instead.')); }
   }
+  // SpeechSynthesis has no PCM output and caps volume at 1. For a boost use
+  // the existing authenticated local Piper endpoint, never an external voice.
+  async function boosted(line, text) {
+    const output = boostedOutput;
+    renderAbort = new AbortController();
+    try {
+      const bytes = await api('/api/orchestra/replay', { voice:rtcVoice(neuralVoice, false), text },
+        { audio:true, signal:renderAbort.signal });
+      if (current !== line) return;
+      const buffer = await output.context.decodeAudioData(bytes);
+      if (current !== line) return;
+      const source = boostedSource = output.context.createBufferSource();
+      source.buffer = buffer;
+      source.playbackRate.value = rate;
+      source.connect(output.input);
+      source.onended = () => {
+        if (current !== line) return;
+        boostedSource = renderAbort = null;
+        line.onend();
+      };
+      source.start();
+      line.onstart();
+    } catch {
+      if (current !== line) return;
+      boostedSource = renderAbort = null;
+      line.volume = Math.min(1, volume() / 100);
+      synth.speak(line);
+    }
+  }
   function next() {
+    clearTimeout(volumeTimer);
+    volumeTimer = null;
     if (current || !queue.length || !active || paused || userVoice) return;
     if (rtc) {
       while (rtc?.open && queue.length && rtc.say(queue[0].text, rate, neuralVoice, sayId + 1)) {
@@ -518,17 +557,23 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       return;
     }
     if (!canSpeak) { queue.length = 0; karaoke?.stop(); return; }
-    const { text, slot, seg } = queue.shift();
+    const { text, slot, seg, offset = 0 } = queue.shift();
     const line = new browser.SpeechSynthesisUtterance(text);
     const voices = localVoices(synth);
     line.lang = speechLang();
     if (voices.length) line.voice = voices.find(v => voiceId(v) === preferred) || voices[slot % voices.length];
     line.rate = rate;
+    line.volume = Math.min(1, volume() / 100);
     line.pitch = [1, .85, 1.15, .95, 1.25][slot];
     echo = `${playback().trimEnd()} ${normalize(text)} `.slice(-600);
     current = line;
-    line.onstart = () => karaoke?.start(seg, rate);
-    line.onboundary = e => { if (line === current && e?.name !== 'sentence') karaoke?.boundary(seg, e.charIndex); };
+    line.onstart = () => { if (current === line) karaoke?.start(seg, rate); };
+    resumePart = { text, slot, seg, offset };
+    line.onboundary = e => {
+      if (line !== current || e?.name === 'sentence' || !Number.isInteger(e.charIndex)) return;
+      resumePart = { text:text.slice(e.charIndex), slot, seg, offset:offset + e.charIndex };
+      karaoke?.boundary(seg, offset + e.charIndex);
+    };
     line.onend = () => {
       if (line !== current) return;
       karaoke?.end(seg);
@@ -548,9 +593,25 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       next();
     };
     status(muted ? t('Speaking · microphone is off') : t('Speaking · you can interrupt'));
-    synth.speak(line);
+    if (volume() > 100 && boostedOutput) boosted(line, text);
+    else synth.speak(line);
   }
   return {
+    adjustSpeech() {
+      if (!active || paused || useLive || rtc || !canSpeak) return;
+      if (api && volume() > 100) boostedOutput ||= voiceOutput(browser);
+      if (renderAbort || (!current && !volumeTimer)) return;
+      // Native engines snapshot volume at speak(). Resume at the last known
+      // word after dragging instead of replaying the entire answer on each tick.
+      if (current) {
+        current = null;
+        synth.cancel();
+        queue.unshift(resumePart);
+      }
+      clearTimeout(volumeTimer);
+      volumeTimer = setTimeout(next, 80);
+    },
+    filePicker(open) { listener?.filePicker?.(open); },
     silence() { interrupt(false, true); },
     get supported() { return !!Recognition || server || useRtc || useLive; },
     get canSpeak() { return canSpeak || useRtc || useLive; },
@@ -591,6 +652,7 @@ export function speech(browser, send, status, api, onInterrupt, hidden = () => f
       paused = false;
       if (useLive) return startLive();
       if (useRtc) return startRtc();
+      if (api && volume() > 100) boostedOutput ||= voiceOutput(browser);
       status(idle());
       listen();
     },
@@ -745,8 +807,20 @@ export function mountVoice(body, api, initial, tg, reopen) {
       <figure class="visual"><div class="halo">${orb()}<span class="mute-badge">${icon('muted')}</span></div><figcaption><span class="state" role="status"></span><span class="repeat-status" role="status">${t('Replaying · microphone is off')}</span></figcaption></figure>
     </div>
     <div class="voice-dock">
+      <div class="call-files" aria-live="polite" hidden></div>
       <div class="modes">
-        <button class="voice-choice" aria-label="${t('Configure voice')}"></button>
+        <input type="file" multiple hidden>
+        <button class="call-attach" title="${t('Attach a photo or file')}">${icon('attach')}${t('Send a file')}</button>
+        <button class="voice-choice" aria-expanded="false" aria-label="${t('Volume and speed')}"><span class="volume-icon"></span><span class="voice-name"></span></button>
+      </div>
+      <div class="sound-panel" hidden>
+        <label class="sound-level"><span>${t('Voice volume')}</span><output></output>
+          <input type="range" min="0" max="150" step="1" aria-label="${t('Voice volume')}">
+        </label>
+        <div class="sound-options">
+          <button class="silence-output"></button>
+          <label>${t('Speed')} <select class="quick-speed"></select></label>
+        </div>
       </div>
       <div class="controls"><button class="toggle"></button><button class="mute"></button><button class="interrupt">${icon('interrupt')}${t('Interrupt')}</button><button class="share-screen" hidden aria-pressed="false" aria-label="${t('Share screen')}" title="${t('Share screen')}">${icon('screen')}</button><button class="share-camera" hidden aria-pressed="false" aria-label="${t('Camera')}" title="${t('Camera')}">${icon('camera')}</button><button class="stop">${icon('stop')}${t('Stop')}</button></div>
       <div class="live" role="status" aria-live="polite" hidden><span class="live-text"></span><button type="button" class="live-x" aria-label="${t('Hide')}">✕</button></div>
@@ -790,6 +864,30 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   let targets = [initial || ''], names = new Map(), ready = false, disposed = false, timer, generation = 0;
   let controller, retry, callId, requestId, seq = 0;
+  const picker = find('input[type=file]'), attach = find('.call-attach'), files = find('.call-files');
+  let waiting = '';
+  const tray = composerTray(api, t, {
+    error: message => playbackOptions().error(message),
+    change() {
+      renderTray(files, tray, { t });
+      if (!waiting || tray.busy) return;
+      const text = waiting;
+      waiting = '';
+      if (tray.failed || !tray.items.length) input.value = [text, input.value].filter(Boolean).join(' ');
+      else send(text);
+    },
+  });
+  attach.onclick = () => { voice.filePicker(true); picker.click(); };
+  picker.oncancel = () => voice.filePicker(false);
+  picker.onchange = () => {
+    voice.filePicker(false);
+    if (!disposed && leaderOnly()) tray.add(picker.files);
+    picker.value = '';
+  };
+  function discardFiles() {
+    waiting = '';
+    for (const item of [...tray.items]) tray.remove(item.key);
+  }
   function interruptTurn(provisional = false) {
     turns.interrupt(provisional);
     // Noise or an unfinished phrase must not supersede the reply on the server.
@@ -800,6 +898,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   function endCall() {
     if (!callId) return;
+    if (waiting) { input.value = [waiting, input.value].filter(Boolean).join(' '); waiting = ''; }
     const id = callId;
     callId = null;
     api(`${endpoint}/end`, {callId:id}, {keepalive:true}).catch(()=>{});
@@ -818,11 +917,42 @@ export function mountVoice(body, api, initial, tg, reopen) {
   const settings = find('.voice-settings');
   const gear = find('.settings-toggle');
   function showSettings(open) {
+    if (open) showSound(false);
     settings.hidden = !open;
     gear.setAttribute('aria-expanded', String(open));
     if (!open) log.scrollTop = log.scrollHeight;
   }
-  choice.onclick = () => showSettings(true);
+  const sounds = find('.sound-panel'), slider = find('.sound-level input');
+  const silenceOutput = find('.silence-output'), speed = find('.speed'), quickSpeed = find('.quick-speed');
+  let previousVolume = volume() || 100;
+  function displayVolume() {
+    const n = volume();
+    if (n) previousVolume = n;
+    slider.value = n;
+    slider.setAttribute('aria-valuetext', `${n}%`);
+    find('.sound-level output').textContent = `${n}%`;
+    find('.volume-icon').innerHTML = icon(n ? 'speaker' : 'silent');
+    silenceOutput.textContent = n ? t('Mute voice') : t('Unmute voice');
+    choice.setAttribute('aria-label', `${t('Volume and speed')} · ${n}%`);
+  }
+  function adjust(n) {
+    setVolume(n);
+    displayVolume();
+    voice.adjustSpeech();
+  }
+  slider.oninput = () => adjust(Number(slider.value));
+  silenceOutput.onclick = () => adjust(volume() ? 0 : previousVolume);
+  quickSpeed.onchange = () => { speed.value = quickSpeed.value; speed.dispatchEvent(new Event('change')); };
+  function showSound(open) {
+    sounds.hidden = !open;
+    choice.setAttribute('aria-expanded', String(open));
+    if (open) { showSettings(false); slider.focus({preventScroll:true}); }
+  }
+  choice.onclick = () => showSound(sounds.hidden);
+  sounds.onkeydown = event => {
+    if (event.key === 'Escape') { event.stopPropagation(); showSound(false); choice.focus(); }
+  };
+  displayVolume();
   gear.onclick = () => showSettings(settings.hidden);
   find('.settings-done').onclick = () => showSettings(false);
   find('.collapse').onclick = () => document.getElementById('sheet-close')?.click();
@@ -854,10 +984,16 @@ export function mountVoice(body, api, initial, tg, reopen) {
     if (!voice.active && minimized) dispose();
     else controls();
   }, api, interruptTurn, hidden, liveBox.set, createKaraoke(), {
+    fileTurn(text) {
+      if (!tray.items.length) return false;
+      send(text);
+      return true;
+    },
     row: role => append(role === 'user' ? t('Me') : t('Orchestrator'), ''),
     usage: info => liveUsage(info),
   });
   const playback = setupPlayback(panel, voice, controls);
+  quickSpeed.replaceChildren(...[...speed.options].map(option => option.cloneNode(true)));
   const silence = find('.silence-ms');
   try { silence.value = localStorage.getItem('voice.silenceMs') || '1500'; } catch { /* Session only */ }
   if (!silence.value) silence.value = '1500';
@@ -957,7 +1093,9 @@ export function mountVoice(body, api, initial, tg, reopen) {
     const notice = find('.fish-notice');
     const neural = find('.neural');
     notice.hidden = live || !isFishVoice(neural.value);
-    choice.textContent = live ? `${liveVoice.value || t('Voice')} · GPT-Live` : `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
+    quickSpeed.value = speed.value;
+    quickSpeed.parentElement.hidden = live;
+    find('.voice-name').textContent = live ? `${liveVoice.value || t('Voice')} · GPT-Live` : `${neural.selectedOptions[0].textContent} · ${find('.speed').value}×`;
     find('.speaker').parentElement.hidden = voice.rtcEnabled || !voice.canSpeak;
     neural.parentElement.hidden = false;
     find('.provider').textContent = live ? `${t('GPT-Live · full-duplex voice. Audio goes to OpenAI. Use headphones.')} ${liveCost}`.trim() : !notice.hidden ? t('The text to speak is sent to Fish Audio. You can choose local Piper in the settings.')
@@ -1001,6 +1139,8 @@ export function mountVoice(body, api, initial, tg, reopen) {
     }
     // The way to cut in is prominent exactly while the assistant is answering.
     panel.classList.toggle('replying-now', replyingNow && !interrupt.hidden);
+    attach.hidden = !leaderOnly();
+    attach.disabled = !valid;
     find('form button').disabled = !valid;
     add.disabled = !valid || targets.length >= Math.min(4, names.size);
   }
@@ -1012,6 +1152,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
     read = watermark();
     ready = false;
     voice.stop();
+    discardFiles();
     targets = ids;
     log.replaceChildren(visual);
     input.value = '';
@@ -1074,21 +1215,33 @@ export function mountVoice(body, api, initial, tg, reopen) {
   }
   async function send(text) {
     if (!ready || disposed || !text || !validTargets(targets, names)) return;
+    if (tray.failed) {
+      input.value = [text, input.value].filter(Boolean).join(' ');
+      return playbackOptions().error(t('Remove or retry the files that failed'));
+    }
+    if (tray.busy) {
+      waiting = [waiting, text].filter(Boolean).join(' ');
+      return playbackOptions().error(t('Wait for the upload to finish'));
+    }
+    // Claim this batch synchronously: another speech final can arrive before the POST returns.
+    const attachments = tray.ids();
+    const namesSent = tray.ready.map(item => item.name);
+    if (attachments.length) tray.clear();
     const turn = generation;
     stopReplay();
     voice.interrupt(true);
     const latest = ++seq;
     requestId = callId && targets.length === 1 ? window.crypto.randomUUID() : null;
     turns.select(requestId);
-    append(t('Me'), text);
+    append(t('Me'), namesSent.length ? `${text} · 📎 ${namesSent.join(', ')}` : text);
     try {
-      const result = await api(endpoint, { targets, text, callId, seq:latest, requestId });
-      if (!result.ok) throw new Error();
+      const result = await api(endpoint, { targets, text, callId, seq:latest, requestId, attachments });
+      if (!result.ok || (attachments.length && result.superseded)) throw new Error();
       if (result.event && !disposed && generation === turn && seq === latest) deliver(result.event);
     } catch {
-      if (disposed || generation !== turn || seq !== latest) return;
-      voice.stop();
-      append(t('Error'), t('Sending was not confirmed. Check the session before retrying.'));
+      if (disposed || generation !== turn || (seq !== latest && !attachments.length)) return;
+      if (!attachments.length) voice.stop();
+      append(t('Error'), t('Sending was not confirmed. Check the session before retrying.') + (attachments.length ? ' ' + t('Attach the files again before retrying.') : ''));
       if (!input.value) input.value = text;
     }
   }
@@ -1255,7 +1408,10 @@ export function mountVoice(body, api, initial, tg, reopen) {
   poll();
   // Minimising or hiding only updates the indicator. Telegram may still shrink the sheet from the header;
   // swipes inside the content stay disabled so a gesture cannot collapse a live call.
-  function visibility() { tg?.disableVerticalSwipes?.(); controls(); }
+  function visibility() {
+    if (!inBackground()) voice.filePicker(false);
+    tg?.disableVerticalSwipes?.(); controls();
+  }
   const deactivate = () => { deactivated = true; visibility(); };
   const activate = () => { deactivated = false; visibility(); };
   document.addEventListener('visibilitychange', visibility);
@@ -1264,6 +1420,7 @@ export function mountVoice(body, api, initial, tg, reopen) {
   function dispose() {
     if (disposed) return;
     disposed = true;
+    discardFiles();
     stopReplay();
     clearTimeout(errorTimer);
     disconnect();

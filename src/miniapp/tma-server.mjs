@@ -152,6 +152,19 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
       return json(res,200,{ok:true});
     };
     const denied = () => json(res, 401, { error: 'unauthorized' });
+    const attachmentRoute = route === 'POST /api/attach' || route === 'POST /api/attach/discard';
+    const attachment = async (scope, alive = () => true) => {
+      if (route.endsWith('/discard')) {
+        const { ids } = await readBody(req);
+        if (!alive()) return denied();
+        return json(res, 200, await api.discardAttachments(ids, scope));
+      }
+      let name = '';
+      try { name = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { /* default name */ }
+      const data = await readRaw(req);
+      if (!alive()) return denied();
+      return json(res, 200, await api.attach({ name, data }, scope));
+    };
     const valid = entry => entry && entry.until > Date.now() && entry.generation && entry.generation === api.voiceGeneration?.();
     try {
       if (url.pathname.startsWith('/api/voice/shortcut')) {
@@ -174,13 +187,14 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         if (!valid(pending) || auth !== `Ticket ${pending.token}`) return denied();
         pending = null;
         if (browser) api.rtc?.close(browser);
-        browser = { token:nonce(), until:Date.now()+3600000, generation:api.voiceGeneration(), turns:new Set() };
+        browser = { uploadScope:Symbol(), token:nonce(), until:Date.now()+3600000, generation:api.voiceGeneration(), turns:new Set() };
         return json(res, 200, { token:browser.token });
       }
       if (auth.startsWith('Voice ')) {
         const call = browser;
         const alive = () => call === browser && valid(call);
         if (!alive() || auth !== `Voice ${call.token}`) return denied();
+        if (attachmentRoute) return await attachment(call.uploadScope, alive);
         if (route === 'POST /api/orchestra/rtc' || route === 'POST /api/orchestra/rtc/close') return await rtcRequest(call, alive);
         if (route === 'POST /api/orchestra/replay') return await replay(alive);
         const allowed = e => alive() && e.target === 'orchestrator' && call.turns.has(e.turn);
@@ -195,13 +209,14 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         if (route !== 'POST /api/orchestra') return denied();
         const body = await readBody(req);
         if (!alive() || !Array.isArray(body.targets) || body.targets.length !== 1 || body.targets[0] !== 'orchestrator') return denied();
-        const result = await api.talk({ targets:['orchestrator'], text:body.text, seq:body.seq, requestId:body.requestId, callId:callKey(body.callId) },api.rtc?.claim?.(call,body.text));
+        const result = await api.talk({ targets:['orchestrator'], text:body.text, attachments:body.attachments, seq:body.seq, requestId:body.requestId, callId:callKey(body.callId) },api.rtc?.claim?.(call,body.text), call.uploadScope);
         if (result.turn) call.turns.add(result.turn);
         if (call.turns.size > 256) call.turns.delete(call.turns.values().next().value);
         return json(res, 200, result);
       }
       const user = auth.startsWith('tma ') ? validateInitData(auth.slice(4), botToken) : null;
       if (!user || user.id !== ownerId) return denied();
+      if (attachmentRoute) return await attachment();
       switch (route) {
         case 'POST /api/orchestra/mode': {
           const body = await readBody(req);
@@ -265,14 +280,6 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
           if (!text && !(Array.isArray(body.attachments) && body.attachments.length)) return json(res, 400, { error: 'empty message' });
           return json(res, 200, await api.send(text, body.target, body.attachments));
         }
-        case 'POST /api/attach': {
-          // The body is the file itself; the name travels in a header. The same initData check as every other route.
-          let name = '';
-          try { name = decodeURIComponent(String(req.headers['x-file-name'] || '')); } catch { /* keep the default name */ }
-          return json(res, 200, await api.attach({ name, data: await readRaw(req) }));
-        }
-        case 'POST /api/attach/discard':
-          return json(res, 200, await api.discardAttachments((await readBody(req)).ids));
         case 'GET /api/channel/list':
           if (!api.channel) return json(res, 404, { error: 'not found' });
           return json(res, 200, api.channel.feed({ tab: q.get('tab') || undefined, q: q.get('q') || '', offset: q.get('offset'), limit: q.get('limit') }));
@@ -342,7 +349,7 @@ export function createTmaServer({ botToken, ownerId, webDir, api }) {
         'cache-control': type.startsWith('text/html') ? 'no-store' : 'private, no-cache, must-revalidate',
         'x-content-type-options': 'nosniff',
         'content-security-policy':
-          "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org",
+          "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors https://web.telegram.org https://*.telegram.org",
       };
       if (req.headers['if-none-match'] === etag) { res.writeHead(304, headers).end(); return; }
       const send = (body, extra) => { if (!res.destroyed) res.writeHead(200, { ...headers, ...extra }).end(req.method === 'HEAD' ? undefined : body); };

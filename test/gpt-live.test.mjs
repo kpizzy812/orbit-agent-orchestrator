@@ -381,7 +381,7 @@ function liveHarness(options = {}) {
     if (url.endsWith('/beat')) return answers.beat || { ok: true, stop: false };
     return { ok: true, spentUsd: 0.2, dailyLimitUsd: 5 };
   };
-  const client = liveClient(env.browser, api, { voice: 'marin', video: options.video === true, settleMs: 0, nudgeMs: 40, beatMs: 20,
+  const client = liveClient(env.browser, api, { fileTurn: options.fileTurn, voice: 'marin', video: options.video === true, settleMs: 0, nudgeMs: 40, beatMs: 20,
     ready: () => events.push('ready'), row: role => { const row = { role, text: '' }; rows.push(row); return v => { row.text = v; }; },
     phase: p => events.push(`phase:${p}`), failed: e => events.push(`failed:${e.name}`), usage: info => events.push(`usage:${info?.spentUsd}`) });
   const channelSend = event => env.log.pc.channel.onmessage({ data: JSON.stringify(event) });
@@ -630,4 +630,21 @@ test('engine: settings cannot change mid-call and limits surface as a stop messa
   env.log.pc.channel.onmessage({ data: JSON.stringify({ type: 'session.closed', reason: 'expired' }) });
   assert.equal(voice.active, false);
   assert.ok(states.some(([text]) => /limit reached/i.test(text)));
+});
+
+test('a live file turn reaches the normal call lane once, even with a late delegation', async () => {
+  const texts = [];
+  const h = liveHarness({ fileTurn: text => texts.push(text) });
+  try {
+    h.client.start();
+    await tick();
+    h.channelSend({type:'session.started'});
+    h.channelSend({type:'session.input_transcript.delta', delta:'Read '});
+    h.channelSend({type:'session.input_transcript.delta', delta:'this'});
+    h.channelSend({type:'session.output_transcript.delta', delta:'OK'});
+    h.channelSend({type:'session.delegation.created', delegation:{id:'d',target:'client'}});
+    await tick(30);
+    assert.deepEqual(texts, ['Read this']);
+    assert.equal(h.calls.some(([url]) => url.endsWith('/ask')), false);
+  } finally { h.client.close(); }
 });

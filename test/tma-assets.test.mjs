@@ -53,10 +53,11 @@ test('voice deep link stays open during session refresh on narrow and wide layou
   assert.equal(launch.searchParams.get('voice'),'1');
   for (const [query,width,delay] of [[launch.search.slice(1),390,0],['voice=1',390,350],['startapp=voice',1024,0],['tgWebAppStartParam=voice',1024,350]]) {
     const page = await browser.newPage(width === 390 && !delay ? devices['iPhone 13'] : {viewport:{width,height:800}});
-    page.setDefaultTimeout(4000);
+    page.setDefaultTimeout(6000);
     await page.addInitScript(() => {
       window.messages = [];
       const track = window.micTrack = {stop(){ this.stopped = true; }};
+      if (!navigator.mediaDevices) return; // about:blank between call pages
       navigator.mediaDevices.getUserMedia = async () => ({getTracks:()=>[track], getAudioTracks:()=>[track]});
       window.RTCPeerConnection = class {
         iceGatheringState = 'complete';
@@ -72,8 +73,15 @@ test('voice deep link stays open during session refresh on narrow and wide layou
     });
     await page.route('https://telegram.org/**',r=>r.fulfill({contentType:'text/javascript',body:`window.Telegram={WebApp:{initData:'test',ready(){},expand(){},onEvent(){},BackButton:{onClick(){},show(){},hide(){}}}}`}));
     const session = {project:'demo',agent:'agy',id:'s',title:'Test',projectLabel:'Demo',agentShort:'agy'};
+    const turns = [];
+    let failUpload = true;
     await page.route('**/api/**',async r=>{
+      if (r.request().url().endsWith('/attach')) {
+        if (failUpload) { failUpload = false; return r.fulfill({status:429,json:{error:'Upload failed'}}); }
+        return r.fulfill({json:{id:'file-id'}});
+      }
       if (r.request().url().endsWith('/orchestra') && r.request().method()==='POST') {
+        turns.push(r.request().postDataJSON());
         return r.fulfill({json:{ok:true,event:{target:'orchestrator',turn:'test-header',done:true,text:'🎤 How are you?\n**All** *done*.'}}});
       }
       if (r.request().url().endsWith('/rtc')) return r.fulfill({json:{type:'answer',sdp:'test'}});
@@ -82,13 +90,13 @@ test('voice deep link stays open during session refresh on narrow and wide layou
     });
     await page.goto(`http://127.0.0.1:${server.address().port}/?${query}`);
     await page.waitForSelector('#sheet.on .voice');
-    await page.waitForSelector('#sessions .srow');
+    await page.waitForSelector('#sessions .srow',{state:'attached'}); // Sessions is not the default tab
     assert.equal(await page.locator('#sheet.on .voice .participants select').inputValue(),'orchestrator');
     assert.ok(await page.locator('#sheet.on .voice .toggle').isVisible());
     async function checkLayout(screen) {
       const settings = page.locator('.voice-settings');
       assert.equal(await settings.isVisible(),false);
-      await page.waitForFunction(()=>document.querySelector('.voice .rtc')?.hidden === false);
+      await page.waitForFunction(()=>document.querySelector('.voice .radio')?.hidden === false);
       assert.equal(await page.isVisible('.fish-notice'), !delay);
       const ratio=await page.locator('.voice .transcript').evaluate(el=>el.clientHeight/window.innerHeight);
       assert.ok(ratio>=.70, `${screen}: ${ratio}`);
@@ -100,7 +108,7 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       assert.equal(await page.locator('.neural option[value="fish"]').count(), delay ? 0 : 1);
       assert.equal(await page.locator('.neural option[value="fish-street"]').count(), delay ? 0 : 1);
       if (!delay) assert.match(await page.textContent('.provider'), /sent to Fish Audio.*local Piper/);
-      for (const selector of ['.radio input','.rtc input']) assert.ok(await page.isChecked(selector));
+      assert.ok(await page.isChecked('.radio input'));
       assert.ok(await page.isVisible('.radio input'));
       await page.click('.settings-done');
       assert.equal(await settings.isVisible(),false);
@@ -125,10 +133,31 @@ test('voice deep link stays open during session refresh on narrow and wide layou
         assert.equal(await mute.getAttribute('aria-pressed'),String(muted));
         assert.equal(await page.isVisible('.mute-badge'),muted);
         assert.deepEqual(await page.evaluate(()=>[micTrack.enabled,!!micTrack.stopped,messages.at(-1)]),[!muted,false,{type:'mute',muted}]);
-        await page.evaluate(text=>channel.onmessage({data:JSON.stringify({type:'transcript',text})}),muted ? 'Do not send' : 'Uh so...');
+        await page.evaluate(text=>channel.onmessage({data:JSON.stringify({type:'transcript',text})}),muted ? 'Do not send' : 'Uh...');
         assert.equal(await page.locator('.voice .outgoing').count(),0);
         if (muted && process.env.TMA_SCREENSHOTS) await page.screenshot({path:path.join(process.env.TMA_SCREENSHOTS,`mute-${width}.png`),scale:'css'});
       }
+      const choose = async () => {
+        const picker = page.waitForEvent('filechooser');
+        await page.click('.call-attach');
+        await (await picker).setFiles({name:'notes.txt',mimeType:'text/plain',buffer:Buffer.from('test')});
+      };
+      await choose();
+      await page.click('.call-files .att.error .att-meta'); // retry
+      await page.click('.call-files .att.ready .att-x');
+      await page.waitForSelector('.call-files',{state:'hidden'});
+      await choose();
+      await page.waitForSelector('.call-files .att.ready');
+      assert.deepEqual(await page.evaluate(()=>[micTrack.enabled,!!micTrack.stopped]),[true,false]);
+      for (const text of ['Check the file','Explain the second line']) {
+        const posted = page.waitForResponse(r=>r.url().endsWith('/orchestra') && r.request().method()==='POST');
+        await page.evaluate(text=>channel.onmessage({data:JSON.stringify({type:'transcript',text})}),text);
+        await posted;
+        await page.waitForFunction(text=>Array.from(document.querySelectorAll('.outgoing')).some(el=>el.textContent.includes(text)),text);
+      }
+      await page.waitForSelector('.call-files',{state:'hidden'});
+      assert.deepEqual(turns.map(turn=>turn.attachments),[['file-id'],[]]);
+      assert.ok(turns[0].callId && turns[0].callId === turns[1].callId);
       await page.click('.voice .stop');
       await page.evaluate(()=>{ messages.length=0; });
     }
@@ -182,16 +211,14 @@ test('voice deep link stays open during session refresh on narrow and wide layou
       await page.selectOption('.neural', 'irina');
       await page.selectOption('.speed', '1.25');
       assert.equal(await page.isVisible('.fish-notice'), false);
-      for (const selector of ['.radio input','.rtc input']) await page.uncheck(selector);
-      assert.equal(await page.isVisible('.radio input'),false);
+      await page.uncheck('.radio input');
       // Changing only the fragment does not reload the call page.
       await page.goto('about:blank');
       await page.goto(base);
       await page.waitForSelector('#call .settings-toggle');
       await page.click('.settings-toggle');
-      await page.waitForSelector('.rtc input');
-      for (const selector of ['.radio input','.rtc input']) assert.equal(await page.isChecked(selector),false);
-      await page.check('.rtc input');
+      await page.waitForSelector('.radio input');
+      assert.equal(await page.isChecked('.radio input'),false);
       assert.equal(await page.inputValue('.neural'), 'irina');
       assert.equal(await page.inputValue('.speed'), '1.25');
       await page.selectOption('.neural', 'fish');
@@ -199,6 +226,83 @@ test('voice deep link stays open during session refresh on narrow and wide layou
     }
     await page.close();
   }
+});
+
+test('call volume changes live audio, survives reopening and fits small screens', {skip:!process.env.TMA_TEST_PLAYWRIGHT}, async t => {
+  const { chromium } = await import(process.env.TMA_TEST_PLAYWRIGHT);
+  const server = createTmaServer({webDir:'src/miniapp/web',api:{},botToken:'test',ownerId:1});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>server.close());
+  const browser = await chromium.launch({executablePath:process.env.TMA_TEST_CHROME});
+  t.after(()=>browser.close());
+  const page = await browser.newPage({locale:'ru-RU', isMobile:true, hasTouch:true});
+  page.setDefaultTimeout(5000);
+  await page.route('**/api/**', r=>r.fulfill({ json:{ token:'test', enabled:true, events:[], sessions:[] } }));
+  const url = `http://127.0.0.1:${server.address().port}/call.html#${'a'.repeat(43)}`;
+  await page.goto(url);
+  await page.click('.voice-choice');
+  const slider = page.locator('.sound-level input');
+  assert.equal(await slider.inputValue(), '100');
+  await slider.press('ArrowRight');
+  assert.equal(await slider.inputValue(), '101');
+  await page.selectOption('.quick-speed', '1.25');
+  assert.equal(await page.inputValue('.speed'), '1.25');
+  for (const [width,height] of [[320,568],[360,640],[390,844]]) {
+    await page.setViewportSize({width,height});
+    for (const selector of ['.voice-choice','.call-attach','.sound-level input','.quick-speed','.silence-output','.voice form button']) {
+      const box = await page.locator(selector).boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height, `${width}: ${selector}`);
+    }
+  }
+  // Feed a real MediaStream into the same renderer as both RTC clients. Meter
+  // the graph at the speaker, not the slider, the element volume or a mock gain.
+  await page.evaluate(async () => {
+    const { remoteVoice } = await import('/volume.js');
+    const producer = new AudioContext();
+    const stream = producer.createMediaStreamDestination();
+    const tone = producer.createOscillator(), amp = producer.createGain();
+    amp.gain.value = .2;
+    tone.connect(amp).connect(stream);
+    tone.start();
+    const output = new AudioContext();
+    const meter = output.createAnalyser();
+    meter.connect(output.destination);
+    const connect = AudioNode.prototype.connect;
+    AudioNode.prototype.connect = function (node, ...ports) {
+      return connect.call(this, node === output.destination ? meter : node, ...ports);
+    };
+    const audio = new Audio();
+    const renderer = remoteVoice({document, Audio:class {constructor(){return audio;}}, AudioContext:class {constructor(){return output;}}});
+    await renderer.play(stream.stream);
+    window.probe = { connect, output, amp, audio, renderer, producer, peak() {
+      const data = new Float32Array(meter.fftSize);
+      meter.getFloatTimeDomainData(data);
+      return Math.max(...data.map(Math.abs));
+    } };
+  });
+  for (const [value, expected] of [[100,.2],[50,.1],[0,0],[150,.3]]) {
+    await slider.fill(String(value));
+    await page.waitForFunction(expected => Math.abs(probe.peak() - expected) < .0001, expected);
+    t.diagnostic(`${value}%: peak ${await page.evaluate(()=>probe.peak())}`);
+  }
+  await page.evaluate(()=>{ probe.amp.gain.value = 1; });
+  await page.waitForFunction(()=>probe.peak() > .95);
+  await page.waitForFunction(()=>probe.peak() > .999);
+  assert.ok(await page.evaluate(()=>probe.peak() < 1 && probe.audio.muted));
+  t.diagnostic(`150% on full-scale input: peak ${await page.evaluate(()=>probe.peak())}`);
+  await page.evaluate(()=>probe.output.suspend());
+  await page.waitForFunction(()=>probe.output.state === 'running' && probe.audio.muted && probe.peak() > .95);
+  await page.click('.silence-output');
+  await page.waitForFunction(()=>probe.peak() === 0);
+  await page.click('.silence-output');
+  assert.equal(await slider.inputValue(),'150');
+  await slider.press('Escape');
+  assert.equal(await slider.isVisible(),false);
+  await page.evaluate(()=>{ AudioNode.prototype.connect = probe.connect; probe.renderer.close(); return probe.producer.close(); });
+  await page.goto('about:blank');
+  await page.goto(url);
+  await page.click('.voice-choice');
+  assert.equal(await slider.inputValue(),'150');
 });
 
 test('fullscreen: the top row controls exist, hide the header duplicates only in fullscreen and keep a windowed fallback', () => {

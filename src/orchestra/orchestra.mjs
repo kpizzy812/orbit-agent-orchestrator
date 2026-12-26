@@ -1056,12 +1056,13 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     }
     if (data('orchestra.quick.approvals', /^(how many approvals|are there approvals|what is waiting for confirmation)$/).test(phrase)) return t('Awaiting confirmation: {count}.', { count: approvals.pending().length });
   }
-  async function talk({ targets, text, callId, seq, requestId }, claim) {
+  async function talk({ targets, text, callId, seq, requestId }, claim, takeMedia) {
     // This argument comes from the active RTC connection, never the HTTP body.
     const voiceScope = typeof claim === 'string' ? claim : claim?.scope;
     requireThat(Array.isArray(targets) && targets.length && targets.length <= 4 && new Set(targets).size === targets.length, t('Pick 1–4 sessions.'));
     requireThat(typeof text === 'string' && text.trim() && text.length <= 8000, t('Invalid text.'));
     requireThat(!privacy.leaderPrivate(s.agent), t('Voice is off in private orchestrator mode: speech goes through cloud services.'));
+    if (takeMedia) requireThat(targets.length === 1 && targets[0] === LEAD, t('Invalid target.'));
     const dests = targets.map(id => resolve({leader:true}, id));
     const missing = dests.find(d => !agents().includes(d.agent));
     requireThat(!missing, missing && explainAgent(missing.agent));
@@ -1086,9 +1087,11 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       save();
     }
     if (enabled() && targets.length === 1 && targets[0] === LEAD) {
-      const answer = quickReply(text);
+      const answer = !takeMedia && quickReply(text);
       if (answer) return { ok:true, event:{ target:LEAD, turn:randomUUID(), requestId:latest.requestId, text:answer, done:true } };
     }
+    // Resolve only after validating the call. File paths are not words spoken by the owner.
+    if (takeMedia) latest.media = takeMedia(text);
     // What the owner said in a call to the orchestrator alone is his own word (owner-words.mjs).
     const said = !meeting && targets[0] === LEAD ? ownerWord(null, text, 'call', { at: now() }) : null;
     if (said) words.ownerSaid([said]);

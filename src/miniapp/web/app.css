@@ -424,7 +424,24 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 .msg.user .replay { margin:2px -8px -6px auto; }
 .voice-dock { flex:none; border-top:1px solid var(--line); padding-top:2px; }
 .voice .modes { display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:4px; }
-.voice .modes .voice-choice { background:none; padding:0 3px; min-height:34px; font-size:12px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.voice .modes .voice-choice { display:flex; align-items:center; gap:5px; min-width:0; background:none; padding:0 3px; min-height:34px; font-size:12px; color:var(--text-2); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.voice .voice-name { overflow:hidden; text-overflow:ellipsis; }
+.voice .volume-icon { color:var(--accent); display:flex; }
+.voice .volume-icon svg { width:18px; height:18px; }
+.voice .voice-choice[aria-expanded=true] { color:var(--accent); }
+.voice .sound-panel { background:var(--surface); border:1px solid var(--line); border-radius:18px; padding:12px 14px 10px; margin:4px 0 8px; font-size:14px; }
+.voice .sound-level { display:grid; grid-template-columns:1fr auto; align-items:center; font-weight:600; }
+.voice .sound-level output { color:var(--accent); font-variant-numeric:tabular-nums; }
+.voice .sound-level input { grid-column:1/-1; width:100%; min-height:44px; margin:0; padding:0; accent-color:var(--accent); touch-action:pan-y; }
+.voice .sound-options, .voice .sound-options label { display:flex; gap:6px; justify-content:space-between; align-items:center; }
+.voice .sound-options :is(button,select) { padding:6px 9px; font-size:14px; }
+.voice .silence-output { color:var(--accent); background:var(--accent-soft); }
+.voice :is(.sound-panel :is(button,select,input),.voice-choice):focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+@media (max-width:365px) {
+  .voice .sound-panel { padding-inline:9px; }
+  .voice .sound-options, .voice .sound-options :is(button,select) { font-size:13px; }
+  .voice .sound-options :is(button,select) { padding-inline:6px; }
+}
 .voice .controls button, .voice .settings-done { min-height:46px; border-radius:16px; display:flex; align-items:center; justify-content:center; gap:7px; }
 .voice .controls button svg { width:18px; height:18px; }
 .voice .controls .toggle, .voice .controls .mute:not(.off) { box-shadow:inset 0 1px #ffffff57,0 4px 16px #36cbbb21; }
@@ -516,7 +533,13 @@ button.replay { display:flex; align-items:center; justify-content:center; gap:4p
 /* attachments */
 #attach { width: 36px; height: 36px; border-radius: 18px; display: grid; place-items: center; flex: none; color: var(--text-2); }
 #attach svg { width: 20px; height: 20px; } #attach:active { background: var(--fill); }
-#att-tray { pointer-events: auto; max-width: 740px; margin: 0 auto 6px; display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 4px; scrollbar-width: none; }
+#att-tray, .voice .call-files { pointer-events: auto; max-width: 740px; margin: 0 auto 6px; display: flex; gap: 8px; overflow-x: auto; padding: 2px 2px 4px; scrollbar-width: none; }
+.voice .modes .call-attach { flex:none; display:flex; align-items:center; gap:5px; font-size:14px; font-weight:600; color:var(--accent); background:var(--accent-soft); padding:6px 10px; min-height:38px; }
+@media (max-height:740px) { .voice .modes .call-attach { min-height:30px; padding-block:4px; } }
+.voice .call-attach svg { width:20px; height:20px; }
+.voice .call-files { margin:2px 0; }
+.voice .att { padding-right:36px; }
+.voice .att-x { min-height:28px; width:28px; padding:0; font-size:19px; }
 .att { position: relative; flex: none; display: flex; align-items: center; gap: 8px; max-width: 220px; padding: 6px 28px 6px 6px; overflow: hidden;
   background: var(--surface); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
 .att img, .att-ico { width: 36px; height: 36px; border-radius: 9px; object-fit: cover; flex: none; background: var(--fill); display: grid; place-items: center; font-size: 17px; }

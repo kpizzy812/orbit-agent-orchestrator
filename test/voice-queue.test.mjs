@@ -8,6 +8,14 @@ import { turnReader } from '../src/miniapp/web/voice.js';
 const target='orchestrator';
 const id=n=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 
+test('a follow-up cannot turn a queued file prompt into spoken words', () => {
+  const queued = [{attachments:true, prompt:'read this path', orchestra:{voice:true, callId:'a', target, seq:1, receivedAt:1}}];
+  const q = createVoiceQueue({jobs:()=>({leader:{queued}}), queue:()=>queued, persist(){}, now:()=>2});
+  q.interrupt('a',target,1);
+  assert.equal(q.prepare('a',target,2,'and summarize').text,'and summarize');
+  assert.equal(queued.length,1);
+});
+
 test('three consecutive voice turns: one pending continuation, only latest rendered and spoken',async()=>{
   const state={onboarding:{step:'done'}};
   const job={active:null,queued:[]};

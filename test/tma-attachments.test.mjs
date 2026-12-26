@@ -131,3 +131,33 @@ test('an oversized upload is refused by its declared length before it is read', 
   const res = await fetch(`http://127.0.0.1:${server.address().port}/api/attach`, { method: 'POST', body: Buffer.alloc(21 * 1024 * 1024), headers: { authorization: `tma ${sign({ id: 7 }, 'tok')}` } }).catch(e => e);
   assert.ok(res instanceof Error || res.status === 413, String(res.status));
 });
+
+test('browser calls can use only their own uploads, once, for the orchestrator', async t => {
+  const r = rig(); t.after(r.cleanup);
+  let generation = 'first';
+  const server = createTmaServer({ botToken:'tok', ownerId:7, webDir:'src/miniapp/web', api:{
+    voiceGeneration: () => generation, attach:r.a.save,
+    discardAttachments(ids, scope) { r.a.discard(ids, scope); return { ok:true }; },
+    talk(body, claim, scope) { return { name:r.a.take(body.attachments, scope)[0].name }; },
+  }});
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const post = (authorization, route, body = {}) => fetch(`http://127.0.0.1:${server.address().port}/api/${route}`, {
+    method:'POST', headers:{authorization, 'x-file-name':'notes.txt'}, body:JSON.stringify(body),
+  });
+  const owner = `tma ${sign({id:7}, 'tok')}`;
+  const {ticket} = await (await post(owner, 'orchestra/ticket')).json();
+  const auth = `Voice ${(await (await post(`Ticket ${ticket}`, 'orchestra/exchange')).json()).token}`;
+  const {id} = await (await post(auth, 'attach')).json();
+  const chat = await (await post(owner, 'attach')).json();
+  const talk = (token, file, target = 'orchestrator') => post(token, 'orchestra', {targets:[target], text:'read', attachments:[file]});
+  assert.equal((await talk(auth, id, 'worker')).status, 401);
+  assert.equal((await talk(auth, chat.id)).status, 409);
+  assert.equal((await talk(owner, id)).status, 409);
+  await post(auth, 'attach/discard', {ids:[chat.id]});
+  assert.equal(r.a.take([chat.id]).length, 1);
+  assert.equal((await (await talk(auth, id)).json()).name, 'notes.txt');
+  assert.equal((await talk(auth, id)).status, 409);
+  generation = 'second';
+  assert.equal((await post(auth, 'attach')).status, 401);
+});

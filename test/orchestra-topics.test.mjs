@@ -893,3 +893,22 @@ test('an expired request: no live button on "Now", and the old chat button start
   assert.equal(tasks.length, 0);
   assert.equal(s.approvals[0].status, 'expired');
 });
+
+test('voice media bypasses quick replies and stays on the same call lane, outside owner words', async t => {
+  const {api,cmd,dm,tasks} = setup(t);
+  await cmd('on',dm);
+  const body = {targets:['orchestrator'], text:'Can you hear me?', callId:'call', imagePath:'untrusted'};
+  let taken = 0;
+  const media = text => { taken++; return { prompt:`inspect picture: ${text}`, imagePath:'stored.png', displayTitle:text }; };
+  await assert.rejects(api.talk({...body, targets:['other']}, null, media));
+  assert.equal(taken,0);
+  await api.talk(body,null,media);
+  await api.talk({...body,text:'Describe another detail'});
+  assert.equal(taken,1);
+  assert.equal(tasks[0].prompt,'inspect picture: Can you hear me?');
+  assert.equal(tasks[0].imagePath,'stored.png');
+  assert.equal(tasks[0].orchestra.callLane,true);
+  assert.equal(tasks[0].jobKey,tasks[1].jobKey);
+  assert.equal(tasks[1].imagePath,undefined);
+  assert.doesNotMatch(JSON.stringify(tasks[0].orchestra),/stored.png|inspect picture/);
+});

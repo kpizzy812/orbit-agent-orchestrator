@@ -22,11 +22,13 @@ function rig(t, texts) {
   }
   const track = { muted:false, readyState:'live' };
   const got = [], calls = [], nothing = [];
+  let context;
   const mic = microphone({
     MediaRecorder:Recorder,
     AudioContext:class {
       state = 'running';
-      async resume() {}
+      constructor() { context = this; }
+      async resume() { this.state = 'running'; }
       async close() {}
       createAnalyser() { return { fftSize:0, getFloatTimeDomainData(a) { a.fill(loud ? .2 : 0); } }; }
       createMediaStreamSource() { return { connect() {} }; }
@@ -40,7 +42,7 @@ function rig(t, texts) {
     for (let i = 0; i < ms / 30; i++) { clock += 30; mock.timers.tick(30); await Promise.resolve(); }
     for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r));
   };
-  return { mic, got, calls, nothing, run, abort:() => mic.abort() };
+  return { mic, get context() { return context; }, got, calls, nothing, run, abort:() => mic.abort() };
 }
 
 test('breath-length pauses never split an utterance; the length limit marks parts as continued', async t => {
@@ -205,4 +207,19 @@ test('a hang-up (abort) still drops everything immediately', async t => {
   await r.run(300, false);
   assert.deepEqual(r.got, []);
   assert.equal(r.calls.length, 0);
+});
+
+test('mobile file picker: an interrupted audio context resumes on return without replacing the stream', async t => {
+  const r = rig(t, ['read file']);
+  await r.mic.start();
+  r.mic.filePicker(true);
+  r.context.state = 'interrupted';
+  r.context.onstatechange();
+  await r.run(1800, false);
+  r.mic.filePicker(false);
+  assert.equal(r.context.state, 'running');
+  await r.run(600, true);
+  await r.run(1800, false);
+  assert.equal(r.got[0][0], 'read file');
+  r.abort();
 });

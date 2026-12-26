@@ -7,6 +7,7 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
   const Context = browser.AudioContext || browser.webkitAudioContext;
   const devices = browser.navigator?.mediaDevices;
   let stream, context, timer, rec, stopped = false, closing = false, busy = false, heard = false;
+  let picking = false, checkTrack;
   const pending = [];
   let failures = 0;
   const controller = new AbortController();
@@ -105,11 +106,15 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
       const settle = () => {
         clearTimeout(grace);
         if (stopped) return;
-        if (context.state === 'suspended') context.resume().catch(() => {});
+        if (picking) return;
+        if (context.state === 'suspended' || context.state === 'interrupted') context.resume().catch(() => {});
         grace = setTimeout(() => {
-          if (stopped) return;
+          if (stopped || picking) return;
           if (track.readyState === 'ended' || track.muted || (context.state && context.state !== 'running')) interrupted();
         }, playback() ? 2500 : 800);
+      };
+      checkTrack = () => {
+        if (track.muted || (context.state && context.state !== 'running')) settle();
       };
       track.onended = interrupted;
       track.onmute = settle;
@@ -157,5 +162,10 @@ export function microphone(browser, api, receive, interrupt, status, fail, playb
     while (!stopped && (rec?.state === 'recording' || busy || pending.length) && Date.now() < deadline) await new Promise(r => setTimeout(r, 25));
     abort();
   }
-  return { finish, supported:!!(Recorder && Context && devices?.getUserMedia), start, abort };
+  // Mobile pickers may temporarily suspend Web Audio. Keep the stream and retry on return.
+  function filePicker(open) {
+    picking = open;
+    if (!open && !stopped) checkTrack?.();
+  }
+  return { finish, filePicker, supported:!!(Recorder && Context && devices?.getUserMedia), start, abort };
 }

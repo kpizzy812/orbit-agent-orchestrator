@@ -1,3 +1,4 @@
+import { voiceOutput } from './volume.js';
 import { speechText } from './speech.js';
 import { t } from './i18n.js';
 
@@ -9,7 +10,7 @@ export function stopReplay() {
   active = null;
   job.observer.disconnect();
   job.controller.abort();
-  job.context?.close().catch(() => {});
+  job.output?.close();
   job.reset();
   job.release?.();
 }
@@ -51,7 +52,8 @@ export function replayButton(api, getText, options) {
     const job = active = { button, controller, observer, reset:display };
     try {
       // Unlock output during the tap, before awaiting the authenticated fetch (iOS).
-      const context = job.context = new AudioContext();
+      job.output = voiceOutput(window);
+      const { context, input } = job.output;
       observer.observe(document.body, { childList:true, subtree:true });
       job.release = hold?.();
       for (const part of chunks(text)) {
@@ -64,7 +66,7 @@ export function replayButton(api, getText, options) {
         const source = context.createBufferSource();
         source.buffer = buffer;
         source.playbackRate.value = rate || 1;
-        source.connect(context.destination);
+        source.connect(input);
         display('playing');
         await new Promise(resolve => {
           source.onended = resolve;

@@ -27,7 +27,8 @@ export function createVoiceQueue({jobs, queue, persist, now = Date.now}) {
         const q = queue(jobKey);
         for (let i=0;i<q.length;) {
           const task = q[i];
-          if (!matches(task)) { i++; continue; }
+          // Never fold stored file paths into a later utterance or drop a queued upload.
+          if (task.attachments || !matches(task)) { i++; continue; }
           if (state.at-task.orchestra.receivedAt < 8000) state.fragments.push(task.prompt);
           q.splice(i,1);
           changed = true;

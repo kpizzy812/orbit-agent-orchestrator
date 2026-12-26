@@ -1,3 +1,4 @@
+import { uploadFile } from './attach.js';
 import { mountVoice } from './voice.js';
 import { t } from './i18n.js';
 
@@ -11,8 +12,9 @@ function expire() {
   notice.hidden = false;
   notice.textContent = t('The link or session has expired. Open the call again from the Mini App.');
 }
-async function api(path, body, {stream, signal, audio:playback, keepalive=false} = {}) {
+async function api(path, body, {upload, stream, signal, audio:playback, keepalive=false} = {}) {
   if (!token) throw Error(t('Session ended'));
+  if (upload) return uploadFile(body, upload, `Voice ${token}`, t);
   const audio = body instanceof Blob;
   const res = await fetch(path, {
     method:body === undefined ? 'GET' : 'POST', signal, keepalive, redirect:'error', credentials:'omit',

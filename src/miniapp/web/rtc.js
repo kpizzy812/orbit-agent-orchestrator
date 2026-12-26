@@ -1,3 +1,4 @@
+import { remoteVoice } from './volume.js';
 import { t } from './i18n.js';
 
 const endpoint = '/api/orchestra/rtc';
@@ -35,10 +36,7 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, c
     stream?.getTracks().forEach(track => track.stop());
     channel?.close();
     pc?.close();
-    if (audio) {
-      audio.pause();
-      audio.srcObject = null;
-    }
+    audio?.close();
     if (offered) closeRemote();
   }
   async function closeRemote() {
@@ -98,6 +96,7 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, c
     publish();
   }
   async function connect() {
+    audio = remoteVoice(browser);
     timer = setTimeout(() => fail({name:'PermissionTimeout'}), 30000); // an unanswered prompt: never re-prompt on our own
     stream = await browser.navigator.mediaDevices.getUserMedia({
       audio:{ echoCancellation:true, noiseSuppression:true, autoGainControl:true }, video:false,
@@ -113,13 +112,10 @@ export function rtcClient(browser, api, { ready, transcript, phase = () => {}, c
     track.onmute = track.onunmute = trackState;
     trackState();
     pc.addTransceiver(track, { direction:'sendrecv', streams:[stream] });
-    audio = new browser.Audio();
-    audio.autoplay = true;
     pc.ontrack = event => {
       if (closed || event.track.kind !== 'audio') return;
       event.track.onended = lost;
-      audio.srcObject = event.streams[0] || new browser.MediaStream([event.track]);
-      audio.play().catch(fail);
+      audio.play(event.streams[0] || new browser.MediaStream([event.track])).catch(fail);
     };
     pc.onconnectionstatechange = pc.oniceconnectionstatechange = connectionState;
     channel = pc.createDataChannel('voice');

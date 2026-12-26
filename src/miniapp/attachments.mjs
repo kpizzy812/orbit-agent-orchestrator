@@ -33,7 +33,7 @@ export function createAttachments({ dir, now = Date.now, id = () => randomBytes(
   };
 
   // data: Buffer. The type is decided by the content, not by what the browser claimed.
-  function save({ name, data }) {
+  function save({ name, data }, scope) {
     sweep();
     if (!Buffer.isBuffer(data) || !data.length) throw fail(400, t('The file is empty'));
     if (data.length > maxFile) throw fail(413, t('The file is too large (limit {mb} MB)', { mb: Math.floor(maxFile / 1_048_576) }));
@@ -46,28 +46,28 @@ export function createAttachments({ dir, now = Date.now, id = () => randomBytes(
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `tma_${now()}_${key.slice(0, 8)}_${stem}${ext}`);
     fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
-    pending.set(key, { path: file, name: base || `file${ext}`, image: Boolean(image), size: data.length, at: now() });
+    pending.set(key, { scope, path: file, name: base || `file${ext}`, image: Boolean(image), size: data.length, at: now() });
     return { id: key, name: base || `file${ext}`, size: data.length, kind: image ? 'image' : 'file' };
   }
 
   // Resolve the ids of a message. Each id works once; unknown or expired ones are an error, never a silent skip.
-  function take(ids) {
+  function take(ids, scope) {
     sweep();
     if (!Array.isArray(ids) || ids.length > MAX_PER_MESSAGE) throw fail(400, t('Too many attachments (up to {count})', { count: MAX_PER_MESSAGE }));
     const found = [];
     for (const key of ids) {
       const item = typeof key === 'string' ? pending.get(key) : null;
-      if (!item) throw fail(409, t('An attachment expired. Attach it again.'));
+      if (!item || item.scope !== scope || found.includes(item)) throw fail(409, t('An attachment expired. Attach it again.'));
       found.push(item);
     }
     for (const key of ids) pending.delete(key);
     return found;
   }
 
-  function discard(ids) {
+  function discard(ids, scope) {
     for (const key of ids || []) {
       const item = pending.get(key);
-      if (!item) continue;
+      if (!item || item.scope !== scope) continue;
       pending.delete(key);
       try { fs.unlinkSync(item.path); } catch { /* already gone */ }
     }

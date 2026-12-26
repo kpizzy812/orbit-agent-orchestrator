@@ -31,9 +31,10 @@ const STORIES = [
   'Kraken filed paperwork targeting initial public offering next spring, bankers estimating valuation near twenty billion dollars',
 ];
 
-function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun } = {}) {
+function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and relevant' }), alertGapMs = 0, folders, postChannel = '', failTopic = false, viaGateway = false, gatewayError = '', batchMs = 0, fetchImpl, downloadPhoto, posts, userbotOff = false, findRun, brief = '' } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'channel-'));
-  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [];
+  const sent = [], edits = [], calls = [], prompts = [], rich = [], ops = [], gw = [], ratings = [], briefs = [];
+  const briefed = (prompt) => { briefs.push(prompt); return typeof brief === 'function' ? brief(prompt) : typeof brief === 'string' ? brief : JSON.stringify(brief); };
   let clock = Date.parse('2026-12-19T10:00:00Z');
   let nextMsg = 100;
   let topicFails = failTopic;
@@ -66,8 +67,9 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
     tg: async (method, body) => { if (method === 'editMessageText') edits.push(body); else ops.push({ method, body }); return {}; },
     sendRich: async (body) => { const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; },
     send: async (chatId, threadId, body, extra) => { const m = { chatId, threadId, body, extra, message_id: nextMsg++ }; sent.push(m); return m; },
-    alertGapMs, ...(findRun ? { findRun } : {}),
+    alertGapMs, ...(findRun ? { findRun: async (p) => (p.startsWith('BRIEF') ? briefed(p) : findRun(p)) } : {}),
     run: async (prompt) => {
+      if (prompt.startsWith('BRIEF')) return briefed(prompt);
       if (prompt.startsWith('RELEVANCE_RATING')) {
         ratings.push(prompt);
         const rows = [...prompt.matchAll(/^\[(\d+)\] \([^)]*\) (.*)$/gm)].map((m) => ({ n: Number(m[1]), ...rate(m[2], Number(m[1])) }));
@@ -78,7 +80,7 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
       sendRich: async (body) => { if (String(body.chat_id).startsWith('-100') && String(body.chat_id) !== '-100') throw new Error('Request not authorized for this user'); const m = { ...body, message_id: nextMsg++ }; rich.push(m); return m; } } : {}),
     createTopic: async () => { if (topicFails) throw new Error('forum is closed'); return 555; }, orchestraChat: () => -100, postChannel,
   });
-  return { channel, gw, ratings, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
+  return { channel, gw, ratings, briefs, setTopicFailure: (v) => { topicFails = v; }, dir, sent, edits, calls, prompts, rich, ops, userbot, tick: (ms) => { clock += ms; }, get clock() { return clock; } };
 }
 const SRC = '<a href="https://example.org/blog/x">said</a>';
 const post = (over = {}) => ({ key: '11', id: 500, chat_title: 'News One', url: 'https://t.me/one_channel/500', text: NEWS(), links: ['https://example.org/blog/x?utm_source=tg'], views: 5000, date: '2026-12-19T09:50:00+00:00', has_media: false, ...over });
@@ -878,7 +880,7 @@ test('the prompt writes for a broad audience: no technical padding from the link
   assert.match(prompt, /Do NOT carry its technical details/);
   assert.doesNotMatch(prompt, /Take advice, settings and details from it/, 'the linked page is not a quarry for details');
   assert.match(prompt, new RegExp(`Length: about ${lengthBudget(src.text)} visible characters`));
-  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 500);
+  assert.ok(lengthBudget(src.text) < 1000 && lengthBudget('') === 700);
   assert.doesNotMatch(rewritePrompt({ persona: 'x', source: src, ownerNote: 'a long analysis please' }), /Length: about/, 'an owner note may ask for more');
 });
 
@@ -1246,4 +1248,70 @@ test('restart: a draft whose preview never arrived is sent once, with no duplica
   h.tick(60_000);
   await h.channel.tick();
   assert.equal(h.rich.length, 1);
+});
+
+// ---- the brief: "what is this and what is it to me" ----
+const { parseBrief, verifyFacts, isUnclearNote } = await import('../src/channel/brief.mjs');
+const BRIEF = (over = {}) => ({ what: 'Morpho got money to build lending', who: 'people who lend there', effect: 'nothing yet', action: 'nothing', example: 'you lend USDC', facts: [], skip: false, why_skip: '', ...over });
+const press = (h, data) => h.channel.callback(cbq(data, { chat: { id: -100 }, message_id: 1 }), async () => {});
+
+test('the brief is made before the text, reused by another variant and passed to the writer', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF() });
+  const { cid } = await rewrite(h);
+  assert.match(h.briefs[0], /search the web/);
+  assert.match(h.prompts[0], /<brief>\nWhat happened: Morpho got money/);
+  assert.match(h.prompts[0], /first sentence says what happened and why it matters/);
+  await press(h, `ch:alt:${cid}`);
+  assert.equal(h.briefs.length, 1);
+});
+
+test('an outside fact survives only when its page was read and carries the figures', async () => {
+  const fetchImpl = pageFetch({ 'irs.example': '<html><article><p>Withholding of 30% may apply to 10,000 foreign holders of staking rewards.</p></article></html>' });
+  const kept = await verifyFacts([
+    { text: 'Withholding can reach 30% for 10000 holders', url: 'https://irs.example/a' },
+    { text: 'Withholding can reach 45%', url: 'https://irs.example/a' },
+    { text: 'Seen nowhere', url: 'https://gone.example/a' },
+    { text: 'The round was 175 million', url: '' },
+    { text: 'The round was 900 million', url: '' },
+  ], { known: 'Morpho raised $175M', fetchImpl });
+  assert.deepEqual(kept, [{ text: 'Withholding can reach 30% for 10000 holders', url: 'https://irs.example/a' }, { text: 'The round was 175 million', url: '' }]);
+  assert.equal(parseBrief('no json here'), null);
+  assert.equal(parseBrief('{"what":""}'), null);
+});
+
+test('nothing for the reader: no draft, one line with "write anyway", the pick is withdrawn until then', async () => {
+  const h = harness({ feed: [post()], brief: BRIEF({ skip: true, why_skip: 'only a procedure' }) });
+  const { cid, c } = await rewrite(h);
+  assert.equal(h.prompts.length, 0, 'no post is written');
+  assert.equal(c.status, 'carded');
+  assert.equal(h.channel.state.feedback.length, 0);
+  assert.match(tail(h).body, /I suggest skipping this one: only a procedure/);
+  assert.equal(tail(h).extra.reply_markup.inline_keyboard[0][0].callback_data, `ch:force:${cid}`);
+  await press(h, `ch:force:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.briefs.length, 1);
+  assert.deepEqual(h.channel.state.feedback.map((f) => f.v), ['pick']);
+});
+
+test('"unclear" rewrites from scratch without the old text; cancel withdraws the pick', async () => {
+  let n = 0;
+  const h = harness({ feed: [post()], brief: BRIEF(), draft: () => `<p>variant${++n} ${SRC}</p>` });
+  const { cid, c } = await rewrite(h);
+  await h.channel.webAction(cid, 'rw', { instruction: "I don't understand what is this about" });
+  for (let i = 0; i < 600 && c.draft.n < 2; i++) await new Promise((r) => setTimeout(r, 25));   // the edit runs on after the answer
+  assert.equal(h.briefs.length, 2);
+  assert.doesNotMatch(h.briefs[1], /don't understand/, 'the note of the owner never reaches the searching call');
+  assert.match(h.prompts.at(-1), /<owner_note>/);
+  assert.doesNotMatch(h.prompts.at(-1), /variant1|<current_draft>/);
+  assert.equal(c.draft.n, 2);
+  assert.equal(h.channel.state.feedback.length, 0);
+  await press(h, `ch:cx:${cid}`);
+  assert.equal(h.channel.state.feedback.length, 0);
+  assert.equal(isUnclearNote('make it shorter'), false);
+  assert.equal(isUnclearNote(`unclear ${'x'.repeat(400)}`), false, 'a long note is a replacement text');
+  const plain = harness({ feed: [post()], brief: BRIEF() });
+  const other = await rewrite(plain);
+  assert.equal(plain.channel.state.feedback.length, 1);
+  await press(plain, `ch:cx:${other.cid}`);
+  assert.equal(plain.channel.state.feedback.length, 0);
 });

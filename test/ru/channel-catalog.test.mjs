@@ -23,3 +23,12 @@ test('channel assistant: Russian catalog covers every key, source files stay Eng
   assert.deepEqual(missing, []);
   for (const key of ['channel.ad_words', 'channel.digest_words', 'channel.boost_words', 'channel.folders']) assert.ok(Array.isArray(catalog[key]), key);
 });
+
+test('a Russian complaint about clarity is recognised, an ordinary edit is not', async () => {
+  process.env.ORBIT_LANG = 'ru';
+  const { isUnclearNote } = await import('../../src/channel/brief.mjs');
+  // "not clear what this is for" and "make it shorter"
+  assert.equal(isUnclearNote('\u043d\u0435 \u043f\u043e\u043d\u044f\u0442\u043d\u043e, \u043a \u0447\u0435\u043c\u0443 \u044d\u0442\u043e'), true);
+  assert.equal(isUnclearNote('\u044f \u0432\u043e\u0442 \u0447\u0438\u0442\u0430\u044e \u0435\u0433\u043e \u0438 \u043d\u0435 \u043f\u043e\u043d\u0438\u043c\u0430\u044e'), true);
+  assert.equal(isUnclearNote('\u0441\u043e\u043a\u0440\u0430\u0442\u0438'), false);
+});

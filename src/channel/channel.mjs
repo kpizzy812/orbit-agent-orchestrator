@@ -7,6 +7,7 @@ import { actionsFor, feedList, feedPost } from './feed.mjs';
 import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { findPrimarySource } from './primary.mjs';
+import { briefPrompt, isUnclearNote, parseBrief, verifyFacts } from './brief.mjs';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
 import { formatReset } from '../bot/quota-pause.mjs';
 import { extractUrls, fetchPublicPost, fetchWebPage, parseTelegramLink, withoutUrls } from './intake.mjs';
@@ -375,10 +376,17 @@ export function createChannel({
 
   // The owner's choice teaches the next ratings: what he took and what he skipped become few-shot examples.
   function learn(c, v) {
-    if (c.learned) return;
+    if (c.learned && c.learned !== 'retracted') return;
     c.learned = v;
-    S.feedback.push({ at: now(), v, text: c.text.slice(0, 260), rel: c.rel ?? null });
+    S.feedback.push({ at: now(), v, cid: c.id, text: c.text.slice(0, 260), rel: c.rel ?? null });
     S.feedback = S.feedback.slice(-FEEDBACK_KEEP);
+  }
+  // A cancelled or "unclear" draft must not pull similar news: the pick is withdrawn (not turned into a skip, the
+  // owner may have disliked only the text). Publishing brings it back.
+  function unlearn(c) {
+    if (c.learned !== 'pick') return;
+    S.feedback = S.feedback.filter((f) => !(f.v === 'pick' && (f.cid ? f.cid === c.id : f.text === c.text.slice(0, 260))));
+    c.learned = 'retracted';
   }
 
   const noiseOf = (since = 24 * 3_600_000) => Object.values(S.candidates).filter((c) => c.status === 'noise' && now() - c.at < since).sort((a, b) => b.at - a.at);
@@ -597,13 +605,37 @@ export function createChannel({
     return [head, ...(error.failures || []).map((f) => `• ${f.label}: ${why(f)}`), t('The source post is kept.')].join('\n');
   }
 
+  // The model's own notes on "what is this and what is it to me", kept with the candidate so another variant costs no
+  // second search. Without them (the model failed or answered something else) the post is written as before.
+  async function briefOf(c, { source, sourcePage }) {
+    if (c.brief) return c.brief;
+    const prompt = briefPrompt({ source, sourcePage });
+    try {
+      // Web search is Claude only; any other executor writes the notes from the source alone.
+      const reply = await (findRun ? findRun(prompt).catch(() => run(prompt, { ownerAsked: true })) : run(prompt, { ownerAsked: true }));
+      const brief = parseBrief(reply);
+      if (!brief) return null;
+      const known = `${source.text}\n${sourcePage}`;
+      brief.facts = await verifyFacts(brief.facts, { known, knownUrls: [source.url, ...(c.links || [])], fetchImpl });
+      c.brief = brief;
+      return brief;
+    } catch (error) {
+      log({ event: 'channel_brief_failed', error: String(error.message || error).slice(0, 120) });
+      return null;
+    }
+  }
+
   async function generate(c, { instruction } = {}) {
     const p = persona();
     const facts = loadFacts(dir);
     const recent = S.published.map((x) => x.preview).filter((x) => !broken(x)).slice(-3);
     const origin = publicUrl(c) || '';
     const source = { title: c.srcTitle, url: isTelegramLink(origin) ? '' : origin, date: c.date, text: stripTelegramUrls(c.text.slice(0, 3500)) };
-    const editing = Boolean(instruction && c.draft);
+    // "I don't see what this is about": start over from fresh notes, without the text that failed.
+    const unclear = Boolean(instruction && c.draft && isUnclearNote(instruction));
+    const editing = Boolean(instruction && c.draft && !unclear);
+    const ownerNote = [c.note, unclear ? instruction.slice(0, 500) : ''].filter(Boolean).join('\n');
+    if (unclear) { unlearn(c); delete c.brief; }
     const urlsInNote = instruction ? [...instruction.matchAll(/https?:\/\/[^\s)<>"]+/g)].map((m) => m[0]) : [];
     const donor = donorLinks(c);
     const keep = c.draft ? [...c.draft.body.matchAll(/href="([^"]+)"/g)].map((m) => m[1].replace(/&amp;/g, '&')).filter((u) => !donor.has(canonicalUrl(u))) : [];
@@ -617,12 +649,16 @@ export function createChannel({
       required = found.url;
       sourcePage = found.page || (required ? await fetchSourcePage(required, { fetchImpl }).catch(() => '') : '');
     }
-    const links = [...own, ...(c.primary ? [c.primary] : []), ...urlsInNote].slice(0, 12);
+    const brief = editing ? c.brief || null : await briefOf(c, { source, sourcePage });
+    // Nothing for the reader: no empty post, the owner decides. His own note or "write anyway" overrides.
+    if (brief?.skip && !c.force && !c.note && (!c.draft || unclear)) throw Object.assign(new Error('skip advised'), { code: 'skip_advised', why: brief.whySkip || brief.effect });
+    const found = (brief?.facts || []).map((f) => f.url).filter(Boolean);
+    const links = [...own, ...(c.primary ? [c.primary] : []), ...found, ...urlsInNote].slice(0, 12);
     // The donor stays allowed only when the owner typed its address into the edit himself.
     const allowed = new Set([source.url, ...links, ...urlsInNote, ...keep, ...series.map((x) => x.url)].filter(Boolean).map(canonicalUrl));
     const prompt = editing
-      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage })
-      : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote: c.note || '', previous: c.draft ? [...(c.draft.history || []), c.draft.body].filter((b) => !broken(b)).slice(-3) : [] });
+      ? editPrompt({ persona: p.text, draft: c.draft.body, instruction: instruction.slice(0, 2000), source, links, facts, required, sourcePage, brief })
+      : rewritePrompt({ persona: p.text, source, links, recent, series, facts, required, sourcePage, ownerNote, brief, previous: c.draft && !unclear ? [...(c.draft.history || []), c.draft.body].filter((b) => !broken(b)).slice(-3) : [] });
     const clean = (raw) => polish(stripSourceTail(sanitizeHtml(stripModelWrapper(raw), { allowedHrefs: allowed, rich: true })), p.replacements);
     // A draft is asked for on the owner's request, so the executor chain may use what he allowed for his tasks.
     const ask = async (text) => {
@@ -643,7 +679,7 @@ export function createChannel({
     }
     if (!body) throw new Error(t('The model returned an empty post.'));
     // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
-    const budget = !instruction && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
+    const budget = (!instruction || unclear) && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
     if (budget && visibleLength(body) > budget * 1.2) {
       const short = await improve(shortenPrompt(body, budget));
       if (short && (sourced(short) || !sourced(body))) body = short;
@@ -733,6 +769,14 @@ export function createChannel({
     } catch (error) {
       c.status = previous === 'drafting' ? 'carded' : previous;
       if (c.group) await refresh(c).catch(() => {});
+      if (error.code === 'skip_advised') {
+        unlearn(c);
+        c.forceNote = instruction || '';
+        if (c.draft && c.draftMsg) await tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: draftKeyboard(c) }).catch(() => {});
+        await post(`⏭ ${escapeHtml(t('I suggest skipping this one: {why}', { why: error.why }))}`,
+          { inline_keyboard: [[btn(t('✍️ Write anyway'), `ch:force:${c.id}`), ...(c.draft ? [] : [btn(t('Skip'), `ch:sk:${c.id}`)])]] }, c.draftMsg || here || where()).catch(() => {});
+        return;
+      }
       const unavailable = error.code === 'no_executor';
       const reason = unavailable ? noExecutorText(error) : String(error.message || error).slice(0, 300);
       if (unavailable) c.retry = instruction ? { instruction } : {};
@@ -788,6 +832,7 @@ export function createChannel({
         }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
       }
       c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
+      if (c.learned === 'retracted') learn(c, 'pick');
       const fp = fingerprint(plainText(c.draft.body), []);
       S.published.push({ at: now(), fp, url: res.url, preview: c.draft.body.slice(0, 700) });
       S.seen.push({ at: now(), fp, ref: res.url });
@@ -983,6 +1028,10 @@ export function createChannel({
           if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise'].includes(c.status)) return ack(t('Already handled'));
           learn(c, 'pick'); store.save();
           return runDraft(c, {}, ack, c.card || here);
+        case 'force':
+          if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise', 'draft'].includes(c.status)) return ack(t('Already handled'));
+          c.force = true; learn(c, 'pick'); store.save();
+          return runDraft(c, { instruction: c.forceNote || undefined }, ack, c.draftMsg || c.card || here);
         case 'nop': return ack();
         case 'retry':
           if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise', 'draft'].includes(c.status) || !c.retry) return ack(t('Already handled'));
@@ -1009,7 +1058,7 @@ export function createChannel({
           return post(escapeHtml(t('What should I change? Reply to the draft or just send a message (a few words, or a full replacement text).')), null, c.draftMsg || here);
         case 'cx':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
-          c.status = 'skipped'; c.updatedAt = now(); store.save(); await ack(t('Cancelled'));
+          c.status = 'skipped'; c.updatedAt = now(); unlearn(c); store.save(); await ack(t('Cancelled'));
           dropCover(c);
           return c.draftMsg && post(escapeHtml(t('✖️ Cancelled')), null, c.draftMsg).then(() => clearButtons(c.draftMsg)).catch(() => {});
         case 'pub': return publish(c, 0, ack);

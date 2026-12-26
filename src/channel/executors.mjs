@@ -49,6 +49,6 @@ export function createChannelExecutors({ env = {}, cwd, pool, state, save = () =
     run: runner((o) => chain({ model: models.claude, timeoutMs: 180_000 }, o.ownerAsked)),
     score: runner((o) => chain({ model: models.score, timeoutMs: 90_000 }, o.ownerAsked)),
     // Web search is the only tool it gets, so only Claude can take it.
-    find: runner(() => claude({ model: models.claude, timeoutMs: 90_000, tools: 'WebSearch' }, true)),
+    find: runner(() => claude({ model: models.claude, timeoutMs: 150_000, tools: 'WebSearch' }, true)),
   };
 }

@@ -327,3 +327,75 @@ test('a link that goes silent without closing ends the session too', { timeout: 
   assert.notEqual(code, 0);
   assert.equal(fs.existsSync(run), false);
 });
+
+test('bases the task names reach the host, later messages too; they leave with the checkout', { timeout: 120_000 }, async t => {
+  const w = world(t);
+  const branch = name => { // a local branch nobody pushed anywhere
+    const sha = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', name);
+    g(w.base, 'branch', name, sha);
+    return sha;
+  };
+  const lab = branch('swarm/lab'), two = branch('swarm/two'), three = branch('swarm/three');
+  const loose = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'loose'); // behind the tip of a branch nobody names
+  g(w.base, 'branch', 'side', g(w.base, 'commit-tree', 'main^{tree}', '-p', loose, '-m', 'side tip'));
+  const dangling = g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'on no branch');
+  const before = g(w.base, 'for-each-ref', 'refs/heads', 'refs/tags');
+  const { placement } = await w.place({ text: `Branch: x from swarm/lab ${lab.slice(0, 8)}; also ${loose.slice(0, 10)} and ${dangling.slice(0, 10)}, and from swarm/absent` });
+  assert.ok(placement, w.logs.join('\n'));
+  assert.match(placement.note, /branch topic at [0-9a-f]{8}/);
+  assert.match(placement.note, new RegExp(`orbit/base/swarm/lab \\(${lab.slice(0, 8)}\\)`));
+  assert.match(placement.note, new RegExp(`orbit/base/commit-${loose.slice(0, 12)}`));
+  assert.match(placement.note, /not found in the repository: swarm\/absent/);
+  assert.match(placement.note, new RegExp(`Not sent to this host[^:]*: commit-${dangling.slice(0, 12)}`));
+  const run = await w.start(placement);
+  run.say(`sh git rev-parse orbit/base/swarm/lab ${loose} > got.txt && ! git rev-parse -q --verify orbit/base/swarm/two`);
+  assert.ok(await until(() => run.events.some(e => e.type === 'result')), run.err);
+  assert.match(await placement.update('now take swarm/two'), /orbit\/base\/swarm\/two/);
+  assert.equal(await placement.update('thanks'), '');
+  run.say('sh git rev-parse orbit/base/swarm/two >> got.txt && git switch -qc swarm/two orbit/base/swarm/two');
+  run.say('sh git switch -q topic');
+  run.child.stdin.end();
+  assert.equal(await run.done, 0, run.err);
+  assert.equal(await placement.finish({ convId: SID, claudeDir: w.claudeDir }), null, w.logs.join('\n'));
+  assert.equal(fs.readFileSync(path.join(w.cwd, 'got.txt'), 'utf8'), `${lab}\n${loose}\n${two}\n`);
+  assert.equal(g(w.base, 'for-each-ref', 'refs/heads', 'refs/tags'), before, 'branches of the user are untouched');
+
+  // The next run names something else: what was sent before stays available, and follows the branch.
+  const moved = g(w.base, 'commit-tree', 'main^{tree}', '-p', lab, '-m', 'moved');
+  g(w.base, 'update-ref', 'refs/heads/swarm/lab', moved);
+  const again = await w.place({ convId: SID, text: 'and swarm/three' });
+  assert.ok(again.placement, w.logs.join('\n'));
+  const bare = fs.readdirSync(path.join(w.root, 'repos')).map(n => path.join(w.root, 'repos', n))[0];
+  const hostRefs = () => g(bare, 'for-each-ref', '--format=%(refname)', 'refs/orbit');
+  assert.equal(g(again.placement.cwd, 'rev-parse', 'orbit/base/swarm/three'), three);
+  assert.equal(g(again.placement.cwd, 'rev-parse', 'orbit/base/swarm/two'), two);
+  again.placement.release();
+
+  // The worktree is gone: the next session on the host takes its copy and its refs away, and nothing else.
+  g(bare, 'update-ref', 'refs/orbit/base/by-hand', two);
+  g(w.base, 'worktree', 'remove', '--force', w.cwd);
+  const next = path.join(w.dir, 'trees', 'next');
+  g(w.base, 'worktree', 'add', '-q', '-b', 'next', next);
+  const other = await w.place({ cwd: next });
+  assert.ok(other.placement, w.logs.join('\n'));
+  assert.equal(fs.existsSync(again.placement.cwd), false);
+  assert.match(hostRefs(), /refs\/orbit\/base\/by-hand/);
+  assert.doesNotMatch(hostRefs(), new RegExp(path.basename(again.placement.cwd)));
+  other.placement.release();
+});
+
+test('a named commit that cannot be delivered: the task stays here, a running session is told', { timeout: 60_000 }, async t => {
+  const w = world(t);
+  g(w.base, 'branch', 'swarm/lab', g(w.base, 'commit-tree', 'main^{tree}', '-p', 'main', '-m', 'lab'));
+  const first = (await w.place()).placement;
+  const run = await w.start(first);
+  const bare = fs.readdirSync(path.join(w.root, 'repos')).map(n => path.join(w.root, 'repos', n))[0];
+  fs.writeFileSync(path.join(bare, 'hooks', 'pre-receive'), '#!/bin/sh\ngrep -q refs/orbit/named/ && exit 1\nexit 0\n', { mode: 0o755 });
+  assert.match(await first.update('from swarm/lab'), /could not be sent/);
+  run.child.stdin.end();
+  await run.done;
+  await first.finish({});
+  assert.equal((await w.place({ text: 'from swarm/lab' })).placement, null);
+  assert.match(w.logs.join('\n'), /the session stays here/);
+  assert.deepEqual(w.service.pendingDirs(), []);
+});

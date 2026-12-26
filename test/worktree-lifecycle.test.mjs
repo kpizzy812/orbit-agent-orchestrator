@@ -87,7 +87,8 @@ console.log(JSON.stringify({ type: 'result', session_id: 'life-session', result:
   assert.ok(first.cwd.startsWith(path.join(home, '.local/share/orbit/worktrees/demo/')), first.cwd);
   assert.equal(first.deps, true);
   assert.match(first.rules, /tmp\/ inside this folder/);
-  await until('removal', () => !fs.existsSync(first.cwd) && state().reclaimedWorktrees?.[first.cwd]);
+  // Before removing, every descriptor of every process is looked at: about 10 s on a server with tens of thousands of them.
+  await until('removal', () => !fs.existsSync(first.cwd) && state().reclaimedWorktrees?.[first.cwd], 120000);
   assert.match(git(repo, 'show', '--stat', state().reclaimedWorktrees[first.cwd].branch), /done\.txt/);
   assert.equal(fs.existsSync(path.join(repo, 'done.txt')), false);
   await stop();

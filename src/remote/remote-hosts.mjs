@@ -12,6 +12,8 @@ import { createGunzip } from 'node:zlib';
 import { appPath } from '../paths.mjs';
 import { choose, localProbe, needs, refusal, RECENT_MS } from './scheduler.mjs';
 import * as sync from './git-sync.mjs';
+import { mentioned } from '../agents/task-bases.mjs';
+import { t } from '../i18n.mjs';
 
 const READY = 'ORBIT-READY';
 const PING_MS = 10_000;              // the host gives up after 45 s without a line
@@ -94,7 +96,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     const state = getState();
     if (!state.remote || typeof state.remote !== 'object') state.remote = {};
     state.remote.pins ||= {};             // session id -> host id
-    state.remote.workspaces ||= {};       // key -> { host, cwd, repo, project, root, branch, sent, pending, job }
+    state.remote.workspaces ||= {};       // key -> { host, cwd, repo, project, root, branch, sent, pending, job, bases }
     return state.remote;
   };
   const serial = (key, fn) => {
@@ -151,6 +153,20 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     save();
     return result;
   });
+
+  // The bases of a session: those sent before plus what the new text names. Commits gone from the repository are dropped.
+  async function basesFor(cwd, known, text, branch) {
+    const { refs, missing, held, blocked } = await mentioned(cwd, text);
+    const fresh = refs.filter(r => r.name !== branch);
+    const all = { ...known };
+    for (const { name, sha } of fresh) { delete all[name]; all[name] = sha; }
+    for (const [name, sha] of Object.entries(all)) if (!await sync.hasCommit(cwd, sha)) delete all[name];
+    for (const old of Object.keys(all).slice(0, -50)) delete all[old];
+    return { all, list: Object.entries(all).map(([name, sha]) => ({ name, sha })), fresh, missing, held, blocked };
+  }
+  const named = list => list.map(({ name, sha }) => `orbit/base/${name} (${sha.slice(0, 8)})`).join(', ');
+  const absent = ({ missing, held }) => (missing.length ? ` ${t('Named in the task but not found in the repository: {names}. Do not substitute another base silently: say so.', { names: missing.join(', ') })}` : '') +
+    (held.length ? ` ${t('Not sent to this host (not on any branch or tag, or the history adds files that look like secrets): {names}. Do not substitute another base silently: say so.', { names: held.map(h => h.name).join(', ') })}` : '');
 
   // The transcript comes home after every run: the history works, and the session can go on here if the host is lost.
   function fetchTranscript(host, convId, cwd, remoteCwd, claudeDir) {
@@ -248,6 +264,7 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
     leases.set(job, { host: host.id, at: now(), key, job, counted }); // taken before any wait, so parallel starts see it
     const root = measured.find(c => c.host === host).probe.root;
     const release = () => leases.delete(job);
+    let note = '';
     try {
       const why = await sync.blocker(cwd);
       if (why) { release(); return stay(why); }
@@ -257,7 +274,10 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       await serial(key, async () => {
         const found = await call(host, 'open', [repoName, key, job, ...gone], { timeout: 120_000 });
         for (const k of gone) { await sync.forget(s.workspaces[k]?.repo || repo, k); delete s.workspaces[k]; }
-        if (live.length) return; // joins the session that already works in this checkout
+        if (live.length) { // joins the session that already works in this checkout
+          note = ws ? await deliver(host, ws, key, repoName, text) : '';
+          return;
+        }
         // Work the bot does not remember (lost state): bring it in as a branch before the checkout is reset.
         if (found.snapshot && !(ws?.host === host.id && ws.sent === found.snapshot)) {
           const known = ws?.host === host.id ? ws : { host: host.id, cwd, root, branch: '', sent: '' };
@@ -266,9 +286,15 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
         }
         const [snap, branch, name, email] = await Promise.all([sync.snapshot(cwd), sync.currentBranch(cwd),
           sync.git(cwd, ['config', 'user.name']).catch(() => ''), sync.git(cwd, ['config', 'user.email']).catch(() => '')]);
-        await sync.send({ cwd, key, snap, url: urlOf(host, `${root}/repos/${repoName}.git`), env: gitEnv, pack: remoteCommand(host, 'git', ['git-receive-pack']) });
-        await call(host, 'prepare', [repoName, key, branch, snap, name, email], { timeout: 300_000 });
-        ws = s.workspaces[key] = { host: host.id, cwd, repo, project, root, branch, sent: snap, pending: false };
+        const bases = await basesFor(cwd, ws?.repo === repo ? ws.bases : null, text, branch);
+        // The base the task itself asks for may not leave: here the task has it.
+        if (bases.blocked) throw new Error('the base the task names may not be sent to a host');
+        await sync.send({ cwd, key, snap, bases: bases.list, url: urlOf(host, `${root}/repos/${repoName}.git`), env: gitEnv, pack: remoteCommand(host, 'git', ['git-receive-pack']) });
+        await call(host, 'prepare', [repoName, key, branch, snap, name, email, ...bases.list.map(b => b.sha)], { timeout: 300_000 });
+        ws = s.workspaces[key] = { host: host.id, cwd, repo, project, root, branch, sent: snap, pending: false, bases: bases.all };
+        note = t('[Git on this host: your folder is branch {branch} at {head}.', { branch, head: (await sync.git(cwd, ['rev-parse', 'HEAD'])).slice(0, 8) }) +
+          (bases.list.length ? ` ${t('Other bases available as git refs: {list}.', { list: named(bases.list) })}` : ` ${t('No other bases were sent: branches of the main server are not here.')}`) +
+          `${absent(bases)}]`;
         save();
       });
     } catch (error) {
@@ -276,17 +302,39 @@ export function createRemoteHosts({ config, getState, save = () => {}, dataDir, 
       log(`Remote host ${host.id}: the session stays here: ${error.brief || error.message}`);
       return stay({ [host.id]: 'start failed' });
     }
-    return { notices, placement: createPlacement({ host, job, key, cwd, project, root, release, accounts: host.accounts, cores: heavy && host.heavyCpus || host.cpus }) };
+    return { notices, placement: createPlacement({ host, job, key, cwd, repo, root, release, note, accounts: host.accounts, cores: heavy && host.heavyCpus || host.cpus }) };
   }
 
-  function createPlacement({ host, job, key, cwd, root, release, cores, accounts }) {
+  // Sends what a later message names into the checkout of a session that is there already. Returns the line for the agent.
+  async function deliver(host, ws, key, repoName, text) {
+    const bases = await basesFor(ws.cwd, ws.bases, text, ws.branch);
+    const added = bases.fresh.filter(b => ws.bases?.[b.name] !== b.sha);
+    if (added.length) {
+      await sync.sendBases({ cwd: ws.cwd, key, bases: added, url: urlOf(host, `${ws.root}/repos/${repoName}.git`), env: gitEnv, pack: remoteCommand(host, 'git', ['git-receive-pack']) });
+      await call(host, 'bases', [repoName, key, ...added.map(b => b.sha)], { timeout: 300_000 });
+      ws.bases = bases.all;
+      save();
+    }
+    const line = `${bases.fresh.length ? t('Bases available as git refs: {list}.', { list: named(bases.fresh) }) : ''}${absent(bases)}`.trim();
+    return line ? `[${line}]` : '';
+  }
+
+  function createPlacement({ host, job, key, cwd, repo, root, release, cores, accounts, note }) {
     const remoteCwd = `${root}/work/${key}`, remoteSocket = host.runAs ? `${root}/sock/${job}.sock` : `${root}/run/${job}/b.sock`;
     let bridgeServer = null, socketDir = null, started = false;
     const cleanup = () => { bridgeServer?.close(); bridgeServer = null; if (socketDir) fs.rmSync(socketDir, { recursive: true, force: true }); socketDir = null; };
     return {
-      host: host.id, cwd: remoteCwd, job, accounts,
+      host: host.id, cwd: remoteCwd, job, accounts, note,
       toRemote: text => typeof text === 'string' ? text.replaceAll(cwd, remoteCwd) : text,
       mcpServer: { command: 'python3', args: ['-c', RELAY, remoteSocket] },
+      // Before a further message reaches the running agent. Never rejects: a failure is said in the line itself.
+      update: text => serial(key, async () => {
+        const ws = store().workspaces[key];
+        return ws ? deliver(host, ws, key, sync.nameFor(repo), text) : '';
+      }).catch(error => {
+        log(`Remote host ${host.id}: the bases of a message were not sent: ${error.brief || error.message}`);
+        return `[${t('The git bases this message names could not be sent to this host. Say so before doing work that needs them.')}]`;
+      }),
       release() { cleanup(); release(); },
 
       // Resolves to a child process that looks like the local CLI, or null when nothing was started on the host.

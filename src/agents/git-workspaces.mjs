@@ -5,6 +5,7 @@ import { t } from '../i18n.mjs';
 import { git as gitAsync, gitProgress, gitSync } from './safe-git.mjs';
 import { sparseExcludes } from '../bot/project-config.mjs';
 import { TOPIC_BRANCH_PREFIX, defaultWorktreesRoot } from '../brand.mjs';
+import { startPoint } from './task-bases.mjs';
 
 function git(cwd, args, timeout = 10000) {
   return gitSync(cwd, args, { timeout }).trim();
@@ -269,12 +270,24 @@ export function assertDiskRoom(options) {
   if (!room.ok) throw Object.assign(new Error(diskLowText(room)), { code: 'DISK_LOW', room });
 }
 
-/** A new branch in its own worktree. Null when the project is not a git repository or the caller gave up while waiting in line. */
-export async function createTopicWorktree(base, _projectsDir, projectKey, options = {}) {
-  if (!worktreeList(base).length) return null;
+/**
+ * A new branch in its own worktree. Null when the project is not a git repository or the caller gave up while waiting in line.
+ * `text` is the task: the branch starts from the base it names (task-bases.mjs). Without a name, a `base` that is itself a
+ * linked worktree keeps its branch; the main copy does not pass on whatever happens to be checked out in it.
+ */
+export async function createTopicWorktree(base, _projectsDir, projectKey, { text = '', ...options } = {}) {
+  const list = worktreeList(base);
+  if (!list.length) return null;
   assertDiskRoom();
   const branch = `${TOPIC_BRANCH_PREFIX}${randomBytes(8).toString('hex')}`;
-  try { return await inWorktreeLine(() => makeWorktree(base, projectKey, { ...options, branch, start: 'HEAD' })); }
+  try {
+    return await inWorktreeLine(async () => {
+      let opened = false;
+      try { opened = fs.realpathSync(base) !== list[0].dir && isLinkedWorktreeDir(base); } catch {}
+      const start = await startPoint(base, { text, opened });
+      return makeWorktree(base, projectKey, { ...options, branch, start: start.commit || 'HEAD' });
+    });
+  }
   catch (err) {
     if (err.code === 'DISK_LOW') throw err;
     throw new Error(t('Could not create the topic worktree: {error}', { error: gitReason(err) }));

@@ -915,10 +915,12 @@ Applies to the leader's next text run (including /o and timers); a reply already
   async function accountsPage(ctx, notice = '') {
     const button = keyboard(ctx);
     const rows = [], lines = [];
+    if (accountList().length) await accounts.refresh?.(); // the same readings /usage shows
     const manual = accountList().length ? accounts.manual?.() : null;
     for (const a of accountList()) {
       const reset = a.until ? await Promise.resolve(formatReset?.(a.until)).catch(() => null) : null;
-      if (a.until) lines.push(reset ? t('⏸ {account}: at its limit until {reset}', { account: html(a.id), reset: html(reset) }) : t('⏸ {account}: at its limit', { account: html(a.id) }));
+      // The two accounts below say it in their own line.
+      if (a.until && a.id !== manual?.primary && a.id !== manual?.reserve) lines.push(reset ? t('⏸ {account}: at its limit until {reset}', { account: html(a.id), reset: html(reset) }) : t('⏸ {account}: at its limit', { account: html(a.id) }));
       const label = a.reserve && !a.current ? t('\ud83c\udf99 Orchestrator \u2192 {account}', { account: a.id })
         : manual?.leader && !a.current ? t('\u21a9\ufe0f Orchestrator back to {account}', { account: a.id }) : a.id;
       rows.push([button(`${a.current ? '✓ ' : a.until ? '⏸ ' : ''}${label}`, 'account', a.id)]);

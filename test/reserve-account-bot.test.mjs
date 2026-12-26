@@ -105,7 +105,7 @@ test('the reserve account: nothing goes there by itself; the button sends one ta
   const bot = await boot(t, { limitedAtStart: 'first', seed: () => ({ limitQueue: { usageBySub: { second: { sub: 'second', at: Date.now(), fiveHour: reading, week: { ...reading, used: 0.1 } } } } }) });
   bot.sendText('alpha task', 1);
   await bot.waitFor(() => bot.button('alpha task'));
-  assert.match(bot.sent.join('\n'), /Reserve account second, left: 5 hours 60%, week 90%/, 'what is left is shown before the press');
+  assert.match(bot.sent.join('\n'), /Reserve account second, left: 5 hours 60% \([^)]+\); week 90%/, 'what is left is shown before the press');
   assert.equal(bot.on('second').length, 0, 'the limit alone never starts the reserve');
   bot.sendText('beta task', 2);
   await bot.waitFor(() => bot.button('beta task'));
@@ -449,4 +449,37 @@ test('a loop pass is put off while only the margin is left, and starts when the 
   assert.equal(bot.runs().length, 0);
   bot.press('lq:primary');
   await bot.waitFor(() => bot.on('first').some(r => r.input.includes('LOOP-GOAL')));
+});
+
+test('the account window shows both accounts, main first; /usage keeps the main account above and adds only the reserve', { skip }, async (t) => {
+  const window = used => ({ used, resetsAt: Date.now() + 3600_000, at: Date.now() - 60_000 });
+  // The reserve has the newest reading of all: the figures above must still be those of the main account.
+  const bot = await boot(t, { seed: () => ({ limitQueue: {
+    usage: { sub: 'second', at: Date.now(), fiveHour: window(0.7), week: window(0.7) },
+    usageBySub: { first: { sub: 'first', at: Date.now() - 60_000, fiveHour: window(0.25), week: window(0.5) },
+      second: { sub: 'second', at: Date.now(), fiveHour: window(0.7), week: window(0.7) } } } }) });
+  bot.sendText('/orchestrator on', 1);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.sendText('/orchestrator', 2);
+  await bot.click(/Claude account/);
+  await bot.waitFor(() => bot.sent.some(s => /Now: orchestrator on first/.test(s)));
+  const page = JSON.parse(bot.sent.find(s => /Now: orchestrator on first/.test(s))).text;
+  assert.match(page, /Main account first, left: 5 hours 75% \([^)]+\); week 50% [^\n]+\nReserve account second, left: 5 hours 30% \([^)]+\); week 30% /);
+
+  bot.sendText('/usage', 3);
+  await bot.waitFor(() => bot.sent.some(s => /Claude subscription/.test(s)));
+  const report = JSON.parse(bot.sent.find(s => /Claude subscription/.test(s))).text;
+  assert.match(report, /75% remaining/);
+  assert.match(report, /Main account: first \(the figures above\)\.\nReserve account second, left: 5 hours 30%/);
+  assert.doesNotMatch(report, /Main account first, left/);
+});
+
+test('one Claude account: no account window button and no account lines', { skip }, async (t) => {
+  const bot = await boot(t, { env: { CLAUDE_SUBSCRIPTIONS: 'first', CLAUDE_SUB_RESERVE: '' } });
+  bot.sendText('/orchestrator on', 1);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  bot.sendText('/orchestrator', 2);
+  bot.sendText('/usage', 3);
+  await bot.waitFor(() => bot.sent.some(s => /Claude subscription/.test(s)));
+  assert.doesNotMatch(bot.sent.join('\n'), /Claude account"|Main account|Reserve account/);
 });

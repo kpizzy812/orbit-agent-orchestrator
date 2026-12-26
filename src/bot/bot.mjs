@@ -37,6 +37,7 @@ import { readingFromLedger, usageSnapshot, usageText as usageReportText, context
 import { diskParts, diskWarning, growthLines, readHistory, sampleDisk } from '../agents/disk-watch.mjs';
 import { treeCpu } from '../orchestra/server-health.mjs';
 import { sortEntries, agentTitle, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, floorUntil, keptEntry, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries, LIMIT_DEFAULTS } from './limit-queue.mjs';
+import { accountLimitLine } from './account-limits.mjs';
 import { formatOwnerReset, resolveOwnerTz, setDefaultOwnerTz } from '../quota-owner-time.mjs';
 import { clearQuotaHold, continueQuota, detectQuota, formatReset, quotaAutoMessage, quotaButtons, quotaHeldUntil, quotaMessage, quotaPauses, recordQuotaHold, recordQuotaPause, runQuotaAutoResumes, scheduleQuotaAutoResume } from './quota-pause.mjs';
 import { workerDrainSummary } from './restart-summary.mjs';
@@ -1827,7 +1828,8 @@ function manualAccounts() {
   const reserve = claudePool.reserveId?.();
   if (!reserve || hasCcSwitchRoute()) return null;
   const { leader = false, tasks = false } = claudePool.manual();
-  return { reserve, primary: claudePool.freeSub() || claudePool.limitFor({}).subId, leader, tasks, floor: FLOOR_PCT, line: reserveLine() };
+  const primary = claudePool.freeSub() || claudePool.limitFor({}).subId;
+  return { reserve, primary, leader, tasks, floor: FLOOR_PCT, line: `${limitText(primary)}\n${limitText(reserve)}` };
 }
 function manualNote() {
   const m = manualAccounts();
@@ -2062,7 +2064,7 @@ const orchestra = connectOrchestra({
   activeJobs, enqueueTask, stopJob, handoffLeader, hostSlots,
   // What waits for a limit reset (and whatever is queued behind it) runs nothing: it holds no heavy slot.
   sleepingTasks: () => [...limitHeld].flatMap(([key, head]) => [head, ...(queues.get(key) || [])]),
-  accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant, runsOnReserve }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, refresh: () => usageLogins.refresh(), tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant, runsOnReserve }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.
@@ -2216,15 +2218,9 @@ async function publishLimitSummary() {
 }
 
 // ---- The reserve account (CLAUDE_SUB_RESERVE): only the owner's button under a waiting task spends it ----
-function reserveLine(now = Date.now()) {
-  const account = claudePool.reserveId();
-  const until = claudePool.exhaustedUntil(account);
-  if (until) return t('Reserve account {account}: at its limit until {reset}.', { account, reset: clockText(until, QUOTA_TZ, now) });
-  const usage = usageFor(state, account);
-  if (!usage) return t('Reserve account {account}: no limit reading yet.', { account });
-  const left = (w) => !w ? t('no reading') : w.resetsAt && w.resetsAt <= now ? t('reset since the reading') : `${Math.round((1 - w.used) * 100)}%`;
-  return t('Reserve account {account}, left: 5 hours {five}, week {week} (reading of {time}).',
-    { account, five: left(usage.fiveHour), week: left(usage.week), time: clockText(usage.at, QUOTA_TZ, now) });
+function limitText(id, now = Date.now()) {
+  return accountLimitLine({ id, reserve: id === claudePool.reserveId(), usage: usageFor(state, id),
+    limitedUntil: claudePool.exhaustedUntil(id), now, tz: QUOTA_TZ });
 }
 
 // { line, rows } for the waiting tasks that may be sent to the reserve, or null.
@@ -2237,7 +2233,7 @@ function reserveOffer(entries, now = Date.now()) {
     text: entries.length > 1 ? t('🚨 Urgent, on the reserve: {title}', { title: String(e.title).slice(0, 32) }) : t('🚨 Urgent: run on the reserve'),
     callback_data: `lq:res:${e.taskId}`,
   }]);
-  return { line: reserveLine(now), rows };
+  return { line: limitText(account, now), rows };
 }
 
 // The button: this one task goes to the reserve account. Whatever comes after it uses the ordinary accounts again.
@@ -2250,7 +2246,9 @@ async function runOnReserve(taskId, answer) {
   const account = claudePool.reserveId();
   if (!task || !account || task.agentId !== 'claude' || drainingForRestart || hasCcSwitchRoute() ||
       activeJobs.has(jobKey) || startingJobs.has(jobKey)) return answer(t('Already started or no longer waiting'));
-  if (claudePool.exhaustedUntil(account)) return answer(reserveLine());
+  // A button answer is short: the whole line with both windows does not fit there.
+  const until = claudePool.exhaustedUntil(account);
+  if (until) return answer(t('Reserve account {account}: at its limit until {reset}.', { account, reset: clockText(until, QUOTA_TZ) }));
   if (head) {
     // A paused turn is stored as "continue after the reset": the run and the dialog keep the name of the request.
     task.displayTitle = limitStore(state).entries[jobKey]?.title || task.displayTitle;
@@ -3306,11 +3304,15 @@ async function subscriptionUsageText() {
     await usageLogins.refresh();
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
     const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
-    const report = usageReportText(usageSnapshot(usageService, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
+    const spare = manualAccounts();
+    // With one ordinary account the report shows a single reading: it must be that account's, not the newest of any
+    // (the reserve is read too). "The figures above" below rely on it.
+    const service = spare ? { ...usageService, getUsage: () => usageFor(state, spare.primary) || { sub: spare.primary } } : usageService;
+    const report = usageReportText(usageSnapshot(service, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     const order = claudePool.priority();
     const accounts = !claudePool.multi ? '' : `\n\n${order.length ? t('🔑 New Claude sessions: {order}', { order: order.join(' → ') }) : t('🔑 New Claude sessions: balanced by load')}`;
-    const spare = manualAccounts();
-    const reserve = spare ? `\n${escapeHtml(t('Main account: {account} (the figures above).', { account: spare.primary }))}\n${escapeHtml(spare.line)}${manualNote() ? `\n${escapeHtml(manualNote())}` : ''}` : '';
+    // Plain text message. The main account is already above: only the reserve gets a line of its own here.
+    const reserve = spare ? `\n${t('Main account: {account} (the figures above).', { account: spare.primary })}\n${limitText(spare.reserve)}${manualNote() ? `\n${manualNote()}` : ''}` : '';
     return `${(live.length ? `${report}\n\n🎙 GPT-Live\n${live.join('\n')}` : report).slice(0, 3900 - accounts.length - reserve.length)}${accounts}${reserve}`;
   }
   catch (err) { console.error('Usage report:', err); return t('The usage report is unavailable: {error}', { error: String(err?.message || err).slice(0, 120) }); }

@@ -755,6 +755,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       const done = scope === 'tasks' ? accounts.tasks(account === 'reserve') : accounts.use(account === 'reserve' ? now.reserve : now.primary);
       requireThat(done, t('Could not switch: the account is at its limit.'));
       log(action, from, `${scope}:${account}`);
+      await accounts.refresh?.();
       return accounts.manual();
     }
     if (action === 'timers') return scheduler.list();

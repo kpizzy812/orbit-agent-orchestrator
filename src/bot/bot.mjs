@@ -1735,8 +1735,16 @@ const USAGE_PLAN = ['off', 'enforce'].includes(ENV.USAGE_PLAN) ? ENV.USAGE_PLAN 
 // LIMIT_CHANGES: more moments (ISO dates, comma-separated) at which the plan or its limits changed, besides the known promotions.
 const limitChanges = [...LIMIT_CHANGES, ...(ENV.LIMIT_CHANGES || '').split(',').map((s) => Date.parse(s.trim())).filter(Number.isFinite)];
 const usageLedger = createLedger(ledgerPath(DATA_DIR));
-const usageService = createUsageService({ ledger: usageLedger, getUsage: () => limitStore(state).usage || null,
+// Which readings speak for "the subscription". With a reserve account the newest reading of all may be the reserve's (it
+// is read too), so the account is named: the ordinary one, or where new tasks go now.
+const spareAccount = () => (claudePool.reserveId() && !hasCcSwitchRoute() ? claudePool.reserveId() : null);
+const ordinaryAccount = () => claudePool.freeSub() || claudePool.limitFor({}).subId;
+const readingOf = (id) => usageFor(state, id) || { sub: id };
+const usageService = createUsageService({ ledger: usageLedger,
+  getUsage: () => (spareAccount() ? readingOf(claudePool.manual().tasks ? spareAccount() : ordinaryAccount()) : limitStore(state).usage || null),
   getAccounts: () => (claudePool.multi ? claudePool.enabled.map((s) => ({ sub: s.id, usage: usageFor(state, s.id) })) : []), calOpts: { limitChanges } });
+// The report and the orchestrator's window line always show the ordinary account; the reserve is named apart.
+const ordinaryUsageService = () => (spareAccount() ? { ...usageService, getUsage: () => readingOf(ordinaryAccount()) } : usageService);
 // The figures of the usage page for accounts with an interactive login; the others keep what their runs report.
 const usageLogins = createUsageLogins({
   // The reserve is read too (no tokens spent): the owner sees what is left before pressing its button.
@@ -1753,7 +1761,14 @@ const usageWorkLabel = (g) => {
 };
 const usageHooks = {
   mode: USAGE_PLAN,
-  line: () => { usageLogins.refresh(); try { return usageContextLine(usageSnapshot(usageService), { tz: QUOTA_TZ }); } catch { return ''; } },
+  line: () => {
+    usageLogins.refresh();
+    try {
+      const line = usageContextLine(usageSnapshot(ordinaryUsageService()), { tz: QUOTA_TZ });
+      const spare = claudePool.manual().tasks && spareAccount();
+      return spare ? [line, t('New tasks are switched to the reserve. {line}', { line: limitText(spare) })].filter(Boolean).join('\n') : line;
+    } catch { return ''; }
+  },
   // { type, family } -> forecast (never throws); the delegate tool decides what to do with it
   forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
   plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
@@ -3305,10 +3320,7 @@ async function subscriptionUsageText() {
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
     const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
     const spare = manualAccounts();
-    // With one ordinary account the report shows a single reading: it must be that account's, not the newest of any
-    // (the reserve is read too). "The figures above" below rely on it.
-    const service = spare ? { ...usageService, getUsage: () => usageFor(state, spare.primary) || { sub: spare.primary } } : usageService;
-    const report = usageReportText(usageSnapshot(service, { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
+    const report = usageReportText(usageSnapshot(ordinaryUsageService(), { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     const order = claudePool.priority();
     const accounts = !claudePool.multi ? '' : `\n\n${order.length ? t('🔑 New Claude sessions: {order}', { order: order.join(' → ') }) : t('🔑 New Claude sessions: balanced by load')}`;
     // Plain text message. The main account is already above: only the reserve gets a line of its own here.

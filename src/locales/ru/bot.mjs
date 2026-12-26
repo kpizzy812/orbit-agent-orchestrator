@@ -574,6 +574,7 @@ export default {
   '{value} by an old reading of {time}': '{value} по старому замеру {time}',
   '0%, used up': '0%, лимит исчерпан',
   'Reading of {time}.': 'Замер {time}.',
+  'New tasks are switched to the reserve. {line}': 'Новые задачи переключены на резерв. {line}',
   'off for new sessions': 'отключена для новых сессий',
   '⏹ Not started: this task was waiting for the Claude account {account}, which is switched off. It is removed from the queue; the session dialog is kept. Send the request again if it is still needed.': '⏹ Не запущено: задача ждала аккаунт Claude {account}, а он отключён. Из очереди она снята, диалог сессии сохранён. Если задача ещё нужна, отправь запрос заново.',
   'Reserve account {account}: at its limit until {reset}.': 'Резервный аккаунт {account}: в лимите до {reset}.',

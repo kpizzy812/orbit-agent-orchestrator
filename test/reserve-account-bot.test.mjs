@@ -483,3 +483,30 @@ test('one Claude account: no account window button and no account lines', { skip
   await bot.waitFor(() => bot.sent.some(s => /Claude subscription/.test(s)));
   assert.doesNotMatch(bot.sent.join('\n'), /Claude account"|Main account|Reserve account/);
 });
+
+test('the subscription window in the orchestrator prompt is the main account, even when the reserve was read last', { skip }, async (t) => {
+  const window = used => ({ used, resetsAt: Date.now() + 3600_000, at: Date.now() - 60_000 });
+  const bot = await boot(t, { seed: () => ({ limitQueue: {
+    usage: { sub: 'second', at: Date.now(), fiveHour: window(0.31), week: window(0.31) },
+    usageBySub: { first: { sub: 'first', at: Date.now() - 60_000, fiveHour: window(0.2), week: window(0.2) },
+      second: { sub: 'second', at: Date.now(), fiveHour: window(0.31), week: window(0.31) } } } }) });
+  const prompt = async (text, id) => {
+    bot.sendText(`/o ${text}`, id);
+    await bot.waitFor(() => bot.runs().some(r => r.input.includes(text)));
+    return bot.runs().find(r => r.input.includes(text)).input;
+  };
+  bot.sendText('/orchestrator on', 1);
+  await bot.waitFor(() => bot.sent.some(s => /Orchestrator/.test(s)));
+  const plain = await prompt('how much is left in the subscription window', 2);
+  assert.match(plain, /Subscription window \(data[^\n]*week: 20% used/);
+  assert.doesNotMatch(plain, /31% used|switched to the reserve/);
+  await bot.waitFor(() => !Object.keys(bot.read().jobs || {}).length);
+
+  bot.sendText('/orchestrator', 3);
+  await bot.click(/Claude account/);
+  await bot.click(/New tasks/);
+  await bot.waitFor(() => bot.sent.some(s => /new tasks on second/.test(s)));
+  const switched = await prompt('and the subscription window now', 4);
+  assert.match(switched, /Subscription window \(data[^\n]*week: 20% used/);
+  assert.match(switched, /New tasks are switched to the reserve\. Reserve account second, left: 5 hours 69%/);
+});

@@ -4,6 +4,7 @@ import path from 'node:path';
 import { t } from '../i18n.mjs';
 import { plainText, spaceParagraphs } from '../channel/text.mjs';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
+import { escapeRichDollars } from './rich-dollar.mjs';
 
 const assert = (ok, reason) => { if (!ok) throw new Error(reason); };
 
@@ -77,7 +78,7 @@ function snapshot(dir, bytes) {
 
 function postPayload(chat_id, text, format, cover) {
   validatePost(text,format);
-  const rich_message = {[format]:text};
+  const rich_message = {[format]:format === 'markdown' ? escapeRichDollars(text) : text};
   if (cover) rich_message.media = [{id:'cover',media:{type:'photo',media:'attach://cover'}}];
   return {method:'sendRichMessage',body:{chat_id,rich_message,...(cover ? {cover:cover.toString('base64')} : {})}};
 }

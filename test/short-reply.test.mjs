@@ -168,7 +168,7 @@ if (fork) {
     child.stderr.on('data', c => { errors += c; });
     child.on('message', m => {
       if (m.type !== 'request') return;
-      if (/^send(?!ChatAction)/.test(m.method)) sent.push(m.payload.rich_message?.markdown ?? m.payload.text ?? '');
+      if (/^send(?!ChatAction)/.test(m.method)) sent.push(m.payload.rich_message?.markdown.replaceAll('\\$', '$') ?? m.payload.text ?? '');
       child.send({ type: 'response', id: m.id, result: { ok: true, result: { message_id: sent.length + 1 } } });
     });
   };

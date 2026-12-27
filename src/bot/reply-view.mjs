@@ -19,7 +19,7 @@ const SEPARATOR = /^\s*-{3,}\s*$/m;
 const full = (text) => text.split('\n').filter((line) => line.trim()).length;
 const isLong = (text) => text.length > REPLY_LIMITS.chars || full(text) > REPLY_LIMITS.lines;
 // Line starts and tags inside the quoted line must not turn into markup of our own.
-const inline = (line) => line.replace(/[\\*_`~[\]<>=|]/g, '\\$&');
+const inline = (line) => line.replace(/\\\$/g, '$').replace(/[\\*_`~[\]<>=|]/g, '\\$&');
 
 // Cuts before a paragraph and never inside a code block, so that every part is valid Markdown.
 function split(text, max) {

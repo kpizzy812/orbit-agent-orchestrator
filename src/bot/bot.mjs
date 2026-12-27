@@ -92,6 +92,7 @@ import { promptArgs } from '../agents/cli-prompts.mjs';
 import { createRunEvidence } from '../agents/run-evidence.mjs';
 import { createProofCards, snapshot } from './proof-card.mjs';
 import { foldReply, replyFooter, unfold } from './reply-view.mjs';
+import { escapeRichDollars } from './rich-dollar.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
 import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
@@ -1356,7 +1357,7 @@ async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined,
       const sent = await tg('sendRichMessage', {
         chat_id: chatId,
         ...threadExtra(threadId),
-        rich_message: { markdown: chunk },
+        rich_message: { markdown: escapeRichDollars(chunk) },
         ...reply,
         ...markup,
       });

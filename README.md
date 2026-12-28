@@ -1,27 +1,39 @@
 # ORBIT — Agent Orchestrator
 
+<p align="center"><img src="docs/assets/miniapp-demo.gif" width="240" alt="Mini App demo: agents at work across projects, an open chat with the plan and live progress, a branch switch, a new chat"></p>
+
+**ORBIT: пульт для ИИ-агентов в телеграме. Кидаешь голосовое, они работают на твоём сервере.** [README на русском](docs/ru/README.md) · [Запустить за 5 минут](docs/ru/README.md#запустить-за-5-минут)
+
+### [▶ Start in 5 minutes](#quick-start-self-hosted-5-minutes)
+
+You need a Linux server, Node 22.13 or newer and a subscription to at least one agent: Claude Code, Codex, Gemini CLI or Antigravity. For voice messages, paste a free Groq key in the bot (Gemini CLI and Antigravity understand voice without it).
+
 [![CI](https://github.com/kpizzy812/orbit-agent-orchestrator/actions/workflows/ci.yml/badge.svg)](https://github.com/kpizzy812/orbit-agent-orchestrator/actions/workflows/ci.yml)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 ![Node >= 22.13](https://img.shields.io/badge/node-%3E%3D22.13-339933.svg)
 ![Runtime dependencies: 0](https://img.shields.io/badge/runtime%20deps-0-brightgreen.svg)
 
-**Orbit runs your AI coding agents — Claude Code, Codex, Gemini CLI and Antigravity — on your own server and lets you drive them from Telegram.**
+**Orbit runs your AI coding agents on your own server and lets you drive them from Telegram.** Send a task from your phone, watch the agents work, get a card with the facts. Your code, git credentials and subscriptions stay on a machine you control.
 
-Send a task from your phone, watch the agent work, approve the risky steps with a button, and get a diff summary back. Your code, git credentials and agent subscriptions stay on a machine you control. An optional orchestrator ("Orbit") keeps goals and memory, delegates work to several agents in parallel, schedules follow-ups and never pushes or deploys without your explicit approval.
+## What it looks like
 
-<p align="center">
-  <img src="docs/assets/miniapp-sessions.png" width="210" alt="Mini App: sessions across projects, two agents working now">
-  <img src="docs/assets/miniapp-chat.png" width="210" alt="Mini App: a session chat with the agent's plan and live progress">
-  <img src="docs/assets/miniapp-new-chat.png" width="210" alt="Mini App: new chat, pick an agent and a project">
-  <img src="docs/assets/miniapp-orchestrator.png" width="210" alt="Mini App: the orchestrator console with voice and text">
-</p>
+> 🎤 **You**, a voice message: *"In my-api, limit login attempts. Claude writes it, then Codex checks."*
+>
+> **Orbit:** Claude is on it. When it is done, Codex checks the branch.
+>
+> ⏳ **claude** · my-api · 2 min
+>
+> ⏳ **codex** · my-api · checking Claude's branch
+>
+> **Orbit:** Codex found a gap: the counter never resets. Sent back to Claude.
+>
+> 🟢 **Checked: tests passed** · my-api<br>
+> 📝 Files changed: 3<br>
+> 📦 Only on this machine, not pushed
+>
+> **[ 👌 Accept ]** **[ 📝 What changed ]**
 
-```text
-you:   /projects  →  my-api
-you:   add rate limiting to the login endpoint and run the tests
-orbit: ⏳ claude · my-api … (live progress)
-orbit: ✅ 3 files changed, 42 tests passed. Push to origin/feature/rate-limit?   [Approve] [Reject]
-```
+<sub>An example, shortened. A second agent checks the first when you ask for it. The verdict comes from git and exit codes, not from the agent's words. *Accept* marks the result as seen: it pushes and deploys nothing, that takes a separate approval.</sub>
 
 ## Contents
 
@@ -49,9 +61,14 @@ orbit: ✅ 3 files changed, 42 tests passed. Push to origin/feature/rate-limit? 
 
 An optional Telegram Mini App shows every session across projects, live progress, branches and the orchestrator console with voice. It runs inside the bot process on `127.0.0.1` and accepts only signed Telegram `initData` from the owner.
 
-<p align="center"><img src="docs/assets/miniapp-demo.gif" width="300" alt="Mini App demo: filter sessions, open a running chat, switch branch, start a new chat"></p>
+<p align="center">
+  <img src="docs/assets/miniapp-sessions.png" width="160" alt="Mini App: sessions across projects, two agents working now">
+  <img src="docs/assets/miniapp-chat.png" width="160" alt="Mini App: a session chat with the agent's plan and live progress">
+  <img src="docs/assets/miniapp-new-chat.png" width="160" alt="Mini App: new chat, pick an agent and a project">
+  <img src="docs/assets/miniapp-orchestrator.png" width="160" alt="Mini App: the orchestrator console with voice and text">
+</p>
 
-<sub>Screenshots use demo data: the projects, sessions and user are made up.</sub>
+<sub>The screenshots and the animation above use demo data: the projects, sessions and user are made up.</sub>
 
 ## How it works
 
@@ -140,6 +157,7 @@ test/           node:test suites (no network needed)
    ```
 
 4. **Say hi.** Open a private chat with your bot and send `/setup`, then `/projects`. Anyone who is not `OWNER_ID` is ignored.
+5. **Turn on voice messages** (optional). `/settings` → Voice, paste a free [Groq](https://console.groq.com/keys) key: [docs/voice-setup.md](docs/voice-setup.md).
 
 Run it as a service: copy [`deploy/orbit-bot.service`](deploy/orbit-bot.service) to `~/.config/systemd/user/orbit.service`, adjust `WorkingDirectory`, then `systemctl --user enable --now orbit` (and `loginctl enable-linger $USER` so it survives logout).
 

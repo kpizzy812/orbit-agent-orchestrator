@@ -7,6 +7,7 @@ import { createOrchestra } from './orchestra.mjs';
 import { createMetricsJournal } from './metrics-journal.mjs';
 import { safeReason } from './orchestra-approvals.mjs';
 import { git as safeGit } from '../agents/safe-git.mjs';
+import { sharedCommits } from './feed.mjs';
 import { deliverCard } from './approval-card.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
@@ -122,7 +123,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   const topicNames = () => Object.values(state.contexts || {}).filter(c => c.projectKey && c.projectKey !== '_root' && !c.isTemp && !c.closed && !c.deleted && c.title && !c.title.includes('\u00b7'))
     .map(c => ({ key: c.projectKey, name: c.title.replace(/^[^\p{L}\p{N}_]+/u, '') }));
   const bus = createOrchestra({ shiftHost, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
-    feedHost: { headOf, contains, send: uploadPhoto || tgSend ? sendFeed : null },
+    feedHost: { headOf, shared, send: uploadPhoto || tgSend ? sendFeed : null },
     notifyDelegation, commitExists, inspectBranch, showApprovals: () => digest.sendDigest('asked'), topicNames,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
@@ -1197,10 +1198,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
       return { branch, commit, at: Number(seconds) * 1000, subject: subject.join('\t'), base: ['main', 'master'].includes(branch) ? branch : 'main' };
     } catch { return null; }
   }
-  async function contains(project, commit, older) {
+  async function shared(project, commit, other) {
     const dir = getProjectDir(project);
-    if (!dir) return false;
-    try { await safeGit(dir, ['merge-base', '--is-ancestor', older, commit], { timeout: 10_000 }); return true; } catch { return false; }
+    if (!dir) return [];
+    try { return await sharedCommits(args => safeGit(dir, args, { timeout: 20_000 }), commit, other); }
+    catch (error) { log({ event: 'orchestra.feed.shared', project, error: String(error?.message).slice(0, 200) }); return []; }
   }
   // A card of the acceptance feed: a clip, or two pictures with the text under the first one. -> message ids
   async function sendFeed({ media = [], caption, text }) {

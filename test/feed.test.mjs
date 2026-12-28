@@ -9,6 +9,7 @@ import { execFileSync } from 'node:child_process';
 process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_TZ = 'UTC';
 const { createOrchestra } = await import('../src/orchestra/orchestra.mjs');
+const { sharedCommits } = await import('../src/orchestra/feed.mjs');
 const { ownerWord } = await import('../src/orchestra/owner-words.mjs');
 const { outcomeRows } = await import('../src/orchestra/outcome.mjs');
 const { clipSeconds } = await import('../src/orchestra/shift-pictures.mjs');
@@ -49,7 +50,7 @@ function harness(t, { projects = ['game'] } = {}) {
         const [commit, at, subject] = git(cwd, 'log', '-1', '--format=%H%n%ct%n%s').split('\n'), branch = git(cwd, 'symbolic-ref', '--short', 'HEAD');
         return { branch, commit, subject, at: Number(at) * 1000, base: 'main' };
       },
-      contains: async (project, commit, older) => { try { git(repo, 'merge-base', '--is-ancestor', older, commit); return true; } catch { return false; } },
+      shared: (project, commit, other) => sharedCommits(async args => git(repo, ...args), commit, other),
       async send(card) { if (!up) throw new Error('down'); sent.push({ ...card, id: ++message }); return [message]; },
     },
     async submit(dest, text, meta) { tasks.push({ dest, text, meta }); return { taskId: tasks.length }; } });
@@ -298,17 +299,40 @@ test('off by default, and its projects leave the review card', async t => {
   assert.equal(f.requests.length, 0);
 });
 
-test('an accepted branch that carries a result sent back says so in the request', async t => {
+// The real night of NIGHTSHIFT: a common build not yet in main, the bots session took the blood work of the hits session
+// half-way, then the hits session went on. Neither branch contains the other.
+test('an accepted branch that carries part of a result sent back names what comes along', async t => {
   const f = harness(t);
-  await f.ready('light');
-  f.branch('build');
-  git(path.join(f.dir, 'build'), 'merge', '-q', '--no-edit', 'light');
-  await f.finish('build');
+  const work = (name, ...subjects) => subjects.map(subject => {
+    const cwd = path.join(f.dir, name);
+    fs.appendFileSync(path.join(cwd, `${name}.txt`), `${subject}\n`); git(cwd, 'add', '-A'); git(cwd, 'commit', '-qm', subject);
+    return git(cwd, 'rev-parse', 'HEAD');
+  });
+  const hits = f.branch('hits');
+  const [, taken] = work('hits', 'Bullets jerk the body <part> they hit', 'Blood puffs back towards the shooter');
+  f.branch('bots');
+  work('bots', 'Bots see who sits in a car');
+  git(path.join(f.dir, 'bots'), 'merge', '-q', '--no-edit', taken);
+  work('hits', 'The film of hits, before and after');
+  await f.finish('hits'); await f.finish('bots');
   await f.show();
   const n = name => f.cards().findIndex(c => c.caption.includes(`The ${name} looks`)) + 1;
-  await f.answer(`${n('build')} yes, redo ${n('light')}: too dark`);
-  assert.equal(f.requests.length, 1);
-  assert.ok(f.requests[0].text.includes(`light @ ${f.row('light').outcomes[0].commit}`));
-  assert.match(f.requests[0].summary, /not accepted: 1/);
-  assert.match(f.sent.at(-1).text, /The light looks better/);
+  await f.answer(`${n('bots')} yes, redo ${n('hits')}: the pool grows too fast`);
+  const [request] = f.requests, note = f.sent.at(-1).text;
+  assert.match(request.summary, /not accepted: 1/);
+  // "Work on hits" and the two blood commits; not the later film, not the merge.
+  assert.match(request.text, /^hits: 3 commits, /m);
+  assert.match(note, /The hits looks better.*The bots looks better.*commits: 3/);
+  assert.ok(note.includes('Blood puffs back towards the shooter') && note.includes('&lt;part&gt;'));
+  assert.ok(!note.includes('film of hits') && !note.includes('Merge'));
+  assert.ok(!request.text.includes(git(hits, 'rev-parse', 'HEAD').slice(0, 10)));
+});
+
+test('separate branches are accepted without a warning', async t => {
+  const f = harness(t);
+  await f.ready('road', 'light');
+  await f.show();
+  await f.answer('the first yes, redo the second: too dark');
+  assert.doesNotMatch(f.requests[0].summary, /not accepted/);
+  assert.doesNotMatch(f.requests[0].text, /bring in parts/);
 });

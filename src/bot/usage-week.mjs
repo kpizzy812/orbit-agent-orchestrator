@@ -10,6 +10,7 @@ const HOUR = 3_600_000, DAY = 24 * HOUR;
 export const MAX_LINES = 12;
 const MIN_COMPARE = 10;      // tasks on each side before two models are compared
 const MIN_TASKS = 5;          // fewer tasks than this: the average is named, and called little data
+const PRIVATE = '(private)';
 const ROOT = '_root';        // the orchestrator and the chats outside a project
 const share = (a, b) => (b > 0 ? a / b : 0);
 
@@ -61,7 +62,7 @@ const modelOf = (w) => `${w.agent === 'claude' ? w.family : w.model || w.agent}$
 const tokensOf = (list) => list.reduce((s, w) => ({ input: s.input + w.tok.input + w.tok.cacheCreation, cacheRead: s.cacheRead + w.tok.cacheRead }), { input: 0, cacheRead: 0 });
 
 // records: ledger.all(). accounts: [{ name, week: { used, resetsAt, estimate } | null }], Codex included.
-export function weekSnapshot({ records, accounts = [], now = Date.now(), days = 7 }) {
+export function weekSnapshot({ records, accounts = [], now = Date.now(), days = 7, hidden = () => false }) {
   const since = now - days * DAY;
   const recent = records.filter((r) => r.at >= since);
   const all = groupWorks(recent);
@@ -72,7 +73,7 @@ export function weekSnapshot({ records, accounts = [], now = Date.now(), days = 
     const tasks = list.filter((w) => !isLead(w));
     const total = list.reduce((s, w) => s + value(w), 0);
     const marked = (name) => tasks.filter((w) => outcomes.get(w.key) === name);
-    return { total, tasks: tasks.length, projects: table(list, (w) => (isLead(w) ? ROOT : w.project), value), models: table(tasks.filter((w) => value(w) > 0), modelOf, value),
+    return { total, tasks: tasks.length, projects: table(list, (w) => (isLead(w) ? ROOT : w.project && hidden(w.project) ? PRIVATE : w.project), value), models: table(tasks.filter((w) => value(w) > 0), modelOf, value),
       lead: list.filter(isLead).reduce((s, w) => s + value(w), 0), leadTurns: list.filter(isLead).length,
       rework: marked('rework').reduce((s, w) => s + value(w), 0), discarded: marked('discarded').reduce((s, w) => s + value(w), 0),
       known: tasks.filter((w) => outcomes.has(w.key)).length, tokens: tokensOf(list) };
@@ -88,7 +89,7 @@ const usd = (v) => (v >= 10 ? `$${Math.round(v)}` : `$${v.toFixed(1)}`);
 const pct = (v) => `${Math.round(v * 100)}%`;
 const fine = (v) => `${v >= 0.1 ? Math.round(v * 100) : Number((v * 100).toFixed(1))}%`;
 const millions = (n) => (n >= 1e6 ? `${Math.round(n / 1e6)}M` : `${Math.round(n / 1e3)}k`);
-const projectName = (key) => (key === ROOT ? t('orchestrator and general chats') : key || t('no project'));
+const projectName = (key) => (key === ROOT ? t('orchestrator and general chats') : key === PRIVATE ? t('private projects') : key || t('no project'));
 
 function accountLine(a, tz) {
   const w = a.week, used = w?.estimate ?? (w?.stale ? null : w?.used);

@@ -1767,14 +1767,15 @@ const codexMeter = createCodexMeter({
 function recordRun(rec) {
   try { usageLedger.append(buildRecord(rec)); } catch (err) { console.error('Usage ledger:', err.message); }
 }
-async function weekUsageText() {
+// hidden(project): projects the reader may not know by name (a cloud orchestrator and a sealed project).
+async function weekUsageText({ hidden } = {}) {
   await usageLogins.refresh();
   const snap = usageSnapshot(ordinaryUsageService());
   const week = (wins) => wins.seven_day || null;
   const claude = snap.accounts.length ? snap.accounts.map((a) => ({ name: `Claude ${a.sub}`, week: week(a.wins) })) : [{ name: 'Claude', week: week(snap.wins) }];
   const codex = CLIENT ? null : await codexMeter.read();
   const accounts = [...claude, ...(codex?.week ? [{ name: 'Codex', week: { ...codex.week, stale: !isCurrentUsage(codex.week, Date.now(), codex.at) } }] : [])];
-  return weekText(weekSnapshot({ records: usageLedger.all(), accounts }), { tz: QUOTA_TZ });
+  return weekText(weekSnapshot({ records: usageLedger.all(), accounts, hidden }), { tz: QUOTA_TZ });
 }
 const usageWorkLabel = (g) => {
   if (!g.session) return null;

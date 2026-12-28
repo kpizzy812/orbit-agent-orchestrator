@@ -293,6 +293,7 @@ export default {
   'little data: the journal is younger than a week': 'данных мало: журналу меньше недели',
   'orchestrator and general chats': 'оркестратор и общие чаты',
   'no project': 'без проекта',
+  'private projects': 'закрытые проекты',
   'the rest': 'остальное',
   'little data': 'мало данных',
   '{account}: no fresh reading of the week': '{account}: свежих показаний недели нет',

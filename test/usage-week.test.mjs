@@ -179,7 +179,7 @@ test('a mark covers the session since the previous mark, can be corrected, and n
 
 test('only the orchestrator reads the summary and sets a mark, and only for work the journal knows', async () => {
   const marks = [];
-  const usage = { mode: 'off', line: () => '', week: async () => 'WEEK', markSession: (session, outcome) => session === 'known' && marks.push([session, outcome]) > 0 };
+  const usage = { mode: 'off', line: () => '', week: async ({ hidden }) => (hidden('_root') || hidden('app') ? 'HIDDEN' : 'WEEK'), markSession: (session, outcome) => session === 'known' && marks.push([session, outcome]) > 0 };
   const state = { onboarding: { step: 'done' } };
   const bus = createOrchestra({ state, owner: 42, save() {}, agents: () => ['claude'], projects: () => ['app'], sessions: () => [], memory: { context: () => '' },
     scheduler: { schedule: (r) => r, list: () => [], cancel() {} }, notifyApproval: async () => ({ message_id: 1 }), submit: () => ({ queued: true }), usage });
@@ -210,6 +210,13 @@ test('spent and left stand side by side, the split of shared growth is called ro
   assert.match(text, /gpt-x high roughly 3\d% of the week \(2, little data\)/);
   assert.match(text, /Redone: \$8\.0, dropped: \$0\.0 .*known for 1 of 27 tasks/);
   assert.match(text, /Codex takes only 4% of its input from the cache/);
+});
+
+test('a project the reader may not know is counted without its name', () => {
+  const records = [run({ work: 'a', at: NOW, usd: 3, project: 'vault' }), run({ work: 'b', at: NOW, usd: 1 })];
+  const text = weekText(weekSnapshot({ records, accounts: ACCOUNTS, now: NOW, hidden: (key) => key === 'vault' }));
+  assert.match(text, /private projects 75%, app 25%/);
+  assert.doesNotMatch(text, /vault/);
 });
 
 test('with next to nothing in the journal the summary says so', () => {

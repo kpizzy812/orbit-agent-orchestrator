@@ -5,6 +5,9 @@ All notable changes to this project are documented here. The format follows [Kee
 ## [Unreleased]
 
 ### Added
+- Usage journal: runs of Codex and Antigravity are written next to Claude's. A Codex line carries how full the weekly window was before and after the run, asked from the Codex CLI without spending tokens; growth during parallel runs is marked as shared and split by tokens only as a rough estimate.
+- `/usage week` (and **📅 Week** under `/usage`): spent and left on every account, spend by project, the cost of an average task by model and effort, what was redone or dropped, and up to three pieces of advice with numbers.
+- The outcome of a task (accepted, rework, discarded) comes from backlog decisions, stops and the orchestrator's own mark (`orchestra_usage`); otherwise it stays unknown.
 - Sessions on another host receive the branches, tags and commits the task and later messages name (as `orbit/base/<name>`), and are told which ones they have. A commit that does not arrive keeps the task on the main server.
 - **Disk history**: once an hour free space and the size of the large parts are recorded for 30 days; `/status` shows the growth over a day and a week and the main culprit, and the owner is warned once when the room will end within 24 hours.
 - Channel: an optional **🎨 Cover** button draws the picture of a post by your own rules, with your signature, only when pressed. A link to an earlier post appears only when both are about the same named thing.
@@ -17,6 +20,8 @@ All notable changes to this project are documented here. The format follows [Kee
 - The orchestrator writes short chat messages: up to 300 characters after a report or a timer, up to 500 in a conversation. The bot checks it before sending: a longer reply goes back to the same session once (a fork that cannot use tools); the full text stays folded under "More". "Listen" reads only the short part, about 20 seconds. Asking for details, a list, a post or a document lifts the limit; worker topics are not touched. A rewrite has 20 seconds. A restart while a reply is being shortened sends the saved reply instead of running the turn again. A turn on a worker's report no longer carries the autonomy data and the idle sessions, only a short line.
 
 ### Fixed
+- Spend was several times too high: a background turn of the orchestrator runs in a fork, which reports the total of its parent session, and the whole total was counted for every turn. Old journal lines are read correctly too.
+- The type of a delegated task is taken from its whole text (which is not stored), no longer from the first words of the title, so far fewer tasks end up as "other".
 - Two sums in dollars in one reply are no longer shown as a formula: the words stay apart and the `$` signs stay. A formula now needs a `$$` block on its own lines or a ```` ```math ```` block.
 - Working copies no longer fill the disk: a result waiting for review releases its folder, small ignored data is archived with it and comes back, and short of space the clean copies of waiting tasks and old build output are released early. A removed folder comes back on the branch and commit it had, whoever removed it. A ready result whose folder was already gone is verified against its branch instead of being rejected. The archives are readable by the bot's user only and are deleted after 30 days (`ORBIT_ARCHIVE_KEEP_DAYS`).
 - `ORBIT_MAX_HEAVY` set in `.env` had no effect on installs that run the bot under the gateway: the limit stayed at a quarter of the cores.

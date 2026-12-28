@@ -2,6 +2,7 @@
 // three lines (plus the question to the owner, if there is one); the whole text stays in the same message, folded.
 // The lines are the agent's own words: nothing here is written or judged by the bot.
 import { t } from '../i18n.mjs';
+import { splitCopyBlocks } from './copy-blocks.mjs';
 import { readReply } from './proof-card.mjs';
 import { humanDuration } from './status-view.mjs';
 
@@ -46,7 +47,9 @@ const details = (body, i, total) => `<details><summary>${t('Full reply')}${total
 // lead: false leaves out the essence: the card that follows already shows it.
 export function foldReply(reply, { lead = true } = {}) {
   const body = String(reply || '').trim();
-  if (!isLong(body) || /<\/?details\b/i.test(body)) return null;
+  // A block meant for copying leaves the message anyway: only what stays in it can make it long.
+  const stays = splitCopyBlocks(body).filter((part) => !part.copy).map((part) => part.text).join('\n\n');
+  if (!isLong(stays) || /<\/?details\b/i.test(body)) return null;
   const said = readReply(body);
   let head = '', rest = body;
   const at = body.search(SEPARATOR);

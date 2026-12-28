@@ -120,11 +120,11 @@ export function spokenPart(short, limit = SHORT_LIMITS.spoken) {
 export function withDetails(head, original) {
   const body = String(original).replace(/<\/?(?:details|summary)\b[^>]*>/gi, '').trim();
   const parts = [];
-  let part = '', fenced = false;
+  let part = '', fence = '';
   for (const line of body.split('\n')) {
-    if (part && part.length + line.length + 1 > FOLD_PART) { parts.push(fenced ? `${part}\n\`\`\`` : part); part = fenced ? '```' : ''; }
+    if (part && part.length + line.length + 1 > FOLD_PART) { parts.push(fence ? `${part}\n\`\`\`` : part); part = fence; }
     part = part ? `${part}\n${line.slice(0, FOLD_PART)}` : line.slice(0, FOLD_PART);
-    if (/^\s*```/.test(line)) fenced = !fenced;
+    if (/^\s*```/.test(line)) fence = fence ? '' : line.trim(); // reopened with its language
   }
   parts.push(part);
   const blocks = parts.map((text, i) => `<details><summary>${t('More')}${parts.length > 1 ? ` · ${i + 1}/${parts.length}` : ''}</summary>\n\n${text.trim()}\n\n</details>`);

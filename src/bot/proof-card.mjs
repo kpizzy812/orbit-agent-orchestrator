@@ -10,6 +10,7 @@ import { critique, stripEvidence } from '../orchestra/result-critic.mjs';
 import { secretLookingFile } from './agent-artifacts.mjs';
 import { closingQuestion } from './inbox.mjs';
 import { formatMarkdownToHtml } from './telegram-format.mjs';
+import { hasCopyBlock } from './copy-blocks.mjs';
 
 const exec = promisify(execFile);
 const DAY = 86_400_000;
@@ -291,7 +292,8 @@ export function renderCard(verdict, { label = '', reply = '', footer = '', shown
   const lines = details(verdict);
   while (lines.length > 1 && visible(text) + visible(lines.join('\n')) + visible(tail) > PROOF_LIMITS.text - 100) lines.pop();
   if (lines.length > 1) text += `\n${fold(t('Details'), lines.join('\n'))}`;
-  if (reply.trim()) {
+  // A block meant for copying cannot be tapped inside the card: such a reply goes as its own messages.
+  if (reply.trim() && !hasCopyBlock(reply)) {
     // Telegram does not nest quotes, and a code block may not live inside one.
     const body = formatMarkdownToHtml(reply.trim()).replace(/<\/?blockquote>/g, '').replace(/<pre><code>/g, '<code>').replace(/<\/code><\/pre>/g, '</code>');
     if (visible(text) + visible(body) + visible(tail) <= PROOF_LIMITS.text - 60) { text += fold(t('Full reply'), body); folded = true; }

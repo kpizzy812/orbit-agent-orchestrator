@@ -46,7 +46,7 @@ for n,kind in (('pairstream',1),('pairdgram',2),('pairseq',5)): t(n,s.socketpair
   if (process.getuid() === 0) assert.equal(sets.Bnd, 0n, caps.stdout);
   const blocked = [
     `cat ${home}/secret`, `ls ${home}`, `echo x >> ${home}/.ssh/authorized_keys`, `echo x > ${home}/.bashrc`,
-    `ln -s ${home}/secret l && cat l`, `cat /proc/${process.pid}/environ`, `cat /proc/${process.pid}/maps`, `ls /proc/${process.pid}/root`,
+    `ln -s ${home}/secret l && cat l`, `cat /proc/${process.pid}/environ`, `cat /proc/${process.pid}/maps`, `ls /proc/${process.pid}/root/`,
     `python3 -c "import socket;s=socket.socket(socket.AF_UNIX);s.connect('${unix}')"`,
     'python3 -c "import socket;socket.socketpair(type=socket.SOCK_DGRAM)"',
     'python3 -c "import socket;socket.create_connection((\'127.0.0.1\',6081),2)" 2>&1 | grep -q Permission && exit 1',

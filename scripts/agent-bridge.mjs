@@ -33,6 +33,9 @@ const leaderTools = process.env.ORBIT_LEADER === '1' ? [orchestraTool('decide', 
   commit:{...string,maxLength:40}, checks:{...string,maxLength:200}, rollback:{...string,maxLength:200},
   until:{type:'string',description:'HH:MM in the time zone of the installation; only if the owner named no term'}, hours:{type:'number',minimum:0.25,maximum:24},
   projects:{type:'array',items:string}, exclude:{type:'array',items:string}, exclude_classes:{type:'array',items:{type:'string',enum:['release','restart','read','economy','review']}},
+}, ['op']),
+orchestraTool('feed', 'Orchestrator only: the evening acceptance feed of results with clips. op status; show (the cards come to the chat) when the owner asks for the feed; decide when the owner\'s own message in this turn answers the cards: the server reads the words itself and returns what it recorded, or ask - the question to put to the owner; set (at HH:MM, projects) and off only when the owner asks for it in this message.', {
+  op:{type:'string',enum:['status','show','decide','set','off']}, at:{type:'string',description:'HH:MM in the time zone of the installation'}, projects:{type:'array',items:string},
 }, ['op'])] : [];
 const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000},
   impact:{...number,minimum:0,description:'Expected improvement of the project goal metric, in goal units (see orchestra_goal).'},

@@ -122,6 +122,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   const topicNames = () => Object.values(state.contexts || {}).filter(c => c.projectKey && c.projectKey !== '_root' && !c.isTemp && !c.closed && !c.deleted && c.title && !c.title.includes('\u00b7'))
     .map(c => ({ key: c.projectKey, name: c.title.replace(/^[^\p{L}\p{N}_]+/u, '') }));
   const bus = createOrchestra({ shiftHost, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
+    feedHost: { headOf, send: uploadPhoto || tgSend ? sendFeed : null },
     notifyDelegation, commitExists, inspectBranch, showApprovals: () => digest.sendDigest('asked'), topicNames,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
@@ -1186,6 +1187,30 @@ Applies to the leader's next text run (including /o and timers); a reply already
     catch { return false; }
   }
   // What a branch is now. head null: no such branch; merged: all of it is in the default branch. null: cannot be told.
+  // What a working copy has checked out: branch, commit, its time and subject. null: no branch or not a repository.
+  async function headOf(workdir) {
+    if (!workdir) return null;
+    const run = async args => String(await safeGit(workdir, args, { timeout: 10_000 })).trim();
+    try {
+      const branch = await run(['symbolic-ref', '--quiet', '--short', 'HEAD']);
+      const [commit, seconds, ...subject] = (await run(['log', '-1', '--format=%H%x09%ct%x09%s'])).split('\t');
+      return { branch, commit, at: Number(seconds) * 1000, subject: subject.join('\t'), base: ['main', 'master'].includes(branch) ? branch : 'main' };
+    } catch { return null; }
+  }
+  // A card of the acceptance feed: a clip, or two pictures with the text under the first one. -> message ids
+  async function sendFeed({ media = [], caption, text }) {
+    if (!media.length) {
+      const message = await tgSend(s.chatId, s.threadId, text || caption, { parse_mode: 'HTML' });
+      return [message?.message_id].filter(Boolean);
+    }
+    if (!uploadPhoto) throw new Error('No upload route.');
+    const ids = [];
+    for (const [i, m] of media.entries()) {
+      const id = await uploadPhoto({ chatId: s.chatId, threadId: s.threadId }, { name: m.name, bytes: m.bytes, photo: m.kind === 'photo', video: m.kind === 'video', caption: i ? '' : caption, html: true });
+      if (Number.isSafeInteger(id)) ids.push(id);
+    }
+    return ids;
+  }
   async function inspectBranch(project, workdir, branch) {
     const dir = workdir || getProjectDir(project);
     if (!dir || ['main', 'master', 'HEAD'].includes(branch)) return null;
@@ -1631,6 +1656,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
       if (action === 'shift') {
         if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
         return send(shiftPage.command(arg.split(/\s+/).slice(1)));
+      }
+      if (action === 'feed') {
+        if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
+        const answer = await bus.feed.command(arg.split(/\s+/).slice(1));
+        return answer ? send(answer) : undefined;
       }
       if (action === 'autonomy') {
         if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));

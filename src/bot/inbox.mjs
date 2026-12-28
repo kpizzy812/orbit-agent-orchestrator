@@ -16,7 +16,7 @@ const clip = (s, max) => {
   const text = String(s ?? '').replace(/\s+/g, ' ').trim();
   return text.length > max ? `${text.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, '').trimEnd()}…` : text;
 };
-const SERVICE_LINE = /^(?:MEMORY|CARD|ORBIT_EVIDENCE|ORBIT_FOLLOWUP) ?\{.*\}\s*$/gm;
+const SERVICE_LINE = /^(?:MEMORY|CARD|ORBIT_EVIDENCE|ORBIT_FOLLOWUP|ORBIT_SHOW) ?\{.*\}\s*$/gm;
 const LIST_ITEM = /^\s*(?:[-*•]|\d{1,2}[.)]|[a-zA-Z][.)])\s+/;
 const plain = (line) => line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/[*_`~#>|]/g, '').replace(/\s+/g, ' ').trim();
 const readable = (text) => String(text || '').replace(SERVICE_LINE, '').replace(/```[\s\S]*?(?:```|$)/g, '');

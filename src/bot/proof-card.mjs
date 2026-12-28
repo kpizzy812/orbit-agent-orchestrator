@@ -146,7 +146,7 @@ export function judgeRuns(commands, files = []) {
 }
 
 // ---------------------------------------------------------------- the reply: quoted, never trusted
-const SERVICE_LINE = /^(?:MEMORY|CARD|ORBIT_EVIDENCE|ORBIT_FOLLOWUP) ?\{.*\}\s*$/gm;
+const SERVICE_LINE = /^(?:MEMORY|CARD|ORBIT_EVIDENCE|ORBIT_FOLLOWUP|ORBIT_SHOW) ?\{.*\}\s*$/gm;
 const BULLET = /^\s*(?:[-*•]|\d{1,2}[.)])\s+/;
 const plain = (line) => line.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/(?<![\w])[*_]+|[*_]+(?![\w])|[`~#>|]/g, '').replace(/\s+/g, ' ').trim();
 const UNCHECKED = /^(?:(?:what (?:is|was) )?not (?:yet )?(?:checked|verified|tested)|unverified|untested)\b/i;

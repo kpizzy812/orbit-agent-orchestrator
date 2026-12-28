@@ -82,7 +82,7 @@ export function parseReport(text) {
   let current = null, taken = 0, open = null;
   const push = value => { open = null; if (taken < MAX_PER_SECTION && !isNone(plainLine(value))) { open = { kind: current, raw: value }; out.push(open); taken++; } };
   for (const raw of String(text ?? '').split(/\r?\n/u)) {
-    if (/^(?:ORBIT_EVIDENCE|ORBIT_FOLLOWUP|MEMORY|CARD)\b|^\s*```|^\s*(?:-{3,}|\|.*)\s*$/u.test(raw)) { current = null; open = null; continue; }
+    if (/^(?:ORBIT_EVIDENCE|ORBIT_FOLLOWUP|ORBIT_SHOW|MEMORY|CARD)\b|^\s*```|^\s*(?:-{3,}|\|.*)\s*$/u.test(raw)) { current = null; open = null; continue; }
     const advice = recommendation(raw);
     if (advice && out.length && current) { out.at(-1).recommend ||= advice; open = null; continue; }
     const found = sectionOf(raw);

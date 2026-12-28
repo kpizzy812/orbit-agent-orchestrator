@@ -97,7 +97,7 @@ async function touchedBy(cwd, commit) {
   catch { return new Set(); }
 }
 
-export const stripEvidence = answer => String(answer || '').replace(marker, '').trim();
+export const stripEvidence = answer => String(answer || '').replace(marker, '').replace(/^ORBIT_SHOW[ \t]+\{.*$/gm, '').trim();
 export const evidenceInstruction = 'In your final reply, add one line ORBIT_EVIDENCE {"files":["project-relative/path"],"commit":"full HEAD object id","sent":["basename"]}. Include only applicable claims; omit empty fields. List up to 20 key files. For commit give the full 40-character id from git rev-parse HEAD. For a local branch to review, commit to the assigned worktree branch, leave it clean and supply the full HEAD ID. Use ORBIT_EVIDENCE {} if this is analysis with no artifact. A claim is not proof.';
 
 // No model, network, or content reads. Queue/CLI success, file existence and receipt are distinct.

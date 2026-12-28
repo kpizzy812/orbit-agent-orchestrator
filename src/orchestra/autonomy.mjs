@@ -49,6 +49,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
   morningSection = null,
+  // Projects whose results the owner sees in the acceptance feed (feed.mjs) instead of the review card.
+  inFeed = () => false,
   // The project's main folder: a ready result is checked there once its working copy has been released.
   repoDir = () => null,
   // Night shift: shift = { dir, load, stopRun, heavyFull, heavyRoom, grant, pictures(rows) } from the orchestrator (see night-shift.mjs).
@@ -310,7 +312,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   // Ready rows not yet offered on any card, oldest first.
   const unoffered = () => {
     const records = offeredRecords();
-    return store.read().items.filter(x => x.status === 'ready' && visible(x.project) &&
+    return store.read().items.filter(x => x.status === 'ready' && visible(x.project) && !inFeed(x.project) &&
       !records.some(a => a.items.some(y => y.runId === x.run.id))).sort((a, b) => a.updatedAt - b.updatedAt);
   };
   // Verified against their branches; a changed branch is blocked instead of offered.
@@ -576,7 +578,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     return store.journal(visible, args);
   }
   // Worktrees whose branch still waits for the owner's review: the review reads the folder.
-  const workspaces = () => store.read().items.filter(x => x.status === 'ready').map(x => x.result?.workspace).filter(Boolean);
+  const workspaces = () => store.read().items.filter(x => x.status === 'ready' && !x.feed).map(x => x.result?.workspace).filter(Boolean);
   // The summary of a shift: one message with everything, the ready branches with their buttons on the same card.
   async function shiftSummary(x) {
     const key = `shift:${x.id}`;
@@ -618,7 +620,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const shift = createNightShift({ s, now, save, dir: host.dir, store, visible, policy: night, load: host.load, stopRun: host.stopRun, heavyFull: host.heavyFull, grant: host.grant,
     hold: host.hold, cpu: host.cpu, disk: diskLow, launch: options => next(true, options), report: shiftSummary });
   const titleOf = id => store.read().items.find(x => x.id === id)?.title || '';
-  return { titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, isHeavyRun, wokeRun: runId => store.woke(runId), toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  return { store, titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, isHeavyRun, wokeRun: runId => store.woke(runId), toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.dismiss(id, visible),

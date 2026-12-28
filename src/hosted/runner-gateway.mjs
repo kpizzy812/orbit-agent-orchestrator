@@ -48,7 +48,7 @@ async function telegram(method, data, isUpload = false) {
     body.append('chat_id', String(data.chat_id));
     if (data.caption) body.append('caption', String(data.caption));
     if (data.parse_mode === 'HTML') body.append('parse_mode', 'HTML');
-    body.append(method === 'sendPhoto' ? 'photo' : 'document', new Blob([bytes]), data.filename.replace(/^.*\//, ''));
+    body.append(method === 'sendPhoto' ? 'photo' : method === 'sendVideo' ? 'video' : 'document', new Blob([bytes]), data.filename.replace(/^.*\//, ''));
   } else { headers = { 'content-type': 'application/json' }; body = JSON.stringify(data); }
   const res = await fetch(`${apiBase}/${method}`, { method: 'POST', headers, body, signal: AbortSignal.timeout(60_000), redirect: 'error' });
   return res.json();

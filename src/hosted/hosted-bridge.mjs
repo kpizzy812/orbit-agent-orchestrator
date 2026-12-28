@@ -150,7 +150,7 @@ export function createHostedBridge({ hub, telegram, download, tenants, publicUrl
     const s = slot(id);
     if (!authorizeWorkerRequest(id, method, payload, s.files, s.callbacks, s.paths, null)) throw fail('forbidden', 'Request not authorized for this user');
     if (method === 'downloadFile') return download(payload.file_path);
-    const result = await telegram(method, payload, method === 'sendDocument' || method === 'sendPhoto');
+    const result = await telegram(method, payload, method === 'sendDocument' || method === 'sendPhoto' || method === 'sendVideo');
     if (method === 'getFile' && result?.ok && result.result?.file_path) remember(s.paths, result.result.file_path);
     return result;
   }

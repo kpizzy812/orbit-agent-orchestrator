@@ -143,7 +143,7 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       save();
       return !left;
     }
-    const why = await moved(a.project, a.workdir, a.ref);
+    const why = (await Promise.all((a.refs || [a.ref]).map(ref => moved(a.project, a.workdir, ref)))).find(Boolean);
     if (!why || (a.status !== 'pending' && a.status !== 'queued')) return false;
     withdraw(a.id, { status: 'cancelled', by: 'server', reason: why });
     // The orchestrator hears about it and can ask again for what is current.
@@ -164,7 +164,8 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
 
   // turn: the leader turn that asked, so that the owner's order given in it can confirm the request at once.
   // replaces: the id of an earlier request this one takes the place of. branch: the branch it is about.
-  async function request(dest, text, summary, meta, origin, turn = null, { replaces = null, branch = null } = {}) {
+  // commits: [{ branch, commit }] when it is about several branches at exactly these commits: it closes when any of them moves.
+  async function request(dest, text, summary, meta, origin, turn = null, { replaces = null, branch = null, commits = null } = {}) {
     check(Number.isSafeInteger(owner) && notify, t('Approvals are not configured.'));
     check(validSummary(summary), t('Give the action as a single line of up to 240 characters.'));
     check(typeof text === 'string' && text.trim() && text.length <= 2400 && !/[\p{Cf}\r\u0000]/u.test(text), t('Approval needs the full text, up to 2400 characters.'));
@@ -176,14 +177,19 @@ export function createApprovals({ s, owner, posts, enabled, save, now, notify, u
       named = records.find(x => mine(x) && typeof replaces === 'string' && replaces.length >= 8 && x.id.startsWith(replaces));
       check(named, t('There is no request {id} to replace.', { id: String(replaces).slice(0, 20) }));
     }
-    const ref = await refOf(dest.project, dest.workdir || null, branch, summary);
+    const ref = commits ? null : await refOf(dest.project, dest.workdir || null, branch, summary);
+    const refs = commits && await Promise.all(commits.map(async x => {
+      const seen = await inspect(dest.project, dest.workdir || null, x.branch);
+      check(seen?.head === x.commit && !seen.merged, t('The branch {branch} has changed since this request.', { branch: x.branch }));
+      return { branch: x.branch, ...seen };
+    }));
     // Exactly the same request asked again takes the place of the earlier card, said or not. A different action, task
     // or recipient is another request: replaces says so when it is meant.
     const replaced = pending().filter(x => x === named || (isTask(x) && x.project === dest.project && x.agent === dest.agent &&
       x.target === dest.id && x.text === text && sameAsk(x.summary) === sameAsk(summary)));
     if (named && named.status === 'queued') replaced.push(named);
     return store({project:dest.project, agent:dest.agent, target:dest.id, workdir:dest.workdir || null, text, summary:summary.trim(), meta,
-      ...(turn ? { turn } : {}), ...(ref ? { ref } : {})},origin,replaced);
+      ...(turn ? { turn } : {}), ...(ref ? { ref } : {}), ...(refs ? { refs } : {})},origin,replaced);
   }
   function requestPost(post,origin) {
     check(posts && post.channel && post.previewId && Number.isSafeInteger(owner) && notify,t('No preview.'));

@@ -17,7 +17,7 @@ const REPLIES = 8, KEYS = 200, DECISIONS = 60;
 const OPS = ['list', 'show', 'status', 'confirm', 'reject', 'revoke', 'trust', 'untrust'];
 const refuse = (message, extra) => { throw Object.assign(new Error(message), { status: 403, ...extra }); };
 const line = (value, n = 200) => typeof value === 'string' ? redact(value).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, ' ').replace(/\s+/g, ' ').trim().slice(0, n) : '';
-const wordKey = w => `${w.id ?? 'x'}:${w.at}`;
+export const wordKey = w => `${w.id ?? 'x'}:${w.at}`;
 const projectsOf = a => a.kind === 'review_batch' ? a.items.map(x => x.project) : [a.project];
 const summaryOf = a => a.kind === 'review_batch' ? t('Review of ready branches ({count})', { count: a.items.length }) : a.summary;
 // Decisions of the owner himself, which a delegation must not undo by asking again.
@@ -91,6 +91,7 @@ export function createWordApprovals({ s, owner, approvals, now = Date.now, save 
         continue;
       }
       const used = s.wordUses?.[wordKey(w)] || [];
+      if (used.some(id => id.startsWith('feed:'))) { refusal = t('These words answered the acceptance feed, not a request.'); continue; }
       const scope = scopeOf(w.text, projects(), find);
       const named = scope.included;
       const card = w.replyTo && approvals.pending().find(x => x.cardId === w.replyTo || x.pastCards?.some(c => c.id === w.replyTo));

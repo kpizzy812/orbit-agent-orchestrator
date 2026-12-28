@@ -278,19 +278,22 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, caption }) {
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, video, caption, html }) {
   caption = maskSecrets(caption);
-  const method = voice ? 'sendVoice' : photo ? 'sendPhoto' : 'sendDocument';
+  const method = voice ? 'sendVoice' : video ? 'sendVideo' : photo ? 'sendPhoto' : 'sendDocument';
   const send = async (method) => {
-    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, filename: name, bytes: bytes.toString('base64') });
+    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, ...(html ? { parse_mode: 'HTML' } : {}), filename: name, bytes: bytes.toString('base64') });
     const form = new FormData();
     form.append('chat_id', String(chatId));
     if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
     if (caption) form.append('caption', caption);
-    form.append(method === 'sendVoice' ? 'voice' : photo ? 'photo' : 'document', new Blob([bytes]), name);
+    if (html) form.append('parse_mode', 'HTML');
+    form.append(method === 'sendVoice' ? 'voice' : method === 'sendVideo' ? 'video' : photo ? 'photo' : 'document', new Blob([bytes]), name);
     const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
     return response.json();
   };
+  // A gateway that is still an older version knows no videos: the clip goes as a file.
+  if (video) return send(method).catch(() => null).then(sent => (sent?.ok ? sent : send('sendDocument')));
   const result = await send(method);
   // Telegram refuses a "voice" it cannot play (or one from an account that forbids voice messages): still deliver the file.
   return voice && result?.ok === false ? send('sendDocument') : result;
@@ -2080,7 +2083,7 @@ const orchestra = connectOrchestra({
   activeJobs, enqueueTask, stopJob, handoffLeader, hostSlots,
   // What waits for a limit reset (and whatever is queued behind it) runs nothing: it holds no heavy slot.
   sleepingTasks: () => [...limitHeld].flatMap(([key, head]) => [head, ...(queues.get(key) || [])]),
-  accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, refresh: () => usageLogins.refresh(), tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant, runsOnReserve }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
+  accounts: { list: leaderAccount.list, use: moveLeader, manual: manualAccounts, refresh: () => usageLogins.refresh(), tasks: setReserveTasks, note: manualNote, back: backToPrimary, shift: shiftAccounts, grant: shiftGrant, runsOnReserve }, uploadPhoto: async (where, file) => { const sent = await uploadArtifact(where, file); if (!sent?.ok) throw new Error(sent?.description || 'sendPhoto'); return sent.result?.message_id; }, restoreWorkdir, createProjectTopic, topicDeepLink, tgSend, voiceButton, privacy,
   providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || (id === 'claude' && claudePool.limitFor({}).until > at),
   editLimitNotice: (chat_id, message_id, text, reply_markup) => tg('editMessageText', { chat_id, message_id, text, reply_markup }),
   // Owner decisions must not wait behind status edits in the scheduler: both card calls go out as 'high'.

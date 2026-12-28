@@ -11,6 +11,7 @@ import { followupInstruction, reportSignals } from './intake.mjs';
 import { currentMandate, inForce } from './mandate.mjs';
 import { looksHeavy } from './heavy.mjs';
 import { createNightShift } from './night-shift.mjs';
+import { markOutcome } from './outcome.mjs';
 
 const MINUTE = 60_000;
 const HEARTBEAT = 2 * MINUTE;
@@ -295,6 +296,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       for (const item of pending) {
         item.status = approve && !stale ? 'done' : 'blocked';
         item.review = { at: now(), status: stale ? 'stale' : approve ? 'accepted' : 'rejected' };
+        if (!stale) markOutcome(item, approve ? 'accepted' : 'discarded', { at: item.review.at });
         item.updatedAt = now();
       }
     });

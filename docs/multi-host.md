@@ -73,7 +73,7 @@ ssh alpha-runner 'mkdir -m 700 -p sandbox && cat > sandbox/enter.py' < runner/ho
 read the system folders, `~/tools` and `~/.cache/ms-playwright` of the runner user; use the NVIDIA card. It cannot open
 or list anything else (`/data`, `/opt`, `/tmp`, the rest of the home folder, `~/.ssh`), inspect processes of the host or
 of other sessions, reach the user's service manager or Docker, or connect to the TCP ports in `BLOCKED_PORTS`; edit that
-list for the services of your host. Unix stream sockets are refused, so the full Chrome build does not start: use the
+list for the services of your host. It also gives up every capability, should it ever be started as root. Unix stream sockets are refused, so the full Chrome build does not start: use the
 headless shell that Playwright launches by default.
 
 What it does not hide: the existence and size of a file whose path is already known, the command lines of running

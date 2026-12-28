@@ -38,9 +38,15 @@ for n,fam,kind in (('inet',2,1),('inet6',10,2),('netlink',16,3),('stream',1,1),(
 for n,kind in (('pairstream',1),('pairdgram',2),('pairseq',5)): t(n,s.socketpair,1,kind)
 "`);
   assert.equal(table.stdout.trim().replace(/\n/g, ';'), 'inet ok;inet6 ok;netlink ok;stream 1;dgram 1;seq ok;packet 1;vsock 1;pairstream ok;pairdgram 1;pairseq ok', table.stderr);
+  // Root with CAP_PERFMON reads other processes past Landlock on kernels from 6.15 on, so no capability may be left.
+  // Checked directly: an older kernel would not show it below.
+  const caps = await run(home, 'grep ^Cap /proc/self/status');
+  const sets = Object.fromEntries([...caps.stdout.matchAll(/^Cap(\w+):\s*([\da-f]+)$/gm)].map(([, name, bits]) => [name, BigInt(`0x${bits}`)]));
+  assert.deepEqual([sets.Inh, sets.Prm, sets.Eff, sets.Amb], [0n, 0n, 0n, 0n], caps.stdout);
+  if (process.getuid() === 0) assert.equal(sets.Bnd, 0n, caps.stdout);
   const blocked = [
     `cat ${home}/secret`, `ls ${home}`, `echo x >> ${home}/.ssh/authorized_keys`, `echo x > ${home}/.bashrc`,
-    `ln -s ${home}/secret l && cat l`, `cat /proc/${process.pid}/environ`, `ls /proc/${process.pid}/root`,
+    `ln -s ${home}/secret l && cat l`, `cat /proc/${process.pid}/environ`, `cat /proc/${process.pid}/maps`, `ls /proc/${process.pid}/root`,
     `python3 -c "import socket;s=socket.socket(socket.AF_UNIX);s.connect('${unix}')"`,
     'python3 -c "import socket;socket.socketpair(type=socket.SOCK_DGRAM)"',
     'python3 -c "import socket;socket.create_connection((\'127.0.0.1\',6081),2)" 2>&1 | grep -q Permission && exit 1',

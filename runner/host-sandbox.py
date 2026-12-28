@@ -76,6 +76,19 @@ def confine_files_and_ports():
     syscall(446, ctypes.c_int(ruleset), ctypes.c_uint(0))
 
 
+def drop_capabilities():
+    """Nothing of root is left, whoever started this: with CAP_PERFMON a kernel from 6.15 on reads the environment and
+    memory of any process past Landlock, and a root process would get its capabilities back from the bounding set."""
+    with open('/proc/sys/kernel/cap_last_cap') as file:
+        last = int(file.read())
+    for capability in range(last + 1):
+        if libc.prctl(24, ctypes.c_ulong(capability), 0, 0, 0) and 0 in os.getresuid():
+            fail(f'capability {capability}: {os.strerror(ctypes.get_errno())}')
+    libc.prctl(47, ctypes.c_ulong(4), ctypes.c_ulong(0), ctypes.c_ulong(0), ctypes.c_ulong(0))   # ambient ones
+    header = ctypes.create_string_buffer(struct.pack('Ii', 0x20080522, 0))
+    syscall(126, header, ctypes.create_string_buffer(24))   # effective, permitted, inheritable: none
+
+
 def confine_sockets():
     """Internet and netlink sockets, unix ones only of the kinds that cannot reach a service; no io_uring around this."""
     load, jeq, jge, ret, band = 0x20, 0x15, 0x35, 0x06, 0x54
@@ -203,6 +216,7 @@ def main():
     env.pop('DBUS_SESSION_BUS_ADDRESS', None)
     os.chdir(os.path.join(ROOT, 'home'))
     confine_files_and_ports()
+    drop_capabilities()
     confine_sockets()
     argv = ['/bin/bash', '-c', command] if command else ['/bin/bash', '--norc', '--noprofile']
     os.execve(argv[0], argv, env)

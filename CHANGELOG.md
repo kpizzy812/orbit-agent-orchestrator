@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Channel: an optional **🎨 Cover** button draws the picture of a post by your own rules, with your signature, only when pressed. A link to an earlier post appears only when both are about the same named thing.
 
 ### Changed
+- The README opens with the Mini App in motion, what you need and an example conversation; there is a short Russian one in `docs/ru/README.md`.
 - A new working copy starts from the base the task names, otherwise from the default branch, no longer from whatever the main project folder has checked out. Work continued in a separate working copy, or a task that says "current branch", stays on that branch.
 - A worker asking the orchestrator that gave it the task is told that its report returns automatically, instead of "circular delivery".
 - Channel: every post answers what the news is and what it means for the reader, in plain words with an example. Before writing, the model makes its own notes and may search the web; outside facts are checked against the cited page. When nothing changes for the reader it suggests skipping, with "Write anyway". An edit saying the post is unclear rewrites it from scratch. A cancelled or unclear draft no longer counts as a pick. Money news gets a worked example and one line per kind of reader; a second, cheap model reads the draft and words it did not understand are removed. News only for exchange customers or for one foreign country's taxpayers is filtered out, and what a check still sees is listed under the preview.
@@ -22,6 +23,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - The orchestrator writes short chat messages: up to 300 characters after a report or a timer, up to 500 in a conversation. The bot checks it before sending: a longer reply goes back to the same session once (a fork that cannot use tools); the full text stays folded under "More". "Listen" reads only the short part, about 20 seconds. Asking for details, a list, a post or a document lifts the limit; worker topics are not touched. A rewrite has 20 seconds. A restart while a reply is being shortened sends the saved reply instead of running the turn again. A turn on a worker's report no longer carries the autonomy data and the idle sessions, only a short line.
 
 ### Fixed
+- The sandbox of a shared host drops every capability. Started as root on Linux 6.15 or newer it could read the environment of other processes; the runner user of the guide has no such rights and was not affected.
 - Spend was several times too high: a background turn of the orchestrator runs in a fork, which reports the total of its parent session, and the whole total was counted for every turn. Old journal lines are read correctly too.
 - The type of a delegated task is taken from its whole text (which is not stored), no longer from the first words of the title, so far fewer tasks end up as "other".
 - Two sums in dollars in one reply are no longer shown as a formula: the words stay apart and the `$` signs stay. A formula now needs a `$$` block on its own lines or a ```` ```math ```` block.

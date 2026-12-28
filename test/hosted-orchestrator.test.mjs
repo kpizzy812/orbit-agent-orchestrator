@@ -74,7 +74,7 @@ console.log(JSON.stringify({ event: 'result', result: { response, conversation_i
   const box = { home, projects, cli, runs: () => (fs.existsSync(path.join(home, 'runs')) ? fs.readFileSync(path.join(home, 'runs'), 'utf8') : '') };
   t.after(async () => {
     await box.shutdown?.();
-    fs.rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   });
   return box;
 }

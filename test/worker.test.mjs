@@ -306,6 +306,7 @@ test('worker sends both photos in a Telegram album to one Codex task', ADMIN_ONL
   fs.mkdirSync(data);
   fs.writeFileSync(fakeAgent, `#!/usr/bin/env node
 import fs from 'node:fs';
+if (process.argv[2] === 'app-server') process.exit(0); // the bot asks the CLI for the quota window
 fs.appendFileSync(process.env.AGY_TEST_ARGS, JSON.stringify(process.argv.slice(2)) + '\\n');
 console.log(JSON.stringify({ type: 'thread.started', thread_id: 'test-album-thread' }));
 console.log(JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Both pictures received' } }));

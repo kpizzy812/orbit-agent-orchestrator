@@ -10,6 +10,8 @@ process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_TZ = 'UTC';
 const { createOrchestra } = await import('../src/orchestra/orchestra.mjs');
 const { sharedCommits } = await import('../src/orchestra/feed.mjs');
+const { resolveOutcomes } = await import('../src/bot/usage-outcome.mjs');
+const { groupWorks } = await import('../src/bot/usage-profiles.mjs');
 const { ownerWord } = await import('../src/orchestra/owner-words.mjs');
 const { outcomeRows } = await import('../src/orchestra/outcome.mjs');
 const { clipSeconds } = await import('../src/orchestra/shift-pictures.mjs');
@@ -335,4 +337,15 @@ test('separate branches are accepted without a warning', async t => {
   await f.answer('the first yes, redo the second: too dark');
   assert.doesNotMatch(f.requests[0].summary, /not accepted/);
   assert.doesNotMatch(f.requests[0].text, /bring in parts/);
+});
+
+test('yes and redo of the feed reach usage accounting through the one shared field', async t => {
+  const f = harness(t);
+  await f.ready('road', 'light');
+  // The journal of usage knows each result by the task that produced it.
+  const records = f.rows().map(x => ({ at: x.run.taskId * MINUTE, start: 0, work: x.result.branch, session: x.run.session, task: String(x.run.taskId), project: 'game', agent: 'claude' }));
+  await f.show();
+  const n = name => f.cards().findIndex(c => c.caption.includes(`The ${name} looks`)) + 1;
+  await f.answer(`${n('road')} yes, redo ${n('light')}: too dark`);
+  assert.deepEqual(Object.fromEntries(resolveOutcomes(groupWorks(records), records, outcomeRows(f.state.orchestra))), { road: 'accepted', light: 'rework' });
 });

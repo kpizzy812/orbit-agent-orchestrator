@@ -284,7 +284,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
     return issues;
   }
   reloadAutonomyConfig();
-  const autonomy = createAutonomy({ s, state, now, save, repoDir: key => { try { return getProjectDir?.(key) || null; } catch { return null; } },
+  const autonomy = createAutonomy({ s, state, now, save, onOutcomes: marks => usage?.outcomes?.(marks), repoDir: key => { try { return getProjectDir?.(key) || null; } catch { return null; } },
     visible: key => typeof key === 'string' && key !== '_root' && leaderProjects().includes(key),
     projects: leaderProjects, sessions: () => visible({ leader: true }), agents,
     // reserve: the owner allowed the shift the second account, so the limit of the ordinary ones does not count.
@@ -771,6 +771,16 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       log(action, from, `${scope}:${account}`);
       await accounts.refresh?.();
       return accounts.manual();
+    }
+    // The weekly spend, and the leader's own word on what became of a session's work. Marks change figures only.
+    if (action === 'usage') {
+      const { op = 'week', session, outcome } = args;
+      requireThat(['week', 'mark'].includes(op) && usage?.week, t('Pass op week or mark.'));
+      if (op === 'week') return { text: await usage.week({ hidden: key => key !== '_root' && !privacy.visibleTo({ viewerAgent: s.agent, project: key }) }) };
+      requireThat(typeof session === 'string' && ['accepted', 'rework', 'discarded'].includes(outcome), t('Pass a session and an outcome: accepted, rework or discarded.'));
+      requireThat(usage.markSession(session, outcome), t('No finished work of this session in the usage journal.'));
+      log(action, from, `${outcome}:${session}`);
+      return { session, outcome };
     }
     if (action === 'timers') return scheduler.list();
     if (action === 'cancel_timer') return scheduler.cancel(args.id);

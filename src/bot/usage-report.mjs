@@ -2,6 +2,7 @@
 import { t } from '../i18n.mjs';
 import { formatOwnerReset } from '../quota-owner-time.mjs';
 import { capacityFor } from './usage-calibrate.mjs';
+import { agyGroupName } from './usage-agy.mjs';
 import { clockText, isCurrentUsage, usageOf } from './limit-queue.mjs';
 export { readCodexUsage } from './usage-codex.mjs';
 import { topSpend, totalSpend } from './usage-profiles.mjs';
@@ -136,7 +137,8 @@ function accountLines({ wins, pace, at }, now, tz) {
   return lines;
 }
 
-export function usageText(snap, { tz, codex = null } = {}) {
+// agy: undefined when the CLI is not installed, null when it gives no data.
+export function usageText(snap, { tz, codex = null, agy } = {}) {
   const { cal, now } = snap;
   const five = t('5 hours'), week = t('Week');
   const several = snap.accounts?.length > 1;
@@ -175,9 +177,10 @@ export function usageText(snap, { tz, codex = null } = {}) {
   if (types.length) lines.push(t('Typical task (median / p80): {list}', { list: types.map(([k, s]) => `${k} ${usd(s.p50)}/${usd(s.p80)} (${s.n})`).join(' · ') }));
   else lines.push(t('Task profiles appear after a few finished tasks of each type.'));
   if (!snap.records) lines.push('', t('The ledger is empty: counting starts with the next Claude run.'));
-  if (codex) lines.push('', t('Codex subscription (local CLI cache)'),
-    windowText(codex.fiveHour, five, now, tz, isCurrentUsage(codex.fiveHour, now, codex.at)),
-    windowText(codex.week, week, now, tz, isCurrentUsage(codex.week, now, codex.at)));
+  const both = (r) => [['fiveHour', five], ['week', week]].map(([key, label]) => windowText(r[key], label, now, tz, isCurrentUsage(r[key], now, r.at ?? agy?.at)));
+  if (codex) lines.push('', t('Codex subscription'), ...both(codex));
+  if (agy === null) lines.push('', t('{account}: no data', { account: 'Antigravity' }));
+  for (const g of agy?.groups || []) lines.push('', `Antigravity · ${agyGroupName(g.name)}`, ...both({ ...g, at: agy.at }));
   return lines.join('\n');
 }
 

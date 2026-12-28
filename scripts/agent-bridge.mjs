@@ -36,7 +36,9 @@ const leaderTools = process.env.ORBIT_LEADER === '1' ? [orchestraTool('decide', 
 }, ['op']),
 orchestraTool('feed', 'Orchestrator only: the evening acceptance feed of results with clips. op status; show (the cards come to the chat) when the owner asks for the feed; decide when the owner\'s own message in this turn answers the cards: the server reads the words itself and returns what it recorded, or ask - the question to put to the owner; set (at HH:MM, projects) and off only when the owner asks for it in this message.', {
   op:{type:'string',enum:['status','show','decide','set','off']}, at:{type:'string',description:'HH:MM in the time zone of the installation'}, projects:{type:'array',items:string},
-}, ['op'])] : [];
+}, ['op']),
+  orchestraTool('usage', 'Orchestrator only: what the subscription limits went to. op week: a short summary for the owner (spent and left per account, projects, cost of a task, advice). op mark: after judging a finished session set its outcome: accepted, rework (it had to be redone) or discarded. It covers what the session did since its previous mark. Mark only what is decided; without a mark it stays unknown.',
+    {op:{type:'string',enum:['week','mark']},session:{...string,maxLength:64},outcome:{type:'string',enum:['accepted','rework','discarded']}}, ['op'])] : [];
 const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000},
   impact:{...number,minimum:0,description:'Expected improvement of the project goal metric, in goal units (see orchestra_goal).'},
   confidence:{...number,minimum:0.1,maximum:1}, effort:{type:'string',enum:['S','M','L']},

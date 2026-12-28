@@ -430,9 +430,9 @@ test('Codex cache reads percent points by window duration, excluding non-default
   const codex = readCodexUsage(home, now);
   assert.deepEqual(codex, { at: now - 60_000, fiveHour: { used: 0.755, resetsAt: now + 4 * H }, week: { used: 0.02, resetsAt: now + D } });
   const report = (at) => usageText(usageSnapshot(service([], () => null), { now: at }), { codex, tz: 'UTC' });
-  assert.match(report(now), /Codex subscription \(local CLI cache\)\n5 hours: 75\.5% used, 24\.5% remaining/);
+  assert.match(report(now), /Codex subscription\n5 hours: 75\.5% used, 24\.5% remaining/);
   assert.match(report(now), /Week: 2% used, 98% remaining/);
-  assert.match(report(now + H), /Codex subscription .*\n5 hours: cached reading is stale[^\n]*\nWeek: cached reading is stale/);
+  assert.match(report(now + H), /Codex subscription\n5 hours: cached reading is stale[^\n]*\nWeek: cached reading is stale/);
   assert.equal(readCodexUsage(path.join(home, 'does-not-exist'), now), null);
 });
 

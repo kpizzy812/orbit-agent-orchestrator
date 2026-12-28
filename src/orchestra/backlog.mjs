@@ -3,6 +3,7 @@ import { guardCategory } from './autonomy-guard.mjs';
 import { impactOf } from './goals.mjs';
 import { cutText, fingerprint, isStatement, plainLine, sameMatter } from './intake.mjs';
 import { redact } from '../redact.mjs';
+import { backlogOutcomes } from '../bot/usage-outcome.mjs';
 
 const MAX_ITEMS = 500;
 const MAX_LINKS = 12;
@@ -32,7 +33,8 @@ const activityText = value => redact(String(value ?? '').replace(/[\p{Cc}\p{Cf}]
 // Owns only the autonomy subtree of the worker's persistent state. Mutations are synchronous so two
 // tool calls/ticks cannot claim the same row while one waits for the queue or Telegram.
 // scoreOf(item) ranks runnable items (goal-aware, see goals.mjs); the default keeps the legacy deposit order.
-export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
+// onOutcomes([{ run, outcome }]): a decision about a finished run (accepted, rework, discarded), for the usage journal.
+export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onOutcomes = null }) {
   const read = () => s.autonomy || { items: [], decisions: [] };
   const rank = (a, b) => scoreOf(b) - scoreOf(a) || a.createdAt - b.createdAt || a.id.localeCompare(b.id);
   // "What ORBIT did itself and why": a bounded, redacted ring that the owner reads with /orchestrator autonomy log.
@@ -51,6 +53,10 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf }) {
       if (previous) s.autonomy = previous;
       else delete s.autonomy;
       throw error;
+    }
+    if (onOutcomes) {
+      try { const marks = backlogOutcomes(previous?.items, draft.items); if (marks.length) onOutcomes(marks); }
+      catch (error) { console.error('Usage outcome:', error.message); }
     }
     return structuredClone(result);
   }

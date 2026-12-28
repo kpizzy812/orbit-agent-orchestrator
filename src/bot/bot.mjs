@@ -30,6 +30,9 @@ import { channelLink } from '../channel/channel-link.mjs';
 import { createVoiceQueue, placeVoiceTask, ownerTurn } from '../voice/voice-queue.mjs';
 import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-ledger.mjs';
 import { createUsageService } from './usage-plan.mjs';
+import { askCodexLimits, createCodexMeter } from './usage-codex-live.mjs';
+import { outcomeLine } from './usage-outcome.mjs';
+import { weekSnapshot, weekText } from './usage-week.mjs';
 import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
@@ -1755,6 +1758,24 @@ const usageLogins = createUsageLogins({
   record: (id, rateLimit, at) => { recordLimitUsage(state, rateLimit, at, id); saveState(state); },
 });
 try { usageLedger.compact(); } catch {}
+// The weekly window of Codex: asked from its CLI, else the last local reading. Not on client installs, as in /usage.
+const codexMeter = createCodexMeter({
+  ask: () => (CLIENT ? null : askCodexLimits({ bin: findBinary(ENV.CODEX_BIN || 'codex'), env: agentEnv({}, 'codex'), cwd: os.tmpdir() })),
+  fallback: () => (CLIENT ? null : readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex'))),
+});
+// One line per finished run of any agent; numbers and ids only.
+function recordRun(rec) {
+  try { usageLedger.append(buildRecord(rec)); } catch (err) { console.error('Usage ledger:', err.message); }
+}
+async function weekUsageText() {
+  await usageLogins.refresh();
+  const snap = usageSnapshot(ordinaryUsageService());
+  const week = (wins) => wins.seven_day || null;
+  const claude = snap.accounts.length ? snap.accounts.map((a) => ({ name: `Claude ${a.sub}`, week: week(a.wins) })) : [{ name: 'Claude', week: week(snap.wins) }];
+  const codex = CLIENT ? null : await codexMeter.read();
+  const accounts = [...claude, ...(codex?.week ? [{ name: 'Codex', week: { ...codex.week, stale: !isCurrentUsage(codex.week, Date.now(), codex.at) } }] : [])];
+  return weekText(weekSnapshot({ records: usageLedger.all(), accounts }), { tz: QUOTA_TZ });
+}
 const usageWorkLabel = (g) => {
   if (!g.session) return null;
   for (const list of Object.values(state.history || {})) { const hit = list.find((c) => c.id === g.session); if (hit?.title) return `${hit.title} · ${g.project || ''}`.trim(); }
@@ -1778,7 +1799,11 @@ const usageHooks = {
   get waveCfg() { return { waveSize: LIMIT_CFG.waveSize, wavePauseMs: LIMIT_CFG.wavePauseMs }; },
   deferred: () => waitingDeferred(state.orchestra || {}),
   describe: (f) => forecastText(f, { tz: QUOTA_TZ }),
-  classify: classifyTask,
+  classify: (text, project) => classifyTask('', project, text),
+  week: weekUsageText,
+  outcomes: (marks) => { if (USAGE_LEDGER_ON) for (const m of marks) usageLedger.append(outcomeLine({ ...m, by: 'backlog' })); },
+  markSession: (session, outcome) => USAGE_LEDGER_ON && usageLedger.all().some((r) => r.kind === 'run' && r.session === session) &&
+    usageLedger.append(outcomeLine({ session, outcome, by: 'orchestrator' })),
 };
 function handoffLeader(opts) {
   return switchLeaderJob({
@@ -3321,7 +3346,7 @@ async function subscriptionUsageText() {
   try {
     await usageLogins.refresh();
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
-    const codex = !CLIENT ? readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex')) : null;
+    const codex = !CLIENT ? await codexMeter.read() : null;
     const spare = manualAccounts();
     const report = usageReportText(usageSnapshot(ordinaryUsageService(), { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
     const order = claudePool.priority();
@@ -3340,7 +3365,8 @@ const priorityButtons = () => {
   const buttons = [...claudePool.enabled.map((s) => button(s.id, t('{id} first', { id: s.id }))), button(null, t('⚖️ By load'))];
   return Array.from({ length: Math.ceil(buttons.length / 3) }, (_, i) => buttons.slice(i * 3, i * 3 + 3));
 };
-const usageButtons = () => ({ inline_keyboard: [...priorityButtons(), [{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📋 Menu'), callback_data: 'menu' }]] });
+const usageButtons = () => ({ inline_keyboard: [...priorityButtons(), [{ text: t('🔄 Refresh'), callback_data: 'usage' }, { text: t('💬 Chat tokens'), callback_data: 'usage_chat' }], [{ text: t('📅 Week'), callback_data: 'usage_week' }, { text: t('📋 Menu'), callback_data: 'menu' }]] });
+const weekButtons = () => ({ inline_keyboard: [[{ text: t('🔄 Refresh'), callback_data: 'usage_week' }, { text: t('📊 Subscription'), callback_data: 'usage' }]] });
 
 // GPT-Live minutes and spend for /usage (HTML-escaped lines, empty when GPT-Live was never configured or used).
 function liveUsageHtml() {
@@ -4196,6 +4222,7 @@ async function runNextTask(task) {
   } finally {
     dropKeptReply(task); // the turn ended in this process: whatever had to be sent was sent
     if (task.orchestra?.shortcutId) jarvis.complete(task.orchestra.shortcutId,null,false);
+    codexMeter.drop(task.id); // a run that ended without its line
     runningJobs--;
     maybeFinishDrain();
   }
@@ -4236,7 +4263,8 @@ async function runTaskBody(task) {
   if (task.orchestra?.leader) task.explicitConvId = orchestra.resumeId(task);
   // One task = one workId for the usage ledger: resumes after a limit or a restart keep it, so the cost adds up.
   if (!task.workId) task.workId = randomUUID().slice(0, 12);
-  if (!task.workType) task.workType = classifyTask(displayTitle || task.prompt || '', projectKey);
+  // A delegated task has only the first words in its title: the whole text decides. Only the type is kept.
+  if (!task.workType) task.workType = task.orchestra?.leader ? 'lead' : classifyTask(task.orchestra ? '' : displayTitle || '', projectKey, task.prompt || '');
   const jobId = jobSeq++;
   const starting = { task, jobId, jobKey, chatId, threadId, projectKey, agentId, parallelInTopic, startedAt: Date.now(), latestAction: t('Thinking...') };
   const ownsStart = () => startingJobs.get(jobKey) === starting;
@@ -4882,6 +4910,7 @@ async function runTaskBody(task) {
   };
   activeJobs.set(jobKey, jobObj);
   startingJobs.delete(jobKey);
+  if (agent.id === 'codex' && USAGE_LEDGER_ON) codexMeter.begin(task.id);
 
   let lastStatusText = '';
   let lastEditAt = 0;
@@ -5047,7 +5076,7 @@ async function runTaskBody(task) {
       if (USAGE_LEDGER_ON && run.usage) {
         try {
           usageLedger.append(buildRecord({ acc: run, startedAt: began, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
-            title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: 'claude', ok: run.status !== 'ERROR', orchestra: true }));
+            title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: 'claude', ok: run.status !== 'ERROR', orchestra: true, fork: acc.convId }));
         } catch (err) { console.error('Usage ledger:', err.message); }
       }
     }
@@ -5181,13 +5210,17 @@ async function runTaskBody(task) {
   const wasSteered = jobObj.steered;
   const nextSteerTask = jobObj.steerTask;
   if (acc.rateLimit && agent.id === 'claude') { recordLimitUsage(state, acc.rateLimit, acc.rateLimitAt ?? Date.now(), subLease?.sub.id || null); saveState(state); } // windows reported by the CLI
-  if (agent.id === 'claude' && USAGE_LEDGER_ON) {
+  if (['claude', 'codex', 'agy'].includes(agent.id) && USAGE_LEDGER_ON) {
     // One line per run: numbers and ids only, no prompt or answer text.
-    try {
-      usageLedger.append(buildRecord({ acc, startedAt, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
-        title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: 'claude',
-        ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) }));
-    } catch (err) { console.error('Usage ledger:', err.message); }
+    // The Codex CLI itself counts cached tokens inside the input; the ledger keeps them apart, as Claude Code reports them.
+    const usage = agent.id === 'codex' && !agent.claudeFramework && acc.usage ? { ...acc.usage, input: Math.max(0, acc.usage.input - acc.usage.cacheRead) } : acc.usage;
+    const line = { acc: { ...acc, usage }, startedAt, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
+      title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: agent.id, run: task.orchestra?.backlogRun, stopped: wasStopped,
+      fork: task.orchestra?.forkTurn && convId && acc.convId !== convId ? convId : null,
+      ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) };
+    // The answer does not wait for the reading of the Codex window.
+    if (agent.id === 'codex') void codexMeter.end(task.id).catch(() => null).then((cx) => recordRun({ ...line, cx }));
+    else recordRun(line);
   }
   // The CLI no longer has the session we tried to resume: retry once in a fresh thread of the same chat.
   const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&
@@ -6464,6 +6497,12 @@ async function handleCallback(cq) {
     return;
   }
 
+  if (data === 'usage_week') {
+    await answer();
+    await editOrSend({ text: await weekUsageText(), reply_markup: weekButtons() });
+    return;
+  }
+
   if (data === 'usage_chat') {
     await answer();
     await editOrSend({
@@ -7260,6 +7299,10 @@ async function handleMessage(msg) {
   if (cmd === '/usage') {
     if (/^(?:chat|tokens)$/i.test(cmdArg || '')) {
       await tgSend(chatId, threadId, usageText(ctx), { parse_mode: 'HTML', reply_markup: { inline_keyboard: [[{ text: t('📋 Menu'), callback_data: 'menu' }]] } });
+      return;
+    }
+    if (/^week$/i.test(cmdArg || '')) {
+      await tgSend(chatId, threadId, await weekUsageText(), { reply_markup: weekButtons() });
       return;
     }
     await tgSend(chatId, threadId, await subscriptionUsageText(), { reply_markup: usageButtons() });

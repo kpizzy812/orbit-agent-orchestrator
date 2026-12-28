@@ -45,7 +45,7 @@ const shortstat = (cwd, base, commit) => new Promise(done => {
 // config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,
 // text, project) -> 'fits' | 'tight' | 'no' | null; digest(text) sends a plain digest when there is no review card.
 export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
-  config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {},
+  config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {}, onOutcomes = null,
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
   morningSection = null,
   // The project's main folder: a ready result is checked there once its working copy has been released.
@@ -59,7 +59,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const changes = x => shortstat(released(x) || x.result.workspace, x.result.baseline, x.result.commit);
   const fileGoals = () => config()?.goals || {};
   const goalOf = project => resolveGoal(project, { state: store.read().goals || {}, file: fileGoals() });
-  const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score });
+  const store = createBacklog(s, { now, save, scoreOf: item => scoreItem(item, goalOf(item.project)).score, onOutcomes });
   const roster = () => sessions();
   const flight = () => Object.values(state.jobs || {}).flatMap(job => [job.active, ...(job.queued || [])]).filter(Boolean);
   // A run belongs to the mandate, not to one leader: a new provider does not cancel background work (mandate.mjs).

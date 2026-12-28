@@ -33,7 +33,9 @@ const leaderTools = process.env.ORBIT_LEADER === '1' ? [orchestraTool('decide', 
   commit:{...string,maxLength:40}, checks:{...string,maxLength:200}, rollback:{...string,maxLength:200},
   until:{type:'string',description:'HH:MM in the time zone of the installation; only if the owner named no term'}, hours:{type:'number',minimum:0.25,maximum:24},
   projects:{type:'array',items:string}, exclude:{type:'array',items:string}, exclude_classes:{type:'array',items:{type:'string',enum:['release','restart','read','economy','review']}},
-}, ['op'])] : [];
+}, ['op']),
+  orchestraTool('usage', 'Orchestrator only: what the subscription limits went to. op week: a short summary for the owner (spent and left per account, projects, cost of a task, advice). op mark: after judging a finished session set its outcome: accepted, rework (it had to be redone) or discarded. It covers what the session did since its previous mark. Mark only what is decided; without a mark it stays unknown.',
+    {op:{type:'string',enum:['week','mark']},session:{...string,maxLength:64},outcome:{type:'string',enum:['accepted','rework','discarded']}}, ['op'])] : [];
 const backlogFields = { title:{...string,maxLength:160}, brief:{...string,maxLength:3000},
   impact:{...number,minimum:0,description:'Expected improvement of the project goal metric, in goal units (see orchestra_goal).'},
   confidence:{...number,minimum:0.1,maximum:1}, effort:{type:'string',enum:['S','M','L']},

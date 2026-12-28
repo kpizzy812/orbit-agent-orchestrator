@@ -16,20 +16,26 @@ export function percentile(values, q) {
 
 const workKey = (r) => r.work || (r.session ? `s:${r.session}` : `r:${r.at}`);
 
-// -> Map(workKey -> { key, parent, project, type, family, usd, ownUsd, tok, runs, start, end, byFamily })
+// -> Map(workKey -> { key, parent, project, type, family, usd, ownUsd, tok, runs, start, end, byFamily, agent, effort, sessions, runIds, stopped })
 export function groupWorks(records) {
   const works = new Map();
   for (const r of records) {
-    if (r.kind === 'probe') continue;
+    if (r.kind === 'probe' || r.kind === 'outcome') continue;
     const key = workKey(r);
     let w = works.get(key);
     if (!w) works.set(key, w = { key, parent: r.parent || null, project: r.project || '', type: r.type || 'other', usd: 0, ownUsd: 0, runs: 0, start: r.start ?? r.at, end: r.at,
-      tok: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, byFamily: {}, ok: true });
+      tok: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, byFamily: {}, ok: true,
+      agent: r.agent || 'claude', effort: null, model: null, sessions: new Set(), runIds: new Set(), stopped: false });
     w.runs++;
     w.ownUsd += r.usd || 0;
     w.start = Math.min(w.start, r.start ?? r.at);
     w.end = Math.max(w.end, r.at);
     w.ok = w.ok && r.ok !== false;
+    w.effort = r.effort || w.effort;
+    w.model = r.model || w.model;
+    if (r.session) w.sessions.add(r.session);
+    if (r.run) w.runIds.add(r.run);
+    if (r.at >= w.end) w.stopped = Boolean(r.stop);
     if (r.parent && !w.parent) w.parent = r.parent;
     if (w.type === 'other' && r.type && r.type !== 'other') w.type = r.type; // a later run may carry the better title
     for (const k of Object.keys(w.tok)) w.tok[k] += r.tok?.[k] || 0;

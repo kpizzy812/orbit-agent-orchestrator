@@ -32,6 +32,7 @@ import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-led
 import { createUsageService } from './usage-plan.mjs';
 import { askCodexLimits, createCodexMeter } from './usage-codex-live.mjs';
 import { outcomeLine } from './usage-outcome.mjs';
+import { outcomeRows } from '../orchestra/outcome.mjs';
 import { weekSnapshot, weekText } from './usage-week.mjs';
 import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
@@ -1775,7 +1776,7 @@ async function weekUsageText({ hidden } = {}) {
   const claude = snap.accounts.length ? snap.accounts.map((a) => ({ name: `Claude ${a.sub}`, week: week(a.wins) })) : [{ name: 'Claude', week: week(snap.wins) }];
   const codex = CLIENT ? null : await codexMeter.read();
   const accounts = [...claude, ...(codex?.week ? [{ name: 'Codex', week: { ...codex.week, stale: !isCurrentUsage(codex.week, Date.now(), codex.at) } }] : [])];
-  return weekText(weekSnapshot({ records: usageLedger.all(), accounts, hidden }), { tz: QUOTA_TZ });
+  return weekText(weekSnapshot({ records: usageLedger.all(), accounts, hidden, shared: outcomeRows(state.orchestra) }), { tz: QUOTA_TZ });
 }
 const usageWorkLabel = (g) => {
   if (!g.session) return null;
@@ -5216,7 +5217,7 @@ async function runTaskBody(task) {
     // The Codex CLI itself counts cached tokens inside the input; the ledger keeps them apart, as Claude Code reports them.
     const usage = agent.id === 'codex' && !agent.claudeFramework && acc.usage ? { ...acc.usage, input: Math.max(0, acc.usage.input - acc.usage.cacheRead) } : acc.usage;
     const line = { acc: { ...acc, usage }, startedAt, endedAt: Date.now(), workId: task.workId, parentWork: task.orchestra?.parentWork, project: projectKey,
-      title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: agent.id, run: task.orchestra?.backlogRun, stopped: wasStopped,
+      title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: agent.id, run: task.orchestra?.backlogRun, task: task.id, stopped: wasStopped,
       fork: task.orchestra?.forkTurn && convId && acc.convId !== convId ? convId : null,
       ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) };
     // The answer does not wait for the reading of the Codex window.

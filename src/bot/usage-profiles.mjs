@@ -25,7 +25,7 @@ export function groupWorks(records) {
     let w = works.get(key);
     if (!w) works.set(key, w = { key, parent: r.parent || null, project: r.project || '', type: r.type || 'other', usd: 0, ownUsd: 0, runs: 0, start: r.start ?? r.at, end: r.at,
       tok: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, byFamily: {}, ok: true,
-      agent: r.agent || 'claude', effort: null, model: null, sessions: new Set(), runIds: new Set(), stopped: false });
+      agent: r.agent || 'claude', effort: null, model: null, sessions: new Set(), runIds: new Set(), taskIds: new Set(), stopped: false });
     w.runs++;
     w.ownUsd += r.usd || 0;
     w.start = Math.min(w.start, r.start ?? r.at);
@@ -35,6 +35,7 @@ export function groupWorks(records) {
     w.model = r.model || w.model;
     if (r.session) w.sessions.add(r.session);
     if (r.run) w.runIds.add(r.run);
+    if (r.task) w.taskIds.add(r.task);
     if (r.at >= w.end) w.stopped = Boolean(r.stop);
     if (r.parent && !w.parent) w.parent = r.parent;
     if (w.type === 'other' && r.type && r.type !== 'other') w.type = r.type; // a later run may carry the better title

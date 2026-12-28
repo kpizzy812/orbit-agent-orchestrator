@@ -62,11 +62,11 @@ const modelOf = (w) => `${w.agent === 'claude' ? w.family : w.model || w.agent}$
 const tokensOf = (list) => list.reduce((s, w) => ({ input: s.input + w.tok.input + w.tok.cacheCreation, cacheRead: s.cacheRead + w.tok.cacheRead }), { input: 0, cacheRead: 0 });
 
 // records: ledger.all(). accounts: [{ name, week: { used, resetsAt, estimate } | null }], Codex included.
-export function weekSnapshot({ records, accounts = [], now = Date.now(), days = 7, hidden = () => false }) {
+export function weekSnapshot({ records, accounts = [], now = Date.now(), days = 7, hidden = () => false, shared = [] }) {
   const since = now - days * DAY;
   const recent = records.filter((r) => r.at >= since);
   const all = groupWorks(recent);
-  const outcomes = resolveOutcomes(all, recent);
+  const outcomes = resolveOutcomes(all, recent, shared);
   const of = (agent) => [...all.values()].filter((w) => w.agent === agent);
   const isLead = (w) => w.type === 'lead' || w.project === ROOT;
   const part = (list, value) => {

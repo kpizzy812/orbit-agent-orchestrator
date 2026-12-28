@@ -11,6 +11,7 @@ import { backlogOutcomes, outcomeLine, resolveOutcomes } from '../src/bot/usage-
 import { groupWorks } from '../src/bot/usage-profiles.mjs';
 import { codexGroups, MAX_LINES, weekSnapshot, weekText } from '../src/bot/usage-week.mjs';
 import { createBacklog } from '../src/orchestra/backlog.mjs';
+import { outcomeRows } from '../src/orchestra/outcome.mjs';
 import { createOrchestra } from '../src/orchestra/orchestra.mjs';
 
 const MIN = 60_000, H = 60 * MIN, D = 24 * H, NOW = Date.UTC(2026, 11, 28, 6), RESET = NOW + 6 * D;
@@ -146,8 +147,7 @@ test('the type comes from the task text when the title says nothing', () => {
 test('backlog decisions become marks; a lost session or a finish without a review does not', () => {
   const item = (o) => ({ id: 'i', status: 'blocked', run: { id: 'r1' }, ...o });
   const marks = (a, b) => backlogOutcomes([a], [b]).map((x) => `${x.run}:${x.outcome}`);
-  assert.deepEqual(marks(item({ status: 'ready' }), item({ status: 'done', review: { status: 'accepted' } })), ['r1:accepted']);
-  assert.deepEqual(marks(item({ status: 'ready' }), item({ review: { status: 'rejected' } })), ['r1:discarded']);
+  assert.deepEqual(marks(item({ status: 'ready' }), item({ status: 'done', review: { status: 'accepted' } })), [], 'a review is kept in the shared field');
   assert.deepEqual(marks(item({ result: { status: 'mismatch' } }), item({ status: 'todo', run: undefined })), ['r1:rework']);
   assert.deepEqual(marks(item({ result: { status: 'missing_run' } }), item({ status: 'todo', run: undefined })), []);
   assert.deepEqual(marks(item({ status: 'running' }), item({ status: 'todo', run: undefined })), []);
@@ -165,6 +165,16 @@ test('the backlog reports a refused result once it goes back to the queue', () =
   assert.deepEqual(seen, []);
   store.retry(id, r.id, ['wrong commit']);
   assert.deepEqual(seen, [{ run: r.id, outcome: 'rework' }]);
+});
+
+test('decisions of the owner are read from the backlog rows and beat a mark made here', () => {
+  const records = [run({ work: 'w1', at: NOW, session: 's', task: '11' }), run({ work: 'w2', at: NOW + H, session: 's', task: '12' }), run({ work: 'w3', at: NOW, session: 'old' }),
+    outcomeLine({ session: 's', at: NOW + 2 * H, outcome: 'accepted', by: 'orchestrator' })];
+  const rows = outcomeRows({ autonomy: { items: [
+    { id: 'a', project: 'app', run: { taskId: 11, session: 's' }, outcomes: [{ status: 'rework', at: NOW + 3 * H, taskId: 11, session: 's' }] },
+    { id: 'b', project: 'app', run: { session: 'old' }, review: { status: 'rejected', at: NOW + H } },
+  ] } });
+  assert.deepEqual(Object.fromEntries(resolveOutcomes(groupWorks(records), records, rows)), { w1: 'rework', w2: 'accepted', w3: 'discarded' });
 });
 
 test('a mark covers the session since the previous mark, can be corrected, and nothing is guessed', () => {

@@ -1,8 +1,11 @@
-// What became of a task: accepted, reworked, thrown away. Taken only from decisions that were really made (the backlog, a stop,
-// the orchestrator's own mark); everything else stays 'unknown'. A mark is a ledger line of kind 'outcome' with ids only.
+// What became of a task: accepted, reworked, thrown away. Taken only from decisions that were really made; everything else
+// stays 'unknown'. The owner's decisions live in the backlog rows (orchestra/outcome.mjs) and are only read here. What that
+// field does not hold (a stop, a cancelled or returned item, the orchestrator's mark on a session) is a ledger line of kind
+// 'outcome' with ids only.
 import { LEDGER_VERSION } from './usage-ledger.mjs';
+import { OUTCOMES } from '../orchestra/outcome.mjs';
 
-export const OUTCOMES = Object.freeze(['accepted', 'rework', 'discarded']);
+export { OUTCOMES };
 
 export function outcomeLine({ outcome, run = null, session = null, by, at = Date.now() }) {
   if (!OUTCOMES.includes(outcome) || (!run && !session)) return null;
@@ -16,9 +19,7 @@ export function backlogOutcomes(before = [], after = []) {
     const was = old.get(item.id), run = was?.run?.id;
     if (!run) continue;
     const same = item.run?.id === run;
-    const verdict = item.review?.status;
-    if (same && verdict !== was.review?.status && ['accepted', 'rejected'].includes(verdict)) out.push({ run, outcome: verdict === 'accepted' ? 'accepted' : 'discarded' });
-    else if (item.status === 'cancelled' && was.status !== 'cancelled') out.push({ run, outcome: 'discarded' });
+    if (item.status === 'cancelled' && was.status !== 'cancelled') out.push({ run, outcome: 'discarded' });
     // Goes back to the queue: rework only if a result was there and was refused. A lost or restarted session is neither.
     else if (!same && item.status === 'todo' && was.status === 'blocked' &&
       (['mismatch', 'unverified'].includes(was.result?.status) || was.review?.status === 'rejected')) out.push({ run, outcome: 'rework' });
@@ -27,8 +28,9 @@ export function backlogOutcomes(before = [], after = []) {
 }
 
 // works: Map from groupWorks(), each with sessions, runIds, start, end, stopped. records: the ledger lines, marks included.
+// shared: outcomeRows(state.orchestra), oldest first. They are applied last: a decision of the owner beats a mark made here.
 // -> Map(work key -> outcome); a work that is not there is unknown.
-export function resolveOutcomes(works, records) {
+export function resolveOutcomes(works, records, shared = []) {
   const out = new Map(), marks = records.filter((r) => r.kind === 'outcome');
   const bySession = new Map();
   for (const w of works.values()) for (const s of w.sessions) (bySession.get(s) || bySession.set(s, []).get(s)).push(w);
@@ -50,6 +52,14 @@ export function resolveOutcomes(works, records) {
       for (const w of covered) out.set(w.key, m.outcome);
       from = m.at;
     }
+  }
+  // By the task; lines written before it was kept are found by the session: the last work started before the decision.
+  const byTask = new Map();
+  for (const w of works.values()) for (const id of w.taskIds) byTask.set(id, w);
+  for (const m of shared) {
+    const w = byTask.get(String(m.taskId)) ||
+      (bySession.get(m.session) || []).filter((x) => x.start <= m.at).sort((a, b) => b.start - a.start)[0];
+    if (w && OUTCOMES.includes(m.status)) out.set(w.key, m.status);
   }
   return out;
 }

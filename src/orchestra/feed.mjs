@@ -50,9 +50,10 @@ export function ownDecision(text) {
 }
 
 // store, visible, inspectBranch, approvals, dispatch: the orchestrator's own. sessions(): its roster.
+// contains(project, commit, older): whether the commit carries the older one inside.
 // headOf(workdir): { branch, commit, at, subject, base } of a working copy, or null. send(card): delivers one card or a
 // line of text, -> [message ids].
-export function createFeed({ s, store, now, dir = null, visible, sessions, inspectBranch, approvals, dispatch, agents, headOf = async () => null, send = null, enabled = () => true,
+export function createFeed({ s, store, now, dir = null, visible, sessions, inspectBranch, approvals, dispatch, agents, headOf = async () => null, contains = async () => false, send = null, enabled = () => true,
   save = () => {}, log = entry => console.error(JSON.stringify(entry)) }) {
   const state = () => store.read().feed || {};
   const patch = fields => store.write(d => { d.feed = { ...(d.feed || {}), ...fields }; });
@@ -320,6 +321,17 @@ export function createFeed({ s, store, now, dir = null, visible, sessions, inspe
   }
 
   // ---------- one request for the list of the day ----------
+  // Branches of one night are merged into each other: a yes to one may bring in what he refused or has not judged.
+  async function carried(list) {
+    const out = [];
+    for (const y of rows().filter(x => x.feed && !settled(x) && x.review?.status !== 'accepted')) {
+      const commits = [...new Set([...(y.outcomes || []).filter(o => o.status !== 'accepted').map(o => o.commit), y.feed.shown ? y.result?.commit : null])].filter(Boolean);
+      for (const x of list) if (x.project === y.project && x.id !== y.id) {
+        for (const commit of commits) if (await contains(x.project, x.result.commit, commit)) { out.push({ in: line(x.feed.change || x.title, 100), what: line(y.feed.change || y.title, 100), branch: y.result.branch, commit }); break; }
+      }
+    }
+    return out;
+  }
   let settling = false;
   async function settle({ force = false } = {}) {
     if (settling || !on()) return [];
@@ -334,15 +346,17 @@ export function createFeed({ s, store, now, dir = null, visible, sessions, inspe
       const before = taken();
       await refresh();
       const gone = before.filter(x => !taken().some(y => y.id === x.id) && store.read().items.find(y => y.id === x.id)?.status === 'ready');
-      if (gone.length) await Promise.resolve(send?.({ text: t('The branch moved after your yes, so the yes no longer counts. A new version will come to the feed: {list}', { list: gone.map(x => line(x.feed.change || x.title, 100)).join('; ') }) })).catch(() => {});
+      if (gone.length) await Promise.resolve(send?.({ text: t('The branch moved after your yes, so the yes no longer counts. A new version will come to the feed: {list}', { list: gone.map(x => html(line(x.feed.change || x.title, 100))).join('; ') }) })).catch(() => {});
       const out = [];
       for (const project of new Set(taken().map(x => x.project))) {
         const list = taken().filter(x => x.project === project).slice(0, 8), commits = list.map(x => ({ branch: x.result.branch, commit: x.result.commit }));
         const agent = ['claude', ...agents()].find(a => agents().includes(a));
-        const names = list.map(x => line(x.feed.change || x.title, 100)), head = t('{project}: merge {count} accepted results into main', { project, count: list.length });
+        const inside = await carried(list);
+        const names = list.map(x => line(x.feed.change || x.title, 100)), head = `${inside.length ? `${t('⚠ Carries results you have not accepted: {count}.', { count: inside.length })} ` : ''}${t('{project}: merge {count} accepted results into main', { project, count: list.length })}`;
         const room = Math.floor((230 - head.length) / list.length) - 2;
         const summary = `${head}: ${names.map(x => x.length > room ? `${x.slice(0, Math.max(1, room - 1)).replace(/[\uD800-\uDBFF]$/, '')}\u2026` : x).join('; ')}`;
-        const text = `Merge into the main branch of ${project} exactly these commits, in this order:\n${commits.map((c, i) => `${i + 1}. ${c.branch} @ ${c.commit}`).join('\n')}\nIf a branch no longer stands at its commit, leave it out and report it. Resolve conflicts without dropping either side, run the checks of the project on the result. Do not push and do not deploy.`;
+        const text = `Merge into the main branch of ${project} exactly these commits, in this order:\n${commits.map((c, i) => `${i + 1}. ${c.branch} @ ${c.commit}`).join('\n')}\nIf a branch no longer stands at its commit, leave it out and report it. Resolve conflicts without dropping either side, run the checks of the project on the result. Do not push and do not deploy.${inside.length ? `\nThe owner was told that these commits already carry results that are not accepted: ${inside.map(x => `${x.branch} @ ${x.commit}`).join('; ')}.` : ''}`;
+        if (inside.length) await Promise.resolve(send?.({ text: t('⚠ What you accepted already carries what you did not: {list}. The request would bring it into main too.', { list: inside.map(x => `\u00ab${html(x.what)}\u00bb \u2190 \u00ab${html(x.in)}\u00bb`).join('; ') }) })).catch(() => {});
         try {
           const record = await approvals.request({ id: null, project, agent }, text, summary.slice(0, 240), { chain: ['orchestrator'], from: 'orchestrator', replyTo: 'orchestrator', automatic: true }, null, null, { commits });
           store.write(d => { for (const x of d.items) if (list.some(y => y.id === x.id)) x.feed = { ...x.feed, request: record.id }; });

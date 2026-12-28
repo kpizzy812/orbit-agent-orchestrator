@@ -49,6 +49,7 @@ function harness(t, { projects = ['game'] } = {}) {
         const [commit, at, subject] = git(cwd, 'log', '-1', '--format=%H%n%ct%n%s').split('\n'), branch = git(cwd, 'symbolic-ref', '--short', 'HEAD');
         return { branch, commit, subject, at: Number(at) * 1000, base: 'main' };
       },
+      contains: async (project, commit, older) => { try { git(repo, 'merge-base', '--is-ancestor', older, commit); return true; } catch { return false; } },
       async send(card) { if (!up) throw new Error('down'); sent.push({ ...card, id: ++message }); return [message]; },
     },
     async submit(dest, text, meta) { tasks.push({ dest, text, meta }); return { taskId: tasks.length }; } });
@@ -295,4 +296,19 @@ test('off by default, and its projects leave the review card', async t => {
   f.clock.at += HOUR;
   await f.bus.autonomy.tick();
   assert.equal(f.requests.length, 0);
+});
+
+test('an accepted branch that carries a result sent back says so in the request', async t => {
+  const f = harness(t);
+  await f.ready('light');
+  f.branch('build');
+  git(path.join(f.dir, 'build'), 'merge', '-q', '--no-edit', 'light');
+  await f.finish('build');
+  await f.show();
+  const n = name => f.cards().findIndex(c => c.caption.includes(`The ${name} looks`)) + 1;
+  await f.answer(`${n('build')} yes, redo ${n('light')}: too dark`);
+  assert.equal(f.requests.length, 1);
+  assert.ok(f.requests[0].text.includes(`light @ ${f.row('light').outcomes[0].commit}`));
+  assert.match(f.requests[0].summary, /not accepted: 1/);
+  assert.match(f.sent.at(-1).text, /The light looks better/);
 });

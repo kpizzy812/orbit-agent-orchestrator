@@ -37,6 +37,8 @@ export default {
   "The branch has a new version: the answer was about the old one, the card comes back with the new one.": "В ветке новая версия: ответ был про старую, карточка вернётся с новой.",
   "The branch moved after your yes, so the yes no longer counts. A new version will come to the feed: {list}": "Ветка сдвинулась после твоего «да», поэтому оно больше не действует. Новая версия придёт в ленту: {list}",
   "The list has changed: one of the results is no longer in it.": "Список изменился: одного из результатов в нём больше нет.",
+  "⚠ Carries results you have not accepted: {count}.": "⚠ Внутри есть непринятое: {count}.",
+  "⚠ What you accepted already carries what you did not: {list}. The request would bring it into main too.": "⚠ В принятом уже лежит непринятое: {list}. По заявке оно тоже попадёт в main.",
   "{project}: merge {count} accepted results into main": "{project}: влить в main принятое из ленты ({count})",
   "Expected the time as HH:MM.": "Нужно время в виде ЧЧ:ММ.",
   "Expected a time zone such as Europe/Berlin.": "Нужен часовой пояс, например Europe/Moscow.",

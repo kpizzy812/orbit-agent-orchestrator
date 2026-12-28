@@ -105,10 +105,10 @@ export function windowsOf(rateLimit) {
 
 // acc: the parser accumulator (usage, model, rateLimit, rateLimitAt, convId). Returns null when nothing is worth a line.
 export function buildRecord({ kind = 'run', acc, startedAt, endedAt = Date.now(), workId = null, parentWork = null, project = '', title = '', type = null,
-  effort = null, model = null, sub = null, ok = true, agent = 'claude', orchestra = false, cx = null, run = null, stopped = false, fork = null, task = null }) {
+  effort = null, model = null, sub = null, ok = true, agent = 'claude', orchestra = false, cx = null, run = null, stopped = false, fork = null, task = null, ag = null }) {
   const u = acc?.usage, claude = agent === 'claude';
   const windows = claude ? windowsOf(acc?.rateLimit) : null; // Claude windows only: a proxy may answer in the same format
-  if (!u && !windows && !cx) return null;
+  if (!u && !windows && !cx && !ag?.before && !ag?.after) return null;
   const models = {};
   const src = u?.models && Object.keys(u.models).length ? u.models
     : u ? { [acc.model || model || 'other']: { input: u.input, output: u.output, cacheRead: u.cacheRead, cacheCreation: u.cacheCreation, costUsd: u.costUsd } } : {};
@@ -128,7 +128,7 @@ export function buildRecord({ kind = 'run', acc, startedAt, endedAt = Date.now()
     effort: effort ? String(effort).slice(0, 12) : null, model: dominant?.[0] || modelKey(agent, acc?.model || model), turns: num(u?.turns),
     tok: { input: tok.input, output: tok.output, cacheRead: tok.cacheRead, cacheCreation: tok.cacheCreation, ...(num(u?.thinking) ? { thinking: num(u.thinking) } : {}) }, usd: tok.usd,
     models, ...(windows ? { win: windows, winAt: Math.round(acc?.rateLimitAt || endedAt) } : {}),
-    ...(cx ? { cx } : {}), ...(run ? { run: String(run).slice(0, 40) } : {}), ...(task ? { task: String(task).slice(0, 24) } : {}), ...(stopped ? { stop: true } : {}), ...(fork ? { fork: String(fork).slice(0, 64) } : {}),
+    ...(cx ? { cx } : {}), ...(ag?.before || ag?.after ? { ag } : {}), ...(run ? { run: String(run).slice(0, 40) } : {}), ...(task ? { task: String(task).slice(0, 24) } : {}), ...(stopped ? { stop: true } : {}), ...(fork ? { fork: String(fork).slice(0, 64) } : {}),
   };
 }
 

@@ -20,7 +20,7 @@ const workKey = (r) => r.work || (r.session ? `s:${r.session}` : `r:${r.at}`);
 export function groupWorks(records) {
   const works = new Map();
   for (const r of records) {
-    if (r.kind === 'probe' || r.kind === 'outcome') continue;
+    if (r.kind === 'probe' || r.kind === 'outcome' || r.kind === 'limits') continue;
     const key = workKey(r);
     let w = works.get(key);
     if (!w) works.set(key, w = { key, parent: r.parent || null, project: r.project || '', type: r.type || 'other', usd: 0, ownUsd: 0, runs: 0, start: r.start ?? r.at, end: r.at,

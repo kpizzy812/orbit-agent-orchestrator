@@ -32,6 +32,7 @@ import { createLedger, ledgerPath, buildRecord, classifyTask } from './usage-led
 import { createUsageService } from './usage-plan.mjs';
 import { askCodexLimits, createCodexMeter } from './usage-codex-live.mjs';
 import { outcomeLine } from './usage-outcome.mjs';
+import { agyLimitsLine, askAgyUsage, createAgyMeter, otherLimitsLine } from './usage-agy.mjs';
 import { outcomeRows } from '../orchestra/outcome.mjs';
 import { weekSnapshot, weekText } from './usage-week.mjs';
 import { LIMIT_CHANGES } from './usage-calibrate.mjs';
@@ -1764,6 +1765,20 @@ const codexMeter = createCodexMeter({
   ask: () => (CLIENT ? null : askCodexLimits({ bin: findBinary(ENV.CODEX_BIN || 'codex'), env: agentEnv({}, 'codex'), cwd: os.tmpdir() })),
   fallback: () => (CLIENT ? null : readCodexUsage(ENV.CODEX_HOME || path.join(HOME, '.codex'))),
 });
+// The quota of Antigravity: before and after each of its runs, and once an hour.
+const agyBin = () => (CLIENT ? null : findBinary(ENV.AGY_BIN || 'agy'));
+const agyMeter = createAgyMeter({ ask: () => askAgyUsage({ bin: agyBin(), env: agentEnv({}, 'agy'), cwd: os.tmpdir() }) });
+const meterOf = (agentId) => (agentId === 'codex' ? codexMeter : agentId === 'agy' ? agyMeter : null);
+async function journalAgyLimits() {
+  if (!USAGE_LEDGER_ON || !agyBin()) return;
+  const line = agyLimitsLine(await agyMeter.read());
+  if (line) usageLedger.append(line);
+}
+setTimeout(() => void journalAgyLimits().catch(() => {}), 30_000).unref();
+setInterval(() => void journalAgyLimits().catch(() => {}), 55 * 60_000).unref();
+// Runs whose line waits for the window reading. An exit writes them without it.
+const unwritten = new Set();
+process.on('exit', () => { for (const line of unwritten) recordRun(line); });
 // One line per finished run of any agent; numbers and ids only.
 function recordRun(rec) {
   try { usageLedger.append(buildRecord(rec)); } catch (err) { console.error('Usage ledger:', err.message); }
@@ -1775,7 +1790,10 @@ async function weekUsageText({ hidden } = {}) {
   const week = (wins) => wins.seven_day || null;
   const claude = snap.accounts.length ? snap.accounts.map((a) => ({ name: `Claude ${a.sub}`, week: week(a.wins) })) : [{ name: 'Claude', week: week(snap.wins) }];
   const codex = CLIENT ? null : await codexMeter.read();
-  const accounts = [...claude, ...(codex?.week ? [{ name: 'Codex', week: { ...codex.week, stale: !isCurrentUsage(codex.week, Date.now(), codex.at) } }] : [])];
+  const fresh = (w, at) => (w ? { ...w, stale: !isCurrentUsage(w, Date.now(), at) } : null);
+  const agy = agyBin() ? agyMeter.peek() : undefined;
+  const accounts = [...claude, ...(codex?.week ? [{ name: 'Codex', week: fresh(codex.week, codex.at) }] : []),
+    ...(agy === undefined ? [] : [{ name: 'Antigravity', groups: (agy?.groups || []).map((g) => ({ name: g.name, week: fresh(g.week, agy.at) })) }])];
   return weekText(weekSnapshot({ records: usageLedger.all(), accounts, hidden, shared: outcomeRows(state.orchestra) }), { tz: QUOTA_TZ });
 }
 const usageWorkLabel = (g) => {
@@ -1788,7 +1806,9 @@ const usageHooks = {
   line: () => {
     usageLogins.refresh();
     try {
-      const line = usageContextLine(usageSnapshot(ordinaryUsageService()), { tz: QUOTA_TZ });
+      const others = CLIENT ? '' : otherLimitsLine({ codex: codexMeter.peek(), agy: agyMeter.peek(), tz: QUOTA_TZ,
+        shown: { codex: Boolean(findBinary(ENV.CODEX_BIN || 'codex')), agy: Boolean(agyBin()) } });
+      const line = [usageContextLine(usageSnapshot(ordinaryUsageService()), { tz: QUOTA_TZ }), others].filter(Boolean).join('\n');
       const spare = claudePool.manual().tasks && spareAccount();
       return spare ? [line, t('New tasks are switched to the reserve. {line}', { line: limitText(spare) })].filter(Boolean).join('\n') : line;
     } catch { return ''; }
@@ -3350,7 +3370,7 @@ async function subscriptionUsageText() {
     const live = liveSettings ? liveUsageLines(state.usage, liveSettings) : [];
     const codex = !CLIENT ? await codexMeter.read() : null;
     const spare = manualAccounts();
-    const report = usageReportText(usageSnapshot(ordinaryUsageService(), { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex });
+    const report = usageReportText(usageSnapshot(ordinaryUsageService(), { workLabel: usageWorkLabel, deferred: usageHooks.deferred() }), { tz: QUOTA_TZ, codex, agy: agyBin() ? agyMeter.peek() : undefined });
     const order = claudePool.priority();
     const accounts = !claudePool.multi ? '' : `\n\n${order.length ? t('🔑 New Claude sessions: {order}', { order: order.join(' → ') }) : t('🔑 New Claude sessions: balanced by load')}`;
     // Plain text message. The main account is already above: only the reserve gets a line of its own here.
@@ -4225,6 +4245,7 @@ async function runNextTask(task) {
     dropKeptReply(task); // the turn ended in this process: whatever had to be sent was sent
     if (task.orchestra?.shortcutId) jarvis.complete(task.orchestra.shortcutId,null,false);
     codexMeter.drop(task.id); // a run that ended without its line
+    agyMeter.drop(task.id);
     runningJobs--;
     maybeFinishDrain();
   }
@@ -4912,7 +4933,7 @@ async function runTaskBody(task) {
   };
   activeJobs.set(jobKey, jobObj);
   startingJobs.delete(jobKey);
-  if (agent.id === 'codex' && USAGE_LEDGER_ON) codexMeter.begin(task.id);
+  if (USAGE_LEDGER_ON) meterOf(agent.id)?.begin(task.id);
 
   let lastStatusText = '';
   let lastEditAt = 0;
@@ -5220,9 +5241,15 @@ async function runTaskBody(task) {
       title: '', type: task.workType, effort, model, sub: subLease?.sub.id, agent: agent.id, run: task.orchestra?.backlogRun, task: task.id, stopped: wasStopped,
       fork: task.orchestra?.forkTurn && convId && acc.convId !== convId ? convId : null,
       ok: exitCode === 0 && acc.status !== 'ERROR', orchestra: Boolean(task.orchestra) };
-    // The answer does not wait for the reading of the Codex window.
-    if (agent.id === 'codex') void codexMeter.end(task.id).catch(() => null).then((cx) => recordRun({ ...line, cx }));
-    else recordRun(line);
+    // The answer does not wait for the reading of the Codex or Antigravity window.
+    const meter = meterOf(agent.id);
+    if (!meter) recordRun(line);
+    else {
+      unwritten.add(line);
+      void meter.end(task.id).catch(() => null).then((mark) => {
+        if (unwritten.delete(line)) recordRun({ ...line, [agent.id === 'codex' ? 'cx' : 'ag']: mark });
+      });
+    }
   }
   // The CLI no longer has the session we tried to resume: retry once in a fresh thread of the same chat.
   const staleRetry = Boolean(!wasStopped && !wasSteered && !drainingForRestart && !task.freshRetry && convId && exitCode !== 0 &&

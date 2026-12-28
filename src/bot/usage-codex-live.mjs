@@ -67,9 +67,9 @@ export function codexMark({ before, after, start, end, shared }) {
 export function createCodexMeter({ ask, fallback = () => null, now = Date.now }) {
   let last = null, asked = 0, pending = null;
   const live = new Map(); // run id -> { start, shared, before }
-  async function read() {
-    if (last && now() - last.at < FRESH_MS) return last;
-    if (pending) return pending;
+  async function read(since = now() - FRESH_MS) {
+    if (last && last.at >= since) return last;
+    if (pending) { await pending; return read(since); }
     if (!last && asked && now() - asked < RETRY_MS) return fallback();
     pending = (async () => {
       asked = now();
@@ -80,6 +80,11 @@ export function createCodexMeter({ ask, fallback = () => null, now = Date.now })
   }
   return {
     read,
+    // What is known right now, without waiting for the CLI; an old reading is asked again in the background.
+    peek() {
+      if ((!last || now() - last.at > RETRY_MS) && now() - asked > RETRY_MS) void read(now());
+      return last || fallback();
+    },
     begin(id) {
       const run = { start: now(), shared: live.size > 0, before: read().catch(() => null) };
       for (const other of live.values()) other.shared = true;
@@ -91,7 +96,7 @@ export function createCodexMeter({ ask, fallback = () => null, now = Date.now })
       if (!run) return null;
       live.delete(id);
       const end = now();
-      const [before, after] = await Promise.all([run.before, read().catch(() => null)]);
+      const [before, after] = await Promise.all([run.before, read(end).catch(() => null)]);
       return codexMark({ before, after, start: run.start, end, shared: run.shared });
     },
     drop: (id) => live.delete(id),

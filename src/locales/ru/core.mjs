@@ -287,6 +287,11 @@ export default {
   // lines of a task that say how to hand it in, not what it is about
   'usage.chores': /коммит|пуш|мерж|мёрж|отч[её]т|согласован|не\s+трога|не\s+мен|запрещ|секрет/i,
   'usage.type.feature': /добав|реализ|сдела|созда|нов(?:ый|ая|ое|ую)|рефактор|улучш|поддержк/i,
+  // Antigravity quota (usage-agy.mjs)
+  'Claude and GPT': 'Claude и GPT',
+  'no data': 'нет данных',
+  '{account}: no data': '{account}: нет данных',
+  'Other subscriptions (data): {parts}.': 'Другие подписки (данные): {parts}.',
   // weekly summary (usage-week.mjs)
   '📅 Week': '📅 Неделя',
   'Limits over 7 days': 'Лимиты за 7 дней',

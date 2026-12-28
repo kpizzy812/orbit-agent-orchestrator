@@ -5,6 +5,7 @@ import { formatOwnerReset } from '../quota-owner-time.mjs';
 import { PRICE_RATIO } from './usage-calibrate.mjs';
 import { groupWorks } from './usage-profiles.mjs';
 import { resolveOutcomes } from './usage-outcome.mjs';
+import { agyGroupName } from './usage-agy.mjs';
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 export const MAX_LINES = 12;
@@ -91,8 +92,11 @@ const fine = (v) => `${v >= 0.1 ? Math.round(v * 100) : Number((v * 100).toFixed
 const millions = (n) => (n >= 1e6 ? `${Math.round(n / 1e6)}M` : `${Math.round(n / 1e3)}k`);
 const projectName = (key) => (key === ROOT ? t('orchestrator and general chats') : key === PRIVATE ? t('private projects') : key || t('no project'));
 
+const spentOf = (w) => w?.estimate ?? (w?.stale ? null : w?.used);
+// An account with groups (Antigravity: one quota per model family) stays on one line.
 function accountLine(a, tz) {
-  const w = a.week, used = w?.estimate ?? (w?.stale ? null : w?.used);
+  if (a.groups) return a.groups.length ? `${a.name}: ${a.groups.map((g) => accountLine({ name: agyGroupName(g.name), week: g.week }, tz)).join(' · ')}` : t('{account}: no data', { account: a.name });
+  const w = a.week, used = spentOf(w);
   if (used == null) return t('{account}: no fresh reading of the week', { account: a.name });
   const reset = formatOwnerReset(w.resetsAt, tz);
   return `${t('{account}: {used} of the week spent, {left} left', { account: a.name, used: `${w.estimate != null ? '≈' : ''}${pct(used)}`, left: pct(1 - used) })}${reset ? ` · ${t('resets')} ${reset}` : ''}`;
@@ -106,8 +110,8 @@ const few = (n) => (n < MIN_TASKS ? `, ${t('little data')}` : '');
 function advice(snap) {
   const { claude, codex, accounts, now } = snap, out = [];
   // A week that ends before its reset.
-  for (const a of accounts) {
-    const w = a.week, used = w?.estimate ?? (w?.stale ? null : w?.used);
+  for (const a of accounts.flatMap((x) => (x.groups ? x.groups.map((g) => ({ name: `${x.name} ${agyGroupName(g.name)}`, week: g.week })) : [x]))) {
+    const w = a.week, used = spentOf(w);
     if (used == null || !w.resetsAt || w.resetsAt <= now) continue;
     const gone = 1 - (w.resetsAt - now) / (7 * DAY);
     if (used < 0.3 || gone < 0.02 || used <= gone * 1.2) continue;

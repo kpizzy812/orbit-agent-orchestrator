@@ -6,6 +6,7 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ### Added
 - Usage journal: runs of Codex and Antigravity are written next to Claude's. A Codex line carries how full the weekly window was before and after the run, asked from the Codex CLI without spending tokens; growth during parallel runs is marked as shared and split by tokens only as a rough estimate.
+- The quota of Antigravity (`agy usage --json`, both model groups) is shown as spent and left in `/usage`, the weekly summary and the orchestrator's limit line, next to Codex; it is journalled before and after each `agy` run and once an hour. No answer from the CLI reads "no data".
 - `/usage week` (and **📅 Week** under `/usage`): spent and left on every account, spend by project, the cost of an average task by model and effort, what was redone or dropped, and up to three pieces of advice with numbers.
 - The outcome of a task (accepted, rework, discarded) comes from backlog decisions, stops and the orchestrator's own mark (`orchestra_usage`); otherwise it stays unknown.
 - Sessions on another host receive the branches, tags and commits the task and later messages name (as `orbit/base/<name>`), and are told which ones they have. A commit that does not arrive keeps the task on the main server.

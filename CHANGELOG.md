@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Channel: an optional **🎨 Cover** button draws the picture of a post by your own rules, with your signature, only when pressed. A link to an earlier post appears only when both are about the same named thing.
 
 ### Changed
+- With the local proxy switched off, a Codex session that was started through Claude Code starts anew: the chat is told why, the new session gets the last messages of the old one, and later messages to the old id go on there.
 - The README opens with the Mini App in motion, what you need and an example conversation; there is a short Russian one in `docs/ru/README.md`.
 - A new working copy starts from the base the task names, otherwise from the default branch, no longer from whatever the main project folder has checked out. Work continued in a separate working copy, or a task that says "current branch", stays on that branch.
 - A worker asking the orchestrator that gave it the task is told that its report returns automatically, instead of "circular delivery".

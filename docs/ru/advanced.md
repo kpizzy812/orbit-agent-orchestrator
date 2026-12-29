@@ -140,7 +140,9 @@ patterns). The main copy keeps every file. Agents are told what is missing and h
 (`git sparse-checkout add '/<path>/'`). Exclude only what ordinary tasks can do without: a build or test that reads it fails.
 
 **Scratch.** Every worktree gets a git-ignored `tmp/` (`.orbit-tmp/` when the project tracks its own `tmp/`). Agents are told to put
-builds, profiles and other bulky output there; it is deleted with the worktree.
+builds, profiles and other bulky output there; it is deleted with the worktree. One task may keep 2 GB in it
+(`ORBIT_TASK_SCRATCH_GB`, 0 = no limit): a running Claude session over the budget is told to delete raw frames and old builds, and
+again at twice the size. For other agents the excess is only logged.
 
 **Removal.** A worktree that no chat has selected is removed 15 min after its session ends (`ORBIT_WORKTREE_GRACE_MIN`) when nothing
 in it is unsaved; the branch stays. If the session continues later (also in a reopened or old topic), the worktree is put back at the same path first, so the dialog is kept. Other idle
@@ -158,9 +160,26 @@ disposable: `git config --add orbit.scratch <folder>/` in the project. Worktrees
 worktrees are collected at once, a delegated task waits in the queue and says why, backlog items stay in the backlog, and agents'
 own `git worktree add` is refused.
 
-**Low space.** Below twice that minimum (`ORBIT_DISK_RELIEF_GB`) Orbit also releases clean copies of tasks that only wait (for a limit
-or in a queue; the folder is put back before they start), then removes git-ignored `dist` and `tmp` entries older than 6 h from copies
-where nothing runs. Uncommitted work and running tasks are never touched.
+**Room for heavy tasks.** A heavy task starts on this server only with 30 GB free (15 % of a smaller disk,
+`ORBIT_DISK_HEAVY_MIN_FREE_GB`); below that it waits in its place and says why, or goes to another host.
+
+**Low space.** Below 40 GB (the two minimums together, `ORBIT_DISK_RELIEF_GB`) Orbit also releases clean copies of tasks that only wait
+(for a limit or in a queue; the folder is put back before they start), then removes build output and `tmp` entries older than 6 h from
+copies where nothing runs. Uncommitted work and running tasks are never touched.
+
+**Regular cleanup.** `ORBIT_DISK_CLEAN` is `list` by default: the log says what would go. `on` cleans, `off` does neither.
+- *Copies that stay* (uncommitted code, large ignored data) lose what can be made again once the task is over: `tmp`, `dist`, caches,
+  `node_modules` (linked again when the session continues). A copy selected in a chat is tidied after 6 h without work. Everything git sees stays, so do ignored data, `.env`, scripts and notes
+  up to 256 KB in `tmp`, and any folder with a `.git` inside.
+- *`/tmp`*, once a day: entries untouched for 3 days that no process or container uses and that are provably ours. The proof is a
+  session journal that names the entry and ran when it was made, or a name made by `mkdtemp` with a prefix found in the code of your projects.
+  Entries without proof stay.
+- *Session journals* of Claude Code silent for 3 days are packed into `~/.claude/journal-archive`, checked, and unpacked by the bot right before
+  the session continues. They are never deleted. For a terminal: `node scripts/disk-clean.mjs --restore <session id>`, then `claude --resume`.
+
+`node scripts/disk-clean.mjs [copies] [tmp] [journals]` prints the lists with sizes and changes nothing.
+
+**Full disk.** The owner is told when the disk is 80 % full (`ORBIT_DISK_TARGET_PERCENT`, 0 = off) and again at every further 5 %.
 
 **Disk history.** Once an hour free space and the size of working copies by project, docker, containerd, projects and `/tmp` are
 recorded in `disk-history.jsonl` in the data folder (30 days). `/status` shows the growth over a day and a week with the main culprit,

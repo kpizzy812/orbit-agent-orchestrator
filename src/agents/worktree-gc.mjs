@@ -9,7 +9,7 @@ import { t } from '../i18n.mjs';
 import { git as safeGit } from './safe-git.mjs';
 import { AUTO_TOPIC_BRANCH } from '../brand.mjs';
 import {
-  assertDiskRoom, branchSlug, heldByProcess, inWorktreeLine, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
+  assertDiskRoom, branchSlug, formatGb, heldByProcess, inWorktreeLine, isMergedIntoDefault, isRegenerable, localBranches, nameList, registeredWorktree, usedByProcess, worktreeAddPlan, worktreeIdleMs,
   worktreeList, worktreesRoot,
 } from './git-workspaces.mjs';
 
@@ -39,6 +39,11 @@ function adminDir(dir) {
     return ref ? path.resolve(dir, ref) : null;
   } catch { return null; }
 }
+/**
+ * The scratch folder prepareWorktree made. Once an agent commits a picture from it, git lists the ignored rest entry by entry,
+ * and "tmp/after/" alone does not look like something that can be made again.
+ */
+const scratchOf = (dir) => { const admin = adminDir(dir); return (admin && readJson(path.join(admin, 'orbit.json'))?.tmp) || null; };
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 
 // ---------- is it safe to remove ----------
@@ -82,6 +87,8 @@ export async function inspectWorktree(base, dir) {
     if (work.length) return { state: 'dirty', reason: t('there are uncommitted or untracked files: {names}', { names: nameList(work) }) };
     let scratch = [];
     try { scratch = (await git(base, ['config', '--get-all', 'orbit.scratch'])).split('\n').map((l) => l.trim().replace(/\/$/, '')).filter(Boolean); } catch {}
+    const own = scratchOf(dir);
+    if (own) scratch.push(own);
     const main = worktreeList(base)[0]?.dir;
     const local = [];
     for (const rel of entries.filter((l) => l.startsWith('!! ')).map((l) => l.slice(3))) {
@@ -231,33 +238,119 @@ export async function noteReleased(base, dir, { branch, head }) {
   return true;
 }
 
-// ---------- scratch inside a living copy ----------
+// ---------- what can be made again, inside a copy that stays ----------
 
-const SCRATCH = ['tmp', '.orbit-tmp', 'dist'];
+const SCRATCH = /(^|\/)(tmp|\.tmp|\.orbit-tmp)$/;
+const KEEP_OUTPUT = /(^|\/)\.vercel$/; // small, and holds the link to the project
+// Scripts and notes an agent wrote in its scratch folder are work that git does not have: they stay.
+const SOURCE = /\.(?:[cm]?[jt]sx?|py|sh|sql|md|txt|json|ya?ml|toml|patch|diff|html|s?css|glsl|vert|frag|rs|go|gd|php|rb|lua|cs|c|h|cpp)$/i;
+const SOURCE_BYTES = 256 * 1024;
+/** Bytes a removal frees. A hard-linked file counts with its last link: links to the main copy free nothing. */
+function freedBy(st, links) {
+  if (st.isDirectory() || st.nlink === 1) return st.blocks * 512;
+  const seen = (links.get(st.ino) || 0) + 1;
+  links.set(st.ino, seen);
+  return seen === st.nlink ? st.blocks * 512 : 0;
+}
+
+/** What of `file` may go: { bytes, remove: [paths], keeps, newest }. A folder that keeps nothing is one path. */
+async function removable(file, source, links) {
+  const st = await fsp.lstat(file).catch(() => null);
+  if (!st) return { bytes: 0, remove: [], keeps: false, newest: 0 };
+  if (!st.isDirectory()) {
+    const keeps = source && st.isFile() && st.size <= SOURCE_BYTES && (SOURCE.test(file) || path.basename(file) === '.gitignore');
+    return { bytes: keeps ? 0 : freedBy(st, links), remove: keeps ? [] : [file], keeps, newest: st.mtimeMs };
+  }
+  const names = await fsp.readdir(file);
+  if (names.includes('.git')) return { bytes: 0, remove: [], keeps: true, newest: st.mtimeMs }; // a clone or a worktree: may hold commits
+  const sum = { bytes: 0, remove: [], keeps: false, newest: st.mtimeMs };
+  for (const name of names) {
+    const part = await removable(path.join(file, name), source && !isRegenerable(name) && name !== 'site-packages', links);
+    sum.bytes += part.bytes; sum.remove.push(...part.remove); sum.keeps ||= part.keeps; sum.newest = Math.max(sum.newest, part.newest);
+  }
+  return sum.keeps ? sum : { ...sum, bytes: sum.bytes + freedBy(st, links), remove: [file] };
+}
+
 /**
- * Short of disk space: drop build output and old scratch files of a copy nobody works in. Only what git ignores and nothing
- * tracks; the copy itself and its uncommitted work stay. Returns the folders touched.
+ * What a copy that stays (uncommitted work, large ignored data, commits outside any branch) can lose: scratch, build output,
+ * frames, caches and, with `deps`, node_modules. Only folders git ignores and tracks nothing in. With olderMs entries of the
+ * scratch folder changed more recently stay. Returns [{ rel, bytes, remove }]; nothing is touched.
  */
-export function pruneScratch(dir, { kept = () => false, olderMs = 6 * 3600e3, now = Date.now() } = {}) {
-  return locked(dir, async () => {
-    const pruned = [];
-    if (kept() || await heldByProcess(dir)) return pruned;
-    for (const name of SCRATCH) {
-      if (!lstat(path.join(dir, name))?.isDirectory()) continue;
-      try {
-        if ((await git(dir, ['ls-files', '--', name])).trim()) continue;
-        if (!await git(dir, ['check-ignore', '-q', `${name}/x`]).then(() => true, () => false)) continue;
-        for (const entry of await fsp.readdir(path.join(dir, name))) {
-          const file = path.join(dir, name, entry), st = lstat(file);
-          if (!st || entry === '.gitignore' || (name !== 'dist' && now - st.mtimeMs < olderMs)) continue;
-          if (kept()) return pruned;
-          await fsp.rm(file, { recursive: true, force: true });
-          if (!pruned.includes(name)) pruned.push(name);
-        }
-      } catch (err) { console.error('Scratch cleanup:', err.message); }
+export async function disposable(dir, { deps = true, olderMs = 0, now = Date.now() } = {}) {
+  const ignored = (await git(dir, ['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=normal', '--ignored=traditional'], 5 * MIN)).split('\0')
+    .filter((l) => l.startsWith('!! ')).map((l) => l.slice(3));
+  // Entries git lists inside the scratch folder: something next to them is committed and stays.
+  const own = scratchOf(dir), loose = ignored.filter((l) => own && l.startsWith(`${own}/`) && l !== `${own}/`).map((l) => l.replace(/\/$/, ''));
+  const folders = ignored.filter((l) => l.endsWith('/')).map((l) => l.slice(0, -1)).filter((l) => !loose.includes(l));
+  if (loose.length) folders.push(own);
+  const rows = [], links = new Map();
+  for (const rel of folders) {
+    if (!isRegenerable(rel) || KEEP_OUTPUT.test(rel) || (!deps && /(^|\/)node_modules$/.test(rel))) continue;
+    const at = path.join(dir, rel), scratch = SCRATCH.test(rel), row = { rel, bytes: 0, remove: [] };
+    if (!lstat(at)?.isDirectory()) continue;
+    // The scratch folder itself stays: agents are told it is there.
+    const parts = rel === own && loose.length ? loose.filter((l) => l !== `${own}/.gitignore`).map((l) => path.join(dir, l))
+      : scratch ? (await fsp.readdir(at)).filter((n) => n !== '.gitignore').map((n) => path.join(at, n)) : [at];
+    if (scratch && fs.existsSync(path.join(at, '.git'))) continue;
+    for (const part of parts) {
+      const r = await removable(part, scratch && !isRegenerable(path.basename(part)), links);
+      if (scratch && olderMs && now - r.newest < olderMs) continue;
+      row.bytes += r.bytes; row.remove.push(...r.remove);
     }
-    return pruned;
+    if (row.remove.length) rows.push(row);
+  }
+  return rows;
+}
+
+/** Removes what disposable() lists. Code, notes and everything git sees stay. Returns { bytes, names }; `dry` only counts. */
+export function tidyWorktree(dir, { kept = () => false, dry = false, ...options } = {}) {
+  return locked(dir, async () => {
+    const done = { bytes: 0, names: [] };
+    if (kept() || await heldByProcess(dir)) return done;
+    try {
+      const rows = await disposable(dir, options), touched = lstat(dir);
+      if (dry) return { bytes: rows.reduce((sum, r) => sum + r.bytes, 0), names: rows.map((r) => r.rel) };
+      if (!rows.length || await heldByProcess(dir)) return done; // counting takes a while
+      const admin = adminDir(dir);
+      for (const row of rows) {
+        // Dependencies are linked again when the session continues.
+        if (admin && /(^|\/)node_modules$/.test(row.rel)) await fsp.writeFile(path.join(admin, 'orbit.json'), JSON.stringify({ tmp: scratchOf(dir), started: [] }));
+        for (const file of row.remove) {
+          if (kept()) return done;
+          await fsp.rm(file, { recursive: true, force: true });
+        }
+        done.bytes += row.bytes; done.names.push(row.rel);
+      }
+      if (touched) await fsp.utimes(dir, touched.atime, touched.mtime); // cleaning is not work: the copy stays as idle as it was
+    } catch (err) { console.error('Scratch cleanup:', err.message); }
+    return done;
   });
+}
+
+const GB = 1024 ** 3;
+/** How much one task may keep in its scratch folder before it is told to clean up: ORBIT_TASK_SCRATCH_GB, 2 by default, 0 = no limit. */
+export function scratchBudget(env = process.env) {
+  const set = String(env.ORBIT_TASK_SCRATCH_GB ?? '').trim();
+  return (set && Number(set) >= 0 ? Number(set) : 2) * GB;
+}
+/** Bytes in the scratch folders of a copy, null when they take too long to count. */
+export async function scratchSize(dir) {
+  let sum = 0;
+  for (const name of ['tmp', '.orbit-tmp']) {
+    if (!lstat(path.join(dir, name))?.isDirectory()) continue;
+    const size = await folderSize(path.join(dir, name), MIN);
+    if (size === null) return null;
+    sum += size;
+  }
+  return sum;
+}
+/** The message for a task over its budget, or null. `memo.told` is the size of the last message: the next one comes at twice that. */
+export function scratchNotice(size, budget, memo) {
+  if (!budget || size === null) return null;
+  if (size < budget) { memo.told = 0; return null; }
+  if (memo.told && size < memo.told * 2) return null;
+  memo.told = size;
+  return t('[From Orbit, not from the owner] Your scratch folder holds {size}, the budget of one task is {budget}. Delete raw frames, old builds and intermediate files you no longer need now, keep the finished result, then go on with the task. No answer to this message is needed.', { size: formatGb(size), budget: formatGb(budget) });
 }
 
 /**
@@ -453,6 +546,7 @@ export function worktreeBrief(info) {
   return [
     t('This folder is a temporary worktree: after the session it is removed if there are no uncommitted changes (the branch stays). Commit everything that must survive.'),
     t('Put builds, profiles, recordings, downloads and other bulky output in {tmp}/ inside this folder: git ignores it and it is deleted with the worktree. Do not write them to /tmp or next to the project.', { tmp: info.tmp }),
+    scratchBudget() ? t('Keep {tmp}/ under {budget}: delete raw frames and old builds as soon as the result is assembled. After the task {tmp}/, build output and node_modules are removed even if code is uncommitted, so send the files the owner needs before you finish.', { tmp: info.tmp, budget: formatGb(scratchBudget()) }) : '',
     info.excluded?.length ? t("Not checked out here to save disk space (still in git): {paths}. If the task needs one of them: git sparse-checkout add '/<path>/'. Do not copy it from the main copy.", { paths: nameList(info.excluded) }) : '',
     info.linked.length ? t('Dependencies are ready: {dirs} is hard-linked to the main copy. Do not edit files inside it by hand; change dependencies only with the package manager. Never replace it with a symlink.', { dirs: nameList(info.linked.map(at)) }) : '',
     ...info.install.slice(0, 5).map(({ dir, command }) => t('Dependencies in {dir} are not linked (the lock file differs or the main copy has none). If you need them: {command}', { dir: dir === '.' ? './' : dir, command })),

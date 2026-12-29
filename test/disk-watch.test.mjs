@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 process.env.ORBIT_LANG = 'en';
-const { diskWarning, growth, growthLines, hoursLeft, readHistory, sampleDisk } = await import('../src/agents/disk-watch.mjs');
+const { diskWarning, fullWarning, growth, growthLines, hoursLeft, readHistory, sampleDisk } = await import('../src/agents/disk-watch.mjs');
 
 const GB = 1024 ** 3, HOUR = 3600e3;
 
@@ -36,4 +36,18 @@ test('one warning a day ahead, again only after the danger has passed', () => {
   assert.equal(diskWarning(fast, 10 * GB, memo), null);
   assert.equal(diskWarning([at(0, 200), at(3, 199)], 10 * GB, memo), null);
   assert.equal(memo.warned, false);
+});
+
+test('fuller than the target: told at 80 %, again at every further 5 %, and anew after it went down', () => {
+  const memo = {}, history = [{ at: 1, free: 0, total: 0, parts: { docker: 80 * GB, '/tmp': 5 * GB } }];
+  const at = (percent) => {
+    const w = fullWarning({ total: 420 * GB, free: 4 * GB * (100 - percent), used: percent / 100 }, history, memo, 0.8);
+    if (w) memo.full = w.step;
+    return w?.step || 0;
+  };
+  assert.deepEqual([70, 80, 82, 85, 84, 91, 79, 81, 77, 80].map(at), [0, 1, 0, 2, 0, 3, 0, 0, 0, 1]);
+  const text = fullWarning({ total: 420 * GB, free: 36 * GB, used: 0.91 }, history, {}, 0.8).text;
+  assert.match(text, /91 % full: 36 GB free.*at most 80 %, that takes 44 GB more/);
+  assert.match(text, /docker 80 GB, \/tmp 5\.0 GB/);
+  assert.equal(fullWarning({ total: 1, free: 0, used: 1 }, history, {}, 0), null);
 });

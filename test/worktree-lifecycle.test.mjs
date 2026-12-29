@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import { execFileSync, spawn } from 'node:child_process';
 
 const botPath = fileURLToPath(new URL('../src/bot/bot.mjs', import.meta.url));
@@ -29,7 +30,7 @@ import fs from 'node:fs';
 import { execSync } from 'node:child_process';
 const args = process.argv.slice(2);
 const again = fs.existsSync('done.txt');
-fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), again, resumed: args[args.indexOf('--resume') + 1], deps: fs.existsSync('node_modules/dep/index.js'), rules: args[args.indexOf('--append-system-prompt') + 1] }) + '\\n');
+fs.appendFileSync(${JSON.stringify(runs)}, JSON.stringify({ cwd: process.cwd(), again, journal: fs.existsSync(process.env.HOME + '/.claude/projects/-demo/life-session.jsonl'), resumed: args[args.indexOf('--resume') + 1], deps: fs.existsSync('node_modules/dep/index.js'), rules: args[args.indexOf('--append-system-prompt') + 1] }) + '\\n');
 fs.writeFileSync('tmp/profile.bin', 'big');
 fs.writeFileSync(again ? 'draft.txt' : 'done.txt', 'x');
 if (!again) execSync('git add -A && git -c user.name=T -c user.email=t@example.invalid commit -qm done');
@@ -109,10 +110,26 @@ console.log(JSON.stringify({ type: 'result', session_id: 'life-session', result:
 
   // 4. A queued task continues in the same folder; unsaved work is kept and reported.
   saveJob(job({ workdir: first.cwd, explicitConvId: 'life-session' }), { reclaimedWorktrees: reclaimed });
-  start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_WORKTREE_REPORT_HOURS: '0' });
+  const packed = path.join(home, '.claude/journal-archive/-demo/life-session.jsonl.gz');
+  fs.mkdirSync(path.dirname(packed), { recursive: true });
+  fs.writeFileSync(packed, gzipSync('{"type":"user"}\n'));
+  start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_WORKTREE_REPORT_HOURS: '0', ORBIT_DISK_CLEAN: 'on' });
   await until('second run', () => log().length === 2);
+  assert.deepEqual([log()[1].journal, log()[1].resumed, fs.existsSync(packed)], [true, 'life-session', false]); // unpacked before the start
   assert.deepEqual([log()[1].cwd, log()[1].again], [first.cwd, true]);
   await until('report', () => sent.some((x) => /Old working copies[\s\S]*draft\.txt/.test(x)), 25000);
   assert.ok(fs.existsSync(path.join(first.cwd, 'draft.txt')));
   assert.equal(fs.existsSync(path.join(repo, 'draft.txt')), false);
+  // What can be made again does not wait for the unsaved file.
+  await until('tidy', () => !fs.existsSync(path.join(first.cwd, 'tmp/profile.bin')) && !fs.existsSync(path.join(first.cwd, 'node_modules')), 25000);
+  assert.ok(fs.existsSync(path.join(first.cwd, 'draft.txt')));
+  await stop();
+
+  // 5. A heavy task needs more room than a copy: it waits, says why, and is not lost.
+  saveJob(job({ workdir: first.cwd, orchestra: { heavy: true, watchId: 'w-1', generation: 'g', mandate: 'g' } }),
+    { orchestra: { enabled: true, chatId: 123, threadId: 0, agent: 'claude', generation: 'g', mandate: 'g', watch: { 'w-1': { at: Date.now(), heavy: true, project: 'demo', agent: 'claude', title: 'work' } } } });
+  start({ ORBIT_DISK_MIN_FREE_GB: '0', ORBIT_DISK_HEAVY_MIN_FREE_GB: '99999' });
+  await until('heavy notice', () => sent.some((x) => /Low disk space.*heavy tasks start from.*queued/.test(x)));
+  assert.equal(log().length, 2);
+  assert.ok(state().jobs['orchestra:demo:claude:wt:1'].active);
 });

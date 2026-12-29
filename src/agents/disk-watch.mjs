@@ -87,3 +87,25 @@ export function diskWarning(history, min, memo) {
   return [t('⚠️ At the current pace the disk runs out of room for new tasks in about {hours} h: {free} free, {min} must stay free.', {
     hours: Math.max(1, Math.round(left)), free: formatGb(history.at(-1).free), min: formatGb(min) }), ...growthLines(history)].join('\n');
 }
+
+/** The share of the disk that should not be exceeded: ORBIT_DISK_TARGET_PERCENT, 80 by default, 0 = no warning. */
+export function diskTarget(env = process.env) {
+  const set = String(env.ORBIT_DISK_TARGET_PERCENT ?? '').trim();
+  return (set && Number(set) >= 0 && Number(set) < 100 ? Number(set) : 80) / 100;
+}
+
+/**
+ * The warning that the disk is fuller than the target, or null. One message when the target is passed and one for every further
+ * 5 %; `memo.full` is the last step told and starts over once usage is 2 % below the target.
+ */
+export function fullWarning(room, history, memo, target = diskTarget()) {
+  if (!target || !room.total) return null;
+  if (room.used < target) { if (room.used < target - 0.02) memo.full = 0; return null; }
+  const step = Math.floor((room.used - target) / 0.05 + 1e-9) + 1;
+  if (step <= (memo.full || 0)) return null;
+  const whole = room.free / (1 - room.used); // what df calls 100 %
+  const parts = Object.entries(history.at(-1)?.parts || {}).sort((a, b) => b[1] - a[1]).slice(0, 4).map(([name, bytes]) => `${name} ${formatGb(bytes)}`);
+  return { step, text: [t('🟠 The disk is {percent} % full: {free} free. The target is at most {target} %, that takes {need} more.', {
+    percent: Math.round(room.used * 100), free: formatGb(room.free), target: Math.round(target * 100), need: formatGb((room.used - target) * whole) }),
+  parts.length ? t('Largest: {parts}', { parts: parts.join(', ') }) : '', ...growthLines(history)].filter(Boolean).join('\n') };
+}

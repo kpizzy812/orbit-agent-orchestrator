@@ -39,7 +39,7 @@ import { LIMIT_CHANGES } from './usage-calibrate.mjs';
 import { waitingDeferred } from '../orchestra/usage-defer.mjs';
 import { createUsageLogins } from './usage-login.mjs';
 import { readingFromLedger, usageSnapshot, usageText as usageReportText, contextLine as usageContextLine, forecastText, readCodexUsage } from './usage-report.mjs';
-import { diskParts, diskWarning, growthLines, readHistory, sampleDisk } from '../agents/disk-watch.mjs';
+import { diskParts, diskWarning, fullWarning, growthLines, readHistory, sampleDisk } from '../agents/disk-watch.mjs';
 import { treeCpu } from '../orchestra/server-health.mjs';
 import { sortEntries, agentTitle, isCurrentUsage, createLimitWait, detectLimit, dropWaiting, forceNow, holdEntry, isLimitLine, limitContinuePrompt, limitNotice, limitRepeatable, limitStore, floorUntil, keptEntry, recordUsage as recordLimitUsage, runLimitTick, summaryText, clockText, usageFor, usageLine, waitingEntries, LIMIT_DEFAULTS } from './limit-queue.mjs';
 import { accountLimitLine } from './account-limits.mjs';
@@ -116,8 +116,9 @@ import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } f
 import { createCliUpdater } from '../agents/cli-update.mjs';
 import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { humanDuration, renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
-import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb } from '../agents/git-workspaces.mjs';
-import { expireArchives, folderSize, inspectWorktree, prepareWorktree, pruneScratch, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
+import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb, heavyLowText } from '../agents/git-workspaces.mjs';
+import { packedJournal, restoreJournal } from '../agents/journals.mjs';
+import { expireArchives, folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, scratchBudget, scratchNotice, scratchSize, sweepWorktrees, tidyWorktree, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
 import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
 import {
@@ -178,13 +179,17 @@ function hasCcSwitchRoute() {
 function hasClaudeSessionFile(convId, cwd = null) {
   const base = path.join(HOME, '.claude', 'projects');
   // Claude Code resumes only from the project folder of the current directory.
-  if (cwd) return fs.existsSync(path.join(base, String(cwd).replace(/[^a-zA-Z0-9]/g, '-'), `${convId}.jsonl`));
+  // A journal packed after days of silence counts: it is unpacked before the session continues (unpackJournal).
+  if (cwd) {
+    const file = path.join(base, String(cwd).replace(/[^a-zA-Z0-9]/g, '-'), `${convId}.jsonl`);
+    return fs.existsSync(file) || packedJournal(path.join(HOME, '.claude'), convId)?.target === file;
+  }
   try {
     for (const entry of fs.readdirSync(base)) {
       if (fs.existsSync(path.join(base, entry, `${convId}.jsonl`))) return true;
     }
   } catch {}
-  return false;
+  return Boolean(packedJournal(path.join(HOME, '.claude'), convId));
 }
 
 // Env passed to spawned agent CLIs. Forwards the Claude Code subscription token from .env;
@@ -2764,7 +2769,11 @@ setImmediate(() => {
 // stays and the folder is put back when the session continues. Other idle managed worktrees go after 6 h. Worktrees a chat has
 // selected are released only when their branch is merged. Whatever holds unsaved work is never removed, only reported.
 const positive = (value, fallback) => (String(value ?? '').trim() && Number(value) >= 0 ? Number(value) : fallback);
-if (ENV.ORBIT_DISK_MIN_FREE_GB !== undefined) process.env.ORBIT_DISK_MIN_FREE_GB = ENV.ORBIT_DISK_MIN_FREE_GB; // agents' hooks read it too
+for (const name of ['ORBIT_DISK_MIN_FREE_GB', 'ORBIT_DISK_HEAVY_MIN_FREE_GB', 'ORBIT_DISK_TARGET_PERCENT', 'ORBIT_TASK_SCRATCH_GB'])
+  if (ENV[name] !== undefined) process.env[name] = ENV[name]; // agents' hooks read them too
+// on: clean up; list: only write to the log what would go; off: neither. New installs look at the lists first.
+const DISK_CLEAN = ['on', 'off'].includes(ENV.ORBIT_DISK_CLEAN) ? ENV.ORBIT_DISK_CLEAN : 'list';
+const claudeDirs = () => [...new Set([path.join(HOME, '.claude'), ...claudeSubs.subs.map((s) => s.configDir).filter(Boolean)])];
 const WORKTREE_GRACE_MS = positive(ENV.ORBIT_WORKTREE_GRACE_MIN, 15) * 60e3;
 const WORKTREE_REPORT_MS = positive(ENV.ORBIT_WORKTREE_REPORT_HOURS, 24) * 3600e3;
 const WORKTREE_REPORT_AGAIN_MS = 7 * 24 * 3600e3;
@@ -2774,12 +2783,23 @@ const WORKTREE_FOREIGN_IDLE_MS = 48 * 3600e3;
 const DISK_POLL_MS = 5000;
 const HEAVY_POLL_MS = 15_000;
 
+// A heavy task that runs here also needs room for what it writes.
+const heavyDiskOk = (room = diskRoom()) => room.free >= room.heavyMin;
+const claimHeavy = (jobKey) => heavyDiskOk() && heavySlots.claim(jobKey);
+
 // Wait for a heavy slot of this server. Like the wait for disk room: the task stays saved at the head of its queue.
 async function waitForHeavySlot(task, starting, ownsStart, take) {
   for (let told = false; ;) {
     if (await take()) return true;
     if (drainingForRestart || !ownsStart()) return false;
-    starting.latestAction = t('Waits for other heavy tasks. Place in line: {n}', { n: 1 });
+    const room = diskRoom(), short = !heavyDiskOk(room);
+    if (short) relieveDisk();
+    if (short && !starting.waitsForDisk) {
+      console.log(JSON.stringify({ event: 'heavy.disk_low', free: room.free, min: room.heavyMin, project: task.projectKey }));
+      tgSend(task.chatId, task.threadId, t('💾 {reason} The task is queued and will start by itself when space is freed.', { reason: heavyLowText(room) })).catch(() => {});
+    }
+    starting.waitsForDisk = short;
+    starting.latestAction = short ? heavyLowText(room) : t('Waits for other heavy tasks. Place in line: {n}', { n: 1 });
     if (!told) { told = true; console.log(JSON.stringify({ event: 'heavy.wait', project: task.projectKey })); }
     await new Promise((resolve) => setTimeout(resolve, HEAVY_POLL_MS));
   }
@@ -2826,12 +2846,12 @@ function rememberReclaimed(dir, { branch, head }) {
   saveState(state);
 }
 
-// Short of space (below twice the minimum a new copy needs, or ORBIT_DISK_RELIEF_GB): first copies nobody refers to, then
+// Short of space (soon too little for a heavy task and a new copy, or ORBIT_DISK_RELIEF_GB): first copies nobody refers to, then
 // clean copies of tasks that only wait (put back before they start), then build output and old scratch in the others.
 // Running work, open files and uncommitted changes are never touched.
 const RELIEF_IDLE_MS = 30 * 60e3;
 const RELIEF_AGAIN_MS = 10 * 60e3;
-const reliefNeeded = () => { const room = diskRoom(); return room.free < positive(ENV.ORBIT_DISK_RELIEF_GB, (room.min * 2) / 1024 ** 3) * 1024 ** 3; };
+const reliefNeeded = () => { const room = diskRoom(); return room.free < positive(ENV.ORBIT_DISK_RELIEF_GB, (room.min + Math.max(room.min, room.heavyMin)) / 1024 ** 3) * 1024 ** 3; };
 let relieving = null, relievedAt = 0;
 function relieveDisk() {
   if (!reliefNeeded() || Date.now() - relievedAt < RELIEF_AGAIN_MS) return relieving;
@@ -2856,18 +2876,83 @@ function relieveDisk() {
     for (const tree of trees()) {
       if (!reliefNeeded()) return;
       if (worktreeIdleMs(tree.dir) < RELIEF_IDLE_MS) continue;
-      const pruned = await pruneScratch(tree.dir, { kept: () => worktreesRunning().has(tree.dir) });
-      if (pruned.length) console.log(`Scratch removed (low disk): ${tree.dir}: ${pruned.join(', ')}`);
+      const pruned = await tidyWorktree(tree.dir, { deps: false, olderMs: 6 * 3600e3, kept: () => worktreesRunning().has(tree.dir) });
+      if (pruned.names.length) console.log(`Scratch removed (low disk): ${tree.dir}: ${pruned.names.join(', ')}`);
     }
   })().catch((err) => console.error('Disk relief failed:', err.message)).finally(() => { relieving = null; });
   return relieving;
 }
 
+// A copy that has to stay loses what can be made again: scratch, frames, build output, node_modules. Code and everything git sees stay.
+const tidiedAt = new Map(); // counting a large copy takes many disk reads: the sweep looks at each once in six hours
+async function tidyKept(dir, kept) {
+  if (DISK_CLEAN === 'off') return;
+  tidiedAt.set(dir, Date.now());
+  const dry = DISK_CLEAN === 'list', { bytes, names } = await tidyWorktree(dir, { dry, kept });
+  if (bytes > 1024 ** 2) console.log(`${dry ? 'Would tidy' : 'Tidied'} worktree: ${dir}: ${formatGb(bytes)}: ${names.slice(0, 8).join(', ')}`);
+}
+
+// A running task that fills its scratch folder hears about it itself. Without a live channel (Codex, agy) only the log knows.
+const scratchTold = new Map();
+let weighing = false;
+async function watchScratch() {
+  const budget = scratchBudget();
+  if (weighing || !budget) return;
+  weighing = true;
+  try {
+    const jobs = [...activeJobs.values()].filter((job) => managedWorktree(job.cwd));
+    for (const dir of scratchTold.keys()) if (!jobs.some((job) => job.cwd === dir)) scratchTold.delete(dir);
+    for (const job of jobs) {
+      const memo = scratchTold.get(job.cwd) || {}, before = memo.told || 0;
+      const text = scratchNotice(await scratchSize(job.cwd), budget, memo);
+      scratchTold.set(job.cwd, memo);
+      if (!text || activeJobs.get(job.jobKey) !== job) continue;
+      const sent = !job.receivedFirstResult && job.injectLiveMessage(text, null, { system: true });
+      if (!sent) memo.told = before; // asked again at the next look
+      if (sent || !memo.logged) console.log(JSON.stringify({ event: 'scratch.over_budget', dir: job.cwd, sent: Boolean(sent) }));
+      memo.logged = true;
+    }
+  } catch (err) { console.error('Scratch watch:', err.message); }
+  finally { weighing = false; }
+}
+
+// Once a day, in a process of its own: old entries of /tmp our tasks made, and journals of sessions silent for days.
+const CLEAN_AGAIN_MS = 24 * 3600e3;
+let cleaning = false;
+function cleanShared() {
+  if (cleaning || DISK_CLEAN === 'off' || clientMode() || drainingForRestart || Date.now() - (state.diskCleanAt || 0) < CLEAN_AGAIN_MS) return;
+  cleaning = true;
+  const args = ['-n', '19', process.execPath, path.join(BOT_DIR, 'scripts', 'disk-clean.mjs'), 'tmp', 'journals', '--brief', ...(DISK_CLEAN === 'on' ? ['--apply'] : []),
+    '--cache', path.join(DATA_DIR, 'tmp-names.json'), '--projects', PROJECTS_DIR, ...claudeDirs().flatMap((dir) => ['--claude', dir])];
+  execFile('nice', args, { timeout: 2 * 3600e3, maxBuffer: 16 * 1024 * 1024 }, (err, out) => {
+    cleaning = false;
+    if (err) console.error('Disk cleanup:', err.message.slice(0, 500));
+    if (out?.trim()) console.log(out.trim());
+    state.diskCleanAt = Date.now();
+    saveState(state);
+  });
+}
+async function unpackJournal(convId) {
+  for (const dir of claudeDirs()) {
+    try { if (await restoreJournal(dir, convId)) console.log(JSON.stringify({ event: 'journal.unpacked', convId })); }
+    catch (err) { console.error('Journal unpacking:', err.message); } // the archive stays
+  }
+}
+
 // Hourly record of what fills the disk; /status shows the growth, the owner is warned a day ahead.
 const DISK_HISTORY = path.join(DATA_DIR, 'disk-history.jsonl');
 const diskWatched = () => !clientMode() && ENV.ORBIT_DISK_WATCH !== '0';
+// Fuller than the target (80 %): said once, and again at every further 5 %. The last hourly sample names what is large.
+async function warnFull() {
+  if (!diskWatched()) return;
+  const memo = (state.diskWatch ||= {}), before = memo.full;
+  const warning = fullWarning(diskRoom(), readHistory(DISK_HISTORY), memo);
+  if (warning && (await tgSend(OWNER_ID, 0, warning.text).catch(() => null))?.message_id) memo.full = warning.step;
+  if (memo.full !== before) saveState(state);
+}
 let sampling = false;
 async function watchDisk() {
+  await warnFull();
   if (sampling || !diskWatched() || Date.now() - (readHistory(DISK_HISTORY).at(-1)?.at || 0) < 55 * 60e3) return;
   sampling = true;
   try {
@@ -2893,6 +2978,7 @@ function collectWorktrees() {
       else if (result.state !== 'busy' || Date.now() - at > WORKTREE_IDLE_MS) { // the slow sweep and the report take over
         delete state.finishedWorktrees[dir];
         console.log(`Worktree kept: ${dir}: ${result.reason}`);
+        if (['dirty', 'local', 'detached'].includes(result.state)) await tidyKept(dir, () => worktreesInUse().has(dir) || worktreeSelected(dir));
       }
     }
     saveState(state);
@@ -2928,6 +3014,8 @@ async function sweepManagedWorktrees() {
         for (const sk of foreign.skipped) console.log(`Foreign worktree kept: ${sk.dir}: ${sk.reason}`);
       }
       for (const tree of worktreeList(base)) {
+        // Left by earlier tasks, or selected in a chat where nothing has run for hours.
+        if (managedWorktree(tree.dir) && worktreeIdleMs(tree.dir) > WORKTREE_IDLE_MS && Date.now() - (tidiedAt.get(tree.dir) || 0) > WORKTREE_IDLE_MS) await tidyKept(tree.dir, () => worktreesInUse().has(tree.dir));
         if (managedWorktree(tree.dir) && !worktreesInUse().has(tree.dir) && worktreeIdleMs(tree.dir) > WORKTREE_REPORT_MS) stale.push({ ...tree, projectKey, base });
       }
     }
@@ -3035,6 +3123,9 @@ setTimeout(sweepSafely, 15000).unref();
 setInterval(sweepSafely, 30 * 60e3).unref();
 setInterval(collectWorktrees, 2 * 60e3).unref();
 setInterval(relieveDisk, 2 * 60e3).unref();
+setInterval(watchScratch, 5 * 60e3).unref();
+setTimeout(cleanShared, 10 * 60e3).unref();
+setInterval(cleanShared, 30 * 60e3).unref();
 setTimeout(watchDisk, 90_000).unref();
 setInterval(watchDisk, 10 * 60e3).unref(); // samples once an hour, also across restarts
 
@@ -4430,6 +4521,10 @@ async function runTaskBody(task) {
     const successor = claudePool.movedTo(convId);
     if (successor) { convId = successor; task.explicitConvId = successor; }
   }
+  if (convId && agent.claudeFramework) {
+    await unpackJournal(convId);
+    if (!ownsStart()) return;
+  }
   let reserveWaits = false;
   // The reserve account runs only what the owner sent there with the button. Every other turn leaves a session that sits on it.
   if (agent.id === 'claude') {
@@ -4757,14 +4852,14 @@ async function runTaskBody(task) {
       const placed = await remoteHosts.place({ cwd, repo: base, project: projectKey, convId, busyHere: Boolean(findOtherJobInSameCwd(jobKey, cwd)),
         eligible: agent.id === 'claude' && !local, heavy: counted || looksHeavy(task.prompt), text: task.prompt, counted, reserve: task.reserve || null,
         // The work of a night shift goes to the hosts first, in the order of the registry; so does anything that finds this server full.
-        inOrder: Boolean(meta?.shift), localFull: counted && !heavySlots.hasRoom(),
+        inOrder: Boolean(meta?.shift), localFull: counted && (!heavySlots.hasRoom() || !heavyDiskOk()),
         accountFor: only => claudePool.accountFor({ convId, only: task.orchestra?.leader ? only : only.filter(id => !keptUntil(id)) }) })
         .catch(error => { console.error('Remote hosts:', error.message); return { placement: null, notices: [] }; });
       placement = placed.placement;
       wait = Boolean(placed.wait);
       for (const notice of placed.notices) if (!remoteNotices.some(x => JSON.stringify(x) === JSON.stringify(notice))) remoteNotices.push(notice);
     }
-    return Boolean(placement) || !counted || (!wait && heavySlots.claim(jobKey));
+    return Boolean(placement) || !counted || (!wait && claimHeavy(jobKey));
   });
   if (!settled || !ownsStart()) { // stopped or restarting while it waited or the host answered
     placement?.release();
@@ -4847,7 +4942,7 @@ async function runTaskBody(task) {
     if (env.CLAUDE_CODE_OAUTH_TOKEN && !env.ANTHROPIC_BASE_URL) child = await placement.launch({ args: buildArgs(placement), env, detached: processGroup });
     else placement.release();
     // The host did not take it: a heavy task needs a slot here, and waits for one if there is none.
-    if (!child && counted && !await waitForHeavySlot(task, starting, ownsStart, () => heavySlots.claim(jobKey))) {
+    if (!child && counted && !await waitForHeavySlot(task, starting, ownsStart, () => claimHeavy(jobKey))) {
       placement.release();
       asks?.close();
       agentFileRoutes.delete(fileToken);
@@ -4929,11 +5024,12 @@ async function runTaskBody(task) {
     canInjectLive() {
       return useLiveStdin && !jobObj.stdinClosed && !jobObj.stopped && !jobObj.steered && !jobObj.finishing && Boolean(child.stdin?.writable);
     },
-    injectLiveMessage(text, title = null) {
+    // system: words of the bot, not of the owner; they stay out of the transcript and out of what the owner asked for.
+    injectLiveMessage(text, title = null, { system = false } = {}) {
       if (!jobObj.canInjectLive()) return false;
       const uuid = randomUUID();
       jobObj.unackedUserMsgIds.add(uuid);
-      jobObj.extraWords += `\n${title || text}`;
+      if (!system) jobObj.extraWords += `\n${title || text}`;
       jobObj.waitingForBackground = false;
       const send = content => child.stdin.write(`${JSON.stringify({ type: 'user', uuid, message: { role: 'user', content } })}\n`);
       if (placement) {
@@ -4948,7 +5044,7 @@ async function runTaskBody(task) {
           return false;
         }
       }
-      if (acc.convId) appendLocalTranscript(DATA_DIR, acc.convId, 'user', title || text);
+      if (acc.convId && !system) appendLocalTranscript(DATA_DIR, acc.convId, 'user', title || text);
       acc.action = t('Thinking...');
       updateStatus(true).catch(() => {});
       return true;

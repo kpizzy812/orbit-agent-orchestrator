@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_DISK_MIN_FREE_GB = '0';
 const { createTopicWorktree, diskRoom, selectBranch, worktreeList } = await import('../src/agents/git-workspaces.mjs');
-const { expireArchives, inspectWorktree, noteReleased, prepareWorktree, pruneScratch, reclaimWorktree, reclaimedWorktree, restoreWorktree, sweepWorktrees, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
+const { expireArchives, inspectWorktree, noteReleased, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, scratchNotice, sweepWorktrees, tidyWorktree, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
 const { createAutonomy } = await import('../src/orchestra/autonomy.mjs');
 const { readyBranch, releasedBranch } = await import('../src/orchestra/result-critic.mjs');
 const { evaluate } = await import('../scripts/worktree-guard.mjs');
@@ -260,7 +260,7 @@ test('large data, open files and uncommitted work keep the folder', async (t) =>
   t.after(() => holder.kill('SIGKILL'));
   await new Promise((resolve) => holder.once('spawn', resolve));
   assert.equal((await reclaimWorktree(repo, dir)).state, 'busy');
-  assert.deepEqual(await pruneScratch(dir), []);
+  assert.deepEqual((await tidyWorktree(dir)).names, []);
   holder.kill('SIGKILL');
   await new Promise((resolve) => holder.once('exit', resolve));
   write(path.join(dir, 'draft.txt'), 'work');
@@ -278,9 +278,10 @@ test('short of space only old scratch and build output leave a living copy', asy
   write(path.join(dir, 'tmp/fresh'), 'x');
   write(path.join(dir, 'dist/app.js'), 'x');
   write(path.join(dir, 'draft.txt'), 'work');
+  fs.utimesSync(path.join(dir, 'tmp/old/a'), old, old); // the newest file inside decides
   fs.utimesSync(path.join(dir, 'tmp/old'), old, old);
-  assert.deepEqual(await pruneScratch(dir, { kept: () => true }), []);
-  assert.deepEqual(await pruneScratch(dir), ['tmp', 'dist']);
+  assert.deepEqual((await tidyWorktree(dir, { kept: () => true })).names, []);
+  assert.deepEqual((await tidyWorktree(dir, { deps: false, olderMs: 6 * 3600e3 })).names.sort(), ['dist', 'tmp']);
   assert.deepEqual(['tmp/old', 'tmp/fresh', 'dist/app.js', 'draft.txt'].map((f) => fs.existsSync(path.join(dir, f))), [false, true, false, true]);
 });
 
@@ -354,4 +355,62 @@ test('a folder removed by hand: the ready result is accepted by branch and commi
   assert.equal(await noteReleased(repo, dir, { branch, head: commit }), false); // the first note stands
   await restoreWorktree(repo, dir, reclaimedWorktree(repo, 'demo', dir));
   assert.deepEqual([git(dir, 'branch', '--show-current'), git(dir, 'rev-parse', 'HEAD')], ['swarm/story', head]);
+});
+
+test('a finished copy with uncommitted code loses frames, builds and node_modules, and nothing git does not have', async (t) => {
+  const { repo, modules } = setup(t, 'node_modules/\ndist/\ntmp/\ndata/\n.env\n');
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  await prepareWorktree(repo, dir);
+  write(path.join(dir, 'draft.txt'), 'work');
+  write(path.join(dir, 'packages/a/index.js'), 'edited');
+  write(path.join(dir, '.env'), 'KEY=1');
+  write(path.join(dir, 'data/base.db'), 'rows');
+  write(path.join(dir, 'dist/app.js'), 'built');
+  write(path.join(dir, 'tmp/film/0001.png'), Buffer.alloc(300000, 1));
+  write(path.join(dir, 'tmp/film/make.py'), 'script');
+  write(path.join(dir, 'tmp/venv/lib/x.py'), 'package');
+  write(path.join(dir, 'tmp/clone/.git/HEAD'), 'ref: refs/heads/x');
+  write(path.join(dir, 'tmp/clone/big.bin'), 'x');
+  assert.equal((await reclaimWorktree(repo, dir)).state, 'dirty');
+  const long = new Date(Date.now() - 9 * 3600e3);
+  fs.utimesSync(dir, long, long);
+  const all = () => execFileSync('find', [dir, '-type', 'f'], { encoding: 'utf8' }).split('\n').sort().join('\n');
+  const before = all(), list = await tidyWorktree(dir, { dry: true });
+  assert.equal(all(), before); // the list touches nothing
+  const done = await tidyWorktree(dir);
+  assert.deepEqual([done.bytes, done.names], [list.bytes, list.names]);
+  assert.ok(done.bytes >= 300000);
+  const there = (f) => fs.existsSync(path.join(dir, f));
+  assert.deepEqual(['draft.txt', '.env', 'data/base.db', 'tmp/film/make.py', 'tmp/clone/big.bin'].map(there), [true, true, true, true, true]);
+  assert.deepEqual(['dist', 'node_modules', 'tmp/film/0001.png', 'tmp/venv'].map(there), [false, false, false, false]);
+  assert.equal(read(path.join(dir, 'packages/a/index.js')), 'edited');
+  assert.ok(fs.existsSync(path.join(modules, 'dep/index.js')));
+  assert.equal(Math.round(fs.statSync(dir).mtimeMs), Math.round(long.getTime())); // cleaning does not make it look used
+  assert.deepEqual((await prepareWorktree(repo, dir)).linked, ['.']); // and the next task gets its dependencies back
+  assert.ok(there('node_modules/dep/index.js'));
+});
+
+test('a picture committed from the scratch folder neither keeps the copy forever nor is lost', async (t) => {
+  const { repo } = setup(t, 'node_modules/\ntmp/\n');
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  await prepareWorktree(repo, dir);
+  write(path.join(dir, 'tmp/evidence/a.png'), 'proof');
+  git(dir, 'add', '-f', 'tmp/evidence/a.png');
+  git(dir, 'commit', '-qm', 'evidence');
+  write(path.join(dir, 'tmp/frames/1.png'), 'raw');
+  write(path.join(dir, 'tmp/one.png'), 'raw');
+  write(path.join(dir, 'draft.txt'), 'work');
+  await tidyWorktree(dir);
+  assert.deepEqual(['tmp/evidence/a.png', 'tmp/frames', 'tmp/one.png'].map((f) => fs.existsSync(path.join(dir, f))), [true, false, false]);
+  assert.equal(status(dir), '?? draft.txt');
+  fs.rmSync(path.join(dir, 'draft.txt'));
+  write(path.join(dir, 'tmp/frames/1.png'), 'raw');
+  assert.equal((await inspectWorktree(repo, dir)).state, 'clean');
+});
+
+test('a task over its scratch budget is told once, again at twice the size', () => {
+  const memo = {}, GB = 1024 ** 3, say = (gb) => Boolean(scratchNotice(gb * GB, 2 * GB, memo));
+  assert.deepEqual([1, 2.5, 3, 4.9, 5.1, 1, 2.5].map(say), [false, true, false, false, true, false, true]);
+  assert.equal(scratchNotice(null, 2 * GB, {}), null);
+  assert.equal(scratchNotice(9 * GB, 0, {}), null);
 });

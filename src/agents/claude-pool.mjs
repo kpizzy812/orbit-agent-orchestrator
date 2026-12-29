@@ -18,6 +18,7 @@
 // service user (~/.claude and CLAUDE_CODE_OAUTH_TOKEN). Without CLAUDE_SUBSCRIPTIONS there is one such account.
 import fs from 'node:fs';
 import path from 'node:path';
+import { packedJournal } from './journals.mjs';
 
 const ID = /^[a-z0-9][a-z0-9_-]{0,23}$/;
 const DEFAULT_ID = 'default';
@@ -99,8 +100,9 @@ export function sessionFileExists(configDir, convId, fsApi = fs) {
   if (!configDir || !convId || /[\\/]|\.\./.test(convId)) return false;
   const base = path.join(configDir, 'projects');
   try {
-    return fsApi.readdirSync(base).some(entry => fsApi.existsSync(path.join(base, entry, `${convId}.jsonl`)));
-  } catch { return false; }
+    if (fsApi.readdirSync(base).some(entry => fsApi.existsSync(path.join(base, entry, `${convId}.jsonl`)))) return true;
+  } catch {}
+  return Boolean(packedJournal(configDir, convId, fsApi)); // unpacked right before the session continues
 }
 
 // state.claudePool = { pins: { convId: subId }, exhausted: { subId: { until, at } }, cursor: n, priority?: [subId] } lives in the bot

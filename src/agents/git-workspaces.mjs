@@ -259,11 +259,17 @@ export function diskRoom({ env = process.env, dir = worktreesRoot(), statfs = fs
     const total = s.blocks * s.bsize;
     const set = String(env.ORBIT_DISK_MIN_FREE_GB ?? '').trim();
     const min = set && Number(set) >= 0 ? Number(set) * GB : Math.min(10 * GB, total * 0.1);
-    return { ok: free >= min, free, total, min };
-  } catch { return { ok: true, free: 0, total: 0, min: 0 }; } // unknown is not a reason to stop work
+    // A heavy task writes up to 10 GB within half an hour and three may run at once: it needs more room to start than a copy.
+    const own = String(env.ORBIT_DISK_HEAVY_MIN_FREE_GB ?? '').trim();
+    const heavyMin = own && Number(own) >= 0 ? Number(own) * GB : min && Math.max(min, Math.min(30 * GB, total * 0.15));
+    const taken = total - s.bfree * s.bsize; // like df: blocks reserved for root count neither as used nor as free
+    return { ok: free >= min, free, total, min, heavyMin, used: taken + free ? taken / (taken + free) : 0 };
+  } catch { return { ok: true, free: 0, total: 0, min: 0, heavyMin: 0, used: 0 }; } // unknown is not a reason to stop work
 }
 
 export const diskLowText = (room) => t('Low disk space: {free} free, new working copies need at least {min}.', { free: formatGb(room.free), min: formatGb(room.min) });
+
+export const heavyLowText = (room) => t('Low disk space: {free} free, heavy tasks start from {min}.', { free: formatGb(room.free), min: formatGb(room.heavyMin) });
 
 export function assertDiskRoom(options) {
   const room = diskRoom(options);
@@ -315,13 +321,16 @@ export async function heldByProcess(dir) {
   const inside = (p) => p === dir || p.startsWith(`${dir}${path.sep}`);
   const link = (p) => fs.promises.readlink(p).catch(() => '');
   if (usedByProcess(dir)) return true;
-  for (const pid of await fs.promises.readdir('/proc')) {
-    if (!/^\d+$/.test(pid) || Number(pid) === process.pid) continue;
+  const pids = (await fs.promises.readdir('/proc')).filter((pid) => /^\d+$/.test(pid) && Number(pid) !== process.pid);
+  const holds = async (pid) => {
     const args = await fs.promises.readFile(`/proc/${pid}/cmdline`, 'utf8').catch(() => '');
     if (args.split('\0').some((arg) => inside(arg.slice(arg.indexOf('=') + 1)))) return true;
     for (const fd of await fs.promises.readdir(`/proc/${pid}/fd`).catch(() => [])) if (inside(await link(`/proc/${pid}/fd/${fd}`))) return true;
-  }
-  return false;
+    return false;
+  };
+  let held = false;
+  await Promise.all(Array.from({ length: 16 }, async () => { while (pids.length && !held) if (await holds(pids.pop())) held = true; }));
+  return held;
 }
 export const nameList = (list) => list.slice(0, 3).join(', ') + (list.length > 3 ? '…' : '');
 

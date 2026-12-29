@@ -2,7 +2,7 @@
 // three lines (plus the question to the owner, if there is one); the whole text stays in the same message, folded.
 // The lines are the agent's own words: nothing here is written or judged by the bot.
 import { t } from '../i18n.mjs';
-import { splitCopyBlocks } from './copy-blocks.mjs';
+import { longestProse, partMarkdown, splitCopyBlocks } from './copy-blocks.mjs';
 import { readReply } from './proof-card.mjs';
 import { humanDuration } from './status-view.mjs';
 
@@ -45,15 +45,26 @@ const details = (body, i, total) => `<details><summary>${t('Full reply')}${total
 
 // -> the Markdown messages to send, or null when the reply should go as it is.
 // lead: false leaves out the essence: the card that follows already shows it.
+// Blocks meant for copying keep their places with their labels; the longest text around them is folded, once.
 export function foldReply(reply, { lead = true } = {}) {
   const body = String(reply || '').trim();
+  const parts = splitCopyBlocks(body);
   // A block meant for copying leaves the message anyway: only what stays in it can make it long.
-  const stays = splitCopyBlocks(body).filter((part) => !part.copy).map((part) => part.text).join('\n\n');
-  if (!isLong(stays) || /<\/?details\b/i.test(body)) return null;
+  if (!isLong(parts.filter((part) => !part.copy).map((part) => part.text).join('\n\n')) || /<\/?details\b/i.test(body)) return null;
+  if (!parts.some((part) => part.copy)) return foldText(body, lead);
+  const at = longestProse(parts), text = parts[at].text;
+  const own = SEPARATOR.exec(text)?.index === 0; // the summary stands above the blocks, only the details are here
+  const folded = own || isLong(text) ? foldText(text, lead, own) : null;
+  return folded && parts.flatMap((part, i) => (i === at ? folded : part.copy ? [partMarkdown(part)] : split(part.text, REPLY_LIMITS.part)));
+}
+
+// summarized: the essence is already in the chat above, so only a question or a warning stays outside the fold.
+function foldText(body, lead, summarized = false) {
   const said = readReply(body);
   let head = '', rest = body;
   const at = body.search(SEPARATOR);
-  if (at > 0) {
+  if (summarized) rest = body.replace(SEPARATOR, '').trim();
+  else if (at > 0) {
     // The agent wrote a short summary above a line, as asked: it stays as written and is not repeated below.
     const own = body.slice(0, at).trim();
     if (own.length >= 40 && own.length <= REPLY_LIMITS.lead && full(own) <= REPLY_LIMITS.leadLines && !own.includes('```')) {
@@ -61,14 +72,14 @@ export function foldReply(reply, { lead = true } = {}) {
       rest = body.slice(at).replace(SEPARATOR, '').trim();
     }
   }
-  if (!head) head = said.summary.map(inline).join('\n\n');
+  if (!head && !summarized) head = said.summary.map(inline).join('\n\n');
   // Without the essence the card shows it; a risk is named there as well (renderCard).
   if (!lead) { head = ''; rest = body; }
-  else if (!head || !rest) return null;
+  else if (!rest || (!head && !summarized)) return null;
   else {
     if (said.question && !head.includes(said.question) && !head.includes(inline(said.question))) head += `\n\n❓ ${inline(said.question)}`;
     for (const need of said.needs) if (need !== said.question && !head.includes(need) && !head.includes(inline(need))) head += `\n\n👉 ${inline(need)}`;
-    head += alertBlock(said.alerts, head);
+    head = (head + alertBlock(said.alerts, head)).trim();
   }
   const parts = split(rest, REPLY_LIMITS.part).map((text, i, all) => details(text, i, all.length));
   return head ? [`${head}\n\n${parts[0]}`, ...parts.slice(1)] : parts;

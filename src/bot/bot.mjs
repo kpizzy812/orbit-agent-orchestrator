@@ -1358,30 +1358,29 @@ async function speakInto(chatId, threadId, text, replyTo) {
 
 // rawText: Markdown, or a list of ready messages (foldReply).
 // spokenText: what "Listen" reads when it is not the whole copied text.
-// A block meant for copying goes as a classic <pre> message of its own (copy-blocks.mjs).
+// A block meant for copying goes as a classic <pre> message of its own, under its label (copy-blocks.mjs).
 async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '', spokenText = '') {
   replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText, spokenText) : replyMarkup;
   const folded = Array.isArray(rawText);
   // Masked before cutting: a secret split between two messages would pass the check of each of them.
   const source = maskSecrets(folded ? rawText : [rawText.trim() || t('(empty reply)')]);
-  const chunks = [], copied = new Set();
-  for (const { copy, text } of source.flatMap(splitCopyBlocks)) {
+  const chunks = [];
+  for (const { copy, text, label } of source.flatMap(splitCopyBlocks)) {
     if (!copy) chunks.push(...(folded ? [text] : splitText(text, 12000)).map((part) => ({ text: part })));
-    // A shortened reply may carry the same block above the fold and inside it: it is sent once.
-    else if (!copied.has(text)) { copied.add(text); chunks.push(...cutByLines(text).map((part) => ({ text: part, copy: true }))); }
+    else chunks.push(...cutByLines(text).map((part, i) => ({ text: part, copy: true, label: i ? '' : label })));
   }
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
-    const { text: chunk, copy } = chunks[i];
+    const { text: chunk, copy, label } = chunks[i];
     const reply = i === 0 && replyToMsgId
       ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {};
     const markup = i === chunks.length - 1 && replyMarkup ? { reply_markup: replyMarkup } : {};
     if (copy) {
       let sent;
       try {
-        sent = await tgSend(chatId, threadId, `<pre>${escapeHtml(chunk)}</pre>`, { parse_mode: 'HTML', ...reply, ...markup });
+        sent = await tgSend(chatId, threadId, `${label ? `${formatMarkdownToHtml(label)}\n` : ''}<pre>${escapeHtml(chunk)}</pre>`, { parse_mode: 'HTML', ...reply, ...markup });
       } catch {
-        sent = await tgSend(chatId, threadId, chunk, { disable_web_page_preview: true, ...reply, ...markup });
+        sent = await tgSend(chatId, threadId, `${label ? `${label}\n\n` : ''}${chunk}`, { disable_web_page_preview: true, ...reply, ...markup });
       }
       if (sent?.message_id) sentIds.push(sent.message_id);
       continue;
@@ -4514,9 +4513,19 @@ async function runTaskBody(task) {
   // A thread id without a rollout on disk cannot be resumed: start a new thread instead of failing on every launch.
   if (convId && agent.id === 'codex' && !agent.claudeFramework &&
       codexRolloutExists(ENV.CODEX_HOME || path.join(HOME, '.codex'), convId) === false) {
-    console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'preflight' }));
-    prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
-    convId = null;
+    // A session started through Claude Code cannot be resumed by the Codex CLI. Its first message starts a new thread and
+    // says so; later messages to the old id go on in that thread.
+    const next = state.codexMoved?.[convId];
+    if (next && codexRolloutExists(ENV.CODEX_HOME || path.join(HOME, '.codex'), next)) convId = task.explicitConvId = next;
+    else {
+      console.log(JSON.stringify({ event: 'resume.stale', agent: agent.id, convId, where: 'preflight' }));
+      prompt = freshThreadPrompt(prompt, loadTranscript(convId, DATA_DIR).slice(-4));
+      if (hasClaudeSessionFile(convId)) {
+        task.movedToCodex = convId;
+        await tgSend(chatId, threadId, t('\u2139\ufe0f Codex now runs directly, so the session started through Claude Code cannot be continued. This task goes on in a new session that gets the last messages of the old one.')).catch(() => null);
+      }
+      convId = null;
+    }
   }
   // A session that was already continued elsewhere keeps going there, not from the old dialog once more.
   if (agent.id === 'claude' && convId && !task.reserve && !task.quotaContinuation && limitStore(state).entries[jobKey]?.status !== 'waiting') {
@@ -5073,6 +5082,7 @@ async function runTaskBody(task) {
     onThinking: (text) => liveTranscript.thinking(jobId, text),
     onInit(id) {
       jobObj.convId = id;
+      if (task.movedToCodex && id !== task.movedToCodex) (state.codexMoved ||= {})[task.movedToCodex] = id;
       liveTranscript.bind(jobId, id);
       if (showLive) logBrief(id);
       subLease?.bind(id);

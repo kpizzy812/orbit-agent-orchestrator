@@ -29,7 +29,7 @@ test('only old, unused entries with a proof that our tasks made them may leave /
   write(path.join(root, 'demo-run-Zz99Xx/src/main.ts'), 'the only copy');
   write(path.join(root, 'demo-run-Qq11Ww/node_modules/dep/index.js'), 'installed');
   write(path.join(root, 'note'), 'x');
-  const holder = spawn('sleep', ['60'], { cwd: path.join(root, 'open'), stdio: 'ignore' });
+  const holder = spawn('sleep', ['600'], { cwd: path.join(root, 'open'), stdio: 'ignore' });
   t.after(() => holder.kill('SIGKILL'));
   await new Promise((resolve) => holder.once('spawn', resolve));
   const names = await journalNames([path.join(dir, 'projects')], { root, cache: path.join(dir, 'names.json') });

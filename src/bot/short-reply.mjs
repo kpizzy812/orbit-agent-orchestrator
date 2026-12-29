@@ -4,6 +4,7 @@
 import { spawn } from 'node:child_process';
 import { data, t } from '../i18n.mjs';
 import { speechText } from '../miniapp/web/speech.js';
+import { longestProse, partMarkdown, splitCopyBlocks } from './copy-blocks.mjs';
 import { isAlert, readReply } from './proof-card.mjs';
 
 // report: the answer to a worker's report or to a timer; talk: the answer to the owner; spoken: what "Listen" reads,
@@ -135,24 +136,60 @@ export const shorterPrompt = (answer, limit) => t(`[The bot checks the length be
 
 {answer}`, { length: visibleLength(answer), limit, answer });
 
-// The check itself. ask(prompt) -> the same session says it again; it may fail or be absent (other frameworks).
-// -> { text, short, spoken, folded }: text is what is sent (a string or ready messages), short is what is read aloud.
-export async function shortenReply(answer, { limit, ask = null } = {}) {
-  const original = String(answer || '').trim();
+const proseOf = (text) => splitCopyBlocks(text).filter((part) => !part.copy).map((part) => part.text).join('\n\n');
+
+// One text over the limit -> { short, outcome }: said again by the session, or its first thought.
+async function saidShorter(original, limit, ask) {
   const plain = plainChat(original);
-  const done = (text, short, outcome) => ({ text, short, spoken: spokenPart(short), outcome });
-  if (visibleLength(plain) <= limit) return done(plain, plain, plain === original ? 'kept' : 'plain');
   let again = '';
   if (ask) {
-    try { again = plainChat(String(await ask(shorterPrompt(original, limit)) || '').replace(/^(?:MEMORY|CARD) \{.*\}$/gm, '')); }
+    // Blocks meant for copying are sent from the original: the session repeats them, and they are dropped here.
+    try { again = proseOf(plainChat(String(await ask(shorterPrompt(original, limit)) || '').replace(/^(?:MEMORY|CARD) \{.*\}$/gm, ''))); }
     catch (error) { console.error(JSON.stringify({ event: 'reply.shorten_failed', error: String(error?.message || error).slice(0, 120) })); }
   }
   // Anything but a real, shorter reply is treated as a failure: the original is the source then.
   if (again.length < 12 || again === '[QUIET]' || visibleLength(again) >= visibleLength(plain)) again = '';
-  const source = again || plain;
   const fits = again && visibleLength(again) <= limit;
-  const short = withFacts(original, fits ? again : firstThought(source, limit));
-  return done(withDetails(short, original), short, fits ? 'rewritten' : again ? 'rewritten-folded' : 'folded');
+  const short = withFacts(original, fits ? again : firstThought(again || plain, limit));
+  return { short, outcome: fits ? 'rewritten' : again ? 'rewritten-folded' : 'folded' };
+}
+
+// The check itself. ask(prompt) -> the same session says it again; it may fail or be absent (other frameworks).
+// -> { text, short, spoken, folded }: text is what is sent (a string or ready messages), short is what is read aloud.
+// Blocks meant for copying do not count and keep their places with their labels. The longest text around them is
+// shortened; whatever is cut goes into the one fold below it.
+export async function shortenReply(answer, { limit, ask = null } = {}) {
+  const original = String(answer || '').trim();
+  const plain = plainChat(original);
+  const done = (text, short, outcome) => ({ text, short, spoken: spokenPart(short), outcome });
+  const parts = splitCopyBlocks(original);
+  if (!parts.some((part) => part.copy)) {
+    if (visibleLength(plain) <= limit) return done(plain, plain, plain === original ? 'kept' : 'plain');
+    const { short, outcome } = await saidShorter(original, limit, ask);
+    return done(withDetails(short, original), short, outcome);
+  }
+  const size = (text) => visibleLength(plainChat(text));
+  const prose = parts.filter((part) => !part.copy).map((part) => part.text);
+  const total = prose.reduce((sum, text) => sum + size(text), 0);
+  if (total <= limit) {
+    const same = prose.every((text) => plainChat(text) === text);
+    return done(same ? original : parts.map((part) => (part.copy ? partMarkdown(part) : plainChat(part.text))), plainChat(prose.join('\n\n')), same ? 'kept' : 'plain');
+  }
+  const at = longestProse(parts, size), main = parts[at].text;
+  const half = Math.floor(limit / 2), rest = total - size(main), room = Math.max(limit - rest, half);
+  const cut = [], shown = [];
+  let outcome = 'folded';
+  for (const [i, part] of parts.entries()) {
+    if (part.copy) { shown.push(part); continue; }
+    const whole = plainChat(part.text.replace(/<\/?(?:details|summary)\b[^>]*>/gi, ''));
+    let short = whole;
+    if (i === at && size(main) > room) ({ short, outcome } = await saidShorter(part.text, room, ask));
+    else if (i !== at && rest > half) short = withFacts(part.text, firstThought(whole, Math.floor(half / (prose.length - 1))));
+    if (short !== whole) cut.push(part.text);
+    shown.push({ copy: false, text: short });
+  }
+  const text = shown.flatMap((part, i) => (i === at && cut.length ? withDetails(part.text, cut.join('\n\n')) : [partMarkdown(part)]));
+  return done(text, shown.filter((part) => !part.copy).map((part) => part.text).join('\n\n'), outcome);
 }
 
 // One headless run of the CLI that returns the final text. The caller builds the arguments of a forked resume.

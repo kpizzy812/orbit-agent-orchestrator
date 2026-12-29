@@ -1353,30 +1353,29 @@ async function speakInto(chatId, threadId, text, replyTo) {
 
 // rawText: Markdown, or a list of ready messages (foldReply).
 // spokenText: what "Listen" reads when it is not the whole copied text.
-// A block meant for copying goes as a classic <pre> message of its own (copy-blocks.mjs).
+// A block meant for copying goes as a classic <pre> message of its own, under its label (copy-blocks.mjs).
 async function sendFormatted(chatId, threadId, rawText, replyMarkup = undefined, replyToMsgId = null, copyText = '', spokenText = '') {
   replyMarkup = copyText ? copyStore.withCopy(replyMarkup, copyText, spokenText) : replyMarkup;
   const folded = Array.isArray(rawText);
   // Masked before cutting: a secret split between two messages would pass the check of each of them.
   const source = maskSecrets(folded ? rawText : [rawText.trim() || t('(empty reply)')]);
-  const chunks = [], copied = new Set();
-  for (const { copy, text } of source.flatMap(splitCopyBlocks)) {
+  const chunks = [];
+  for (const { copy, text, label } of source.flatMap(splitCopyBlocks)) {
     if (!copy) chunks.push(...(folded ? [text] : splitText(text, 12000)).map((part) => ({ text: part })));
-    // A shortened reply may carry the same block above the fold and inside it: it is sent once.
-    else if (!copied.has(text)) { copied.add(text); chunks.push(...cutByLines(text).map((part) => ({ text: part, copy: true }))); }
+    else chunks.push(...cutByLines(text).map((part, i) => ({ text: part, copy: true, label: i ? '' : label })));
   }
   const sentIds = [];
   for (let i = 0; i < chunks.length; i++) {
-    const { text: chunk, copy } = chunks[i];
+    const { text: chunk, copy, label } = chunks[i];
     const reply = i === 0 && replyToMsgId
       ? { reply_parameters: { message_id: replyToMsgId, allow_sending_without_reply: true } } : {};
     const markup = i === chunks.length - 1 && replyMarkup ? { reply_markup: replyMarkup } : {};
     if (copy) {
       let sent;
       try {
-        sent = await tgSend(chatId, threadId, `<pre>${escapeHtml(chunk)}</pre>`, { parse_mode: 'HTML', ...reply, ...markup });
+        sent = await tgSend(chatId, threadId, `${label ? `${formatMarkdownToHtml(label)}\n` : ''}<pre>${escapeHtml(chunk)}</pre>`, { parse_mode: 'HTML', ...reply, ...markup });
       } catch {
-        sent = await tgSend(chatId, threadId, chunk, { disable_web_page_preview: true, ...reply, ...markup });
+        sent = await tgSend(chatId, threadId, `${label ? `${label}\n\n` : ''}${chunk}`, { disable_web_page_preview: true, ...reply, ...markup });
       }
       if (sent?.message_id) sentIds.push(sent.message_id);
       continue;

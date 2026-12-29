@@ -1,6 +1,6 @@
 // Session journals of Claude Code (<config dir>/projects/<folder>/<session>.jsonl). A session silent for days is packed into
-// <config dir>/journal-archive/<folder>/ and unpacked to the same place right before it continues. Nothing is deleted: the CLI
-// itself drops journals after 30 days (cleanupPeriodDays), it does not look into the archive.
+// <config dir>/journal-archive/<folder>/ and unpacked to the same place right before it continues. The CLI itself drops journals
+// after 30 days (cleanupPeriodDays) and does not look into the archive; here they are kept for 90 days of silence.
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
@@ -21,6 +21,18 @@ const packer = () => {
   return zlib.createZstdCompress({ params: { [c.ZSTD_c_compressionLevel]: 6, [c.ZSTD_c_enableLongDistanceMatching]: 1, [c.ZSTD_c_windowLog]: 27 } });
 };
 const unpacker = (file) => (file.endsWith('.zst') ? zlib.createZstdDecompress() : zlib.createGunzip());
+
+/** Packed journals of sessions silent longer than `keepMs`: [{ file, id, bytes, newest }]. The archive keeps the session's last activity as its time. */
+export async function expiredJournals(configDir, { keepMs, now = Date.now() } = {}) {
+  const base = path.join(configDir, 'journal-archive'), rows = [];
+  if (!(keepMs > 0)) return rows;
+  for (const folder of await fsp.readdir(base).catch(() => [])) for (const name of await fsp.readdir(path.join(base, folder)).catch(() => [])) {
+    const id = /^(.+)\.jsonl\.(?:zst|gz)$/.exec(name)?.[1], file = path.join(base, folder, name);
+    const st = id && await fsp.lstat(file).catch(() => null);
+    if (st?.isFile() && now - st.mtimeMs > keepMs) rows.push({ file, id, bytes: st.blocks * 512, newest: st.mtimeMs });
+  }
+  return rows;
+}
 
 /** Where the packed journal of a session is, or null. */
 export function packedJournal(configDir, id, fsApi = fs) {

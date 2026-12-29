@@ -248,11 +248,13 @@ copies where nothing runs. Uncommitted work and running tasks are never touched.
   up to 256 KB in `tmp`, and any folder with a `.git` inside.
 - *`/tmp`*, once a day: entries untouched for 3 days that no process or container uses and that are provably ours. The proof is a
   session journal that names the entry and ran when it was made, or a name made by `mkdtemp` with a prefix found in the code of your projects.
-  Entries without proof stay.
+  Entries without proof stay, and so does code outside any git repository: it may be the only copy.
 - *Session journals* of Claude Code silent for 3 days are packed into `~/.claude/journal-archive`, checked, and unpacked by the bot right before
-  the session continues. They are never deleted. For a terminal: `node scripts/disk-clean.mjs --restore <session id>`, then `claude --resume`.
+  the session continues. They are deleted 90 days after the session fell silent (`ORBIT_JOURNAL_KEEP_DAYS`, 0 = never). For a terminal: `node scripts/disk-clean.mjs --restore <session id>`, then `claude --resume`.
 
-`node scripts/disk-clean.mjs [copies] [tmp] [journals]` prints the lists with sizes and changes nothing.
+`node scripts/disk-clean.mjs [copies] [tmp] [journals]` prints the lists with sizes and changes nothing. What the cleanup took away is listed by
+name in `disk-removed.jsonl` in the data folder. A copy that has to stay as it is for a while:
+`git worktree lock --reason "orbit-hold-until=2026-12-31T00:00:00+03:00 why" <folder>`.
 
 **Full disk.** The owner is told when the disk is 80 % full (`ORBIT_DISK_TARGET_PERCENT`, 0 = off) and again at every further 5 %.
 

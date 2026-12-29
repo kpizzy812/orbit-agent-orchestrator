@@ -9,13 +9,13 @@ import path from 'node:path';
 import { diskRoom, formatGb, heldByProcess, worktreeIdleMs, worktreeList, worktreesRoot } from '../src/agents/git-workspaces.mjs';
 import { folderSize, inspectWorktree, scratchBudget, scratchSize, tidyWorktree } from '../src/agents/worktree-gc.mjs';
 import { journalNames, projectPrefixes, removeStaleTmp, staleTmp } from '../src/agents/tmp-gc.mjs';
-import { oldJournals, packJournal, restoreJournal } from '../src/agents/journals.mjs';
+import { expiredJournals, oldJournals, packJournal, restoreJournal } from '../src/agents/journals.mjs';
 import { diskTarget } from '../src/agents/disk-watch.mjs';
 
 const args = process.argv.slice(2), what = [], claude = [], opt = {};
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--claude') claude.push(args[++i]);
-  else if (['--cache', '--projects', '--data', '--restore'].includes(args[i])) opt[args[i].slice(2)] = args[++i];
+  else if (['--cache', '--projects', '--data', '--restore', '--log', '--keep-days'].includes(args[i])) opt[args[i].slice(2)] = args[++i];
   else if (['--apply', '--brief'].includes(args[i])) opt[args[i].slice(2)] = true;
   else if (['copies', 'tmp', 'journals'].includes(args[i])) what.push(args[i]);
   else { console.error(`Unknown argument: ${args[i]}`); process.exit(2); }
@@ -27,6 +27,9 @@ const size = (bytes) => (bytes < 1024 ** 3 ? `${Math.round(bytes / 1024 ** 2)} M
 const days = (at) => `${((Date.now() - at) / 86400e3).toFixed(1)} d`;
 const sum = (rows) => rows.reduce((all, r) => all + r.bytes, 0);
 const say = (line) => { if (!opt.brief) console.log(line); };
+// Every removed entry by name, one JSON line each.
+const note = (what, row) => { if (opt.log) fs.appendFileSync(opt.log, `${JSON.stringify({ at: new Date().toISOString(), what, path: row.path || row.file, bytes: row.bytes })}\n`, { mode: 0o600 }); };
+const keepDays = Number(opt['keep-days'] ?? 90);
 const would = opt.apply ? 'removed' : 'would be removed';
 const pool = async (items, n, work) => { const left = [...items]; await Promise.all(Array.from({ length: n }, async () => { while (left.length) await work(left.shift()); })); };
 
@@ -78,11 +81,11 @@ if (run.includes('tmp')) {
   say('\n== /tmp: made by our tasks, untouched for 3 days, open in no process ==');
   for (const r of stale.slice(0, 25)) say(`${size(r.bytes).padStart(8)}  ${r.path}  ${days(r.newest)}  (${r.by})`);
   if (stale.length > 25) say(`          and ${stale.length - 25} more, ${size(sum(stale.slice(25)))}`);
-  for (const why of ['unknown', 'git', 'used', 'special']) {
+  for (const why of ['unknown', 'git', 'source', 'used', 'special']) {
     const rows = kept.filter((r) => r.why === why);
     if (rows.length) say(`stays, ${why}: ${rows.length}, ${size(sum(rows))}; largest: ${rows.slice(0, 5).map((r) => `${r.path} ${size(r.bytes)}`).join(', ')}`);
   }
-  const done = opt.apply ? await removeStaleTmp(stale) : { removed: stale.length, bytes: sum(stale) };
+  const done = opt.apply ? await removeStaleTmp(stale, { onRemoved: (row) => note('tmp', row) }) : { removed: stale.length, bytes: sum(stale) };
   console.log(`/tmp: ${size(done.bytes)} ${would}, ${done.removed} entries.`);
   total += done.bytes;
 }
@@ -91,12 +94,15 @@ if (run.includes('journals')) {
     const rows = await oldJournals(dir);
     let freed = 0, count = 0;
     if (opt.apply) for (const row of rows) {
-      try { const bytes = await packJournal(dir, row); freed += bytes; if (bytes) count++; } catch (err) { console.error(`Journal ${row.id}: ${err.message}`); }
+      try { const bytes = await packJournal(dir, row); freed += bytes; if (bytes) { count++; note('journal-packed', row); } } catch (err) { console.error(`Journal ${row.id}: ${err.message}`); }
     }
     say(`\n== Session journals silent for 3 days: packed, not deleted ==`);
     for (const r of rows.slice(0, 10)) say(`${size(r.bytes).padStart(8)}  ${r.folder.slice(-60)}/${r.id}  ${days(r.newest)}`);
     if (rows.length > 10) say(`          and ${rows.length - 10} more`);
     console.log(`Journals in ${dir}: ${opt.apply ? `${count} packed, ${size(freed)} freed` : `${rows.length} would be packed, ${size(sum(rows))} now`}.`);
+    const expired = await expiredJournals(dir, { keepMs: keepDays * 86400e3 });
+    if (opt.apply) for (const row of expired) { fs.rmSync(row.file, { force: true }); note('journal-expired', row); }
+    if (expired.length) console.log(`Packed journals silent for ${keepDays} days: ${expired.length}, ${size(sum(expired))} ${would}.`);
   }
 }
 const room = diskRoom();

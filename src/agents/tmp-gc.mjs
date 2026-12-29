@@ -11,6 +11,9 @@ const DAY = 24 * 3600e3, HOUR = 3600e3;
 const NAMES_KEEP_MS = 45 * DAY;
 // Sockets of the system and of tools that keep running, locks and pid files: never ours to remove.
 const SYSTEM = /^(?:\.(?:X|ICE|XIM|font|Test)|systemd-|snap|tmux-|ssh-|dbus-|docker|runc|containerd|claude-\d)|\.(?:sock|lock|pid)$/i;
+// Code with no git around it may be the only copy of somebody's work. Installed packages and build output are not such code.
+const CODE = /\.(?:[cm]?[jt]sx?|py|rs|go|php|rb|java|kt|swift|cc?|cpp|hpp|h|cs|gd|lua|sh|sql|vue|svelte)$/i;
+const MADE = new Set(['node_modules', 'venv', '.venv', 'site-packages', '__pycache__', '.cache', 'dist', 'build']);
 const TOOL_PREFIXES = ['playwright-artifacts-', 'playwright_chromiumdev_profile-', 'playwright_firefoxdev_profile-', 'puppeteer_dev_chrome_profile-'];
 const RANDOM_TAIL = /^(.{2,}?)([A-Za-z0-9_]{6,12})$/;
 
@@ -114,11 +117,11 @@ export async function namesInUse(root = '/tmp') {
 
 /** Size, newest change and whether a git repository is inside. Links are not followed. */
 async function measure(file, st) {
-  const sum = { bytes: st.nlink > 1 && !st.isDirectory() ? 0 : st.blocks * 512, newest: st.mtimeMs, git: false, special: st.isSocket() || st.isFIFO(), foreign: false };
+  const sum = { bytes: st.nlink > 1 && !st.isDirectory() ? 0 : st.blocks * 512, newest: st.mtimeMs, git: false, special: st.isSocket() || st.isFIFO(), foreign: false, code: !st.isDirectory() && CODE.test(file) };
   if (!st.isDirectory()) return sum;
-  const stack = [file];
+  const stack = [[file, false]];
   while (stack.length) {
-    const dir = stack.pop();
+    const [dir, made] = stack.pop();
     for (const e of await fsp.readdir(dir, { withFileTypes: true }).catch(() => { sum.foreign = true; return []; })) {
       const at = path.join(dir, e.name), s = await fsp.lstat(at).catch(() => null);
       if (!s) continue;
@@ -126,7 +129,8 @@ async function measure(file, st) {
       if (s['dev'] !== st['dev'] || s.uid !== st.uid) sum.foreign = true; // a mount or somebody else's files
       if (s.isSocket() || s.isFIFO()) sum.special = true;
       sum.newest = Math.max(sum.newest, s.mtimeMs);
-      if (s.isDirectory()) stack.push(at); else if (s.nlink === 1) sum.bytes += s.blocks * 512;
+      if (!made && s.isFile() && CODE.test(e.name)) sum.code = true;
+      if (s.isDirectory()) stack.push([at, made || MADE.has(e.name)]); else if (s.nlink === 1) sum.bytes += s.blocks * 512;
     }
   }
   return sum;
@@ -134,7 +138,8 @@ async function measure(file, st) {
 
 /**
  * Entries of `root` older than `olderMs`, by what is known about them: stale (ours, unused: may go) and the ones that stay with
- * the reason: unknown (no proof), used (a process has it), git (a repository a session worked in: may hold commits), special.
+ * the reason: unknown (no proof), used (a process has it), git (a repository a session worked in: may hold commits),
+ * source (code outside any repository: may be the only copy), special.
  */
 export async function staleTmp({ root = '/tmp', names = {}, prefixes = new Set(), olderMs = 3 * DAY, now = Date.now(), uid = process.getuid?.(), used = null } = {}) {
   const out = { stale: [], kept: [] };
@@ -149,7 +154,7 @@ export async function staleTmp({ root = '/tmp', names = {}, prefixes = new Set()
     const made = RANDOM_TAIL.exec(name), bySuffix = [...(made ? prefixes : [])].some((p) => name.startsWith(p) && /^[A-Za-z0-9_]{6,12}$/.test(name.slice(p.length)));
     const born = st.birthtimeMs || st.mtimeMs;
     const bySession = Object.hasOwn(names, name) && names[name].some(([from, to]) => born >= from - HOUR && born <= to + HOUR);
-    const why = used.has(name) ? 'used' : m.special || m.foreign ? 'special' : !bySuffix && !bySession ? 'unknown' : m.git && !bySuffix ? 'git' : null;
+    const why = used.has(name) ? 'used' : m.special || m.foreign ? 'special' : !bySuffix && !bySession ? 'unknown' : m.git ? (bySuffix ? null : 'git') : m.code ? 'source' : null;
     if (why) out.kept.push({ ...row, why }); else out.stale.push({ ...row, by: bySuffix ? 'prefix' : 'session' });
   }
   for (const list of Object.values(out)) list.sort((a, b) => b.bytes - a.bytes);
@@ -157,7 +162,7 @@ export async function staleTmp({ root = '/tmp', names = {}, prefixes = new Set()
 }
 
 /** Removes what staleTmp listed. Use and age are looked at once more: the listing may be minutes old. */
-export async function removeStaleTmp(stale, { root = '/tmp', olderMs = 3 * DAY, now = Date.now() } = {}) {
+export async function removeStaleTmp(stale, { root = '/tmp', olderMs = 3 * DAY, now = Date.now(), onRemoved = () => {} } = {}) {
   let removed = 0, bytes = 0;
   for (let i = 0; i < stale.length; i += 200) {
     const used = await namesInUse(root);
@@ -165,7 +170,7 @@ export async function removeStaleTmp(stale, { root = '/tmp', olderMs = 3 * DAY, 
     for (const row of stale.slice(i, i + 200)) {
       const name = path.basename(row.path), st = await fsp.lstat(row.path).catch(() => null);
       if (!st || path.dirname(row.path) !== root || used.has(name) || now - (await measure(row.path, st)).newest < olderMs) continue;
-      try { await fsp.rm(row.path, { recursive: true, force: true }); removed++; bytes += row.bytes; }
+      try { await fsp.rm(row.path, { recursive: true, force: true }); removed++; bytes += row.bytes; onRemoved(row); }
       catch (err) { console.error('Old temporary files:', err.message); }
     }
   }

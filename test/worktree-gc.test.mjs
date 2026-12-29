@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 process.env.ORBIT_LANG = 'en';
 process.env.ORBIT_DISK_MIN_FREE_GB = '0';
 const { createTopicWorktree, diskRoom, selectBranch, worktreeList } = await import('../src/agents/git-workspaces.mjs');
-const { expireArchives, inspectWorktree, noteReleased, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, scratchNotice, sweepWorktrees, tidyWorktree, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
+const { expireArchives, inspectWorktree, noteReleased, heldUntil, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, scratchNotice, sweepWorktrees, tidyWorktree, worktreeBrief } = await import('../src/agents/worktree-gc.mjs');
 const { createAutonomy } = await import('../src/orchestra/autonomy.mjs');
 const { readyBranch, releasedBranch } = await import('../src/orchestra/result-critic.mjs');
 const { evaluate } = await import('../scripts/worktree-guard.mjs');
@@ -413,4 +413,17 @@ test('a task over its scratch budget is told once, again at twice the size', () 
   assert.deepEqual([1, 2.5, 3, 4.9, 5.1, 1, 2.5].map(say), [false, true, false, false, true, false, true]);
   assert.equal(scratchNotice(null, 2 * GB, {}), null);
   assert.equal(scratchNotice(9 * GB, 0, {}), null);
+});
+
+test('a locked copy is neither removed nor tidied until its time', async (t) => {
+  const { repo } = setup(t, 'node_modules/\ntmp/\n');
+  const dir = await createTopicWorktree(repo, null, 'demo');
+  await prepareWorktree(repo, dir);
+  write(path.join(dir, 'tmp/frames/1.png'), 'raw');
+  git(repo, 'worktree', 'lock', '--reason', `orbit-hold-until=${new Date(Date.now() + 3600e3).toISOString()} evening build`, dir);
+  assert.equal((await reclaimWorktree(repo, dir)).state, 'held');
+  assert.deepEqual((await tidyWorktree(dir)).names, []);
+  assert.ok(fs.existsSync(path.join(dir, 'tmp/frames/1.png')));
+  assert.equal(heldUntil(dir, Date.now() + 7200e3), null); // the time passed: the lock is dropped
+  assert.equal((await reclaimWorktree(repo, dir)).removed, true);
 });

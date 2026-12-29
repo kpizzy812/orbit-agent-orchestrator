@@ -2884,11 +2884,13 @@ function relieveDisk() {
 }
 
 // A copy that has to stay loses what can be made again: scratch, frames, build output, node_modules. Code and everything git sees stay.
+const DISK_REMOVED = path.join(DATA_DIR, 'disk-removed.jsonl'); // what the regular cleanup took away, by name
 const tidiedAt = new Map(); // counting a large copy takes many disk reads: the sweep looks at each once in six hours
 async function tidyKept(dir, kept) {
   if (DISK_CLEAN === 'off') return;
   tidiedAt.set(dir, Date.now());
   const dry = DISK_CLEAN === 'list', { bytes, names } = await tidyWorktree(dir, { dry, kept });
+  if (!dry && names.length) fs.appendFileSync(DISK_REMOVED, `${JSON.stringify({ at: new Date().toISOString(), what: 'copy', path: dir, names, bytes })}\n`, { mode: 0o600 });
   if (bytes > 1024 ** 2) console.log(`${dry ? 'Would tidy' : 'Tidied'} worktree: ${dir}: ${formatGb(bytes)}: ${names.slice(0, 8).join(', ')}`);
 }
 
@@ -2923,7 +2925,7 @@ function cleanShared() {
   if (cleaning || DISK_CLEAN === 'off' || clientMode() || drainingForRestart || Date.now() - (state.diskCleanAt || 0) < CLEAN_AGAIN_MS) return;
   cleaning = true;
   const args = ['-n', '19', process.execPath, path.join(BOT_DIR, 'scripts', 'disk-clean.mjs'), 'tmp', 'journals', '--brief', ...(DISK_CLEAN === 'on' ? ['--apply'] : []),
-    '--cache', path.join(DATA_DIR, 'tmp-names.json'), '--projects', PROJECTS_DIR, ...claudeDirs().flatMap((dir) => ['--claude', dir])];
+    '--cache', path.join(DATA_DIR, 'tmp-names.json'), '--log', DISK_REMOVED, '--keep-days', String(positive(ENV.ORBIT_JOURNAL_KEEP_DAYS, 90)), '--projects', PROJECTS_DIR, ...claudeDirs().flatMap((dir) => ['--claude', dir])];
   execFile('nice', args, { timeout: 2 * 3600e3, maxBuffer: 16 * 1024 * 1024 }, (err, out) => {
     cleaning = false;
     if (err) console.error('Disk cleanup:', err.message.slice(0, 500));

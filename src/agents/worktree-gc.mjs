@@ -46,6 +46,22 @@ function adminDir(dir) {
 const scratchOf = (dir) => { const admin = adminDir(dir); return (admin && readJson(path.join(admin, 'orbit.json'))?.tmp) || null; };
 const readJson = (file) => { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; } };
 
+// ---------- a copy somebody asked to keep ----------
+
+/**
+ * `git worktree lock --reason "orbit-hold-until=<ISO time> why"` keeps a copy as it is: neither removed nor tidied. The lock is
+ * git's own, so `git worktree remove` refuses too. Past its time it is dropped; a lock made without this mark stays for good.
+ */
+export function heldUntil(dir, now = Date.now()) {
+  const admin = adminDir(dir);
+  if (!admin) return null;
+  let reason;
+  try { reason = fs.readFileSync(path.join(admin, 'locked'), 'utf8'); } catch { return null; }
+  const until = Date.parse(/orbit-hold-until=(\S+)/.exec(reason)?.[1] || '');
+  if (Number.isFinite(until) && until <= now) { fs.rmSync(path.join(admin, 'locked'), { force: true }); return null; }
+  return reason.trim() || 'locked';
+}
+
 // ---------- is it safe to remove ----------
 
 const COMPARE_FILES = 2000, COMPARE_BYTES = 64 * 1024 * 1024;
@@ -79,6 +95,8 @@ export async function inspectWorktree(base, dir) {
     if (usedByProcess(dir)) return { state: 'busy', reason: t('the directory is in use by a process') };
     const admin = adminDir(dir);
     if (!admin) return { state: 'error', reason: t('the worktree is no longer registered') };
+    const hold = heldUntil(dir);
+    if (hold) return { state: 'held', reason: t('the copy is locked: {reason}', { reason: hold }) };
     if (['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((f) => fs.existsSync(path.join(admin, f)))) {
       return { state: 'dirty', reason: t('an unfinished merge or rebase') };
     }
@@ -306,7 +324,7 @@ export async function disposable(dir, { deps = true, olderMs = 0, now = Date.now
 export function tidyWorktree(dir, { kept = () => false, dry = false, ...options } = {}) {
   return locked(dir, async () => {
     const done = { bytes: 0, names: [] };
-    if (kept() || await heldByProcess(dir)) return done;
+    if (kept() || heldUntil(dir) || await heldByProcess(dir)) return done;
     try {
       const rows = await disposable(dir, options), touched = lstat(dir);
       if (dry) return { bytes: rows.reduce((sum, r) => sum + r.bytes, 0), names: rows.map((r) => r.rel) };

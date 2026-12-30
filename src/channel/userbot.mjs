@@ -59,7 +59,8 @@ export function createUserbot({ env = process.env, home = homedir(), launch = sp
       const childEnv = { ...process.env, ...env, ...fileEnv, ...extraEnv };
       delete childEnv.TG_PUBLISH_CHATS;                       // posting is allowed per call, never inherited
       if (extraEnv?.TG_PUBLISH_CHATS) childEnv.TG_PUBLISH_CHATS = extraEnv.TG_PUBLISH_CHATS;
-      let child, buf = '', done = false;
+      let child, done = false;
+      const chunks = [];
       const finish = (error, value) => {
         if (done) return;
         done = true; clearTimeout(timer);
@@ -71,10 +72,12 @@ export function createUserbot({ env = process.env, home = homedir(), launch = sp
       catch (e) { return finish(e); }
       child.once('error', finish);
       child.stdout.on('data', (d) => {
-        buf += d;
-        const nl = buf.indexOf('\n');
+        // A media response can span thousands of chunks. Scan each chunk once.
+        const chunk = Buffer.from(d);
+        const nl = chunk.indexOf(10);
+        chunks.push(nl < 0 ? chunk : chunk.subarray(0, nl));
         if (nl < 0) return;
-        try { finish(null, unwrap(JSON.parse(buf.slice(0, nl)), tool)); } catch (e) { finish(e); }
+        try { finish(null, unwrap(JSON.parse(Buffer.concat(chunks).toString()), tool)); } catch (e) { finish(e); }
       });
       child.once('close', () => finish(new Error(`${tool}: the userbot exited without an answer`)));
       child.stdin.on('error', () => {});

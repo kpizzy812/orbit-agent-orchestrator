@@ -1,6 +1,7 @@
 // Channel assistant ("📣 Channel"): collects fresh posts from source channels chosen by the owner, shows each candidate
 // as a card, rewrites the chosen ones in the owner's voice and publishes ONLY after an explicit button press.
 // Nothing here posts on its own. Telegram access (sending, the userbot, the model) is injected, so the whole flow is testable.
+import { mediaPost, messageMedia, prepareMedia, previewFiles, remoteMedia, userbotFiles } from './media.mjs';
 import { coverFormat } from '../bot/telegram-post.mjs';
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
@@ -71,7 +72,7 @@ const hasAny = (text, words) => { const low = text.toLowerCase(); return words.s
 export function createChannel({
   dir, owner, tg, send, fetchImpl, userbot, run, now = Date.now, log = () => {}, createTopic = null, orchestraChat = () => null,
   chunkGapMs = 30_000, spacingMs = 800, sendRich = null, postChannel = '', publishRich = null, runScore = null, alertGapMs = 180_000,
-  batchMs = BATCH_IDLE_MS, downloadPhoto = null, feedLink = () => null, findRun = null, draw = null, finishCover = undefined, tz = 'UTC',
+  batchMs = BATCH_IDLE_MS, downloadPhoto = null, downloadMedia = downloadPhoto, feedLink = () => null, findRun = null, draw = null, finishCover = undefined, tz = 'UTC',
 }) {
   const store = createChannelStore(dir, { now });
   const S = store.state;
@@ -250,6 +251,10 @@ export function createChannel({
       date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), hasPhoto: Boolean(item.photo), hasVideo: Boolean(item.video),
       ...(item.photo_msg ? { photoMsgId: item.photo_msg } : {}), status: 'queued', at: now(), updatedAt: now(),
     };
+    if (item.media_items?.length) {
+      const src = S.sources[item.key];
+      S.candidates[id].originalMedia = remoteMedia(item.media_items, { id: String(src?.id || 0), hash: src?.hash || '', username: src?.username || '', msg: item.id });
+    }
     S.candidates[id].url = publicUrl(S.candidates[id]);
     S.candidates[id].score = score(S.candidates[id], baseline);
     stats.queued++;
@@ -764,15 +769,19 @@ export function createChannel({
   function renderDraft(c) { return compose(c.draft.body); }
   function draftKeyboard(c) {
     const len = visibleLength(compose(c.draft.body));
-    const pictures = [];
-    if (coversOn()) pictures.push(btn(t('🎨 Custom cover'), `ch:cv:${c.id}`));
-    if (c.cover || c.sourcePhoto) pictures.push(btn(t('🗑 Remove picture'), `ch:cvx:${c.id}`));
+    const pictures = [btn(t('🔁 Replace'), `ch:replace:${c.id}`)];
+    if (c.cover || c.sourcePhoto || c.media?.length) pictures.push(btn(t('🗑 Remove media'), `ch:cvx:${c.id}`));
+    const originals = [];
+    if (coversOn()) originals.push(btn(t('🎨 Custom cover'), `ch:cv:${c.id}`));
+    if (c.originalMedia?.length || c.hasPhoto) originals.push(btn(t('↩️ Restore originals'), `ch:srcpic:${c.id}`));
+    const remove = c.media?.length > 1 ? c.media.map((_, i) => btn(`🗑 ${i + 1}`, `ch:rmfile:${c.id}:${i}`)) : [];
+    const rows = [];
+    for (let i = 0; i < remove.length; i += 5) rows.push(remove.slice(i, i + 5));
     return { inline_keyboard: [
       [btn(t('📝 Draft {n} · {len} characters', { n: c.draft.n, len }), `ch:nop:${c.id}`)],
       [btn(c.publishUncertain ? t('⚠️ Publish anyway') : t('✅ Publish'), `ch:pub:${c.id}`)],
       [btn(t('🔁 Another variant'), `ch:alt:${c.id}`), btn(t('✏️ Edit (text)'), `ch:ed:${c.id}`)],
-      ...(pictures.length ? [pictures] : []),
-      ...(c.hasPhoto && !c.sourcePhoto ? [[btn(t('📷 Picture from post'), `ch:srcpic:${c.id}`)]] : []),
+      pictures, ...(originals.length ? [originals] : []), ...rows,
       [btn(t('🕒 In 2 h'), `ch:sch:${c.id}:2`), btn(t('🕒 In 6 h'), `ch:sch:${c.id}:6`), btn(t('Cancel'), `ch:cx:${c.id}`)],
     ] };
   }
@@ -788,14 +797,14 @@ export function createChannel({
     } catch { return ''; }
   }
 
-  // Forwarded photos come from the Bot API. Feed photos come from the userbot. Both are cached for publishing.
+  // Compatibility with old single-photo candidates and older userbot servers.
   async function sourcePicture(c) {
     const cached = readPicture(coverFile(c));
     if (cached) return cached;
     try {
       let bytes;
       if (c.photoFileId) {
-        bytes = await downloadPhoto?.(c.photoFileId);
+        bytes = await downloadMedia?.(c.photoFileId);
       } else {
         const src = S.sources[c.key];
         const media = c.mediaRef || (src && { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.photoMsgId || c.msgId });
@@ -818,6 +827,8 @@ export function createChannel({
     delete c.cover;
     delete c.sourcePhoto;
     delete c.previewHash;
+    delete c.media;
+    if (S.pending?.cid === c.id) S.pending = null;
   };
   try {
     const waiting = new Set();
@@ -831,7 +842,8 @@ export function createChannel({
   } catch { /* no covers yet */ }
 
   // A file can be replaced during a restart, or the footer edited after preview.
-  const previewHash = (payload) => createHash('sha256').update(payload.rich_message.html).update(payload.cover || '').digest('hex');
+  const previewHash = (payload) => createHash('sha256').update(payload.rich_message.html)
+    .update(payload.cover || '').update(!payload.cover && payload.rich_message.media ? JSON.stringify(payload.rich_message.media) : '').digest('hex');
   function richPost(c, cover) {
     const html = renderDraft(c);
     if (!cover) return { rich_message: { html } };
@@ -847,30 +859,54 @@ export function createChannel({
     if (!sendRich) throw new Error(t('Rich messages are not available here.'));
     const old = c.draftMsg;
     const to = old ? { chatId: old.chatId, threadId: old.threadId } : (where_ || where());
-    const wantsSource = !choice.cover && c.hasPhoto && choice.sourcePhoto !== false;
+    const selected = choice.cover ? [] : choice.media ?? c.originalMedia ?? [];
+    const { ready, uploads, missing } = await prepareMedia(selected, userbot);
+    const wantsSource = !choice.cover && !selected.length && !c.originalMedia?.length && c.hasPhoto && choice.sourcePhoto !== false;
     const cover = choice.cover ? readPicture(drawnFile(c)) : wantsSource ? await sourcePicture(c) : '';
-    if (c.cover && wantsSource && !cover) {
-      await post(escapeHtml(t('Could not download the photo. The custom cover is still selected.')), null, to);
-      return;
-    }
     if (choice.cover && !cover) throw new Error(t('The cover file is gone: draw it again or remove it'));
     const sourcePhoto = Boolean(wantsSource && cover);
-    const payload = richPost(c, cover);
-    const msg = await sendRich({
+    if (choice !== c && (missing.length || (wantsSource && !cover))) {
+      await post(escapeHtml(t('Could not load the selection. The previous draft is still active.')), null, to);
+      return;
+    }
+    let payload = ready.length ? mediaPost(renderDraft(c), ready, uploads) : richPost(c, cover);
+    const sendPreview = () => sendRich({
       chat_id: to.chatId, ...(to.threadId > 1 ? { message_thread_id: to.threadId } : {}),
-      ...payload, reply_markup: draftKeyboard({ ...c, cover: choice.cover, sourcePhoto }),
+      ...payload, reply_markup: draftKeyboard({ ...c, cover: choice.cover, sourcePhoto, media: ready }),
     });
+    let msg, confirmed;
+    try {
+      msg = await sendPreview();
+      confirmed = previewFiles(ready, msg);
+    } catch (error) {
+      // Only a definitive rejection can be retried. A timeout may already have delivered the post.
+      if (!ready.length || !/file.*(invalid|too (big|large))|wrong file|media_invalid|video_content_type_invalid|entity too large|request too large|failed to get http url content/i.test(error.message)) throw error;
+    }
+    if (!confirmed) {
+      // Never activate buttons for a different set of blocks than Telegram returned.
+      if (msg) await removeMessage({ chatId: to.chatId, messageId: msg.message_id });
+      if (choice !== c) return post(escapeHtml(t('Could not load the selection. The previous draft is still active.')), null, to);
+      missing.splice(0, missing.length, ...selected.map((_, i) => i + 1));
+      ready.length = 0;
+      payload = richPost(c, '');
+      msg = await sendPreview();
+    }
     if (choice.cover) c.cover = true;
     else delete c.cover;
     c.sourcePhoto = sourcePhoto;
-    c.previewHash = previewHash(payload);
+    c.media = confirmed || [];
+    if (selected === c.originalMedia && !missing.length) c.originalMedia = c.media;
+    c.previewHash = previewHash(c.media.length ? mediaPost(renderDraft(c), c.media) : payload);
+    if (S.pending?.kind === 'media' && S.pending.cid === c.id) S.pending = null;
     c.draftMsg = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id };
     c.updatedAt = now();
     store.save();
     await removeMessage(old);
     const notes = [];
     if (wantsSource && !cover) notes.push(t('Could not download the photo. The draft has no picture.'));
-    if (c.hasVideo) notes.push(t('The source contains video. Video is not included.'));
+    if (missing.length) notes.push(t('Missing media (too large or unavailable): {items}. Only the preview will be published.', { items: missing.join(', ') }));
+    if (c.hasVideo && !c.originalMedia?.length) notes.push(t('The source contains video. Video is not included.'));
+    if (c.media.some((file) => !file.ref && file.size > 20 * 1024 * 1024)) notes.push(t('Large files require userbot access to this preview for scheduling.'));
     if (notes.length) await post(`⚠️ ${escapeHtml(notes.join(' '))}`, null, to).catch(() => {});
   }
 
@@ -979,7 +1015,7 @@ export function createChannel({
     const sourcePhoto = !c.cover && (c.sourcePhoto || legacyPhoto);
     const cover = c.cover ? readPicture(drawnFile(c)) : sourcePhoto ? readPicture(coverFile(c)) : '';
     if (c.cover && !cover) return ack(t('The cover file is gone: draw it again or remove it'));
-    const payload = richPost(c, cover);
+    const payload = c.media?.length ? mediaPost(renderDraft(c), c.media) : richPost(c, cover);
     if ((legacyPhoto && coversOn()) || (sourcePhoto && !cover) || (c.previewHash && previewHash(payload) !== c.previewHash)) {
       return selectPicture(c, c, () => ack(t('The preview changed. Check the refreshed draft and publish again.')));
     }
@@ -996,17 +1032,31 @@ export function createChannel({
       const viaBot = !hours && sendRich && botMayPost(target);
       let res;
       if (viaBot) {
+        if (c.media?.some((file) => !file.fileId)) {
+          const { uploads, missing } = await prepareMedia(c.media, userbot);
+          if (missing.length) throw new Error(t('Could not read all the media. Check the draft.'));
+          payload.uploads = uploads;
+        }
         const sent = await (publishRich ? (body) => publishRich(c.id, body) : sendRich)({
           chat_id: target.id ? `-100${target.id}` : `@${target.username}`,
           ...payload,
         });
+        if (c.media?.length && !previewFiles(c.media, sent)) {
+          await post(escapeHtml(t('Telegram did not confirm all media. Check the post.')), null, c.draftMsg || where()).catch(() => {});
+        }
         res = { id: sent.message_id, url: target.username ? `https://t.me/${target.username}/${sent.message_id}` : `https://t.me/c/${target.id}/${sent.message_id}` };
       } else {
+        const files = await userbotFiles(c.media || [], c.draftMsg, userbot, downloadMedia);
+        // An older server must refuse this request before posting, even if it ignores unknown arguments.
+        const content = files.length ? { media_items: files, rich_html: payload.rich_message.html } : { html: payload.rich_message.html };
         res = await userbot.call('tg_publish', {
-          ...(cover ? { cover } : {}),
-          chat: target.username || String(target.id), hash: target.hash || undefined, html: payload.rich_message.html,
+          ...content, ...(cover ? { cover } : {}),
+          chat: target.username || String(target.id), hash: target.hash || undefined,
           ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
         }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
+        if (files.length && res.media_count !== files.length) {
+          await post(escapeHtml(t('Telegram did not confirm all media. Check the post.')), null, c.draftMsg || where()).catch(() => {});
+        }
         // Older servers may ignore the attachment or omit the confirmation flag.
         if (cover && res.cover !== true) {
           const warning = res.cover === false ? t('The post went out without the cover: the userbot server did not take it.')
@@ -1207,6 +1257,11 @@ export function createChannel({
         return post(escapeHtml(t('This draft is no longer stored: nothing was published. The buttons are removed.')), null, here).catch(() => {});
       }
       if (!c) return ack(t('This card is outdated'));
+      if (cq.message.rich_message && c.draftMsg && (cq.message.message_id !== c.draftMsg.messageId ||
+          here.chatId !== c.draftMsg.chatId)) return ack(t('This draft is no longer active'));
+      if (intake.pieces.some((piece) => piece.type === 'media' && piece.cid === c.id)) {
+        return ack(t('Already working on it'));
+      }
       switch (act) {
         case 'tr':
           if (!['carded', 'queued', 'strong', 'mid', 'digested', 'noise'].includes(c.status)) return ack(t('Already handled'));
@@ -1222,11 +1277,13 @@ export function createChannel({
           return runDraft(c, { instruction: c.retry.instruction }, ack, c.draftMsg || here);
         case 'sk':
           if (['published', 'scheduled', 'publishing'].includes(c.status)) return ack(t('Already handled'));
+          if (busy.has(c.id)) return ack(t('Already working on it'));
+          dropCover(c);
           c.status = 'skipped'; c.updatedAt = now(); learn(c, 'skip'); store.save(); await ack(t('Skipped'));
           return refresh(c, escapeHtml(t('⏭ Skipped'))).catch(() => {});
         case 'skg': {
           const open = members(arg).filter((x) => x.status === 'carded');
-          for (const x of open) { x.status = 'skipped'; x.updatedAt = now(); learn(x, 'skip'); }
+          for (const x of open) { dropCover(x); x.status = 'skipped'; x.updatedAt = now(); learn(x, 'skip'); }
           store.save(); await ack(t('Skipped'));
           return open[0] && refresh(open[0]).catch(() => {});
         }
@@ -1239,10 +1296,21 @@ export function createChannel({
         case 'cv':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           return makeCover(c, ack);
+        case 'replace':
+          if (c.status !== 'draft' || busy.has(c.id)) return ack(t('This draft is no longer active'));
+          S.pending = { kind: 'media', cid: c.id, ...(c.draftMsg || here), at: now() };
+          store.save();
+          await ack();
+          return post(escapeHtml(t('Send a photo, video, GIF or album to replace the media.')), null, c.draftMsg || here);
+        case 'rmfile': {
+          const index = Number(parts[3]);
+          if (c.status !== 'draft' || !c.media?.[index]) return ack(t('This draft is no longer active'));
+          return selectPicture(c, { media: c.media.filter((_, i) => i !== index), sourcePhoto: false }, ack);
+        }
         case 'cvx':
         case 'srcpic':
-          if (c.status !== 'draft' || (act === 'srcpic' && !c.hasPhoto)) return ack(t('This draft is no longer active'));
-          return selectPicture(c, { sourcePhoto: act === 'srcpic' }, ack);
+          if (c.status !== 'draft' || (act === 'srcpic' && !c.hasPhoto && !c.originalMedia?.length)) return ack(t('This draft is no longer active'));
+          return selectPicture(c, { sourcePhoto: act === 'srcpic', media: act === 'srcpic' ? c.originalMedia : [] }, ack);
         case 'ed':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           S.pending = { kind: 'edit', cid: c.id, ...(c.draftMsg || here), at: now() }; store.save(); await ack();
@@ -1250,8 +1318,7 @@ export function createChannel({
         case 'cx':
           if (busy.has(c.id)) return ack(t('Already working on it'));
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
-          c.status = 'skipped'; c.updatedAt = now(); unlearn(c); store.save(); await ack(t('Cancelled'));
-          dropCover(c);
+          c.status = 'skipped'; c.updatedAt = now(); unlearn(c); dropCover(c); store.save(); await ack(t('Cancelled'));
           return c.draftMsg && post(escapeHtml(t('✖️ Cancelled')), null, c.draftMsg).then(() => clearButtons(c.draftMsg)).catch(() => {});
         case 'pub': return publish(c, 0, ack);
         case 'sch': return publish(c, Math.min(48, Math.max(1, Number(parts[3]) || 2)), ack);
@@ -1304,6 +1371,10 @@ export function createChannel({
   const ownEntities = (m) => m.entities || m.caption_entities || [];
 
   async function collect(piece, at) {
+    const first = intake.pieces[0];
+    if (first && (first.type === 'media' || piece.type === 'media') &&
+        (first.type !== piece.type || first.cid !== piece.cid || first.previewId !== piece.previewId ||
+         !piece.msg.media_group_id || first.msg.media_group_id !== piece.msg.media_group_id)) await flushIntake();
     intake.at = at;
     intake.pieces.push(piece);
     clearTimeout(intake.timer);
@@ -1365,10 +1436,11 @@ export function createChannel({
       if (old.status === 'drafting' || busy.has(old.id)) return post(escapeHtml(t('Already working on it')), null, at);
       await post(escapeHtml(t('♻️ This post was already a candidate, using it again.')), null, at);
       await discardBroken(old);
-      if (m.coverFileId) {
-        if (!old.hasPhoto && !old.cover) delete old.sourcePhoto;
-        old.photoFileId = m.coverFileId;
-        old.hasMedia = old.hasPhoto = true;
+      if (m.originalMedia?.length && !old.originalMedia?.length) {
+        old.originalMedia = m.originalMedia;
+        if (!old.hasMedia && !old.cover) delete old.media;
+        old.hasMedia = true;
+        old.hasPhoto = m.hasPhoto;
       }
       if (m.hasVideo) old.hasVideo = true;
       if (old.draft && old.status === 'draft') {
@@ -1381,11 +1453,11 @@ export function createChannel({
     const id = store.newId();
     const c = S.candidates[id] = {
       id, key: `own:${id}`, manual: true, kind: m.kind, srcTitle: m.title || t('Owner'), url: m.url || '', ref: m.ref || m.url || '', msgId: 0, text: text.slice(0, 6000),
-      links: m.links || [], date: m.date || '', views: 0, hasMedia: Boolean(m.hasPhoto || m.hasVideo), hasPhoto: Boolean(m.hasPhoto), hasVideo: Boolean(m.hasVideo), ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
+      links: m.links || [], date: m.date || '', views: 0, hasMedia: Boolean(m.originalMedia?.length || m.hasPhoto || m.hasVideo), hasPhoto: Boolean(m.hasPhoto), hasVideo: Boolean(m.hasVideo), ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
       ...(m.note ? { note: m.note } : {}), status: 'carded', at: now(), updatedAt: now(),
     };
     S.seen.push({ at: now(), fp, ref: c.ref });
-    if (m.coverFileId) c.photoFileId = m.coverFileId;
+    if (m.originalMedia?.length) c.originalMedia = m.originalMedia;
     store.save();
     await post(escapeHtml(t('✍️ Got it: {title}. Writing the draft…', { title: clip(c.srcTitle, 60) })), null, at).catch(() => {});
     return runDraft(c, {}, async () => {}, at);
@@ -1404,6 +1476,11 @@ export function createChannel({
     } else if (!userbot?.configured) {
       return failure(at, ref, t('this is a post of a private channel and the userbot is not connected, so I cannot read it'), FORWARD_HINT());
     }
+    if (got && userbot?.configured) {
+      const peer = { username: link.username, msg: link.msg };
+      const details = await userbot.call('tg_post', { chat: { username: link.username }, msg: link.msg }).catch(() => null);
+      if (details?.media_items?.length) got.originalMedia = remoteMedia(details.media_items, peer);
+    }
     if (!got) {
       try {
         const chat = link.kind === 'public' ? { username: link.username } : { id: link.chat, hash: S.sources[String(link.chat)]?.hash || S.ownChannels.find((o) => o.id === link.chat)?.hash || '' };
@@ -1414,6 +1491,7 @@ export function createChannel({
         got = {
           text: r.text, links: r.links || [], title: r.chat_title || publicUser || '', date: r.date || '', hasPhoto: Boolean(r.photo), hasVideo: Boolean(r.video),
           url: publicUser ? `https://t.me/${publicUser}/${link.msg}` : '',
+          originalMedia: remoteMedia(r.media_items, { ...chat, msg: link.msg }),
           mediaRef: r.photo ? { id: String(chat.id || r.chat_id || 0), hash: chat.hash || '', username: publicUser || '', msg: r.photo_msg || link.msg } : null,
         };
       } catch (error) {
@@ -1436,6 +1514,22 @@ export function createChannel({
 
   async function handleIntake(pieces, at) {
     const byId = (a, b) => (a.message_id || 0) - (b.message_id || 0);
+    const replacements = pieces.filter((p) => p.type === 'media');
+    if (replacements.length) {
+      const { cid, previewId } = replacements[0];
+      if (S.pending?.kind === 'media' && S.pending.cid === cid && S.pending.messageId === previewId) {
+        S.pending = null;
+        store.save();
+      }
+      const c = candidateOf(cid);
+      if (c?.status === 'draft' && c.draftMsg?.messageId === previewId) {
+        const media = replacements.map((p) => p.msg).sort(byId).flatMap(messageMedia);
+        if (busy.has(cid)) return post(escapeHtml(t('Already working on it')), null, at);
+        await selectPicture(c, { media, sourcePhoto: false }, async () => {});
+      }
+      pieces = pieces.filter((p) => p.type !== 'media');
+      if (!pieces.length) return;
+    }
     const fwds = pieces.filter((p) => p.type === 'fwd').map((p) => p.msg).sort(byId);
     const texts = pieces.filter((p) => p.type === 'text').map((p) => p.msg).sort(byId);
     const withLinks = texts.map((m) => ({ m, urls: extractUrls(ownText(m), ownEntities(m)) })).filter((x) => x.urls.length);
@@ -1471,13 +1565,12 @@ export function createChannel({
     msgs.sort((a, b) => a.message_id - b.message_id);
     const first = msgs[0];
     const text = unique(msgs.map((m) => ownText(m).trim()).filter(Boolean)).join('\n\n');
-    const hasVideo = msgs.some((m) => m.video || m.video_note);
-    if (!text && hasVideo) return failure(at, t('the forwarded post'), t('The source contains video. Video is not included.'), TEXT_HINT());
+    const originalMedia = msgs.flatMap(messageMedia);
+    const hasVideo = originalMedia.some((file) => ['video', 'animation'].includes(file.type));
     if (!text) return failure(at, t('the forwarded post'), t('it has no text to rewrite (media only)'), t('Send the text of the post here, or forward a post with a caption.'));
-    const photoMsg = msgs.find((m) => Array.isArray(m.photo) && m.photo.length);
     const o = originOf(first);
     const links = unique(msgs.flatMap((m) => extractUrls(ownText(m), ownEntities(m)))).slice(0, 12);
-    return startOwn({ kind: 'forward', text, links, title: forwardSender(first), url: o.url, ref: o.ref, date: o.date, note, hasVideo, hasPhoto: Boolean(photoMsg), coverFileId: photoMsg?.photo?.at(-1)?.file_id || '' }, at);
+    return startOwn({ kind: 'forward', text, links, title: forwardSender(first), url: o.url, ref: o.ref, date: o.date, note, hasVideo, hasPhoto: originalMedia.some((file) => file.type === 'photo'), originalMedia }, at);
   }
 
   async function startLink(url, note, at) {
@@ -1485,7 +1578,7 @@ export function createChannel({
     if (tgLink) {
       const got = await readTelegramPost(tgLink, url, at);
       if (!got || !got.text) return undefined;           // the reason was already told to the owner
-      return startOwn({ kind: 'telegram', text: got.text, links: got.links, title: got.title, url: got.url, ref: got.url || url, date: got.date, note, hasPhoto: got.hasPhoto, hasVideo: got.hasVideo, mediaRef: got.mediaRef }, at);
+      return startOwn({ kind: 'telegram', text: got.text, links: got.links, title: got.title, url: got.url, ref: got.url || url, date: got.date, note, hasPhoto: got.hasPhoto, hasVideo: got.hasVideo, originalMedia: got.originalMedia, mediaRef: got.mediaRef }, at);
     }
     const got = await readWebPage(url, at);
     if (!got) return undefined;
@@ -1499,6 +1592,15 @@ export function createChannel({
     const pending = S.pending && now() - S.pending.at < PENDING_MS ? S.pending : null;
     if (S.pending && !pending) { S.pending = null; store.save(); }
     const here = pending && pending.chatId === at.chatId && (pending.threadId || 0) === at.threadId;
+    if (here && pending.kind === 'media' && messageMedia(msg).length) {
+      if (pending.group && pending.group !== msg.media_group_id) await flushIntake();
+      if (S.pending === pending) {
+        if (msg.media_group_id) pending.group = msg.media_group_id;
+        else S.pending = null;
+        store.save();
+        return collect({ type: 'media', cid: pending.cid, previewId: pending.messageId, msg }, at);
+      }
+    }
     if (here && pending.kind === 'examples') {            // stays open until "Done": forwarded posts are collected, not sent to an agent
       if (!text) return false;
       S.pending.at = now(); store.save();

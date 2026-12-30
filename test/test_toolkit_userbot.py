@@ -99,15 +99,22 @@ class ChannelFeedTests(unittest.TestCase):
         self.assertEqual((item['id'], item['url'], item['has_media'], item['forwarded'], item['views']), (42, 'https://t.me/demo_channel/42', True, False, 900))
         self.assertEqual(len(item['text']), tg_core.FEED_TEXT_CAP)
 
-    def test_album_keeps_caption_and_first_photo_in_message_order(self):
+    def test_album_keeps_caption_and_all_files_in_message_order(self):
         video = msg(12, 9, 100, text='Caption')
-        video.video = object()
+        video.video = NS(id=101)
         first, second = msg(13, 9, 100, text=''), msg(14, 9, 100, text='')
-        first.photo = second.photo = object()
+        first.photo, second.photo = NS(id=102), NS(id=103)
         video.grouped_id = first.grouped_id = second.grouped_id = 88
         album, = tg_core.feed_items([second, first, video], {'id': 5})
         self.assertEqual((album['text'], album['id'], album['photo_msg']), ('Caption', 12, 13))
         self.assertTrue(album['video'] and album['photo'])
+        self.assertEqual([(i['key'], i['type']) for i in album['media_items']],
+                         [('101', 'video'), ('102', 'photo'), ('103', 'photo')])
+
+    def test_rich_album_uses_block_order(self):
+        rich = NS(photos=[NS(id=1)], documents=[NS(id=2, mime_type='image/gif')],
+                  blocks=[NS(items=[NS(video_id=2), NS(photo_id=1)])])
+        self.assertEqual([x['type'] for x in tg_core.media_info(NS(id=8, rich_message=rich))], ['animation', 'photo'])
 
     def test_publish_allowlist(self):
         allow = tg_core.publish_allow({'TG_PUBLISH_CHATS': '@Demo_Channel, -100' + '12345' + '67890'})
@@ -246,6 +253,77 @@ class HttpServerTests(unittest.TestCase):
                 self.addCleanup(conn.close)
                 conn.request('GET', '/mcp')
                 self.assertEqual(conn.getresponse().status, 401)
+
+
+class RichPublishTests(unittest.IsolatedAsyncioTestCase):
+    async def test_feed_boundary_does_not_cut_off_album(self):
+        from unittest.mock import patch
+        try:
+            from telethon import types  # noqa: F401
+        except ImportError:
+            self.skipTest("The optional Telethon toolkit is not installed")
+        import tg_mcp
+
+        first, last = msg(11, 0, 0, text='caption'), msg(12, 0, 0, text='')
+        first.date = last.date = datetime.now(timezone.utc)
+        first.grouped_id = last.grouped_id = 88
+        first.photo, last.video = NS(id=91), NS(id=92)
+
+        class Fake:
+            async def iter_messages(self, *args, **kwargs):
+                yield last
+
+            async def get_messages(self, peer, ids):
+                return [last, None, first]
+
+        with patch.object(tg_mcp, 'call', lambda acct, fn: fn()):
+            feed = json.loads(await tg_mcp.feed(Fake(), 'mock', {'per_chat': 1, 'chats': [{'id': 5, 'hash': '55'}]}))
+        post, = feed['items']
+        self.assertEqual(post['text'], 'caption')
+        self.assertEqual([x['msg'] for x in post['media_items']], [11, 12])
+        self.assertEqual(feed['heads'], {'5': 12})
+
+    async def test_publish_reuses_original_files_in_order_without_downloading(self):
+        from unittest.mock import patch
+        try:
+            from telethon import types
+        except ImportError:
+            self.skipTest("The optional Telethon toolkit is not installed")
+        import tg_mcp
+
+        class Fake:
+            async def get_entity(self, peer):
+                return NS(id=99, username='demo_channel')
+
+            async def get_messages(self, peer, ids):
+                if ids == 1:
+                    return NS(photo=types.Photo(ids, 11, b'ref', None, [], 2))
+                doc = types.Document(ids, 22, b'ref', None, 'video/mp4', 100_000_000, 2, [])
+                return NS(gif=doc) if ids == 4 else NS(video=doc)
+
+            async def __call__(self, request):
+                self.request = request
+                blocks = [NS(photo_id=1), NS(video_id=2), NS(video_id=3), NS(video_id=4)]
+                rich = NS(blocks=blocks, photos=[NS(id=1)], documents=[NS(id=i) for i in range(2, 5)])
+                update = type('UpdateNewScheduledMessage', (), {'message': NS(id=8, rich_message=rich)})
+                return NS(updates=[update()])
+
+        client = Fake()
+        items = [{'ref': {'id': '55', 'hash': '44', 'msg': i}, 'key': str(i), 'type': kind}
+                 for i, kind in enumerate(['photo', 'video', 'video', 'animation'], 1)]
+        html = '<img src="tg://photo?id=m0"/>' + ''.join(f'<video src="tg://video?id=m{i}"/>' for i in range(1, 4))
+        args = {'chat': 'demo_channel', 'rich_html': html, 'media_items': items, 'schedule_ts': 1_900_000_000}
+        with patch.object(tg_mcp, 'PUBLISH_ALLOW', {'demo_channel'}), patch.object(tg_mcp, 'call', lambda acct, fn: fn()):
+            answer = json.loads(await tg_mcp.publish(client, 'mock', args))
+            self.assertEqual(answer['media_count'], 4)
+            self.assertTrue(answer['scheduled'])
+            rich = client.request.rich_message
+            self.assertEqual(rich.html, html)
+            self.assertEqual([f.id for f in rich.files], ['m0', 'm1', 'm2', 'm3'])
+            self.assertTrue(bytes(rich))
+            items[-1]['key'] = '999'
+            with self.assertRaisesRegex(RuntimeError, 'changed or is unavailable'):
+                await tg_mcp.publish(client, 'mock', args)
 
 
 class RichMessageTests(unittest.TestCase):

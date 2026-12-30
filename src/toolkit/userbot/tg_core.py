@@ -207,6 +207,53 @@ def rich_parts(msg) -> tuple[str, list[str], bool, bool]:
     return "\n".join(lines), links[:12], photo, video
 
 
+def message_media(msg):
+    """Yield the actual Telegram objects in block order, without link-preview thumbnails."""
+    rich = getattr(msg, "rich_message", None)
+    if rich:
+        photos = {p.id: p for p in getattr(rich, "photos", [])}
+        docs = {d.id: d for d in getattr(rich, "documents", [])}
+
+        def visit(block):
+            for field in ("photo_id", "video_id", "audio_id", "document_id"):
+                key = getattr(block, field, None)
+                if key:
+                    obj = (photos if field == "photo_id" else docs).get(key)
+                    yield ("photo" if field == "photo_id" else document_type(obj), obj)
+                    return
+            for child in getattr(block, "blocks", None) or getattr(block, "items", None) or []:
+                yield from visit(child)
+
+        for block in getattr(rich, "blocks", []):
+            yield from visit(block)
+        return
+    if getattr(getattr(msg, "media", None), "webpage", None):
+        return
+    for field in ("photo", "gif", "video", "voice", "audio", "document"):
+        obj = getattr(msg, field, None)
+        if obj:
+            kind = document_type(obj) if field == "document" else "animation" if field == "gif" else field
+            yield kind, obj
+            return
+
+
+def document_type(doc):
+    attrs = {type(a).__name__: a for a in getattr(doc, "attributes", [])}
+    if "DocumentAttributeAnimated" in attrs or getattr(doc, "mime_type", "") == "image/gif":
+        return "animation"
+    if "DocumentAttributeVideo" in attrs:
+        return "video"
+    if "DocumentAttributeAudio" in attrs:
+        return "voice" if attrs["DocumentAttributeAudio"].voice else "audio"
+    return "document"
+
+
+def media_info(msg):
+    return [{"type": kind, "msg": msg.id, "key": str(getattr(obj, "id", "")),
+             "size": getattr(obj, "size", 0), "mime": getattr(obj, "mime_type", None)}
+            for kind, obj in message_media(msg)]
+
+
 def feed_item(msg, chat: dict) -> dict:
     date = getattr(msg, "date", None)
     text = (getattr(msg, "message", None) or "").replace("\r", "")
@@ -219,6 +266,7 @@ def feed_item(msg, chat: dict) -> dict:
         "text": text[:FEED_TEXT_CAP], "links": (message_links(msg) + [u for u in rlinks if u not in message_links(msg)])[:12],
         "url": post_url(chat.get("username"), chat.get("id"), msg.id),
         "views": getattr(msg, "views", None) or 0, "forwards": getattr(msg, "forwards", None) or 0,
+        "media_items": media_info(msg),
         "has_media": bool(getattr(msg, "media", None)) or rphoto or rvideo, "video": bool(getattr(msg, "video", None)) or rvideo,
         "photo": bool(getattr(msg, "photo", None)) or rphoto, "grouped_id": getattr(msg, "grouped_id", None) or 0,
         "forwarded": bool(getattr(msg, "fwd_from", None)),
@@ -236,9 +284,10 @@ def feed_items(messages, chat):
             items.append(item)
             continue
         if group not in albums:
-            albums[group] = item.copy()
+            albums[group] = {**item, "media_items": []}
             items.append(albums[group])
         album = albums[group]
+        album["media_items"].extend(item["media_items"])
         if item["photo"]:
             album["photo"] = True
             album["photo_msg"] = min(album.get("photo_msg", msg.id), msg.id)
@@ -246,6 +295,8 @@ def feed_items(messages, chat):
         if item["text"].strip() and (not album["text"].strip() or msg.id < album["id"]):
             for key in ("id", "url", "text", "links", "date"):
                 album[key] = item[key]
+    for album in albums.values():
+        album["media_items"].sort(key=lambda entry: entry["msg"])
     return items
 
 

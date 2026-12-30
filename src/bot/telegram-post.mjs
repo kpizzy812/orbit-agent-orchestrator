@@ -90,16 +90,29 @@ export function coverFormat(bytes) {
   return png ? 'png' : 'jpeg';
 }
 
-export function richForm({chat_id,message_thread_id,rich_message,cover,reply_markup}) {
-  assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
-  const bytes = Buffer.from(cover,'base64');
-  const png = coverFormat(bytes) === 'png';
+export function richForm({chat_id,message_thread_id,rich_message,cover,uploads,reply_markup}) {
   const form = new FormData();
   form.set('chat_id',String(chat_id));
   if (message_thread_id) form.set('message_thread_id',String(message_thread_id));
   form.set('rich_message',JSON.stringify(rich_message));
   if (reply_markup) form.set('reply_markup',JSON.stringify(reply_markup));
-  form.set('cover',new Blob([bytes],{type:png ? 'image/png' : 'image/jpeg'}),png ? 'cover.png' : 'cover.jpg');
+  if (cover || !uploads?.length) {
+    assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
+    const bytes = Buffer.from(cover,'base64');
+    const png = coverFormat(bytes) === 'png';
+    form.set('cover',new Blob([bytes],{type:png ? 'image/png' : 'image/jpeg'}),png ? 'cover.png' : 'cover.jpg');
+  }
+  for (const { id, type, data, mime } of uploads || []) {
+    assert(/^m\d+$/.test(id) && !form.has(id) && rich_message.media.some((item) =>
+      item.id === id && item.media.type === type && item.media.media === `attach://${id}`), 'Invalid attachment');
+    const bytes = Buffer.from(data, 'base64');
+    assert(bytes.length && bytes.length <= 50 * 1024 * 1024, 'Invalid attachment size');
+    const formats = { video: 'video/mp4', animation: 'video/mp4', audio: 'audio/mpeg', voice_note: 'audio/ogg', document: 'application/octet-stream' };
+    const contentType = type === 'photo' ? `image/${coverFormat(bytes)}`
+      : /^[a-z]+\/[a-z0-9.+-]+$/i.test(mime || '') ? mime : formats[type];
+    const ext = { 'image/jpeg': 'jpg', 'image/png': 'png', 'video/mp4': 'mp4', 'image/gif': 'gif', 'audio/mpeg': 'mp3', 'audio/ogg': 'ogg' };
+    form.set(id, new Blob([bytes], { type: contentType }), `${id}.${ext[contentType] || 'bin'}`);
+  }
   return form;
 }
 
@@ -110,7 +123,7 @@ export function channelAssistantPost(payload, voteAt, channel, now=Date.now()) {
   const rich=payload?.rich_message;
   assert(rich && typeof rich.html === 'string' && rich.html && rich.html.length <= 32768, 'Invalid post');
   const chat_id=publicationChannel(channel);
-  return {method:'sendRichMessage',body:{chat_id,rich_message:rich,...(payload.cover ? {cover:payload.cover} : {})}};
+  return {method:'sendRichMessage',body:{chat_id,rich_message:rich,...(payload.cover ? {cover:payload.cover} : {}),...(payload.uploads ? {uploads:payload.uploads} : {})}};
 }
 
 export function approvedPost(a, owner, generation, dir, channel, now=Date.now()) {

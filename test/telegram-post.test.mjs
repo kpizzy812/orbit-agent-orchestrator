@@ -194,3 +194,32 @@ test('paragraphs keep a visible gap in preview and in the approved channel post,
   await tool({format:'markdown',text:'One\n\nTwo'});
   assert.equal(drafts.at(-1).body.rich_message.markdown,'One\n\nTwo');
 });
+
+test('mixed rich media survives gateway approval and multipart encoding', async () => {
+  const { mediaPost, prepareMedia, previewFiles, userbotFiles, messageMedia } = await import('../src/channel/media.mjs');
+  const bytes = Buffer.from([255, 216, 255, 0]);
+  const files = ['photo', 'video', 'video', 'animation'].map((type, i) => ({ type, ref: { msg: i + 1 }, key: String(i) }));
+  const { ready, uploads } = await prepareMedia(files, { call: async () => ({ data: bytes.toString('base64') }) });
+  const payload = mediaPost('<h1>Heading</h1><p>Body</p>', ready, uploads);
+  const post = channelAssistantPost(payload, 123, channel, 125);
+  const form = richForm(post.body);
+  assert.deepEqual(JSON.parse(form.get('rich_message')), payload.rich_message);
+  assert.match(payload.rich_message.html, /<img.*photo\?id=m0.*video\?id=m1.*video\?id=m2.*video\?id=m3.*<p>Body/);
+  for (const [i, file] of files.entries()) {
+    const blob = form.get('m' + i);
+    assert.deepEqual(Buffer.from(await blob.arrayBuffer()), bytes);
+    assert.equal(blob.type, file.type === 'photo' ? 'image/jpeg' : 'video/mp4');
+  }
+  assert.throws(() => richForm({ ...post.body, uploads: [{ ...uploads[0], id: 'foreign' }] }), /Invalid attachment/);
+  const blocks = files.map(({ type }, i) => ({ [type]: { file_id: 'id' + i } }));
+  blocks[0].photo = [blocks[0].photo];
+  const saved = previewFiles(ready, { rich_message: { blocks: [{ blocks }] } });
+  assert.deepEqual(saved.map(x => x.fileId), ['id0', 'id1', 'id2', 'id3']);
+  const large = [{ type: 'video', fileId: 'v', size: 100_000_000 }];
+  const preview = { chatId: -100123, messageId: 5 };
+  const remote = await userbotFiles(large, preview, { call: async () => ({ items: [{ type: 'video', key: '99' }] }) });
+  assert.deepEqual(remote[0].ref, { id: '123', msg: 5 });
+  await assert.rejects(userbotFiles(large, preview, { call: async () => null }), /cannot access/);
+  const voice = messageMedia({ voice: { file_id: 'v' } });
+  assert.equal(mediaPost('body', voice).rich_message.media[0].media.type, 'voice_note');
+});

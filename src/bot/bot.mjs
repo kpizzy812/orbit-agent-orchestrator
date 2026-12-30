@@ -1740,9 +1740,9 @@ let drainingForRestart = false;
 const voiceQueue = createVoiceQueue({jobs:()=>state.jobs,queue:getQueue,persist:persistJob});
 async function sendRichPost(method,body) {
   body = maskSecrets(body);
-  if (WORKER_MODE || !body.cover) return tg(method,body);
+  if (WORKER_MODE || !(body.cover || body.uploads)) return tg(method,body);
   const response = await withRetry(async () => (await fetch(`${API_BASE}/${method}`,{
-    method:'POST',body:richForm(body),signal:AbortSignal.timeout(60000),
+    method:'POST',body:richForm(body),signal:AbortSignal.timeout(body.uploads ? 180000 : 60000),
   })).json());
   if (!response.ok) throw Error(response.description || t('Rich Message error'));
   return response.result;
@@ -2175,14 +2175,17 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   tg, send: (chatId, threadId, text, extra) => tgSend(chatId, threadId, text, extra),
   sendRich: (body) => sendRichPost('sendRichMessage', body), postChannel: ENV.TELEGRAM_POST_CHANNEL,
   feedLink: (chatId) => channelLink({ url: TMA_URL, owner: OWNER_ID, chatId, bot: botProfile, shortName: ENV.TMA_SHORT_NAME }),
-  // A forwarded post's photo becomes the cover of its draft.
-  downloadPhoto: async (fileId) => {
-    const file = await downloadTelegramFile(fileId, '.jpg');
-    try { return await fs.promises.readFile(file); } finally { fs.promises.unlink(file).catch(() => {}); }
+  // Legacy photo previews and the userbot fallback for inaccessible Telegram references.
+  downloadMedia: async (fileId) => {
+    const { file_path } = await tg('getFile', { file_id: fileId });
+    if (WORKER_MODE) return Buffer.from(await gatewayCall('downloadFile', { file_path }), 'base64');
+    const res = await fetch(`${FILE_BASE}/${file_path}`, { signal: AbortSignal.timeout(60000), redirect: 'error' });
+    if (!res.ok) throw new Error(`File download failed: ${res.status}`);
+    return Buffer.from(await res.arrayBuffer());
   },
   // Under the gateway the worker may not address a channel itself: the gateway posts to TELEGRAM_POST_CHANNEL after the owner's button press.
   ...(WORKER_MODE ? { publishRich: async (id, body) => {
-    const response = await gatewayCall('publishChannelPost', { id, rich_message: body.rich_message, ...(body.cover ? { cover: body.cover } : {}) });
+    const response = await gatewayCall('publishChannelPost', { id, rich_message: body.rich_message, ...(body.cover ? { cover: body.cover } : {}), ...(body.uploads ? { uploads: body.uploads } : {}) });
     if (!response?.ok) throw new Error(response?.description || t('Publishing error'));
     return response.result;
   } } : {}),
@@ -7007,7 +7010,7 @@ async function handleMessage(msg) {
   if (typeof secretInput !== 'undefined' && await secretInput.interceptMessage(msg)) return;
   if (!msg.text && msg.rich_message) msg.text = richBlocksPlain(msg.rich_message.blocks);
   // Ignore Telegram service messages (topic created/closed/reopened etc.)
-  if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.document && !telegramVideo(msg)) return;
+  if (!msg.text && !msg.voice && !msg.audio && !msg.photo && !msg.animation && !msg.document && !telegramVideo(msg)) return;
 
   const chatId = msg.chat.id;
   const threadId = getThreadId(msg);

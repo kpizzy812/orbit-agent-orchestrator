@@ -198,7 +198,7 @@ function saveOffset(offset) {
 async function telegram(method, data, isUpload = false, cancellation) {
   let body;
   let headers;
-  if (method === 'sendRichMessage' && data.cover) {
+  if (method === 'sendRichMessage' && (data.cover || data.uploads)) {
     body = richForm(data);
   } else if (isUpload) {
     if (typeof data.filename !== 'string' || !data.filename || data.filename.length > 200 ||
@@ -222,7 +222,7 @@ async function telegram(method, data, isUpload = false, cancellation) {
     headers = { 'content-type': 'application/json' };
     body = JSON.stringify(data);
   }
-  const timeout = AbortSignal.timeout(60000);
+  const timeout = AbortSignal.timeout(data.uploads ? 180000 : 60000);
   const signal = cancellation ? AbortSignal.any([timeout,cancellation]) : timeout;
   const res = await fetch(`${apiBase}/${method}`, { method: 'POST', headers, body, signal, redirect:'error' });
   return res.json();

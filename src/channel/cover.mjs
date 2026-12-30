@@ -11,7 +11,7 @@ import { plainText } from './text.mjs';
 export const COVER_MODEL = 'gpt-6.2-sol';
 export const COVER_EFFORT = 'low';
 const WIDTH = 1672, HEIGHT = 941;
-const MAX_JPEG = 700 * 1024;          // the userbot server takes requests of up to 1 MiB, and base64 adds a third
+const MAX_JPEG = 700 * 1024;          // keep generated covers small enough for older userbot servers (1 MiB including base64)
 const SCENE_CHARS = 240;
 
 /** -> { style, reference, font, signature, browser } or null when covers are not set up. */

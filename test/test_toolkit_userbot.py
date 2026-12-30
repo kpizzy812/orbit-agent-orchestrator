@@ -99,6 +99,16 @@ class ChannelFeedTests(unittest.TestCase):
         self.assertEqual((item['id'], item['url'], item['has_media'], item['forwarded'], item['views']), (42, 'https://t.me/demo_channel/42', True, False, 900))
         self.assertEqual(len(item['text']), tg_core.FEED_TEXT_CAP)
 
+    def test_album_keeps_caption_and_first_photo_in_message_order(self):
+        video = msg(12, 9, 100, text='Caption')
+        video.video = object()
+        first, second = msg(13, 9, 100, text=''), msg(14, 9, 100, text='')
+        first.photo = second.photo = object()
+        video.grouped_id = first.grouped_id = second.grouped_id = 88
+        album, = tg_core.feed_items([second, first, video], {'id': 5})
+        self.assertEqual((album['text'], album['id'], album['photo_msg']), ('Caption', 12, 13))
+        self.assertTrue(album['video'] and album['photo'])
+
     def test_publish_allowlist(self):
         allow = tg_core.publish_allow({'TG_PUBLISH_CHATS': '@Demo_Channel, -100' + '12345' + '67890'})
         self.assertEqual(allow, {'demo_channel', '12345' + '67890'})

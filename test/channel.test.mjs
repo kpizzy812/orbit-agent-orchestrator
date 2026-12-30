@@ -14,6 +14,7 @@ const { createUserbot, parseEnvFile } = await import('../src/channel/userbot.mjs
 const { claudeTextRunner } = await import('../src/channel/rewriter.mjs');
 
 const OWNER = 1;
+const JPEG = Buffer.from([0xff, 0xd8, 0xff, 7]);
 const NEWS = (extra = '') => `Morpho raised $175M at a $2B valuation, the round was led by Paradigm and a16z. The lender plans an open credit network. ${extra}`;
 
 const STORIES = [
@@ -58,8 +59,8 @@ function harness({ feed = [], draft, rate = () => ({ score: 8, why: 'new and rel
         return { items, errors: [], heads, resolved: {} };
       }
       if (tool === 'tg_post') { if (typeof posts === 'function') return posts(args); throw new Error('unexpected tg_post'); }
-      if (tool === 'tg_photo') return { data: Buffer.from('jpeg-bytes').toString('base64'), bytes: 10 };
-      if (tool === 'tg_publish') return { id: 7, url: 'https://t.me/demo_channel/7', scheduled: Boolean(args.schedule_ts) };
+      if (tool === 'tg_photo') return { data: JPEG.toString('base64'), bytes: JPEG.length };
+      if (tool === 'tg_publish') return { id: 7, url: 'https://t.me/demo_channel/7', scheduled: Boolean(args.schedule_ts), cover: Boolean(args.cover) };
       throw new Error(`unexpected ${tool}`);
     },
   };
@@ -195,9 +196,9 @@ test('full flow: poll -> card with original link -> rewrite -> publish only afte
   assert.match(draftMsg.rich_message.html, /<a href="https:\/\/example\.org\/blog\/x">\$175m<\/a>/);
   assert.match(draftMsg.rich_message.html, /<\/h1>\n<img src="tg:\/\/photo\?id=cover"\/>/, 'the preview carries the cover like the channel post');
   assert.deepEqual(draftMsg.rich_message.media, [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }]);
-  assert.equal(Buffer.from(draftMsg.cover, 'base64').toString(), 'jpeg-bytes');
+  assert.deepEqual(Buffer.from(draftMsg.cover, 'base64'), JPEG);
   assert.deepEqual(draftMsg.reply_markup.inline_keyboard.flat().map((b) => b.text).slice(1),
-    ['✅ Publish', '🔁 Another variant', '✏️ Edit (text)', '🕒 In 2 h', '🕒 In 6 h', 'Cancel']);
+    ['✅ Publish', '🔁 Another variant', '✏️ Edit (text)', '🗑 Remove picture', '🕒 In 2 h', '🕒 In 6 h', 'Cancel']);
   assert.match(draftMsg.reply_markup.inline_keyboard[0][0].text, /Draft 1 · \d+ characters/);
   assert.equal(h.sent.some((m) => /Draft 1/.test(m.body)), false, 'no text header around the preview');
   assert.equal(h.calls.some((c) => c.tool === 'tg_publish'), false);
@@ -208,7 +209,10 @@ test('full flow: poll -> card with original link -> rewrite -> publish only afte
   await h.channel.callback(cbq(`ch:pub:${cid}`, { chat: { id: -100 }, message_id: draftMsg.message_id }), async () => {});
   const pub = h.calls.find((c) => c.tool === 'tg_publish');
   assert.equal(pub.args.chat, 'demo_channel');
-  assert.deepEqual(pub.args.media_from, { id: '11', hash: '111', username: 'one_channel', msg: 500 }, 'the photo of the source post goes along');
+  assert.deepEqual(h.calls.find((x) => x.tool === 'tg_photo').args.media_from, { id: '11', hash: '111', username: 'one_channel', msg: 500 });
+  assert.equal(pub.args.cover, draftMsg.cover);
+  assert.equal(pub.args.html, draftMsg.rich_message.html);
+  assert.equal(pub.args.media_from, undefined);
   assert.match(pub.args.html, /p\.s\. watch the lenders/);
   assert.match(pub.args.html, /<\/p><p><br\/><\/p><p>p\.s\./, 'userbot path: blank line between paragraphs');
   assert.match(draftMsg.rich_message.html, /<\/p><p><br\/><\/p><p>p\.s\./, 'the preview has the same blank line');
@@ -1123,7 +1127,7 @@ test('a comment next to a forward (before or after) is the rewrite instruction; 
 
 test('an album is one candidate and its first photo is the cover', async () => {
   const downloads = [];
-  const h = harness({ draft: GOOD, batchMs: 40, downloadPhoto: async (id) => { downloads.push(id); return Buffer.from('jpeg'); } });
+  const h = harness({ draft: GOOD, batchMs: 40, downloadPhoto: async (id) => { downloads.push(id); return JPEG; } });
   await usable(h);
   const album = { media_group_id: 'A1', photo: [{ file_id: 'small' }, { file_id: 'big1' }] };
   await h.channel.onMessage(fwdMsg(20, undefined, { ...album, caption: 'Album caption text' }), 555);
@@ -1499,8 +1503,8 @@ test('cover: one request per press, only the rules, the scene and the reference;
   const h = harness({ coverDir: setUp, ...p, feed: [post({ has_media: true, photo: true })], draft: () => `<p>Staked 10 ETH worth $31 000 ${SRC}</p>`, postChannel: '@demo_channel' });
   const { cid, c } = await rewrite(h);
   const keys = () => h.rich.at(-1).reply_markup.inline_keyboard.flat().map((b) => b.callback_data.split(':')[1]);
-  assert.equal(h.rich.at(-1).cover, undefined, 'no picture without a press, not even the source photo');
-  assert.ok(keys().includes('cv') && !keys().includes('cvx'));
+  assert.equal(h.rich.at(-1).cover, JPEG.toString('base64'));
+  assert.ok(keys().includes('cv') && keys().includes('cvx'));
   assert.equal(p.asked.length, 0);
   await press(h, `ch:cv:${cid}`);
   assert.equal(p.asked.length, 1);
@@ -1516,6 +1520,16 @@ test('cover: one request per press, only the rules, the scene and the reference;
   await press(h, `ch:cvx:${cid}`);
   assert.equal(c.cover, undefined);
   assert.equal(h.rich.at(-1).cover, undefined);
+  assert.ok(keys().includes('srcpic') && !keys().includes('cvx'));
+  await press(h, `ch:srcpic:${cid}`);
+  const preview = h.rich.at(-1);
+  assert.equal(preview.cover, JPEG.toString('base64'));
+  assert.equal(h.calls.filter((x) => x.tool === 'tg_photo').length, 1);
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(c.status, 'published');
+  assert.equal(h.rich.at(-1).cover, preview.cover);
+  assert.deepEqual(h.rich.at(-1).rich_message, preview.rich_message);
 });
 
 test('cover: a failure leaves the draft as it was and says why', async () => {
@@ -1530,6 +1544,133 @@ test('cover: a failure leaves the draft as it was and says why', async () => {
     assert.match(tail(h).body, why);
     assert.match(tail(h).body, /The draft is unchanged/);
   }
+});
+
+test('forwarded photos with custom covers enabled travel unchanged via the gateway and the userbot', async () => {
+  for (const scheduled of [false, true]) {
+    const h = harness({ draft: GOOD, coverDir: setUp, ...painter(), postChannel: '@demo_channel', viaGateway: true, downloadPhoto: async () => JPEG });
+    await usable(h);
+    await h.channel.onMessage(fwdMsg(1, undefined, { caption: NEWS(), photo: [{ file_id: 'photo' }] }), 555);
+    const c = candidates(h)[0];
+    const preview = h.rich.at(-1);
+    assert.equal(preview.cover, JPEG.toString('base64'));
+    h.channel.state.target = { id: 99, username: 'demo_channel' };
+    await press(h, scheduled ? `ch:sch:${c.id}:2` : `ch:pub:${c.id}`);
+    const sent = scheduled ? h.calls.find((x) => x.tool === 'tg_publish').args : h.gw[0].body;
+    assert.equal(sent.cover, preview.cover);
+    assert.equal(scheduled ? sent.html : sent.rich_message.html, preview.rich_message.html);
+    assert.equal(c.status, scheduled ? 'scheduled' : 'published');
+  }
+});
+
+test('removing the source survives a rewrite and scheduling, with no dangling image or source reference', async () => {
+  const h = harness({ feed: [post({ photo: true, has_media: true })] });
+  const { cid } = await rewrite(h);
+  await press(h, `ch:cvx:${cid}`);
+  await press(h, `ch:alt:${cid}`);
+  assert.equal(h.rich.at(-1).cover, undefined);
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  await press(h, `ch:sch:${cid}:2`);
+  const sent = h.calls.find((x) => x.tool === 'tg_publish').args;
+  assert.equal(sent.cover, undefined);
+  assert.equal(sent.media_from, undefined);
+  assert.equal(sent.html, html(h));
+  assert.doesNotMatch(sent.html, /<img/);
+});
+
+test('a failed download is visible and the text-only preview can be published even if the source recovers', async () => {
+  const h = harness({ feed: [post({ photo: true, video: true, has_media: true, photo_msg: 501 })], postChannel: '@demo_channel' });
+  const call = h.userbot.call;
+  h.userbot.call = async (tool, args, extra) => {
+    if (tool !== 'tg_photo') return call(tool, args, extra);
+    assert.equal(args.media_from.msg, 501);
+    throw new Error('offline');
+  };
+  const { cid } = await rewrite(h);
+  assert.match(tail(h).body, /Could not download the photo.*video/);
+  const preview = h.rich.at(-1);
+  assert.equal(preview.cover, undefined);
+  assert.doesNotMatch(preview.rich_message.html, /video|photo/);
+  h.userbot.call = call;
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(h.rich.at(-1).chat_id, '-10099');
+  assert.deepEqual(h.rich.at(-1).rich_message, preview.rich_message);
+  assert.equal(h.rich.at(-1).cover, undefined);
+});
+
+test('forwarded mixed album picks its first photo and a failed transfer can be retried', async () => {
+  let tries = 0;
+  const h = harness({ draft: GOOD, batchMs: 40, downloadPhoto: async (id) => {
+    assert.equal(id, 'first');
+    return ++tries === 1 ? Buffer.from('invalid') : JPEG;
+  } });
+  await usable(h);
+  await h.channel.onMessage(fwdMsg(1, undefined, { media_group_id: 'A', caption: NEWS(), video: {} }), 555);
+  for (const [id, file_id] of [[3, 'second'], [2, 'first']]) {
+    await h.channel.onMessage(fwdMsg(id, undefined, { media_group_id: 'A', photo: [{ file_id }] }), 555);
+  }
+  await h.channel.flushIntake();
+  assert.match(tail(h).body, /Could not download the photo.*video/);
+  const c = candidates(h)[0];
+  await press(h, `ch:srcpic:${c.id}`);
+  assert.equal(h.rich.at(-1).cover, JPEG.toString('base64'));
+  assert.equal(tries, 2);
+});
+
+test('a missing preview file refreshes the draft before publishing, with a warning if the photo is lost', async () => {
+  const h = harness({ feed: [post({ photo: true, has_media: true })] });
+  const { cid, c } = await rewrite(h);
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  rmSync(join(h.dir, 'covers', `${cid}.jpg`));
+  h.userbot.configured = false;
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.calls.some((x) => x.tool === 'tg_publish'), false);
+  assert.match(tail(h).body, /Could not download/);
+  assert.equal(h.rich.at(-1).cover, undefined);
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(c.status, 'published');
+  assert.equal(h.calls.find((x) => x.tool === 'tg_publish').args.cover, undefined);
+});
+
+test('a failed source restore keeps the selected custom cover', async () => {
+  const h = harness({ feed: [post({ photo: true })], coverDir: setUp, ...painter() });
+  const { cid, c } = await rewrite(h);
+  await press(h, `ch:cv:${cid}`);
+  const preview = h.rich.at(-1);
+  rmSync(join(h.dir, 'covers', `${cid}.jpg`));
+  h.userbot.configured = false;
+  await press(h, `ch:srcpic:${cid}`);
+  assert.equal(c.cover, true);
+  assert.equal(h.rich.at(-1), preview);
+  assert.match(tail(h).body, /custom cover is still selected/);
+});
+
+test('an old unillustrated preview gets the source and new buttons before the owner can publish it', async () => {
+  const h = harness({ feed: [post({ photo: true })], coverDir: setUp, ...painter() });
+  const { cid, c } = await rewrite(h);
+  delete c.sourcePhoto;
+  delete c.previewHash;
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(c.status, 'draft');
+  assert.equal(h.calls.some((x) => x.tool === 'tg_publish'), false);
+  assert.equal(h.rich.at(-1).cover, JPEG.toString('base64'));
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(c.status, 'published');
+  assert.equal(h.calls.find((x) => x.tool === 'tg_publish').args.cover, JPEG.toString('base64'));
+});
+
+test('an old draft with a generated cover still publishes the picture it previewed', async () => {
+  const h = harness({ feed: [post({ photo: true })], coverDir: setUp, ...painter() });
+  const { cid, c } = await rewrite(h);
+  await press(h, `ch:cv:${cid}`);
+  delete c.sourcePhoto;
+  delete c.previewHash;
+  h.channel.state.target = { id: 99, username: 'demo_channel' };
+  await press(h, `ch:pub:${cid}`);
+  assert.equal(h.calls.find((x) => x.tool === 'tg_publish').args.cover, h.rich.at(-1).cover);
 });
 
 test('cover: a scheduled post hands the drawn picture to the userbot; without settings there is no button', async () => {

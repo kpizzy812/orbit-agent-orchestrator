@@ -65,6 +65,7 @@ export async function fetchPublicPost(link, { fetchImpl = publicFetch, timeoutMs
     title: attr(html, /tgme_widget_message_owner_name[^>]*>(?:<span[^>]*>)?([^<]+)/i) || link.username,
     date: attr(html, /<time[^>]*datetime="([^"]+)"/i),
     hasPhoto: /tgme_widget_message_photo_wrap/.test(html),
+    hasVideo: /tgme_widget_message_video|<video\b/i.test(html),
   };
 }
 

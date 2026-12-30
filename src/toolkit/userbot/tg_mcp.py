@@ -20,7 +20,7 @@ import tg_core  # noqa: E402
 READ_CAP = int(os.environ.get("TG_MAX_MESSAGES", "200"))        # per read/search call
 STATS_CAP = int(os.environ.get("TG_MAX_STATS_MESSAGES", "2000"))  # per stats/export call
 MAX_OUT = 12000
-MAX_BODY = 1 << 20
+MAX_BODY = 14 << 20  # a 10 MiB picture as base64 plus the post and RPC envelope
 CLIENT_TIMEOUT = 60  # seconds a silent HTTP client may hold its thread
 ALLOW_WRITE = os.environ.get("TG_ALLOW_WRITE") == "1"
 PUBLISH_ALLOW = tg_core.publish_allow()   # channels the account may post to (TG_PUBLISH_CHATS); independent of TG_ALLOW_WRITE
@@ -191,11 +191,20 @@ async def feed(c, acct, a):
             continue
         if ms:
             heads[key] = max(m.id for m in ms)  # the cursor moves past posts that were filtered out too
-        for m in ms:
-            item = tg_core.feed_item(m, chat)
-            if item["text"].strip() and m.date >= since:  # the age limit holds after a pause too, not only on the first read
+        for item in tg_core.feed_items((m for m in ms if m.date >= since), chat):
+            if item["text"].strip():  # the age limit holds after a pause too, not only on the first read
                 items.append({**item, "key": key})
     return json.dumps({"items": items, "errors": errors, "heads": heads, "resolved": resolved}, ensure_ascii=False)
+
+
+async def album_members(c, acct, peer, msg):
+    group = getattr(msg, "grouped_id", None)
+    if not group:
+        return [msg]
+    # A Telegram album has at most ten messages. Ignore adjacent posts from other groups.
+    ids = list(range(max(1, msg.id - 9), msg.id + 10))
+    nearby = await call(acct, lambda: c.get_messages(peer, ids=ids))
+    return sorted([m for m in nearby if getattr(m, "grouped_id", None) == group], key=lambda m: m.id) or [msg]
 
 
 async def post_tool(c, acct, a):
@@ -218,7 +227,8 @@ async def post_tool(c, acct, a):
         return json.dumps({"found": False})
     ent = await call(acct, lambda: c.get_entity(peer))
     info = {"id": getattr(ent, "id", cid), "username": getattr(ent, "username", None) or chat.get("username") or "", "title": getattr(ent, "title", "") or ""}
-    return json.dumps({"found": True, **tg_core.feed_item(msg, info)}, ensure_ascii=False)
+    members = await album_members(c, acct, peer, msg)
+    return json.dumps({"found": True, **tg_core.feed_items(members, info)[0]}, ensure_ascii=False)
 
 
 async def _source_photo(c, acct, src):
@@ -227,11 +237,17 @@ async def _source_photo(c, acct, src):
         return None
     from telethon.tl.types import InputPeerChannel
     peer = InputPeerChannel(int(src["id"]), int(src["hash"])) if src.get("hash") and src.get("id") and int(src["id"]) else src.get("username")
+    if not peer and int(src.get("id") or 0):
+        from telethon.tl.types import PeerChannel
+        peer = await call(acct, lambda: c.get_input_entity(PeerChannel(int(src["id"]))))
     if not peer:
         return None
     msg = await call(acct, lambda: c.get_messages(peer, ids=int(src["msg"])))
     if not msg:
         return None
+    if getattr(msg, "grouped_id", None):
+        members = await album_members(c, acct, peer, msg)
+        msg = next((m for m in members if getattr(m, "photo", None)), msg)
     target = msg
     if not getattr(msg, "photo", None):
         photos = getattr(getattr(msg, "rich_message", None), "photos", None) or []

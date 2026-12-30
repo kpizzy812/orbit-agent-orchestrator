@@ -83,12 +83,17 @@ function postPayload(chat_id, text, format, cover) {
   return {method:'sendRichMessage',body:{chat_id,rich_message,...(cover ? {cover:cover.toString('base64')} : {})}};
 }
 
-export function richForm({chat_id,message_thread_id,rich_message,cover,reply_markup}) {
-  assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
-  const bytes = Buffer.from(cover,'base64');
+export function coverFormat(bytes) {
   assert(bytes.length && bytes.length <= 10*1024*1024, 'Invalid cover size');
   const png = bytes.subarray(0,8).toString('hex') === '89504e470d0a1a0a';
   assert(png || bytes.subarray(0,3).toString('hex') === 'ffd8ff', 'Invalid image');
+  return png ? 'png' : 'jpeg';
+}
+
+export function richForm({chat_id,message_thread_id,rich_message,cover,reply_markup}) {
+  assert(typeof cover === 'string' && cover.length <= 14*1024*1024, 'Invalid cover');
+  const bytes = Buffer.from(cover,'base64');
+  const png = coverFormat(bytes) === 'png';
   const form = new FormData();
   form.set('chat_id',String(chat_id));
   if (message_thread_id) form.set('message_thread_id',String(message_thread_id));

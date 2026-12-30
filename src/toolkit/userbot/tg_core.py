@@ -163,14 +163,14 @@ def message_links(msg) -> list[str]:
     return out[:12]
 
 
-def rich_parts(msg) -> tuple[str, list[str], bool]:
-    """Plain text, links and "has a photo" of a rich message (headings, lists, tables...); empty for an ordinary one."""
+def rich_parts(msg) -> tuple[str, list[str], bool, bool]:
+    """Plain text, links and media flags of a rich message (headings, lists, tables...); empty for an ordinary one."""
     rich = getattr(msg, "rich_message", None)
     if rich is None or not hasattr(rich, "to_dict"):
-        return "", [], False
+        return "", [], False, False
     lines: list[str] = []
     links: list[str] = []
-    photo = False
+    photo = video = False
 
     def text_of(o) -> str:
         if isinstance(o, dict):
@@ -182,11 +182,13 @@ def rich_parts(msg) -> tuple[str, list[str], bool]:
         return ""
 
     def walk(b):
-        nonlocal photo
+        nonlocal photo, video
         if isinstance(b, dict):
             kind = b.get("_", "")
             if kind == "PageBlockPhoto":
                 photo = True
+            if kind == "PageBlockVideo":
+                video = True
             if "items" in b or "blocks" in b or "rows" in b:
                 for key in ("items", "blocks"):
                     for x in b.get(key, []) or []:
@@ -202,13 +204,13 @@ def rich_parts(msg) -> tuple[str, list[str], bool]:
                 walk(x)
 
     walk(rich.to_dict().get("blocks", []))
-    return "\n".join(lines), links[:12], photo
+    return "\n".join(lines), links[:12], photo, video
 
 
 def feed_item(msg, chat: dict) -> dict:
     date = getattr(msg, "date", None)
     text = (getattr(msg, "message", None) or "").replace("\r", "")
-    rtext, rlinks, rphoto = rich_parts(msg)
+    rtext, rlinks, rphoto, rvideo = rich_parts(msg)
     if not text.strip() and rtext:
         text = rtext
     return {
@@ -217,9 +219,34 @@ def feed_item(msg, chat: dict) -> dict:
         "text": text[:FEED_TEXT_CAP], "links": (message_links(msg) + [u for u in rlinks if u not in message_links(msg)])[:12],
         "url": post_url(chat.get("username"), chat.get("id"), msg.id),
         "views": getattr(msg, "views", None) or 0, "forwards": getattr(msg, "forwards", None) or 0,
-        "has_media": bool(getattr(msg, "media", None)) or rphoto, "photo": bool(getattr(msg, "photo", None)) or rphoto, "grouped_id": getattr(msg, "grouped_id", None) or 0,
+        "has_media": bool(getattr(msg, "media", None)) or rphoto or rvideo, "video": bool(getattr(msg, "video", None)) or rvideo,
+        "photo": bool(getattr(msg, "photo", None)) or rphoto, "grouped_id": getattr(msg, "grouped_id", None) or 0,
         "forwarded": bool(getattr(msg, "fwd_from", None)),
     }
+
+
+def feed_items(messages, chat):
+    """Fold albums before dropping captionless messages. Telegram returns the newest member first."""
+    albums = {}
+    items = []
+    for msg in messages:
+        item = feed_item(msg, chat)
+        group = item["grouped_id"]
+        if not group:
+            items.append(item)
+            continue
+        if group not in albums:
+            albums[group] = item.copy()
+            items.append(albums[group])
+        album = albums[group]
+        if item["photo"]:
+            album["photo"] = True
+            album["photo_msg"] = min(album.get("photo_msg", msg.id), msg.id)
+        album["video"] |= item["video"]
+        if item["text"].strip() and (not album["text"].strip() or msg.id < album["id"]):
+            for key in ("id", "url", "text", "links", "date"):
+                album[key] = item[key]
+    return items
 
 
 def publish_allow(env=os.environ) -> set[str]:

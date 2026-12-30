@@ -1,6 +1,7 @@
 // Channel assistant ("📣 Channel"): collects fresh posts from source channels chosen by the owner, shows each candidate
 // as a card, rewrites the chosen ones in the owner's voice and publishes ONLY after an explicit button press.
 // Nothing here posts on its own. Telegram access (sending, the userbot, the model) is injected, so the whole flow is testable.
+import { coverFormat } from '../bot/telegram-post.mjs';
 import { data, t } from '../i18n.mjs';
 import { createChannelStore, DAY } from './store.mjs';
 import { actionsFor, feedList, feedPost } from './feed.mjs';
@@ -19,8 +20,9 @@ import { addExample, clearExamples, editPrompt, lengthBudget, requiredLink, load
 import {
   canonicalUrl, escapeHtml, hasLink, isTelegramLink, messageToHtml, plainText, polish, sanitizeHtml, spaceParagraphs, stripModelWrapper, stripSourceTail, stripTelegramUrls, stripUrls, summarize, visibleLength, withCover,
 } from './text.mjs';
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 const MIN_TEXT = 60;               // shorter posts are reactions, not news
 const RICH_MAX = 12000;           // visible characters of a rich post, footer included (Telegram allows far more)
@@ -245,7 +247,8 @@ export function createChannel({
     const id = store.newId();
     S.candidates[id] = {
       id, key: item.key, srcTitle: item.chat_title || S.sources[item.key]?.title || '', url: item.url, msgId: item.id, text, links: item.links || [],
-      date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), hasPhoto: Boolean(item.photo), status: 'queued', at: now(), updatedAt: now(),
+      date: item.date, views: item.views || 0, hasMedia: Boolean(item.has_media), hasPhoto: Boolean(item.photo), hasVideo: Boolean(item.video),
+      ...(item.photo_msg ? { photoMsgId: item.photo_msg } : {}), status: 'queued', at: now(), updatedAt: now(),
     };
     S.candidates[id].url = publicUrl(S.candidates[id]);
     S.candidates[id].score = score(S.candidates[id], baseline);
@@ -329,7 +332,11 @@ export function createChannel({
           const views = {};
           for (const item of res.items || []) (views[item.key] ||= []).push(item.views || 0);
           const median = (list) => [...list].sort((a, b) => a - b)[list.length >> 1];
-          for (const item of res.items || []) { stats.fetched++; ingest(item, stats, S.sources[item.key]?.avgViews || median(views[item.key])); }
+          for (const item of res.items || []) {
+            stats.fetched++;
+            const key = S.sources[item.key] ? item.key : String(res.resolved?.[item.key]?.id || item.key);
+            ingest({ ...item, key }, stats, S.sources[key]?.avgViews || median(views[item.key]));
+          }
           for (const [key, list] of Object.entries(views)) {
             const src = S.sources[key];
             if (src) src.avgViews = src.avgViews ? Math.round(src.avgViews * 0.8 + median(list) * 0.2) : median(list);
@@ -757,66 +764,123 @@ export function createChannel({
   function renderDraft(c) { return compose(c.draft.body); }
   function draftKeyboard(c) {
     const len = visibleLength(compose(c.draft.body));
+    const pictures = [];
+    if (coversOn()) pictures.push(btn(t('🎨 Custom cover'), `ch:cv:${c.id}`));
+    if (c.cover || c.sourcePhoto) pictures.push(btn(t('🗑 Remove picture'), `ch:cvx:${c.id}`));
     return { inline_keyboard: [
       [btn(t('📝 Draft {n} · {len} characters', { n: c.draft.n, len }), `ch:nop:${c.id}`)],
       [btn(c.publishUncertain ? t('⚠️ Publish anyway') : t('✅ Publish'), `ch:pub:${c.id}`)],
       [btn(t('🔁 Another variant'), `ch:alt:${c.id}`), btn(t('✏️ Edit (text)'), `ch:ed:${c.id}`)],
-      ...(coversOn() ? [c.cover ? [btn(t('🎨 Another cover'), `ch:cv:${c.id}`), btn(t('🗑 Remove cover'), `ch:cvx:${c.id}`)] : [btn(t('🎨 Cover'), `ch:cv:${c.id}`)]] : []),
+      ...(pictures.length ? [pictures] : []),
+      ...(c.hasPhoto && !c.sourcePhoto ? [[btn(t('📷 Picture from post'), `ch:srcpic:${c.id}`)]] : []),
       [btn(t('🕒 In 2 h'), `ch:sch:${c.id}:2`), btn(t('🕒 In 6 h'), `ch:sch:${c.id}:6`), btn(t('Cancel'), `ch:cx:${c.id}`)],
     ] };
   }
 
   const coverFile = (c) => join(dir, 'covers', `${c.id}.jpg`);
-  // With covers set up, a post carries the picture the owner asked for or none: a stranger's photo is never taken.
   const coversOn = () => (draw ? loadCoverSettings(dir) : null);
   const drawnFile = (c) => join(dir, 'covers', `${c.id}.gen.jpg`);
-  const drawnCover = (c) => { try { return c.cover ? readFileSync(drawnFile(c)).toString('base64') : ''; } catch { return ''; } };
-  const mediaFrom = (c) => {
-    if (c.cover || coversOn()) return null;
-    const src = S.sources[c.key];
-    if (c.mediaRef) return c.hasPhoto ? c.mediaRef : null;
-    return c.hasPhoto && src && (src.id || src.username) ? { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.msgId } : null;
-  };
-  async function coverOf(c) {                    // base64: the drawn cover, or the source photo, fetched once per candidate
-    if (c.cover || coversOn()) return drawnCover(c);
-    try { if (existsSync(coverFile(c))) return readFileSync(coverFile(c)).toString('base64'); } catch { /* fetch again */ }
-    const media = mediaFrom(c);
-    if (!media) return '';
+  function readPicture(file) {
     try {
-      const res = await userbot.call('tg_photo', { media_from: media });
-      if (!res?.data) return '';
-      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
-      writeFileSync(coverFile(c), Buffer.from(res.data, 'base64'), { mode: 0o600 });
-      return res.data;
-    } catch (error) { log({ event: 'channel_cover_failed', error: String(error.message).slice(0, 160) }); return ''; }
+      const bytes = readFileSync(file);
+      coverFormat(bytes);
+      return bytes.toString('base64');
+    } catch { return ''; }
   }
-  const dropCover = (c) => { for (const f of [coverFile(c), drawnFile(c)]) { try { unlinkSync(f); } catch { /* none */ } } delete c.cover; };
-  try {                                           // covers of old candidates are not kept
-    const waiting = new Set(Object.values(S.candidates).filter((c) => c.cover && c.status === 'draft').map((c) => `${c.id}.gen.jpg`));
+
+  // Forwarded photos come from the Bot API. Feed photos come from the userbot. Both are cached for publishing.
+  async function sourcePicture(c) {
+    const cached = readPicture(coverFile(c));
+    if (cached) return cached;
+    try {
+      let bytes;
+      if (c.photoFileId) {
+        bytes = await downloadPhoto?.(c.photoFileId);
+      } else {
+        const src = S.sources[c.key];
+        const media = c.mediaRef || (src && { id: String(src.id || 0), hash: src.hash || '', username: src.username || '', msg: c.photoMsgId || c.msgId });
+        if (!media || !userbot?.configured) return '';
+        const res = await userbot.call('tg_photo', { media_from: media });
+        bytes = Buffer.from(res?.data || '', 'base64');
+      }
+      if (!bytes?.length) return '';
+      coverFormat(bytes);
+      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
+      writeFileSync(coverFile(c), bytes, { mode: 0o600 });
+      return bytes.toString('base64');
+    } catch (error) {
+      log({ event: 'channel_cover_failed', error: String(error.message || error).slice(0, 160) });
+      return '';
+    }
+  }
+  const dropCover = (c) => {
+    for (const f of [coverFile(c), drawnFile(c)]) { try { unlinkSync(f); } catch { /* none */ } }
+    delete c.cover;
+    delete c.sourcePhoto;
+    delete c.previewHash;
+  };
+  try {
+    const waiting = new Set();
+    for (const c of Object.values(S.candidates)) {
+      if (!c.draft && !c.hasPhoto) continue;
+      if (['published', 'scheduled', 'skipped', 'expired'].includes(c.status)) continue;
+      if (c.cover) waiting.add(`${c.id}.gen.jpg`);
+      if (c.hasPhoto) waiting.add(`${c.id}.jpg`);
+    }
     for (const f of readdirSync(join(dir, 'covers'))) if (!waiting.has(f) && now() - statSync(join(dir, 'covers', f)).mtimeMs > 3 * DAY) unlinkSync(join(dir, 'covers', f));
   } catch { /* no covers yet */ }
 
-  async function sendPreview(c, to, markup) {
-    if (!sendRich) throw new Error(t('Rich messages are not available here.'));
-    const cover = await coverOf(c);
-    const html = cover ? withCover(renderDraft(c)) : renderDraft(c);
-    return sendRich({
-      chat_id: to.chatId, ...(to.threadId > 1 ? { message_thread_id: to.threadId } : {}),
-      rich_message: { html, ...(cover ? { media: [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }] } : {}) },
-      reply_markup: markup, ...(cover ? { cover } : {}),
-    });
+  // A file can be replaced during a restart, or the footer edited after preview.
+  const previewHash = (payload) => createHash('sha256').update(payload.rich_message.html).update(payload.cover || '').digest('hex');
+  function richPost(c, cover) {
+    const html = renderDraft(c);
+    if (!cover) return { rich_message: { html } };
+    const media = [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }];
+    return { rich_message: { html: withCover(html), media }, cover };
   }
   const clearButtons = (m) => m && tg('editMessageReplyMarkup', { chat_id: m.chatId, message_id: m.messageId, reply_markup: { inline_keyboard: [] } }).catch(() => {});
   const removeMessage = (m) => m && tg('deleteMessage', { chat_id: m.chatId, message_id: m.messageId }).catch(() => {});
 
-  async function showDraft(c, where_) {
+  // Commit a picture choice only once its preview has reached the owner. Fresh and legacy drafts default to the source.
+  async function showDraft(c, where_, choice = c) {
     if (await discardBroken(c)) return;
-    const to = c.draftMsg ? { chatId: c.draftMsg.chatId, threadId: c.draftMsg.threadId } : (where_ || where());
+    if (!sendRich) throw new Error(t('Rich messages are not available here.'));
     const old = c.draftMsg;
-    const msg = await sendPreview(c, to, draftKeyboard(c));
+    const to = old ? { chatId: old.chatId, threadId: old.threadId } : (where_ || where());
+    const wantsSource = !choice.cover && c.hasPhoto && choice.sourcePhoto !== false;
+    const cover = choice.cover ? readPicture(drawnFile(c)) : wantsSource ? await sourcePicture(c) : '';
+    if (c.cover && wantsSource && !cover) {
+      await post(escapeHtml(t('Could not download the photo. The custom cover is still selected.')), null, to);
+      return;
+    }
+    if (choice.cover && !cover) throw new Error(t('The cover file is gone: draw it again or remove it'));
+    const sourcePhoto = Boolean(wantsSource && cover);
+    const payload = richPost(c, cover);
+    const msg = await sendRich({
+      chat_id: to.chatId, ...(to.threadId > 1 ? { message_thread_id: to.threadId } : {}),
+      ...payload, reply_markup: draftKeyboard({ ...c, cover: choice.cover, sourcePhoto }),
+    });
+    if (choice.cover) c.cover = true;
+    else delete c.cover;
+    c.sourcePhoto = sourcePhoto;
+    c.previewHash = previewHash(payload);
     c.draftMsg = { chatId: to.chatId, threadId: to.threadId, messageId: msg.message_id };
+    c.updatedAt = now();
     store.save();
-    await removeMessage(old);                     // the new variant replaces the previous preview
+    await removeMessage(old);
+    const notes = [];
+    if (wantsSource && !cover) notes.push(t('Could not download the photo. The draft has no picture.'));
+    if (c.hasVideo) notes.push(t('The source contains video. Video is not included.'));
+    if (notes.length) await post(`⚠️ ${escapeHtml(notes.join(' '))}`, null, to).catch(() => {});
+  }
+
+  async function selectPicture(c, choice, ack) {
+    if (busy.has(c.id)) return ack(t('Already working on it'));
+    busy.add(c.id);
+    try {
+      await ack();
+      await showDraft(c, null, choice);
+    } finally { busy.delete(c.id); }
   }
 
   // One press, one picture. Whatever fails, the draft and the cover it already had stay as they were.
@@ -825,20 +889,24 @@ export function createChannel({
     if (!settings) return ack(t('Covers are not set up'));
     if (busy.has(c.id)) return ack(t('Already working on it'));
     busy.add(c.id);
-    await ack(t('🎨 Drawing…'));
     const at = c.draftMsg || where();
     const buttons = (markup) => c.draftMsg && tg('editMessageReplyMarkup', { chat_id: c.draftMsg.chatId, message_id: c.draftMsg.messageId, reply_markup: markup }).catch(() => {});
     try {
+      await ack(t('🎨 Drawing…'));
       await buttons({ inline_keyboard: [[btn(t('🎨 Drawing…'), `ch:nop:${c.id}`)]] });
       const scene = parseScene(await (runScore || run)(scenePrompt(c.draft.body, (S.coverScenes || []).slice(-3)), { ownerAsked: true }));
       if (!scene) throw Object.assign(new Error('no scene'), { code: 'empty' });
       const picture = await paintCover({ settings, scene, generate: draw, ...(finishCover ? { finish: finishCover } : {}) });
       mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
-      writeFileSync(drawnFile(c), picture, { mode: 0o600 });
-      c.cover = true; c.updatedAt = now();
+      const previous = c.cover && readPicture(drawnFile(c));
+      try {
+        writeFileSync(drawnFile(c), picture, { mode: 0o600 });
+        await showDraft(c, null, { cover: true });
+      } catch (error) {
+        if (previous) writeFileSync(drawnFile(c), Buffer.from(previous, 'base64'), { mode: 0o600 });
+        throw error;
+      }
       S.coverScenes = [...(S.coverScenes || []), scene].slice(-6);
-      store.save();
-      await showDraft(c);
     } catch (error) {
       log({ event: 'channel_cover_draw_failed', code: error.code || '', error: String(error.message || error).slice(0, 160) });
       const why = {
@@ -855,6 +923,7 @@ export function createChannel({
     busy.add(c.id);
     await discardBroken(c);
     const previous = c.status;
+    const previousDraft = c.draft;
     c.status = 'drafting'; store.save();
     await ack(t('✍️ Writing…'));
     try {
@@ -868,6 +937,7 @@ export function createChannel({
       await showDraft(c, here);
       if (c.doubts) await post(`⚠️ ${escapeHtml(t('Check before publishing, still in the text: {what}', { what: c.doubts.join(', ') }))}`, null, c.draftMsg || here || where()).catch(() => {});
     } catch (error) {
+      if (previousDraft && c.draftMsg) c.draft = previousDraft;
       c.status = previous === 'drafting' ? 'carded' : previous;
       if (c.group) await refresh(c).catch(() => {});
       if (error.code === 'skip_advised') {
@@ -903,7 +973,16 @@ export function createChannel({
       return ack(t('The previous attempt may have gone through. Check the channel, then press again to publish anyway.'));
     }
     if (busy.has(c.id)) return ack(t('Already working on it'));
-    if (c.cover && !drawnCover(c)) return ack(t('The cover file is gone: draw it again or remove it'));
+    // Older drafts carry no picture choice. With custom covers enabled their old preview omitted the source,
+    // so show the owner the new preview first. Publish only the bytes the owner saw.
+    const legacyPhoto = c.sourcePhoto === undefined && !c.cover && c.hasPhoto;
+    const sourcePhoto = !c.cover && (c.sourcePhoto || legacyPhoto);
+    const cover = c.cover ? readPicture(drawnFile(c)) : sourcePhoto ? readPicture(coverFile(c)) : '';
+    if (c.cover && !cover) return ack(t('The cover file is gone: draw it again or remove it'));
+    const payload = richPost(c, cover);
+    if ((legacyPhoto && coversOn()) || (sourcePhoto && !cover) || (c.previewHash && previewHash(payload) !== c.previewHash)) {
+      return selectPicture(c, c, () => ack(t('The preview changed. Check the refreshed draft and publish again.')));
+    }
     busy.add(c.id);
     c.status = 'publishing'; store.save();
     await ack(hours ? t('🕒 Scheduling…') : t('📤 Publishing…'));
@@ -912,29 +991,28 @@ export function createChannel({
       // A target typed by hand has no access hash: take it from the channels this account administers (the userbot needs it).
       const own = (S.ownChannels || []).find((o) => (target.id && o.id === target.id) || (target.username && o.username?.toLowerCase() === target.username.toLowerCase()));
       if (own && (!target.hash || !target.id)) { target.id = target.id || own.id; target.hash = target.hash || own.hash; store.save(); }
-      const html = compose(c.draft.body);
       // The bot is the channel admin: it posts immediately (same Rich Message path as the preview). Telegram scheduled
       // posts need the userbot, which is also the fallback when the bot is not configured for this channel.
       const viaBot = !hours && sendRich && botMayPost(target);
       let res;
       if (viaBot) {
-        const cover = await coverOf(c);
         const sent = await (publishRich ? (body) => publishRich(c.id, body) : sendRich)({
           chat_id: target.id ? `-100${target.id}` : `@${target.username}`,
-          rich_message: { html: cover ? withCover(html) : html, ...(cover ? { media: [{ id: 'cover', media: { type: 'photo', media: 'attach://cover' } }] } : {}) },
-          ...(cover ? { cover } : {}),
+          ...payload,
         });
         res = { id: sent.message_id, url: target.username ? `https://t.me/${target.username}/${sent.message_id}` : `https://t.me/c/${target.id}/${sent.message_id}` };
       } else {
-        const media = mediaFrom(c);
-        const own = drawnCover(c);
         res = await userbot.call('tg_publish', {
-          ...(media ? { media_from: media } : {}), ...(own ? { cover: own } : {}),
-          chat: target.username || String(target.id), hash: target.hash || undefined, html: !own && coversOn() ? html : withCover(html),
+          ...(cover ? { cover } : {}),
+          chat: target.username || String(target.id), hash: target.hash || undefined, html: payload.rich_message.html,
           ...(hours ? { schedule_ts: Math.floor((now() + hours * 3_600_000) / 1000) } : {}),
         }, { TG_PUBLISH_CHATS: [String(target.id), target.username].filter(Boolean).join(',') });
-        // An older userbot server ignores the picture: the owner must know the post went out bare.
-        if (own && res.cover === false) await post(`⚠️ ${escapeHtml(t('The post went out without the cover: the userbot server did not take it.'))}`, null, c.draftMsg || where()).catch(() => {});
+        // Older servers may ignore the attachment or omit the confirmation flag.
+        if (cover && res.cover !== true) {
+          const warning = res.cover === false ? t('The post went out without the cover: the userbot server did not take it.')
+            : t('The userbot did not confirm the picture. Check the post.');
+          await post(`⚠️ ${escapeHtml(warning)}`, null, c.draftMsg || where()).catch(() => {});
+        }
       }
       c.status = hours ? 'scheduled' : 'published'; c.updatedAt = now(); c.publishedUrl = res.url; delete c.publishUncertain;
       if (c.learned === 'retracted') learn(c, 'pick');
@@ -945,6 +1023,7 @@ export function createChannel({
         ? t('🕒 Scheduled for {when}: it will appear in the channel automatically.', { when: new Date(now() + hours * 3_600_000).toISOString().slice(11, 16) + ' UTC' })
         : t('✅ Published');
       dropCover(c);
+      delete c.photoFileId;
       await clearButtons(c.draftMsg);
       await post(`${escapeHtml(done)}${hours ? '' : `\n<a href="${escapeHtml(res.url)}">${escapeHtml(urlText(res.url))}</a>`}`, null, c.draftMsg || where()).catch(() => {});
     } catch (error) {
@@ -1161,14 +1240,15 @@ export function createChannel({
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           return makeCover(c, ack);
         case 'cvx':
-          if (c.status !== 'draft' || busy.has(c.id)) return ack(t('This draft is no longer active'));
-          dropCover(c); c.updatedAt = now(); store.save(); await ack(t('Cover removed'));
-          return showDraft(c);
+        case 'srcpic':
+          if (c.status !== 'draft' || (act === 'srcpic' && !c.hasPhoto)) return ack(t('This draft is no longer active'));
+          return selectPicture(c, { sourcePhoto: act === 'srcpic' }, ack);
         case 'ed':
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           S.pending = { kind: 'edit', cid: c.id, ...(c.draftMsg || here), at: now() }; store.save(); await ack();
           return post(escapeHtml(t('What should I change? Reply to the draft or just send a message (a few words, or a full replacement text).')), null, c.draftMsg || here);
         case 'cx':
+          if (busy.has(c.id)) return ack(t('Already working on it'));
           if (c.status !== 'draft') return ack(t('This draft is no longer active'));
           c.status = 'skipped'; c.updatedAt = now(); unlearn(c); store.save(); await ack(t('Cancelled'));
           dropCover(c);
@@ -1268,16 +1348,6 @@ export function createChannel({
     return null;
   }
 
-  async function saveCover(c, fileId) {
-    if (!fileId || !downloadPhoto) return;
-    try {
-      const buf = await downloadPhoto(fileId);
-      if (!buf?.length || buf.length > 10 * 1024 * 1024) return;
-      mkdirSync(join(dir, 'covers'), { recursive: true, mode: 0o700 });
-      writeFileSync(coverFile(c), buf, { mode: 0o600 });
-      c.hasPhoto = true;
-    } catch (error) { log({ event: 'channel_cover_failed', error: String(error.message || error).slice(0, 160) }); }
-  }
 
   const failure = (at, what, reason, hint) => post(`⚠️ ${escapeHtml(t('Could not use {what}: {reason}', { what, reason }))}${hint ? `\n${escapeHtml(hint)}` : ''}`, null, at);
   const FORWARD_HINT = () => t('Forward the post itself here and I will use it.');
@@ -1295,6 +1365,12 @@ export function createChannel({
       if (old.status === 'drafting' || busy.has(old.id)) return post(escapeHtml(t('Already working on it')), null, at);
       await post(escapeHtml(t('♻️ This post was already a candidate, using it again.')), null, at);
       await discardBroken(old);
+      if (m.coverFileId) {
+        if (!old.hasPhoto && !old.cover) delete old.sourcePhoto;
+        old.photoFileId = m.coverFileId;
+        old.hasMedia = old.hasPhoto = true;
+      }
+      if (m.hasVideo) old.hasVideo = true;
       if (old.draft && old.status === 'draft') {
         if (m.note) return runDraft(old, { instruction: m.note, note: t('✏️ Applying your edit…') }, async () => {}, at);
         return showDraft(old, at);
@@ -1305,12 +1381,11 @@ export function createChannel({
     const id = store.newId();
     const c = S.candidates[id] = {
       id, key: `own:${id}`, manual: true, kind: m.kind, srcTitle: m.title || t('Owner'), url: m.url || '', ref: m.ref || m.url || '', msgId: 0, text: text.slice(0, 6000),
-      links: m.links || [], date: m.date || '', views: 0, hasMedia: Boolean(m.hasPhoto), hasPhoto: false, ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
+      links: m.links || [], date: m.date || '', views: 0, hasMedia: Boolean(m.hasPhoto || m.hasVideo), hasPhoto: Boolean(m.hasPhoto), hasVideo: Boolean(m.hasVideo), ...(m.mediaRef ? { mediaRef: m.mediaRef } : {}),
       ...(m.note ? { note: m.note } : {}), status: 'carded', at: now(), updatedAt: now(),
     };
     S.seen.push({ at: now(), fp, ref: c.ref });
-    if (m.coverFileId) await saveCover(c, m.coverFileId);
-    else if (m.mediaRef) c.hasPhoto = Boolean(m.hasPhoto);
+    if (m.coverFileId) c.photoFileId = m.coverFileId;
     store.save();
     await post(escapeHtml(t('✍️ Got it: {title}. Writing the draft…', { title: clip(c.srcTitle, 60) })), null, at).catch(() => {});
     return runDraft(c, {}, async () => {}, at);
@@ -1321,7 +1396,7 @@ export function createChannel({
     let got = null;
     if (link.kind === 'public') {
       const page = await fetchPublicPost(link, { fetchImpl });
-      if (page.ok) got = { text: page.text, links: page.links, title: page.title, date: page.date, hasPhoto: page.hasPhoto, url: `https://t.me/${link.username}/${link.msg}`, mediaRef: page.hasPhoto && userbot?.configured ? { id: '0', hash: '', username: link.username, msg: link.msg } : null };
+      if (page.ok) got = { text: page.text, links: page.links, title: page.title, date: page.date, hasPhoto: page.hasPhoto, hasVideo: page.hasVideo, url: `https://t.me/${link.username}/${link.msg}`, mediaRef: page.hasPhoto && userbot?.configured ? { id: '0', hash: '', username: link.username, msg: link.msg } : null };
       else if (!userbot?.configured) {
         const why = { not_found: t('the post was not found (deleted, or the link is wrong)'), empty: t('the post has no text to rewrite (media only)') }[page.reason] || t('the page could not be loaded');
         return failure(at, ref, why, FORWARD_HINT());
@@ -1337,9 +1412,9 @@ export function createChannel({
         if (!String(r.text || '').trim()) return failure(at, ref, t('the post has no text to rewrite (media only)'), FORWARD_HINT());
         const publicUser = link.kind === 'public' ? link.username : r.chat_username;
         got = {
-          text: r.text, links: r.links || [], title: r.chat_title || publicUser || '', date: r.date || '', hasPhoto: Boolean(r.photo),
+          text: r.text, links: r.links || [], title: r.chat_title || publicUser || '', date: r.date || '', hasPhoto: Boolean(r.photo), hasVideo: Boolean(r.video),
           url: publicUser ? `https://t.me/${publicUser}/${link.msg}` : '',
-          mediaRef: r.photo ? { id: String(chat.id || r.chat_id || 0), hash: chat.hash || '', username: publicUser || '', msg: link.msg } : null,
+          mediaRef: r.photo ? { id: String(chat.id || r.chat_id || 0), hash: chat.hash || '', username: publicUser || '', msg: r.photo_msg || link.msg } : null,
         };
       } catch (error) {
         return failure(at, ref, t('the userbot could not read it: {reason}', { reason: String(error.message || error).slice(0, 160) }), FORWARD_HINT());
@@ -1393,13 +1468,16 @@ export function createChannel({
   }
 
   async function startForwarded(msgs, note, at) {
+    msgs.sort((a, b) => a.message_id - b.message_id);
     const first = msgs[0];
     const text = unique(msgs.map((m) => ownText(m).trim()).filter(Boolean)).join('\n\n');
+    const hasVideo = msgs.some((m) => m.video || m.video_note);
+    if (!text && hasVideo) return failure(at, t('the forwarded post'), t('The source contains video. Video is not included.'), TEXT_HINT());
     if (!text) return failure(at, t('the forwarded post'), t('it has no text to rewrite (media only)'), t('Send the text of the post here, or forward a post with a caption.'));
     const photoMsg = msgs.find((m) => Array.isArray(m.photo) && m.photo.length);
     const o = originOf(first);
     const links = unique(msgs.flatMap((m) => extractUrls(ownText(m), ownEntities(m)))).slice(0, 12);
-    return startOwn({ kind: 'forward', text, links, title: forwardSender(first), url: o.url, ref: o.ref, date: o.date, note, hasPhoto: Boolean(photoMsg), coverFileId: photoMsg?.photo?.at(-1)?.file_id || '' }, at);
+    return startOwn({ kind: 'forward', text, links, title: forwardSender(first), url: o.url, ref: o.ref, date: o.date, note, hasVideo, hasPhoto: Boolean(photoMsg), coverFileId: photoMsg?.photo?.at(-1)?.file_id || '' }, at);
   }
 
   async function startLink(url, note, at) {
@@ -1407,7 +1485,7 @@ export function createChannel({
     if (tgLink) {
       const got = await readTelegramPost(tgLink, url, at);
       if (!got || !got.text) return undefined;           // the reason was already told to the owner
-      return startOwn({ kind: 'telegram', text: got.text, links: got.links, title: got.title, url: got.url, ref: got.url || url, date: got.date, note, hasPhoto: Boolean(got.mediaRef), mediaRef: got.mediaRef }, at);
+      return startOwn({ kind: 'telegram', text: got.text, links: got.links, title: got.title, url: got.url, ref: got.url || url, date: got.date, note, hasPhoto: got.hasPhoto, hasVideo: got.hasVideo, mediaRef: got.mediaRef }, at);
     }
     const got = await readWebPage(url, at);
     if (!got) return undefined;

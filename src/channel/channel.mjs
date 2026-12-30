@@ -8,6 +8,7 @@ import { compare, findDuplicate, fingerprint } from './dedupe.mjs';
 import { fetchSourcePage } from './sourcepage.mjs';
 import { findPrimarySource } from './primary.mjs';
 import { backedCalc, briefPrompt, documentNames, isUnclearNote, leftovers, parseBrief, readerComplaints, readerPrompt, readerUnclear, strayFigures, verifyFacts } from './brief.mjs';
+import { guardNoImpact, noImpactComplaint, noImpactPhrases } from './no-impact.mjs';
 import { cliTextFailure } from '../agents/cli-failure.mjs';
 import { drawCover as paintCover, loadCoverSettings, parseScene, scenePrompt } from './cover.mjs';
 import { formatReset } from '../bot/quota-pause.mjs';
@@ -645,9 +646,11 @@ export function createChannel({
   const visible = (html) => plainText(html.replace(/<\/(p|h1|h2|h3|li|tr)>/g, '\n'));
   async function readerPass(body, { prompt, improve, known, accept }) {
     let words = [];
+    const impact = noImpactPhrases(body);
     const faults = async (text) => {
       const shown = visible(text);
       const list = [];
+      if (impact.length) list.push(noImpactComplaint(impact));
       const docs = documentNames(shown);
       if (docs.length) list.push(`Official document names stay only inside the link address, remove from the text: ${docs.join(', ')}`);
       const stray = strayFigures(shown, known);
@@ -661,10 +664,10 @@ export function createChannel({
     };
     const found = await faults(body);
     const left = (text) => leftovers(visible(text), { words, known });
-    if (!found.length) return { body, left };
+    if (!found.length) return { body, left, impactRetried: false };
     const better = await improve(`${prompt}\n\nYour previous answer:\n<current_draft>\n${body}\n</current_draft>\nAn outside reader checked it. Fix exactly this, keep the rest, and return the whole post:\n- ${found.join('\n- ')}`);
     // The corrected text is checked by code only, no third call: it wins unless it came out worse.
-    return { body: better && accept(better) && left(better).length <= left(body).length ? better : body, left };
+    return { body: better && accept(better) && left(better).length <= left(body).length && noImpactPhrases(better).length <= impact.length ? better : body, left, impactRetried: Boolean(impact.length) };
   }
 
   async function generate(c, { instruction } = {}) {
@@ -720,13 +723,13 @@ export function createChannel({
       if (again) body = again;
     }
     if (!body) throw new Error(t('The model returned an empty post.'));
-    let check = null;
+    let check = null, impactRetried = false;
     delete c.doubts;
     if (brief && !editing) {
       const known = [c.text, c.note, facts, ownerNote, c.date, ...series.map((x) => plainText(x.preview)), ...brief.facts.map((f) => f.text),
         ...(brief.calc ? [brief.calc.assume.join('; '), brief.calc.assume.map((n) => n * 100).join('; '), ...brief.calc.lines.map((x) => `${x.expr} = ${x.result}`)] : [])].join('\n');
       const first = body;
-      ({ body, left: check } = await readerPass(body, { prompt, improve, known, accept: (text) => sourced(text) || !sourced(first) }));
+      ({ body, left: check, impactRetried } = await readerPass(body, { prompt, improve, known, accept: (text) => sourced(text) || !sourced(first) }));
     }
     // A fresh draft without an owner note keeps the size of its source: an overgrown one is cut back once, never refused.
     const budget = (!instruction || unclear) && !c.note ? Math.min(footerLimit(), lengthBudget(c.text)) : 0;
@@ -738,7 +741,13 @@ export function createChannel({
       body = await ask(shortenPrompt(body, footerLimit()));
       if (!body || visibleLength(body) > footerLimit()) throw new Error(t('The draft is too long even after shortening. Try again or ask for a shorter one.'));
     }
-    const doubts = check ? check(body) : [];
+    // Check the final text, including edits and shortened drafts that did not go through the outside reader.
+    const guarded = await guardNoImpact(body, {
+      rewrite: impactRetried ? undefined : (current, complaint) => improve(`${prompt}\n\n<current_draft>\n${current}\n</current_draft>\n${complaint} Keep the remaining facts and links, and return the whole corrected post.`),
+      accept: (text) => visibleLength(text) <= footerLimit() && (sourced(text) || !sourced(body)) && (!check || check(text).length <= check(body).length),
+    });
+    body = guarded.body;
+    const doubts = [...new Set([...guarded.phrases, ...(check ? check(body) : [])])];
     if (doubts.length) c.doubts = doubts.slice(0, 8);
     return body;
   }

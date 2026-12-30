@@ -1320,7 +1320,8 @@ test('"unclear" rewrites from scratch without the old text; cancel withdraws the
 });
 
 // ---- worked example, cases and the outside reader ----
-const { arithmetic, backedCalc, strayFigures, readerComplaints, documentNames } = await import('../src/channel/brief.mjs');
+const { arithmetic, backedCalc, strayFigures, readerComplaints, readerPrompt, documentNames } = await import('../src/channel/brief.mjs');
+const { noImpactPhrases, guardNoImpact } = await import('../src/channel/no-impact.mjs');
 const CALC = (result = 0.28) => ({ assume: [10, 0.04], lines: [{ label: 'full reward', expr: '10*0.04', result: 0.4, unit: 'ETH' }, { label: 'after withholding', expr: '0.4*(1-0.30)', result, unit: 'ETH' }] });
 
 test('the arithmetic of the example is recomputed and its rates must come from the material', () => {
@@ -1336,7 +1337,9 @@ test('figures from nowhere and document names are noticed, decimal commas count 
   assert.deepEqual(strayFigures('0,21 ETH from 10 ETH, $1 470, 2 cases, 3% and $5', '10 0.21 1,470'), ['3', '5']);
   assert.deepEqual(documentNames('ask about Notice 2027-4 today'), ['Notice 2027-4']);
   assert.deepEqual(documentNames('a notice to all users'), []);
-  assert.deepEqual(readerComplaints('{"gets":"nothing changes","unclear":[],"useless":[],"wrong":""}'), []);
+  assert.deepEqual(readerComplaints('{"gets":"","unclear":[],"useless":[],"wrong":""}'), []);
+  assert.deepEqual(readerComplaints('{"gets":"news","unclear":[],"useless":["Nothing changes for you"],"wrong":""}'), ['These parts are unnecessary, delete them: Nothing changes for you']);
+  assert.match(readerPrompt('News'), /useless: copy every generic statement that nothing changes/);
   assert.deepEqual(readerComplaints('broken'), []);
   assert.deepEqual(readerComplaints('{"gets":"x","unclear":["#tag"],"useless":["#tag"]}'), []);
 });
@@ -1345,12 +1348,13 @@ test('the cases and the example reach the writer; what the reader did not unders
   let n = 0;
   const h = harness({
     feed: [post({ text: NEWS('Withholding of 30% is lifted.') })],
-    brief: BRIEF({ calc: CALC(), cases: [{ who: 'holds only bitcoin', effect: 'for you nothing' }] }),
+    brief: BRIEF({ calc: CALC(), cases: [{ who: 'holds only bitcoin', effect: 'for you nothing' }, { who: 'US users', effect: 'Service is unavailable in the US' }] }),
     draft: () => (++n === 1 ? `<p>IRS ${SRC} Notice 2027-4</p>` : `<p>US tax office ${SRC} so</p>`),
     reader: '{"gets":"","unclear":["IRS"],"useless":[],"wrong":""}',
   });
   const { c } = await rewrite(h);
-  assert.match(h.prompts[0], /- holds only bitcoin: for you nothing/);
+  assert.doesNotMatch(h.prompts[0], /- holds only bitcoin: for you nothing/);
+  assert.match(h.prompts[0], /- US users: Service is unavailable in the US/);
   assert.match(h.prompts[0], /0\.4\*\(1-0\.30\) = 0\.28 ETH/);
   assert.equal(h.reads.length, 1);
   assert.equal(h.prompts.length, 2);
@@ -1366,6 +1370,66 @@ test('what survives the correction is found by code and listed under the preview
   assert.equal(h.prompts.length, 2);
   assert.deepEqual(c.doubts, ['Custody']);
   assert.match(tail(h).body, /Check before publishing, still in the text: Custody/);
+});
+
+test('a new post with a generic no-impact phrase gets one correction, then drops standalone sentences and inactive cases', async () => {
+  const body = `<h1>New payment method</h1><p>Telegram ${SRC} it accepts stablecoins. Nothing changes for you. Advertisers can pay directly.</p><ul><li>People who do not advertise: for you nothing.</li><li>The service does not work in the US.</li></ul><p>No action is required.</p>`;
+  const h = harness({ feed: [post()], brief: BRIEF(), draft: body, reader: '{"gets":"payments changed","unclear":[],"useless":[],"wrong":""}' });
+  const { c } = await rewrite(h);
+  assert.equal(h.prompts.length, 2);
+  assert.match(h.prompts[1], /Remove these phrases: Nothing changes for you/);
+  assert.equal(c.draft.body, `<h1>New payment method</h1><p>Telegram ${SRC} it accepts stablecoins. Advertisers can pay directly.</p><ul><li>The service does not work in the US.</li></ul>`);
+  assert.equal(c.doubts, undefined);
+});
+
+test('the final guard also retries without a brief and warns if a mixed factual sentence cannot be removed safely', async () => {
+  const body = `<p>Nothing changes for you: Telegram ${SRC} the service remains available in the US.</p>`;
+  const h = harness({ feed: [post()], draft: body });
+  const { c } = await rewrite(h);
+  assert.equal(h.reads.length, 0);
+  assert.equal(h.prompts.length, 2);
+  assert.match(h.prompts[1], /Remove these phrases: Nothing changes for you/);
+  assert.equal(c.draft.body, body);
+  assert.deepEqual(c.doubts, ['Nothing changes for you']);
+  assert.match(tail(h).body, /Check before publishing, still in the text: Nothing changes for you/);
+});
+
+test('the final guard checks edits and does not retry clean posts', async () => {
+  const clean = `<p>Telegram ${SRC} the commission does not change since 2024. The service is unavailable in the US.</p>`;
+  const padded = `${clean}<p>Nothing changes for you.</p>`;
+  const h = harness({ feed: [post()], draft: (prompt) => prompt.includes('<current_draft>') ? padded : clean });
+  const { cid, c } = await rewrite(h);
+  assert.equal(h.prompts.length, 1);
+  assert.equal(c.draft.body, clean);
+  await h.channel.webAction(cid, 'rw', { instruction: 'add a detail' });
+  for (let i = 0; i < 600 && c.draft.n < 2; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(h.prompts.length, 3);
+  assert.equal(c.draft.body, clean);
+  assert.equal(c.doubts, undefined);
+});
+
+test('a generic phrase introduced by shortening gets its own final check', async () => {
+  const clean = `<p>Telegram ${SRC} it accepts stablecoins.</p>`;
+  const h = harness({ feed: [post()], draft: (prompt) => {
+    if (prompt.includes('Remove these phrases:')) return clean;
+    if (prompt.startsWith('The post below is too long')) return `${clean}<p>No action needed.</p>`;
+    return `${clean}<p>${'News details. '.repeat(120)}</p>`;
+  } });
+  const { c } = await rewrite(h);
+  assert.equal(h.prompts.length, 3);
+  assert.match(h.prompts[1], /^The post below is too long/);
+  assert.equal(c.draft.body, clean);
+  assert.equal(c.doubts, undefined);
+});
+
+test('the code guard preserves a useful sentence, and leaves an otherwise empty draft for the owner', async () => {
+  assert.deepEqual(noImpactPhrases('The commission has not changed since 2024. The service does not work in the US. You get nothing if you miss the deadline.'), []);
+  const body = '<h1>News</h1><p>Nothing changes for you.</p><p>#news</p>';
+  assert.deepEqual(await guardNoImpact(body), { body, phrases: ['Nothing changes for you'] });
+  const inline = '<p>New service launched.</p><p><b>No action</b> required.</p>';
+  assert.deepEqual(await guardNoImpact(inline), { body: '<p>New service launched.</p>', phrases: [] });
+  const restriction = '<p>New service launched.</p><ul><li>The service does not work in the US: no action required.</li></ul>';
+  assert.deepEqual(await guardNoImpact(restriction), { body: restriction, phrases: ['no action required'] });
 });
 
 test('an input and a result next to each other are not read as one number', async () => {
@@ -1384,7 +1448,9 @@ test('news only for exchange customers or one foreign country is not for this re
   assert.match(h.briefs[0], /only tax residents of one particular foreign country/);
   await press(h, `ch:force:${cid}`);
   assert.equal(c.status, 'draft');
-  assert.match(h.prompts.at(-1), /this changes nothing: say so honestly/);
+  assert.doesNotMatch(h.prompts.at(-1), /this changes nothing: say so honestly/);
+  assert.match(h.prompts.at(-1), /tell what happened and why it is interesting, then stop/);
+  assert.doesNotMatch(h.prompts.at(-1), /What to do: nothing/);
   assert.match(h.prompts.at(-1), /PRIVACY \(absolute\)/);
 });
 

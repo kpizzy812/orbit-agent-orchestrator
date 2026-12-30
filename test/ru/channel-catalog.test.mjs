@@ -39,3 +39,23 @@ test('a Russian document name is noticed in the text', async () => {
   // "notification 2027-4"
   assert.equal(documentNames('\u0443\u0432\u0435\u0434\u043e\u043c\u043b\u0435\u043d\u0438\u0435 2027-4').length, 1);
 });
+
+
+test('the no-impact guard recognises both post languages regardless of the interface locale', async () => {
+  const { noImpactPhrases, guardNoImpact } = await import('../../src/channel/no-impact.mjs');
+  const { briefBlock, parseBrief } = await import('../../src/channel/brief.mjs');
+  for (const locale of ['en', 'ru']) {
+    process.env.ORBIT_LANG = locale;
+    for (const phrase of ['Для вас ничего не меняется', 'Вам это ничего не меняет', 'Делать ничего не нужно', 'Вас это не касается', 'Никаких действий не требуется', 'Nothing changes for you', 'You don’t need to do anything']) {
+      assert.deepEqual(noImpactPhrases(`${phrase}.`), [phrase]);
+    }
+    const useful = '<p>Комиссия не меняется с 2024 года. Сервис не работает в США.</p>';
+    const body = `<p>Для вас это ничего не меняет.</p>${useful}<ul><li>Не покупаете рекламу: вам ничего.</li><li>В США сервис недоступен.</li></ul><p>Делать ничего не нужно.</p>`;
+    assert.deepEqual(noImpactPhrases(useful), []);
+    assert.deepEqual(await guardNoImpact(body, { rewrite: async () => body }), { body: `${useful}<ul><li>В США сервис недоступен.</li></ul>`, phrases: [] });
+    const brief = parseBrief(JSON.stringify({ what: 'News', cases: [{ who: 'first', effect: 'Ничего' }, { who: 'second', effect: 'Для вас ничего не меняется' }, { who: 'third', effect: 'Не работает в США' }] }));
+    const prompt = briefBlock(brief).join('\n');
+    assert.doesNotMatch(prompt, /- first:|- second:/);
+    assert.match(prompt, /- third: Не работает в США/);
+  }
+});

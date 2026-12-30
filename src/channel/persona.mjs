@@ -4,6 +4,7 @@ import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from 'n
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { briefBlock } from './brief.mjs';
+import { NO_IMPACT_RULE } from './no-impact.mjs';
 import { isTelegramLink, plainText } from './text.mjs';
 
 const DEFAULT_FILE = fileURLToPath(new URL('./persona.default.md', import.meta.url));
@@ -110,11 +111,12 @@ const VOICE_RULES = [
   'Voice rules (they override anything softer in the persona):',
   '- You are the author, telling his own readers about this news in his own words. You are not a reviewer of the source post: never describe the source, its wording, its gaps or what it does not say.',
   '- Forbidden: remarks like "the source has no details / conditions / numbers", "it is not described", "we take it on trust", "not confirmed yet", "unclear until the details appear", and any other talk about what is missing. If the text lacks a detail, simply leave that detail out.',
-  '- Open with the takeaway: the very first sentence says what happened and why it matters to this reader, so clear that a person who has seen nothing else understands it. Then who it concerns, what changes for their money or tools, and what to do (or plainly that there is nothing to do).',
-  '- PLAIN FIRST: everyday words and one live example ("say you staked ether through a US exchange"). No names of forms, notices, acts or agencies when the sentence is clear without them. Drop the secondary facts of the source post that do not help the reader, even whole topics of it. Never use a term you do not explain. A short heading is a plain statement, not a riddle.',
-  '- NOTHING USELESS: a fact or topic that changes nothing for the reader is not in the post at all, not even to say it does not affect them. Official names and numbers of documents live only inside the link address, never in the visible text. No agency abbreviations and no legal or tax words ("US tax office", "you live outside the US").',
-  '- MONEY EXAMPLE: when the news changes money, show the worked example of the brief with its numbers. CASES: when the brief lists different cases, give each one short line, an honest "for you nothing" included.',
-  '- CONCRETE AND HONEST: end on a concrete action or an honest limit (what to do, or that there is nothing to do), name the real risk or cost once when there is one, and link the page behind an outside figure. "I" is a participant: "saw" means read about it; never write that the author tried, bought or did something unless the author facts or the owner note say so. No guarantees, no FOMO, no "what do you think?".',
+  '- Open with the takeaway: the very first sentence says what happened and why it matters to this reader, so clear that a person who has seen nothing else understands it. Then explain the actual effect and any concrete action when there is one. Otherwise tell the news and what makes it interesting.',
+  '- PLAIN FIRST: everyday words and a live example when useful ("say you staked ether through a US exchange"). No names of forms, notices, acts or agencies when the sentence is clear without them. Drop the secondary facts of the source post that do not help the reader, even whole topics of it. Never use a term you do not explain. A short heading is a plain statement, not a riddle.',
+  '- NOTHING USELESS: drop secondary facts or topics that add neither interesting context nor practical detail. Never add filler about who is unaffected. Official names and numbers of documents live only inside the link address, never in the visible text. No agency abbreviations and no legal or tax words ("US tax office", "you live outside the US").',
+  '- MONEY EXAMPLE: when the news changes money, show the worked example of the brief with its numbers. CASES: when the brief lists different cases, include only cases with a concrete effect or a real restriction, one short line each.',
+  '- CONCRETE AND HONEST: include a concrete action or relevant restriction when supported, name the real risk or cost once when there is one, and link the page behind an outside figure. "I" is a participant: "saw" means read about it; never write that the author tried, bought or did something unless the author facts or the owner note say so. No guarantees, no FOMO, no "what do you think?".',
+  `- ${NO_IMPACT_RULE}`,
   '- PRIVACY (absolute): never name or hint where the author lives (city, country, local time, "here at home"). Never state the author\'s capital or the money size of a position, only a share or "a small part", and nothing from which the sum can be computed. A worked example is the reader\'s, never the author\'s own holding.',
   '- AUDIENCE: a broad crowd of crypto and AI fans, the same people who use ChatGPT every day, and not engineers. The post must be equally fun for a developer and for a newcomer: hook, intrigue, why this matters to the reader and their money, plain spoken words. At most one or two terms the masses already know (bitcoin, blockchain, quantum computer); no protocol internals, algorithms, curve or scheme names, byte sizes, versions, parameters, code or author lists. Detail for the sake of detail is forbidden: keep a fact only if an ordinary reader feels it. This wins over any persona line about technical sections or <code> terms.',
   '- TONE (permanent rule for every post): satire, irony and a bit of dark humour; never boring; written so that an engineer and an ordinary ChatGPT user enjoy it equally. The post must hook and at the same time be useful: either as news the reader can use or as the author\'s own action and position. Interesting and readable come first; no technical sections, no code-style terms.',
@@ -125,7 +127,7 @@ const VOICE_RULES = [
   '- Stay short: explain what the news means, do not expand it into an analysis. Never pull technical details from the linked page into the post.',
   '- Manner, word choice, rhythm and humour come ONLY from the author\'s own example posts in the persona: live, spoken, informal, like a person writing to friends. No official or press-release tone, no filler, no pathos, no AI clichés, no moralising.',
   '- A short news item stays short: 2-3 sentences (what it is and why the reader cares), plus at most one short reaction of the author. No "funny that..." remarks; advice and conclusions only as far as the source or the brief support them. These rules win over persona lines that tell you to keep to the depth of the source.',
-  '- Length follows the value: a minor item is a short post of two or three paragraphs (the takeaway, then what to do), no essay and no padding.',
+  '- Length follows the value: a minor item is a short post of two or three paragraphs (the takeaway and useful details), no essay and no padding.',
   '- Proofread before answering: natural, grammatically correct sentences (agreement of subject and verb, cases, tenses); the hook must read like a normal headline.',
   '- Never bend the meaning of the source. Keep its tense and direction: "reset landing by 4pm PST" means the reset will arrive by that time, it is NOT "valid until 4pm". Do not turn a deadline into a validity period or the reverse.',
   '- Weekdays must match the dates: work out the weekday of every date you mention from the source post date given to you; if you cannot verify a weekday, drop it and keep the date.',
@@ -210,5 +212,5 @@ export function editPrompt({ persona, draft, instruction, source, links = [], fa
 
 export const shortenPrompt = (draft, limit) => [
   `The post below is too long. Shorten it to at most ${limit} visible characters, keep the voice, the key facts and the links.`,
-  OUTPUT_RULES, block('post', draft), 'Return the shortened post only.',
+  NO_IMPACT_RULE, OUTPUT_RULES, block('post', draft), 'Return the shortened post only.',
 ].join('\n\n');

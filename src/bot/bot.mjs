@@ -2151,8 +2151,8 @@ const hostSlots = {
 const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
 const inactiveHours = Number(ENV.ORBIT_CORE_INACTIVITY_HOURS);
 const orchestra = connectOrchestra({
-  content: (args) => { if (!content) throw new Error(t('The content topic is not available in this installation.')); return content.tool(args); },
   ticketEnv: ENV, // the worker's settings file, not only process.env: the ticket token lives there
+  content: (args) => { if (!content) throw new Error(t('The content topic is not available in this installation.')); return content.tool(args); },
   metrics: coreMetrics, inactiveHours: Number.isInteger(inactiveHours) && inactiveHours >= 1 && inactiveHours <= 168 ? inactiveHours : 12,
   usage: usageHooks,
   client: clientMode(),

@@ -27,7 +27,8 @@ const messageGone = error => /message to (?:edit|delete) not found|MESSAGE_ID_IN
 const refused = error => Boolean(error?.notSent || (error?.tgData && error.tgData.ok === false && !(error.tgData.error_code >= 500)) ||
   ['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN'].includes(error?.cause?.code) || /not authorized for this user|Invalid upload|Upload exceeds/i.test(error?.message));
 
-// tg(method, body) resolves to the result and throws with tgData on a refusal; upload(where, file) resolves to the raw answer.
+// tg(method, body, opts) resolves to the result and throws with tgData on a refusal; upload(where, file, opts) resolves to the
+// raw answer. Both call opts.onStart at the moment the request leaves.
 // check(file) -> { path, size, sig } or throws; notify(id, text) -> true once the orchestrator has the event.
 export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat, notify, link = () => null, tz = 'UTC', now = Date.now, stopping = () => false,
   prepare = prepareVideo, log = entry => console.error(JSON.stringify(entry)) }) {
@@ -79,19 +80,18 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
   }
 
   // ---- one Telegram message, at most once ----
-  // `holder.sending` stays on disk while the outcome is unknown. Only an explicit answer (op resume) clears it then.
+  // `holder.sending` is written when the request really leaves (not while it waits for its turn) and stays on disk while the
+  // outcome is unknown. Only an explicit answer (op resume) clears it then.
   const flights = new Set();
   async function once(holder, step, call) {
-    holder.sending = step;
-    save();
-    const flight = Promise.resolve().then(call);
-    flights.add(flight);
+    let left = false;
+    const flight = Promise.resolve().then(() => call({ onStart() { left = true; flights.add(flight); holder.sending = step; save(); } }));
     try {
       const result = await flight;
       holder.sending = null;
       return result;
     } catch (error) {
-      if (refused(error)) { holder.sending = null; save(); throw error; }
+      if (!left || refused(error)) { holder.sending = null; save(); throw error; }
       throw Object.assign(new Error(t('No answer from Telegram for "{step}": the message may be in the topic or not. Look there and call resume with arrived true or false; it is not sent again by itself.', { step })), { unsure: true, cause: error });
     } finally { flights.delete(flight); }
   }
@@ -99,14 +99,14 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     if (!Number.isSafeInteger(result?.message_id)) throw new Error('Telegram returned no message id');
     return result.message_id;
   };
-  const say = (text, extra = {}) => tg('sendMessage', { chat_id: S.topic.chatId, message_thread_id: S.topic.threadId, text, parse_mode: 'HTML', disable_notification: true, link_preview_options: { is_disabled: true }, ...extra });
+  const say = (text, extra, opts) => tg('sendMessage', { chat_id: S.topic.chatId, message_thread_id: S.topic.threadId, text, parse_mode: 'HTML', disable_notification: true, link_preview_options: { is_disabled: true }, ...extra }, opts);
 
   async function ensureTopic() {
     if (S.topic) return;
     const chatId = forumChat();
     if (!chatId) throw new Error(t('The content topic needs a forum group with the orchestrator: turn it on there with /orchestrator on.'));
-    S.topic = await once(S, 'topic', async () => {
-      const made = await tg('createForumTopic', { chat_id: chatId, name: t('🎬 Content') });
+    S.topic = await once(S, 'topic', async opts => {
+      const made = await tg('createForumTopic', { chat_id: chatId, name: t('🎬 Content') }, opts);
       if (!(made?.message_thread_id > 1)) throw new Error(t('Telegram returned no topic id'));
       return { chatId, threadId: made.message_thread_id };
     });
@@ -129,7 +129,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
         }
         save();
       }
-      if (!S.summary) { S.summary = { id: await once(S, 'summary', async () => messageId(await say(text))), text, pinned: false }; save(); }
+      if (!S.summary) { S.summary = { id: await once(S, 'summary', async opts => messageId(await say(text, {}, opts))), text, pinned: false }; save(); }
       if (!S.summary.pinned) {
         await tg('pinChatMessage', { chat_id: S.topic.chatId, message_id: S.summary.id, disable_notification: true });
         S.summary.pinned = true;
@@ -183,8 +183,8 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
           extra = { video: true, meta: ready.meta, thumb: ready.thumb };
         }
       } catch (error) { throw Object.assign(error, { notSent: true }); }
-      return await once(p, step.key, async () => {
-        const answer = await upload(where, { name, bytes, caption, photo: step.kind === 'photo', ...extra });
+      return await once(p, step.key, async opts => {
+        const answer = await upload(where, { name, bytes, caption, photo: step.kind === 'photo', ...extra }, opts);
         if (answer?.ok === false) throw Object.assign(new Error(answer.description || 'Telegram refused the file'), { tgData: answer });
         return messageId(answer?.result);
       });
@@ -210,9 +210,9 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     }
     if (step.kind === 'card') {
       const view = card(p);
-      p.msgs.card = { id: await once(p, 'card', async () => messageId(await say(view.text, { reply_markup: view.reply_markup }))), sig: hash(view) };
+      p.msgs.card = { id: await once(p, 'card', async opts => messageId(await say(view.text, { reply_markup: view.reply_markup }, opts))), sig: hash(view) };
     } else {
-      const id = step.kind === 'text' ? await once(p, step.key, async () => messageId(await say(textBody(p, step.key)))) : await sendMedia(p, step);
+      const id = step.kind === 'text' ? await once(p, step.key, async opts => messageId(await say(textBody(p, step.key), {}, opts))) : await sendMedia(p, step);
       p.msgs[step.key] = { id, sig: step.sig };
     }
     save();

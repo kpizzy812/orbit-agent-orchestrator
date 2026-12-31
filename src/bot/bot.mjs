@@ -827,6 +827,7 @@ const uiLatency = createLatencyMeter({ log: metricSink() });
 async function tg(method, body = {}, opts = {}) {
   body = safeHtmlBody(maskSecrets(body));
   const raw = async () => {
+    opts.onStart?.(); // out of the queue: from here the message may exist
     if (WORKER_MODE) return gatewayCall(method, body);
     const res = await fetch(`${API_BASE}/${method}`, {
       method: 'POST',
@@ -2211,7 +2212,8 @@ function openContent() {
   try {
     return createContent({ dir: DATA_DIR, tmpDir: TMP_DIR, owner: OWNER_ID, tz: QUOTA_TZ, tg, link: topicDeepLink,
       check: (file) => readArtifact(restrictArtifactScope(scope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot())), file, { limit: 4 * 1024 ** 3, read: false }),
-      upload: (where, file) => withRetry(() => tgScheduler.run(file.video ? 'sendVideo' : 'sendPhoto', { chat_id: where.chatId }, {}, () => uploadArtifact(where, { ...file, silent: true, exact: true }))),
+      upload: (where, file, { onStart }) => withRetry(() => tgScheduler.run(file.video ? 'sendVideo' : 'sendPhoto', { chat_id: where.chatId }, {},
+        () => { onStart(); return uploadArtifact(where, { ...file, silent: true, exact: true }); })),
       forumChat: () => (orchestra.enabled() && state.orchestra.chatId < 0 ? state.orchestra.chatId : null),
       notify: (id, text) => orchestra.notice(id, text), stopping: () => drainingForRestart });
   } catch (error) { console.error('Content topic:', error.message); return null; }

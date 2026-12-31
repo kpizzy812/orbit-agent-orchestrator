@@ -21,7 +21,9 @@ function world(t, options = {}) {
   const put = (name, body = name) => { const file = path.join(projects, name); fs.writeFileSync(file, body); return file; };
   const w = { home, projects, data, put, messages: new Map(), topics: [], calls: [], notices: [], at: Date.parse('2026-12-31T12:00:00Z'), nextId: 100, trip: null, pinned: null, logs: [] };
   // trip(method, body): may throw before the message exists; return 'lost' to accept the message and lose the answer.
-  const deliver = async (method, body, make) => {
+  const deliver = async (method, body, make, opts) => {
+    await w.queue?.(method);
+    opts?.onStart?.();
     w.calls.push({ method, body });
     const how = await w.trip?.(method, body);
     const result = make();
@@ -29,7 +31,7 @@ function world(t, options = {}) {
     return result;
   };
   const post = (body, fields) => { assert.ok(w.topics.includes(body.message_thread_id ?? body.threadId)); const id = ++w.nextId; w.messages.set(id, fields); return { message_id: id }; };
-  const tg = (method, body) => deliver(method, body, () => {
+  const tg = (method, body, opts) => deliver(method, body, () => {
     if (method === 'createForumTopic') { const id = ++w.nextId; w.topics.push(id); w.topicName = body.name; return { message_thread_id: id }; }
     if (method === 'sendMessage') {
       if (!w.topics.includes(body.message_thread_id)) throw refusal('Bad Request: message thread not found');
@@ -43,13 +45,13 @@ function world(t, options = {}) {
     message.text = body.text;
     message.markup = body.reply_markup;
     return { message_id: body.message_id };
-  });
-  const upload = async (where, file) => {
+  }, opts);
+  const upload = async (where, file, opts) => {
     try {
       return { ok: true, result: await deliver(file.video ? 'sendVideo' : 'sendPhoto', file, () => {
         if (!w.topics.includes(where.threadId)) throw refusal('Bad Request: message thread not found');
         return post(where, { [file.video ? 'video' : 'photo']: file.name, bytes: file.bytes.toString(), caption: file.caption });
-      }) };
+      }, opts) };
     } catch (error) { if (error.tgData) return error.tgData; throw error; }
   };
   const scope = artifactScope(projects, projects, { dataDir: data });
@@ -274,6 +276,20 @@ test('a crash in the middle of a call is an unknown outcome too', async t => {
   assert.equal(w.calls.filter(c => c.method === 'sendVideo').length, 1);
   await w.content.tool({ op: 'resume', id: pack.id, arrived: false });
   await w.settle();
+  assert.equal(w.messages.size, 10);
+});
+
+test('a restart while a message still waits for its turn is no loss: it is simply sent', async t => {
+  const w = world(t);
+  let reached; const waiting = new Promise(resolve => { reached = resolve; });
+  w.queue = method => (method === 'sendVideo' ? (reached(), new Promise(() => {})) : null);
+  const { pack } = await w.content.tool(w.reel());
+  await waiting;
+  assert.equal(w.content.sending(), false);
+  w.queue = null;
+  w.open();
+  await w.pass(0);
+  assert.equal(w.pack(pack.id).status, 'ready');
   assert.equal(w.messages.size, 10);
 });
 

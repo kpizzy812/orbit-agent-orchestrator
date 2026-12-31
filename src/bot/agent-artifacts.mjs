@@ -45,7 +45,8 @@ function allowedRoot(scope, file) {
   return scope.project;
 }
 
-function readArtifact(scope, file) {
+// `read` false: only the checks, for a file that is processed by path (a video over the upload limit).
+export function readArtifact(scope, file, { limit = MAX_FILE, read = true } = {}) {
   if (typeof file !== 'string' || !path.isAbsolute(file)) throw new Error('Each file path must be absolute.');
   const root = allowedRoot(scope, path.resolve(file));
   const resolved = fs.realpathSync(file);
@@ -56,7 +57,8 @@ function readArtifact(scope, file) {
   try {
     if (process.platform === 'linux' && fs.readlinkSync(`/proc/self/fd/${fd}`) !== resolved) throw new Error('File changed while opening it. Try again.');
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > MAX_FILE) throw new Error('Each file must be a non-empty regular file of at most 45 MB, with no hard links.');
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > limit) throw new Error(`Each file must be a non-empty regular file of at most ${Math.round(limit / 1024 / 1024)} MB, with no hard links.`);
+    if (!read) return { path: resolved, size: stat.size, sig: `${resolved}|${stat.size}|${Math.round(stat.mtimeMs)}` };
     const bytes = Buffer.alloc(stat.size);
     if (fs.readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length) throw new Error('File changed while reading it. Try again.');
     return { name: path.basename(resolved), bytes };

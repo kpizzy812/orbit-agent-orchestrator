@@ -1,4 +1,6 @@
 // Only the gateway knows the Telegram bot token. Workers make scoped requests over IPC.
+// Uploads above this size (base64 included) get three minutes instead of one.
+export const LARGE_UPLOAD = 10 * 1024 * 1024;
 let nextId = 0;
 const pending = new Map();
 
@@ -9,7 +11,7 @@ export function gatewayCall(method, payload) {
     const timer = setTimeout(() => {
       pending.delete(id);
       reject(new Error('Telegram gateway timed out'));
-    }, payload?.uploads ? 200000 : 60000);
+    }, payload?.uploads || payload?.bytes?.length > LARGE_UPLOAD ? 200000 : 60000);
     pending.set(id, { resolve, reject, timer });
     process.send({ type: 'request', id, method, payload }, (err) => {
       if (err) {

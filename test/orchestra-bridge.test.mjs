@@ -191,3 +191,15 @@ test('a private agent reaches a cloud agent only while the owner allows it, what
   assert.doesNotMatch((await run(env, [calls[0]]))[0].result.content[0].text, /off for the private agent/);
   assert.deepEqual(asked, [], 'ordinary agents are not asked');
 });
+
+test('the content topic is offered only to the orchestrator and passes the reel as it is', async t => {
+  const requests = [];
+  const env = await route(t, ({ orchestra }) => { requests.push(orchestra); return { ok:true, result:{ queued:true } }; });
+  const reel = { op:'add', title:'Reel', video_ru:'/projects/demo/reel.mp4', description_ru:'words', platforms:['One','Two'], date:'2027-01-04' };
+  assert.equal(tools((await run(env, [list]))[0]).some(x => x.name === 'orchestra_content'), false);
+  const [listing, added, wrong] = await run({ ...env, ORBIT_LEADER:'1' }, [list, call('content', reel), call('content', { op:'publish' })]);
+  assert.ok(tools(listing).some(x => x.name === 'orchestra_content'));
+  assert.equal(added.result.isError, false);
+  assert.equal(wrong.result.isError, true);
+  assert.deepEqual(requests, [{ action:'content', ...reel }]);
+});

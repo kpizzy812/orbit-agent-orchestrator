@@ -78,6 +78,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   feedHost = {},
   // Watch ids of the delegated tasks that run or wait right now (null: unknown, nothing is ever declared lost).
   liveWatches = null, shiftHost = {},
+  // The content topic (src/content/content.mjs): content(args) runs the tool.
+  content = null,
   // Heavy slots on other hosts: how many heavy runs are there now, and how many more a task could take there.
   hostSlots = { busy: () => 0, free: () => 0 } }) {
   const s = state.orchestra ||= { enabled: false, peers: 'off', events: [], audit: [], meetings: [], spend: [], delivered: [] };
@@ -104,7 +106,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   const oneLine = (text, n = DIALOG_LINE) => redact(text).replace(/\s+/g, ' ').trim().slice(0, n);
   function recordDialog(task, convId, answer, at) {
     const meta = task.orchestra || {};
-    if (!meta.leader || meta.shortcutId || meta.heartbeat || !convId || privacy.leaderPrivate(task.agentId)) return;
+    if (!meta.leader || meta.shortcutId || meta.heartbeat || meta.silent || !convId || privacy.leaderPrivate(task.agentId)) return;
     const reply = oneLine(answer);
     const user = oneLine(task.prompt);
     if (!reply || !user || reply === '[QUIET]') return;
@@ -573,6 +575,12 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       await route.hear?.();
       return feed.tool(route, args);
     }
+    if (action === 'content') {
+      requireThat(route.leader === true && !route.shortcutId && !route.meeting && !route.workerNotice && content, t('Orchestrator only.'));
+      const { action: _, ...rest } = args;
+      if (rest.op && rest.op !== 'list') log('content', targetOf(route), `${rest.op}${typeof rest.id === 'string' ? `:${rest.id.slice(0, 8)}` : ''}`);
+      return content(rest);
+    }
     if (action === 'card' || action === 'ruling') {
       const viewerAgent = route.leader ? s.agent : route.agentId;
       if (!route.leader && route.agentId && !privacy.recallAllowed({ project: route.projectKey, agent: route.agentId })) return action === 'card' ? { lines: [], decisions: [] } : { decisions: [] };
@@ -962,7 +970,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (cardText) add('projectCard', cardText, undefined, { live: true });
     }
     if (meta.leader && accounts?.manual?.()) add('claudeAccount', t('When the owner asks in this message to switch the Claude account, use orchestra_account(scope: orchestrator or tasks, account: reserve or primary). Never switch on your own, for a worker or from an automatic wake-up.'));
-    if (fallback) add('fallback', t('Instead of MCP, call {command} through the shell, passing JSON {"action":"sessions"} or {"action":"send","target":"id","text":"...","reply":true} on stdin. Other actions: publish_post(text,mode?,channel?,photo?,format?), recall/suggest(text), status/stop(target), delegate(project,agent,text,approval?,effort?,model?), send(target,text,reply?,newSession?,approval?), approval, schedule(reason,minutes?,event?,target?,repeatMinutes?), timers, cancel_timer(id). Do not print environment variables.', { command: fallback }));
+    if (fallback) add('fallback', t('Instead of MCP, call {command} through the shell, passing JSON {"action":"sessions"} or {"action":"send","target":"id","text":"...","reply":true} on stdin. Other actions: publish_post(text,mode?,channel?,photo?,format?), recall/suggest(text), status/stop(target), delegate(project,agent,text,approval?,effort?,model?), send(target,text,reply?,newSession?,approval?), approval, schedule(reason,minutes?,event?,target?,repeatMinutes?), timers, cancel_timer(id), content(op: list, add, edit, remove or resume; reels in the content topic, see docs/content.md). Do not print environment variables.', { command: fallback }));
     return finishParts(task, blocks, intent, mode, useSystem, options);
   }
   // only: the sessions worth listing (running, queued, the author of the report), when the idle ones are left out.
@@ -1185,7 +1193,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       // A polling final can beat SSE. Use the same cleaned, bounded snapshot
       // for voice, without altering the source used by memory and deliveries.
       const eventText = meta.voice || proactive ? speechText(picked, {limit:3200}) : text;
-      if (proactive && eventText) {
+      if (proactive && eventText && !meta.silent) {
         const end = sentenceEnd(eventText, true) || eventText.length;
         notifyVoice?.(eventText.slice(0, Math.min(end, 200)).replace(/[\uD800-\uDBFF]$/, '').trim());
       }
@@ -1290,8 +1298,17 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       convId: data.explicitConvId ?? convId ?? null, leaderAgent: s.agent });
     return ruling ? { ...data, cardRuling: ruling.id } : data;
   }
+  // A quiet event for the leader: it reads it in a turn of its own that never writes to the chat. true: delivered (once per id).
+  async function notice(id, text) {
+    if (!enabled() || quotaHeldUntil(state, leader().agent, now())) return false;
+    if (s.delivered?.includes(id)) return true;
+    await dispatch(leader(), `${text}\n${t('Do what this event calls for (repeat the publication elsewhere, set a timer for the numbers), then reply [QUIET].')}`, { automatic: true, deliveryId: id, silent: true });
+    s.delivered = [...(s.delivered || []).slice(-199), id];
+    save();
+    return true;
+  }
   let ticketSink = null;
   const setTicketSink = fn => { ticketSink = fn; };
-  return { wakeSlot, setTicketSink, setSoulMode, approvals, words, feed, scopes, autonomy, reloadAutonomyConfig, cards, ownerMessage, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, contextParts, stableContext, forkTurn, tool, talk, snapshot, finish, dropped, allows: task => !task?.orchestra || allowed(task.orchestra),
+  return { wakeSlot, notice, setTicketSink, setSoulMode, approvals, words, feed, scopes, autonomy, reloadAutonomyConfig, cards, ownerMessage, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, contextParts, stableContext, forkTurn, tool, talk, snapshot, finish, dropped, allows: task => !task?.orchestra || allowed(task.orchestra),
     dropText: task => cancelReason(task?.orchestra?.dropReason || endedBy(s, task?.orchestra)), tick, dispatch, leader };
 }

@@ -5,7 +5,7 @@ const CHAT_METHODS = new Set([
   'sendDocument', 'sendPhoto', 'sendVideo', 'sendVoice', 'getChat',
 ]);
 const ADMIN_TOPIC_METHODS = new Set([
-  'createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic',
+  'createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic', 'pinChatMessage',
 ]);
 
 export function authorizeWorkerRequest(userId, method, payload, allowedFiles, allowedCallbacks, allowedPaths, adminChats = null) {

@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { spawn, execFileSync } from 'node:child_process';
 import { createDrainLedger, formatRestartSummary } from '../bot/restart-summary.mjs';
 import { authorizeWorkerRequest, collectFileIds, recoveryEntries, recoveredOwnerVoiceIds } from './gateway-policy.mjs';
+import { LARGE_UPLOAD } from './worker-transport.mjs';
 import { enforceWorkerFirewall } from './network-policy.mjs';
 import { applyEnvAliases } from '../brand.mjs';
 import { createAckGuard } from './callback-ack.mjs';
@@ -212,6 +213,12 @@ async function telegram(method, data, isUpload = false, cancellation) {
     if (data.message_thread_id != null) form.append('message_thread_id', String(data.message_thread_id));
     if (data.caption) form.append('caption', String(data.caption));
     if (data.parse_mode === 'HTML') form.append('parse_mode','HTML');
+    if (data.disable_notification === true) form.append('disable_notification', 'true');
+    if (method === 'sendVideo') {
+      for (const key of ['width', 'height', 'duration']) if (Number.isSafeInteger(data[key]) && data[key] > 0) form.append(key, String(data[key]));
+      if (data.supports_streaming === true) form.append('supports_streaming', 'true');
+      if (typeof data.thumbnail === 'string' && data.thumbnail.length <= 280 * 1024) form.append('thumbnail', new Blob([Buffer.from(data.thumbnail, 'base64')], { type: 'image/jpeg' }), 'thumb.jpg');
+    }
     if (method === 'sendVoice') {
       if (Number.isSafeInteger(data.duration) && data.duration > 0) form.append('duration', String(data.duration));
       if (data.reply_parameters) form.append('reply_parameters', JSON.stringify(data.reply_parameters));
@@ -222,7 +229,7 @@ async function telegram(method, data, isUpload = false, cancellation) {
     headers = { 'content-type': 'application/json' };
     body = JSON.stringify(data);
   }
-  const timeout = AbortSignal.timeout(data.uploads ? 180000 : 60000);
+  const timeout = AbortSignal.timeout(data.uploads || data.bytes?.length > LARGE_UPLOAD ? 180000 : 60000);
   const signal = cancellation ? AbortSignal.any([timeout,cancellation]) : timeout;
   const res = await fetch(`${apiBase}/${method}`, { method: 'POST', headers, body, signal, redirect:'error' });
   return res.json();

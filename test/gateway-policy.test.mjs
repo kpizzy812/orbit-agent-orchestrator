@@ -23,7 +23,7 @@ test('trusted admin may use only chats where they sent updates', () => {
   assert.equal(admin('sendMessage', { chat_id: -789, message_thread_id: 3 }), true);
   assert.equal(admin('sendPhoto', { chat_id: -789, message_thread_id: 3 }), true);
   assert.equal(admin('sendMessage', { chat_id: -999 }), false);
-  for (const method of ['createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic']) {
+  for (const method of ['createForumTopic', 'closeForumTopic', 'reopenForumTopic', 'deleteForumTopic', 'pinChatMessage']) {
     assert.equal(admin(method, { chat_id: -789, message_thread_id: 3 }), true, method);
     assert.equal(admin(method, { chat_id: -999, message_thread_id: 3 }), false, method);
     assert.equal(admin(method, { chat_id: 123 }), false, method);

@@ -11,7 +11,7 @@ import net from 'node:net';
 import { formatMarkdownToHtml, quoteVoiceLead, voiceTranscriptPrefix } from './telegram-format.mjs';
 import { createCopyStore, COPY_CODE_LIMIT } from './reply-copy.mjs';
 import { preparePost, approvedPost, richForm } from './telegram-post.mjs';
-import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts, restrictArtifactScope } from './agent-artifacts.mjs';
+import { artifactReceipt, artifactScope, artifactTracker, deliverArtifacts, readArtifact, restrictArtifactScope } from './agent-artifacts.mjs';
 import { appendDelegationProjectContext } from './project-config.mjs';
 import { createAudioTranscriber } from '../voice/audio-transcript.mjs';
 import { createStateStore } from './state-store.mjs';
@@ -61,6 +61,7 @@ import { connectOrchestra } from '../orchestra/orchestra-bot.mjs';
 import { stripEvidence } from '../orchestra/result-critic.mjs';
 import { createCoreMetrics } from '../orchestra/core-metrics.mjs';
 import { createChannel } from '../channel/channel.mjs';
+import { createContent } from '../content/content.mjs';
 import { createUserbot } from '../channel/userbot.mjs';
 import { CHANNEL_MODEL, CHANNEL_SCORE_MODEL } from '../channel/rewriter.mjs';
 import { createChannelExecutors } from '../channel/executors.mjs';
@@ -100,7 +101,7 @@ import { foldReply, replyFooter, unfold } from './reply-view.mjs';
 import { cutByLines, splitCopyBlocks } from './copy-blocks.mjs';
 import { escapeRichDollars } from './rich-dollar.mjs';
 import { createLatencyMeter, metricSink, runInteraction, currentInteraction } from './ui-latency.mjs';
-import { gatewayCall, handleGatewayResponse } from '../gateway/worker-transport.mjs';
+import { gatewayCall, handleGatewayResponse, LARGE_UPLOAD } from '../gateway/worker-transport.mjs';
 import { createTmaServer } from '../miniapp/tma-server.mjs';
 import { proposalText } from '../orchestra/autonomy-view.mjs';
 import { approvalProvider, createChatActions, proposalProvider } from '../miniapp/chat-actions.mjs';
@@ -289,20 +290,25 @@ const warmAgy = createVoiceAgy();
 process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
-async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, video, caption, html }) {
+// exact: one attempt with an honest outcome (no second try as a file), for callers that must not send twice.
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, video, caption, html, meta, thumb, silent, exact }) {
   caption = maskSecrets(caption);
+  const about = { ...(silent ? { disable_notification: true } : {}), ...(video && meta ? { width: meta.width, height: meta.height, duration: Math.round(meta.duration), supports_streaming: true } : {}) };
   const method = voice ? 'sendVoice' : video ? 'sendVideo' : photo ? 'sendPhoto' : 'sendDocument';
   const send = async (method) => {
-    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, ...(html ? { parse_mode: 'HTML' } : {}), filename: name, bytes: bytes.toString('base64') });
+    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, ...(html ? { parse_mode: 'HTML' } : {}), ...about, ...(video && thumb ? { thumbnail: thumb.toString('base64') } : {}), filename: name, bytes: bytes.toString('base64') });
     const form = new FormData();
     form.append('chat_id', String(chatId));
     if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
     if (caption) form.append('caption', caption);
     if (html) form.append('parse_mode', 'HTML');
+    for (const [key, value] of Object.entries(about)) form.append(key, String(value));
+    if (video && thumb) form.append('thumbnail', new Blob([thumb], { type: 'image/jpeg' }), 'thumb.jpg');
     form.append(method === 'sendVoice' ? 'voice' : method === 'sendVideo' ? 'video' : photo ? 'photo' : 'document', new Blob([bytes]), name);
-    const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(60_000), redirect: 'error' });
+    const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(bytes.length > LARGE_UPLOAD ? 180_000 : 60_000), redirect: 'error' });
     return response.json();
   };
+  if (exact) return send(method);
   // A gateway that is still an older version knows no videos: the clip goes as a file.
   if (video) return send(method).catch(() => null).then(sent => (sent?.ok ? sent : send('sendDocument')));
   const result = await send(method);
@@ -2144,6 +2150,7 @@ const hostSlots = {
 const coreMetrics = !clientMode() ? createCoreMetrics({ url: ENV.ORBIT_CORE_METRICS_URL, tokenFile: ENV.ORBIT_CORE_METRICS_TOKEN_FILE }) : null;
 const inactiveHours = Number(ENV.ORBIT_CORE_INACTIVITY_HOURS);
 const orchestra = connectOrchestra({
+  content: (args) => { if (!content) throw new Error(t('The content topic is not available in this installation.')); return content.tool(args); },
   ticketEnv: ENV, // the worker's settings file, not only process.env: the ticket token lives there
   metrics: coreMetrics, inactiveHours: Number.isInteger(inactiveHours) && inactiveHours >= 1 && inactiveHours <= 168 ? inactiveHours : 12,
   usage: usageHooks,
@@ -2197,6 +2204,19 @@ const channel = TRUSTED_OWNER && ENV.CHANNEL_ASSISTANT !== '0' ? createChannel({
   orchestraChat: () => state.orchestra?.chatId || null,
   log: (entry) => console.error(JSON.stringify(entry)),
 }) : null;
+// The "Content" topic: finished reels as packs the owner ticks off (docs/content.md). Filled only by the orchestrator's tool.
+const content = TRUSTED_OWNER ? openContent() : null;
+function openContent() {
+  const scope = artifactScope(PROJECTS_DIR, PROJECTS_DIR, { managedDir: worktreesRoot(), dataDir: DATA_DIR, blockedDirs: [TMP_DIR] });
+  try {
+    return createContent({ dir: DATA_DIR, tmpDir: TMP_DIR, owner: OWNER_ID, tz: QUOTA_TZ, tg, link: topicDeepLink,
+      check: (file) => readArtifact(restrictArtifactScope(scope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot())), file, { limit: 4 * 1024 ** 3, read: false }),
+      upload: (where, file) => withRetry(() => tgScheduler.run(file.video ? 'sendVideo' : 'sendPhoto', { chat_id: where.chatId }, {}, () => uploadArtifact(where, { ...file, silent: true, exact: true }))),
+      forumChat: () => (orchestra.enabled() && state.orchestra.chatId < 0 ? state.orchestra.chatId : null),
+      notify: (id, text) => orchestra.notice(id, text), stopping: () => drainingForRestart });
+  } catch (error) { console.error('Content topic:', error.message); return null; }
+}
+if (content) setInterval(() => content.tick().catch((err) => console.error('Content tick:', err.message)), 5000).unref();
 const isOwnerLeaderTurn = (task) => Boolean(task?.orchestra?.leader && !task.orchestra.voice && ownerTurn(task));
 const privateUi = createPrivateUi({
   privacy, listProjects, isTrusted: TRUSTED_OWNER,
@@ -4676,7 +4696,9 @@ async function runTaskBody(task) {
     elapsedSec, branch: launchBranch, parallelTag: parallelInTopic ? `🔀${(accNow?.convId ?? convId) ? ` #${(accNow?.convId ?? convId).slice(0, 4)}` : ''}` : '',
   });
   const quietAutonomy = Boolean(task.orchestra?.heartbeat || task.orchestra?.backlogRun);
-  const quietCheck = quietAutonomy || task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
+  // A quiet event of the orchestrator (content marks): whatever it answers stays out of the chat.
+  const unspoken = quietAutonomy || Boolean(task.orchestra?.silent);
+  const quietCheck = unspoken || task.orchestra?.shortcutId || task.orchestra?.deliveryId || task.orchestra?.workerNotice;
   if (!quietCheck && !task.orchestra?.voice) {
     const needsStt = !agent.supportsAudio && Boolean(audioPath || task.telegramVoice || rawTelegramAudioPromptMatch(task.prompt));
     const sendStatus = tgSend(
@@ -5036,7 +5058,7 @@ async function runTaskBody(task) {
     waitingForBackground: false,
     receivedFirstResult: false,
     canInjectLive() {
-      return useLiveStdin && !jobObj.stdinClosed && !jobObj.stopped && !jobObj.steered && !jobObj.finishing && Boolean(child.stdin?.writable);
+      return useLiveStdin && !task.orchestra?.silent && !jobObj.stdinClosed && !jobObj.stopped && !jobObj.steered && !jobObj.finishing && Boolean(child.stdin?.writable);
     },
     // system: words of the bot, not of the owner; they stay out of the transcript and out of what the owner asked for.
     injectLiveMessage(text, title = null, { system = false } = {}) {
@@ -5139,7 +5161,7 @@ async function runTaskBody(task) {
   };
   function keep(answer) {
     const text = String(answer || '').replace(/^(?:MEMORY|CARD) \{.*\}$/gm, '').trim();
-    const limit = text && text !== '[QUIET]' && !quietAutonomy && !jobObj.steered && !jobObj.stopped ? replyLimit(task, jobObj.extraWords) : null;
+    const limit = text && text !== '[QUIET]' && !unspoken && !jobObj.steered && !jobObj.stopped ? replyLimit(task, jobObj.extraWords) : null;
     if (limit) keepReply(task, { text, limit, chatId, threadId, convId: acc.convId || convId || null, projectKey, agentId: agent.id, workdir: cwd, jobKey, replyToMsgId: replyToMsgId || null });
   }
   // The limit is known from the answer, the process may live on for its background commands: other work must not start on
@@ -5501,7 +5523,7 @@ async function runTaskBody(task) {
     nextSteerTask.fastSteer = true;
     await runNextTask(nextSteerTask);
     return;
-  } else if (task.orchestra?.superseded || task.orchestra?.shortcutId || quietAutonomy) {
+  } else if (task.orchestra?.superseded || task.orchestra?.shortcutId || unspoken) {
     // Background backlog and planning turns surface through the review card, not raw Telegram replies.
   } else if (limitHold || handover) {
     // The owner gets one edited summary for all paused sessions instead of a message from each of them.
@@ -5772,6 +5794,7 @@ async function handleCallback(cq) {
   if (data !== 'inbox' && !data.startsWith('ib:')) inbox.detach(chatId, msgId);
 
   if (data.startsWith('ch:') && channel) return channel.callback(cq, answer, threadId);
+  if (data.startsWith('ct:') && content) return content.callback(cq, answer);
   if (data.startsWith('pr:')) return answer(await promptDesk.tap(cq));
 
   if (data.startsWith('pf:')) {
@@ -8392,6 +8415,8 @@ function drainReport() {
 
 function maybeFinishDrain() {
   if (!drainingForRestart || runningJobs > 0 || activeJobs.size > 0 || startingJobs.size > 0) return;
+  // A message of the content topic is on its way: cut off now, nobody would know whether it arrived.
+  if (content?.sending()) { setTimeout(maybeFinishDrain, 500); return; }
   stopOnboardingLogin();
   stopGitLogin();
   secretInput.close();
@@ -8427,6 +8452,7 @@ async function forceFinishDrain() {
     t('🔄 Bot restart: the task was interrupted and will continue in this same chat right after the restart.'))
     .catch(() => null));
   await Promise.race([Promise.all(notices), new Promise((r) => setTimeout(r, 5000))]);
+  if (content?.sending()) await Promise.race([content.settled(), new Promise((r) => setTimeout(r, 45_000))]);
   suspendForRestart();
 }
 

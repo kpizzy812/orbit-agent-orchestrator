@@ -15,6 +15,8 @@ import { quotaHeldUntil } from '../bot/quota-pause.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
 import { explainApproval, sensitiveOperation } from './approval-filter.mjs';
 import { createScopes } from './scopes.mjs';
+import { createDaySummary, sentenceOf } from './day-summary.mjs';
+import { createWorkMarks } from './work-marks.mjs';
 import { createReports, headTail, pickAnswer } from './reports.mjs';
 import { validMetricSlug } from './core-metrics.mjs';
 import { metricsView, metricsContext, createMetricsMonitor } from './metrics-view.mjs';
@@ -72,7 +74,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // Messages about a delegation; commitExists(request, hash): whether a release commit is in the project (null: unknown).
   notifyDelegation = null, commitExists = null,
   // inspectBranch: see createApprovals. showApprovals(): the one summary card of what waits, sent to the bottom of the chat.
-  inspectBranch = null, showApprovals = null, topicNames = () => [],
+  // mergedCommit(project, commit): whether the default branch holds it (null: unknown).
+  inspectBranch = null, mergedCommit = null, showApprovals = null, topicNames = () => [],
   sleepingTasks = () => [],
   // The acceptance feed (feed.mjs): { headOf(workdir), send(card) }.
   feedHost = {},
@@ -148,6 +151,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // The evening acceptance feed: results shown by a clip, answered by word; its results are backlog rows.
   const feed = createFeed({ s, now, dir, save, enabled, approvals, dispatch, agents, inspectBranch, ...feedHost,
     store: { read: () => autonomy.store.read(), write: edit => autonomy.store.write(edit) }, visible: key => leaderProjects().includes(key), sessions: () => visible({ leader: true }) });
+  // Outcomes that need no question: a merged commit, the owner's short verdict (work-marks.mjs).
+  const marks = createWorkMarks({ s, now, save, mark: usage?.markTask || null, merged: mergedCommit, log: (...row) => log(...row) });
+  // The evening line of the digest (day-summary.mjs); autonomy is created below and read lazily.
+  const day = createDaySummary({ s, now, save, send: notifyDigest, config: () => installConfig.summary, quiet: () => autonomy.shift.active(), since: () => autonomy.store.read().digestSince || 0,
+    allowed: project => privacy.mayNotify({ leaderAgent: s.agent, project }), nameOf: key => topicNames().find(x => x.key === key)?.name || key,
+    titleOf: key => key.startsWith('item:') ? autonomy.titleOf(key.slice(5)) : sessions().find(x => x.id === key)?.title || '',
+    waiting: () => [...approvals.pending().map(a => ({ id: a.id, project: a.project, text: a.summary })),
+      ...autonomy.store.read().items.filter(x => x.triage === 'owner' && x.status === 'todo' && leaderProjects().includes(x.project)).map(x => ({ id: x.id, project: x.project, text: x.title }))]
+      .map(x => ({ ...x, text: sentenceOf(x.text) })) });
   // Project cards and the owner decision log (project-card.mjs). Data for prompts, never a permission.
   const cards = createProjectCards({ dir, now, privacy, projects: () => projects?.() || [], sessions: () => sessions() || [],
     approvals: () => s.approvals || [], goals: key => memory.active?.(key, ['goal', 'task'], 2) || [], dialog: () => s.dialog || [],
@@ -464,7 +476,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // Results for the leader go through a persistent outbox: the entry is stored first and removed only after dispatch succeeded.
   const resultText = e => (e.delivery ? `delivery: ${e.delivery}\n` : '') + (e.critic ? `${criticNote(e.critic)}\n` : '') +
     (e.ok ? t('Result (CLI finished): {text}', { text: e.text }) : e.outcome === 'stopped' ? t('Result (stopped by the owner): {text}', { text: e.text }) : e.outcome === 'cancelled' ? t('Result (cancelled): {text}', { text: e.text }) : t('Result (error): {text}', { text: e.text })) +
-    (e.reportId ? t('\n[full report: {id}; read it with orchestra_report]', { id: e.reportId }) : '');
+    (e.reportId ? t('\n[full report: {id}; read it with orchestra_report]', { id: e.reportId }) : '') +
+    (e.ok && e.session && usage?.markSession ? `\n${t('[once you have judged this work: orchestra_usage {call}, or rework / discarded]', { call: JSON.stringify({ op: 'mark', session: e.session, outcome: 'accepted' }) })}` : '');
   async function attempt(e) {
     if (e.sourceProject && !privacy.mayNotify({ leaderAgent: s.agent, project: e.sourceProject })) {
       s.outbox = outbox().filter(x => x.id !== e.id);
@@ -787,6 +800,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       if (op === 'week') return { text: await usage.week({ hidden: key => key !== '_root' && !privacy.visibleTo({ viewerAgent: s.agent, project: key }) }) };
       requireThat(typeof session === 'string' && ['accepted', 'rework', 'discarded'].includes(outcome), t('Pass a session and an outcome: accepted, rework or discarded.'));
       requireThat(usage.markSession(session, outcome), t('No finished work of this session in the usage journal.'));
+      marks.judged(session, outcome);
       log(action, from, `${outcome}:${session}`);
       return { session, outcome };
     }
@@ -1173,10 +1187,17 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       .catch(error => console.error('Acceptance feed:', error.message));
     if (meta.backlogRun) {
       autonomy.complete(task, convId, ok, full, evidence || { status: outcome || 'failed', issues: [] });
+      const state = autonomy.store.read().items.find(x => x.id === meta.backlogId)?.status;
+      if (outcome !== 'stopped' && ['done', 'ready', 'blocked'].includes(state)) day.add({ id: null, key: `item:${meta.backlogId}`, project: task.projectKey, report: full, ok: state !== 'blocked', backlog: true });
       await toFeed();
       return;
     }
     if (!meta.leader) await toFeed();
+    const reportTo = !meta.leader && meta.replyTo === LEAD && clean !== '[QUIET]' ? randomUUID() : null; // the id of its delivery
+    if (!meta.leader && ok) marks.finished({ task: task.id, session: convId, project: task.projectKey, commit: evidence?.commit || evidence?.claimedCommit, deliveryId: reportTo })
+      .catch(error => console.error('Work marks:', error.message));
+    if (reportTo && task.projectKey && outcome !== 'stopped') day.add({ id: reportTo, key: convId || `task:${task.id}`, project: task.projectKey, report: clean, ok });
+    if (ok && meta.leader && meta.deliveryId && !clean.endsWith('[QUIET]')) { marks.told(meta.deliveryId, clean); day.told(meta.deliveryId); }
     // Report intake runs after the privacy gate above: a sealed project's report never reaches the backlog.
     if (!meta.leader && meta.replyTo === LEAD && ok && task.projectKey) {
       try { autonomy.intakeReport(task.projectKey, picked || '', `task:${task.id}`); } catch {}
@@ -1224,7 +1245,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         if (short) contextLog.write({ event: 'report', mode: options.compress, turn: String(task.id ?? ''), full: full.length, headTail: text.length, compressed: short.length });
         else if (options.mode === 'on' && !meta.leader && full.length > REPORT_LIMIT) contextLog.write({ event: 'report', mode: options.compress, turn: String(task.id ?? ''), full: full.length, headTail: text.length, compressed: null });
         const leaderText = short && options.compress === 'on' ? short : text;
-        await queueResult({ ok, outcome, text: leaderText, critic: evidence, reportId: short && leaderText === short ? reportId : reference, from: target || task.agentId, delivery: meta.delivery, chain: meta.chain,
+        await queueResult({ ...(reportTo ? { id: reportTo } : {}), ...(!meta.leader && convId ? { session: convId } : {}), ok, outcome, text: leaderText, critic: evidence, reportId: short && leaderText === short ? reportId : reference, from: target || task.agentId, delivery: meta.delivery, chain: meta.chain,
           noForward: Boolean(meta.chain?.includes(LEAD)), returnProject: meta.returnProject,
           ...(!meta.leader && task.projectKey ? { sourceProject: task.projectKey } : {}) });
         return;
@@ -1285,12 +1306,19 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
       save();
     });
     if (enabled()) await autonomy.tick();
+    if (enabled()) await day.tick().catch(error => console.error('Day summary:', error.message));
+    void marks.tick().catch(error => console.error('Work marks:', error.message));
     await feed.tick().catch(error => console.error('Acceptance feed:', error.message));
   }
   // Every owner text message, queued or steered, before routing: a short decision becomes a decision record.
   // Only the bot calls this, with fields from the Telegram update (never model output).
   function ownerMessage({ chatId, threadId, projectKey, convId }, data) {
     if (enabled() && data?.ownerWords) words.ownerSaid(data.ownerWords);
+    if (enabled() && data?.ownerWords?.length === 1 && data.userMsgId != null) {
+      const lead = data.orchestra?.leader === true, session = lead ? null : data.explicitConvId ?? convId ?? null;
+      // While the session works, a verdict may be about what it is doing now.
+      if (lead || !sessions().some(x => x.id === session && x.running)) marks.ownerSaid(data.ownerWords[0], { session, leader: lead });
+    }
     if (!enabled() || data?.userMsgId == null || typeof data.prompt !== 'string' || data.prompt !== data.displayTitle ||
         data.telegramVoice || data.audioPath || data.quotaContinuation || data.loopRun) return data;
     const ruling = cards.captureOwner({ text: data.prompt, quote: data.ownerQuote || '', chatId, threadId, messageId: data.userMsgId,
@@ -1309,6 +1337,6 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   }
   let ticketSink = null;
   const setTicketSink = fn => { ticketSink = fn; };
-  return { wakeSlot, notice, setTicketSink, setSoulMode, approvals, words, feed, scopes, autonomy, reloadAutonomyConfig, cards, ownerMessage, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, contextParts, stableContext, forkTurn, tool, talk, snapshot, finish, dropped, allows: task => !task?.orchestra || allowed(task.orchestra),
+  return { day, marks, wakeSlot, notice, setTicketSink, setSoulMode, approvals, words, feed, scopes, autonomy, reloadAutonomyConfig, cards, ownerMessage, quickReply, voiceContext, liveStyle, configure, disable, enabled, context, contextParts, stableContext, forkTurn, tool, talk, snapshot, finish, dropped, allows: task => !task?.orchestra || allowed(task.orchestra),
     dropText: task => cancelReason(task?.orchestra?.dropReason || endedBy(s, task?.orchestra)), tick, dispatch, leader };
 }

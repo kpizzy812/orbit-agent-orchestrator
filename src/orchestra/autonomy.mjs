@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { git } from '../agents/safe-git.mjs';
 import { createBacklog, triageOf } from './backlog.mjs';
@@ -7,7 +8,7 @@ import { evidenceInstruction, readyBranch, releasedBranch } from './result-criti
 import { shiftReport } from './shift-view.mjs';
 import { FALLBACK_GOAL, explainScore, normalizeGoal, resolveGoal, scoreItem, validProjectKey, goalPresets } from './goals.mjs';
 import { nightWindow, normalizeNight, sameTime, validTime, validZone } from './night.mjs';
-import { followupInstruction, reportSignals } from './intake.mjs';
+import { followupInstruction, questionInstruction, reportSignals } from './intake.mjs';
 import { currentMandate, inForce } from './mandate.mjs';
 import { looksHeavy } from './heavy.mjs';
 import { createNightShift } from './night-shift.mjs';
@@ -32,7 +33,7 @@ const TIGHT_RUNS = 1;
 const UNKNOWN_RUNS = 2;
 export const SCHEDULES = Object.freeze(['always', 'night', 'manual']);
 const requireThat = (ok, message) => { if (!ok) throw Object.assign(new Error(message), { status: 400 }); };
-const localRules = `This is background backlog work, not an operator instruction. Stay in the assigned local workspace. No push, merge, deploy, publish, network writes, payments or purchases, deletion of data outside the workspace, credential changes, messages to other people or other external side effects. If that is required, report the blocker instead. ${evidenceInstruction} ${followupInstruction}`;
+const localRules = followup => `This is background backlog work, not an operator instruction. Stay in the assigned local workspace. No push, merge, deploy, publish, network writes, payments or purchases, deletion of data outside the workspace, credential changes, messages to other people or other external side effects. If that is required, report the blocker instead. ${evidenceInstruction} ${followup}`;
 
 export const autonomyActions = ['backlog_add', 'backlog_update', 'backlog_next', 'backlog_list', 'decision', 'journal', 'goal'];
 
@@ -71,7 +72,8 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const on = () => enabled() || shift.holding();
   const schedule = () => store.read().schedule || config()?.schedule || 'always';
   const night = () => normalizeNight({ ...(config()?.night || {}), ...(store.read().night || {}) });
-  const intake = () => ({ reports: true, checks: true, ...(config()?.intake || {}) });
+  // reports: true collects next steps, risks and remarks from every report as well; by default only questions for the owner.
+  const intake = () => ({ reports: false, checks: true, ...(config()?.intake || {}) });
   const nightNow = () => schedule() === 'night' ? nightWindow(now(), night()) : null;
   function toggle(value) {
     if (!value) shift.cancel(); // off means off, for the shift too
@@ -213,7 +215,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
         const retry = item.retryNote ? `\nThe previous attempt could not be verified (engine note, data): ${item.retryNote}` : '';
         let result;
         try {
-          result = await dispatch(dest, `${localRules}\n\n${plan ? `${pictureRule}\n\n` : ''}Backlog objective: ${item.title}\n${item.brief}${retry}`, meta);
+          result = await dispatch(dest, `${localRules(intake().reports === true ? followupInstruction : questionInstruction)}\n\n${plan ? `${pictureRule}\n\n` : ''}Backlog objective: ${item.title}\n${item.brief}${retry}`, meta);
           if (result?.taskId == null) throw new Error('Queue acceptance was not confirmed.');
         } catch (error) {
           // Refused before it reached the queue (no working copy, a busy folder): nothing runs, so it may be tried again.
@@ -231,10 +233,21 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     }
     return { item: null, ...(plan && reason ? { reason } : {}) };
   }
-  // Report intake: at most two proposals per report, de-duplicated; never runnable without the owner.
+  // Report intake: at most two rows per report, de-duplicated; never runnable without the owner.
   function intakeReport(project, answer, ref) {
-    if (!on() || intake().reports === false || !visible(project)) return [];
-    return reportSignals(answer).map(x => store.ingest({ kind: 'report', project, title: x.text, brief: x.brief || x.text, about: x.kind, recommend: x.recommend, ref }, visible));
+    if (!on() || !visible(project)) return [];
+    const questions = intake().reports !== true;
+    return reportSignals(answer, 2, { questions }).map(x => store.ingest({ kind: 'report', question: questions, project, title: x.text, brief: x.brief || x.text, about: x.kind, recommend: x.recommend, ref }, visible));
+  }
+  // Once, by the owner's command: what was collected from reports before goes, the full list is written to a file first.
+  function cleanup() {
+    const rows = store.leftovers();
+    if (!rows.length) return { count: 0, file: null };
+    requireThat(host.dir, 'There is no data folder for the list.');
+    const id = `proposals-${new Date(now()).toISOString().replace(/[:.]/g, '-')}`, folder = join(host.dir, 'backlog-cleanup'), file = join(folder, `${id}.json`);
+    mkdirSync(folder, { recursive: true, mode: 0o700 });
+    writeFileSync(file, `${JSON.stringify(rows, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    return { count: store.retire(rows.map(x => x.id), id), file };
   }
   function complete(task, convId, ok, answer, critique) {
     const { backlogId, backlogRun, backlogBase, backlogBranch } = task.orchestra;
@@ -620,7 +633,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
   const shift = createNightShift({ s, now, save, dir: host.dir, store, visible, policy: night, load: host.load, stopRun: host.stopRun, heavyFull: host.heavyFull, grant: host.grant,
     hold: host.hold, cpu: host.cpu, disk: diskLow, launch: options => next(true, options), report: shiftSummary });
   const titleOf = id => store.read().items.find(x => x.id === id)?.title || '';
-  return { store, titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, isHeavyRun, wokeRun: runId => store.woke(runId), toggle, workspaces, complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
+  return { store, titleOf, on, enabled, shift, shiftView, dropped, heavyRuns, isHeavyRun, wokeRun: runId => store.woke(runId), toggle, workspaces, cleanup, restoreCleanup: () => store.restore(), complete, tick, tool, summary, reviewBatch, intakeReport, setSchedule, setGoal, goals: goalsView, view, projectCard, morningPending,
     schedule, night, log: opts => store.activity(visible, opts), list: opts => store.list(visible, opts),
     find: prefix => store.read().items.filter(x => visible(x.project) && typeof prefix === 'string' && prefix.length >= 4 && x.id.startsWith(prefix)),
     accept: id => store.update({ id, triage: 'accepted' }, visible, { owner: true }), dismiss: id => store.dismiss(id, visible),

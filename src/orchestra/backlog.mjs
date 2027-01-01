@@ -277,7 +277,7 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onO
       }
       const today = Math.floor(now() / DAY);
       const fresh = d.items.filter(x => x.project === signal.project && ['report', 'ticket'].includes(x.source?.kind) && Math.floor(x.createdAt / DAY) === today).length;
-      const proposed = d.items.filter(x => triageOf(x) === 'proposed' && x.status === 'todo').length;
+      const proposed = d.items.filter(x => (triageOf(x) === 'proposed' || signal.question && triageOf(x) === 'owner') && x.status === 'todo').length;
       if (fresh >= perProjectDaily || proposed >= maxProposed || d.items.length >= MAX_ITEMS) {
         d.intakeDropped = (d.intakeDropped || 0) + 1;
         return { status: 'capped' };
@@ -287,6 +287,7 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onO
         ...(signal.about ? { about: signal.about } : {}), ...(signal.recommend ? { recommend: activityText(signal.recommend).slice(0, 240) } : {}),
         impact: 0, seen: 1, createdAt: now(), updatedAt: now() };
       fields(d, item, { title, brief }, visible, { intake: true });
+      if (signal.question) Object.assign(item, { triage: 'owner', question: true }); // for the owner to answer, there is nothing to run
       item.fingerprint = fingerprint(`${title} ${brief}`);
       d.items.push(item);
       note(d, { kind: 'intake', project: item.project, itemId: item.id, text: item.title, why: item.guard ? `From ${signal.kind}; needs the owner: ${item.guard}` : `Proposed from ${signal.kind}` });
@@ -298,15 +299,17 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onO
     tidy();
     const at = now();
     const d0 = read();
-    const stale = x => (triageOf(x) === 'proposed' && x.status === 'todo' && at - x.createdAt > PROPOSAL_TTL) ||
+    // A question taken from a report goes the same way: after a week it has been answered elsewhere.
+    const unanswered = x => (triageOf(x) === 'proposed' || x.question) && x.status === 'todo' && at - (x.restoredAt || x.createdAt) > PROPOSAL_TTL;
+    const stale = x => unanswered(x) ||
       (['done', 'cancelled'].includes(x.status) && at - x.updatedAt > 30 * DAY);
     const oldForecast = x => x.source === 'heartbeat' && x.actual === undefined && !x.expired && at - x.checkAt > 14 * DAY;
     if (!d0.items.some(stale) && !(d0.decisions || []).some(oldForecast)) return;
     write(d => {
-      for (const x of d.items) if (triageOf(x) === 'proposed' && x.status === 'todo' && at - x.createdAt > PROPOSAL_TTL) {
+      for (const x of d.items) if (unanswered(x)) {
         x.status = 'cancelled';
         x.updatedAt = at;
-        note(d, { kind: 'expired', project: x.project, itemId: x.id, text: x.title, why: 'Proposal was not accepted within 7 days.' });
+        note(d, { kind: 'expired', project: x.project, itemId: x.id, text: x.title, why: x.question ? 'No answer within 7 days.' : 'Proposal was not accepted within 7 days.' });
       }
       const keep = new Set(d.items.filter(x => !(['done', 'cancelled'].includes(x.status) && at - x.updatedAt > 30 * DAY)).map(x => x.id));
       // Keep rows that an open dependency still points to.
@@ -348,6 +351,27 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onO
       }
     });
     return plan.drop.size;
+  }
+  // Open proposals that were collected from reports by themselves. Accepted rows and questions for the owner are not among them.
+  const collected = x => x.source?.kind === 'report' && x.status === 'todo' && triageOf(x) === 'proposed';
+  const leftovers = () => structuredClone(read().items.filter(collected));
+  // Cancels exactly the listed rows under one id; restore() brings that set back.
+  function retire(ids, retireId) {
+    return write(d => {
+      const rows = d.items.filter(x => ids.includes(x.id) && collected(x));
+      for (const x of rows) Object.assign(x, { status: 'cancelled', retired: retireId, updatedAt: now() });
+      if (rows.length) { d.retired = retireId; note(d, { kind: 'expired', project: null, text: `Proposals collected from reports: ${rows.length} cancelled`, why: `Owner command, ${retireId}` }); }
+      return rows.length;
+    });
+  }
+  function restore() {
+    return write(d => {
+      const rows = d.retired ? d.items.filter(x => x.retired === d.retired && x.status === 'cancelled') : [];
+      for (const x of rows) { Object.assign(x, { status: 'todo', restoredAt: now(), updatedAt: now() }); delete x.retired; }
+      if (rows.length) note(d, { kind: 'intake', project: null, text: `Proposals collected from reports: ${rows.length} restored`, why: `Owner command, ${d.retired}` });
+      delete d.retired;
+      return rows.length;
+    });
   }
   // The owner's "no" to a proposal; the row is kept so that ingest() does not offer the same thing again.
   function dismiss(id, visible) {
@@ -405,5 +429,5 @@ export function createBacklog(s, { save, now = Date.now, scoreOf = impactOf, onO
     const entries = read().decisions.filter(x => visible(x.project) && (!project || x.project === project) && (!due || x.actual === undefined && !x.expired && x.checkAt <= now())).reverse();
     return structuredClone({ total: entries.length, entries: entries.slice((page - 1) * MAX_LIST, page * MAX_LIST) });
   }
-  return { add, update, list, candidates, claim, woke, skip, guard, retry, requeue, ingest, prune, tidy, dismiss, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
+  return { add, update, list, candidates, claim, woke, skip, guard, retry, requeue, ingest, prune, tidy, leftovers, retire, restore, dismiss, activity, resembles, note: entry => write(d => note(d, entry)), progress, review, decision, journal, read, write };
 }

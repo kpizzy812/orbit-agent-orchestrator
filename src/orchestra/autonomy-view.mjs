@@ -26,6 +26,7 @@ export function clampLines(lines, max) {
 // HTML lines for the digest header of a review card (or a plain digest message without ready branches).
 export function digestLines(d, max) {
   if (d.shift) return shiftLines(d.shift, max);
+  if (d.day) return escapeHtml(d.day).split('\n'); // the evening line (day-summary.mjs)
   const lines = [t('🌙 <b>Night {key}</b> · ORBIT runs: {runs}', { key: escapeHtml(d.key), runs: d.runs ?? 0 })];
   if (d.done?.length) {
     lines.push('', t('✅ <b>Done by ORBIT</b> ({count})', { count: d.counts?.done ?? d.done.length }));

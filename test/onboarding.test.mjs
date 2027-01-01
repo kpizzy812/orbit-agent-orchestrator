@@ -38,7 +38,7 @@ function worker(step, agentId = 'codex') {
     getJobsInContext: () => [{ jobId: 7, jobKey: 'local' }],
     startCodexLogin: () => calls.push('login'), mainMenuPayload: () => ({ text: 'menu' }),
     agentEnv: () => env, isClaudeConfigured: () => false,
-    addToBatch: (ctx, msg) => calls.push(`batch:${msg.text}`), resolveReplyTaskOpts: () => null,
+    addToBatch: (ctx, msg) => calls.push(`batch:${msg.text}`), resolveReplyTaskOpts: () => null, releaseOwn() {},
   });
   const from = { id: 1 }, chat = { id: 1, type: 'private' };
   return { state, screens, calls, env, failure: api.clientLaunchFailure,

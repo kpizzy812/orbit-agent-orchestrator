@@ -52,7 +52,8 @@ function block(start, end) {
 const worker = new vm.Script(`(async () => {
   ${block('async function downloadTelegramFile', 'function recordUsage')}
   ${block('async function recognizeTelegramAudio', 'function telegramAudioPrompt')}
-  await (async () => { ${block('// Voice / audio', '// Photo')} })();
+  ${block('async function sendOwnAudio', '// A single photo')}
+  await sendOwnAudio(ctx, msg, { isForumChat });
   { const task = queue.shift();
   ${block('await enqueueTask(newCtx, {', '});')}}); }
   const moved = queue.shift();
@@ -81,7 +82,7 @@ for (const [label, admin, sender, key, allowed] of [
     projectKey: 'fixture', state: {}, saveState() {},
     tg: async () => ({ file_path: 'voice/file.bin' }),
     gatewayCall: async () => Buffer.alloc(2400).toString('base64'),
-    mediaParallelOpts: cleanCaption => ({ cleanCaption }),
+    captionOpts: (_, m) => ({ caption: m.caption.trim() }),
     ownerVoiceNote: () => ({}), heardOwner() {}, // the owner's word: test/word-approvals*.test.mjs
     enqueueTask: (_, task) => {
       assert.equal(task.audioPath, undefined);

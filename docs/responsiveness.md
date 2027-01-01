@@ -31,6 +31,12 @@ path. Now they are transcribed (STT API when configured and the format fits, oth
 for direct voice), concurrently per batch, and the orchestrator receives `[voice message, transcript: …]`. If transcription
 fails, the old "listen to it: <path>" form is kept as a fallback.
 
+## Files sent together
+Files forwarded without the author's name carry neither `forward_*` nor `media_group_id`, so the batch joins the owner's own
+messages by arrival: `FILES_IDLE_MS` (1 s) after the last file. A comment arrives as a text just before the files (40-115 ms in
+the journal), so a plain text waits `TEXT_HOLD_MS` (0.3 s) and then goes on its own if no file followed. Commands and voice
+notes do not wait and send what was collected first. Before an exit the collected messages are put into the saved queue.
+
 ## Many parallel sessions: Telegram flood control (2026-12)
 
 Measured with `node scripts/bench-latency.mjs --limit [--state copy-of-state.json]` (run as root: admin worker topology

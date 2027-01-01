@@ -411,6 +411,8 @@ export default {
   'audio, listen to it': 'аудио, прослушай',
   '[attachment: {other}]': '[вложение: {other}]',
   '📨 Batch ×{count}{instruction}': '📨 Пачка ×{count}{instruction}',
+  '❌ Could not download the files: {list}': '❌ Не удалось скачать файлы: {list}',
+  '⚠️ Could not download: {list}. Everything else went to the agent as one request.': '⚠️ Не удалось скачать: {list}. Остальное ушло агенту одним запросом.',
   '❌ Could not assemble the batch: {message}': '❌ Не удалось собрать пачку: {message}',
   '⏹ Stopping the main task in this chat...': '⏹ Останавливаю основную задачу в этом чате...',
   '⏹ Stopping the parallel task in this chat...': '⏹ Останавливаю параллельную задачу в этом чате...',

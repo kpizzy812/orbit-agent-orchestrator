@@ -105,3 +105,15 @@ console.log(JSON.stringify({ event: 'result', result: { response: text, status: 
   assert.match(batch, /transcript: let us call tomorrow at ten/);
   assert.doesNotMatch(batch, /listen to it:/);
 });
+
+test('buildBatchPrompt lists the owner\'s files apart from his words', () => {
+  const r = buildBatchPrompt([
+    { forwarded: false, text: 'What changed?', attached: '' },
+    { forwarded: false, text: '', attached: '[photo: /tmp/1.jpg]' },
+    { forwarded: false, text: 'after', attached: '[file a.csv: /tmp/a.csv]' },
+  ]);
+  assert.equal(r.count, 2);
+  assert.equal(r.instruction, 'What changed?\nafter');
+  assert.match(r.prompt, /\[1\] \[photo: \/tmp\/1\.jpg\]\n\n\[2\] \[file a\.csv: \/tmp\/a\.csv\]\nMessage caption: after/);
+  assert.match(buildBatchPrompt([{ forwarded: false, text: '', attached: '[photo: /tmp/1.jpg]' }]).prompt, /briefly say what is in it/);
+});

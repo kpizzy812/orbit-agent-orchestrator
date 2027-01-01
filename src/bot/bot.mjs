@@ -115,7 +115,7 @@ import { createAttachments, attachmentTask } from '../miniapp/attachments.mjs';
 import { createAutoTitler, claudeTitleRunner } from '../miniapp/auto-title.mjs';
 import { createUpdateChecker, readLocalVersion, updateCheckConfig, trimNotes } from './update-check.mjs';
 import { createCliUpdater } from '../agents/cli-update.mjs';
-import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
+import { BATCH_IDLE_MS, BATCH_MAX_MESSAGES, FILES_IDLE_MS, TEXT_HOLD_MS, isForwarded, forwardSender, buildBatchPrompt } from './forward-batch.mjs';
 import { humanDuration, renderStatus, liveHeader, statusTitle, resolveModel, resolveEffort, prettyModel, aliasTarget } from './status-view.mjs';
 import { worktreeList, branchName, localBranches, registeredWorktree, selectBranch, createTopicWorktree, removeTopicWorktree, headCommit, isMergedIntoDefault, worktreeIdleMs, worktreesRoot, isLinkedWorktreeDir, discardUnfinishedWorktrees, diskRoom, diskLowText, formatGb, heavyLowText } from '../agents/git-workspaces.mjs';
 import { packedJournal, restoreJournal } from '../agents/journals.mjs';
@@ -6917,6 +6917,10 @@ function richBlocksPlain(blocks) {
 
 let transcribeAudioFile = async () => null; // wired once the STT client exists (below)
 const batches = new Map(); // ctx.key -> { msgs, timer, manual, replyOpts, isForumChat, chatId, threadId }
+const flushing = new Set(); // batches on their way to the queue: a restart waits for them
+const isForeign = (m) => Boolean(isForwarded(m) || m.via_bot);
+// A voice note is not an attachment: it is the owner speaking and goes its own way at once.
+const isAttachment = (m) => Boolean(m.photo?.length || m.document || m.audio || telegramVideo(m));
 
 // May the audio of this batch go to cloud speech services? The same rule as for a direct voice message, applied to the
 // route the batch will really take (reply target, orchestrator topic).
@@ -6932,26 +6936,33 @@ function batchVoiceAllowed(ctx, replyOpts) {
 async function describeBatchMessage(m, voiceAllowed) {
   let untranscribed = false;
   const forwarded = isForwarded(m);
-  const parts = [];
+  const words = [], files = [], photoPaths = [], failed = [];
   let spoken = ''; // the transcript of the owner's own voice note, never of a forwarded one
   const body = (m.text || m.caption || '').trim();
-  if (body) parts.push(body);
-  const photoLabel = t('photo');
+  if (body) words.push(body);
   const grab = async (fileId, ext, label, name = '') => {
     try {
-      parts.push(`[${label}: ${await downloadTelegramFile(fileId, ext, name)}]`);
+      const file = await downloadTelegramFile(fileId, ext, name);
+      files.push(`[${label}: ${file}]`);
+      return file;
     } catch (err) {
-      parts.push(t('[{label}: download failed - {message}]', { label, message: err.message }));
+      files.push(t('[{label}: download failed - {message}]', { label, message: err.message }));
+      failed.push(`${label} (${err.message})`);
+      return null;
     }
   };
-  if (Array.isArray(m.photo) && m.photo.length) await grab(m.photo.at(-1).file_id, '.jpg', photoLabel);
+  if (Array.isArray(m.photo) && m.photo.length) {
+    const photo = await grab(m.photo.at(-1).file_id, '.jpg', t('photo'));
+    if (photo) photoPaths.push(photo);
+  }
   if (m.document) await grab(m.document.file_id, path.extname(m.document.file_name || '') || '.bin', t('file {name}', { name: m.document.file_name || '' }).trim(), m.document.file_name || '');
   // Forwarded voice/audio goes through the same STT pipeline as direct voice: the orchestrator gets
   // text; the raw file path is only a fallback when nothing could transcribe it.
   const grabAudio = async (media, ext, kind) => {
+    const parts = media === m.voice ? words : files; // a recording he attached is not his request
     let file;
     try { file = await downloadTelegramFile(media.file_id, ext); }
-    catch (err) { parts.push(t('[{kind}: download failed - {error}]', { kind, error: err.message })); return; }
+    catch (err) { parts.push(t('[{kind}: download failed - {error}]', { kind, error: err.message })); failed.push(`${kind} (${err.message})`); return; }
     const transcript = await transcribeAudioFile(file, { allowed: voiceAllowed });
     if (!voiceAllowed()) { parts.push(t('[{kind}, not transcribed: speech recognition is off for private work. File: {file}]', { kind, file })); return; }
     if (!transcript) untranscribed = true;
@@ -6962,20 +6973,40 @@ async function describeBatchMessage(m, voiceAllowed) {
   if (m.audio) await grabAudio(m.audio, path.extname(m.audio.file_name || '') || '.mp3', t('audio'));
   const video = telegramVideo(m);
   if (video && !m.document) { // a GIF animation also carries `document`, already grabbed above
-    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) parts.push(t('[video: {mb} MB, over the 20 MB bot download limit - ask for a cloud link]', { mb: fileSizeMb(video.media.file_size) }));
-    else await grab(video.media.file_id, video.ext, t('video'), video.media.file_name || '');
+    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) {
+      const tooBig = t('[video: {mb} MB, over the 20 MB bot download limit - ask for a cloud link]', { mb: fileSizeMb(video.media.file_size) });
+      files.push(tooBig);
+      failed.push(tooBig.slice(1, -1));
+    } else await grab(video.media.file_id, video.ext, t('video'), video.media.file_name || '');
   }
   const other = ['sticker', 'location', 'contact', 'poll'].find((k) => m[k]);
-  if (other && !parts.length) parts.push(t('[attachment: {other}]', { other }));
-  return { untranscribed, forwarded, spoken, sender: forwarded ? forwardSender(m) : '', text: parts.join('\n'), photoPaths: parts.map((x) => (x.startsWith(`[${photoLabel}: `) && x.endsWith(']') ? x.slice(photoLabel.length + 3, -1) : '')).filter(Boolean) };
+  if (other && !words.length && !files.length) words.push(t('[attachment: {other}]', { other }));
+  return { untranscribed, forwarded, spoken, photoPaths, failed, sender: forwarded ? forwardSender(m) : '',
+    ...(forwarded ? { text: [...words, ...files].join('\n') } : { text: words.join('\n'), attached: files.join('\n') }) };
 }
 
-async function flushBatch(key) {
+function flushBatch(key) {
   const b = batches.get(key);
-  if (!b) return;
+  if (!b) return Promise.resolve();
   clearTimeout(b.timer);
   batches.delete(key);
+  const run = sendBatch(b).catch((err) => console.error('Batch failed:', err)).finally(() => flushing.delete(run));
+  flushing.add(run);
+  return run;
+}
+
+async function sendBatch(b) {
   const msgs = [...b.msgs].sort((x, y) => x.message_id - y.message_id);
+  if (b.hold) { // no file followed: ordinary messages, each a request of its own
+    for (const m of msgs) await sendOwnText(getCtx(b.chatId, b.threadId), m, b.isForumChat);
+    return;
+  }
+  if (!b.manual && msgs.length === 1 && !isForeign(msgs[0])) { // one file alone reads as before
+    if (!b.voiceSealed) return sendOwnFile(getCtx(b.chatId, b.threadId), msgs[0], b);
+    // It came to a private project: refused even if the owner has switched to another one since.
+    await tgSend(b.chatId, b.threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
+    return;
+  }
   try {
     // Taken before the audio is touched: the batch goes where its privacy was checked, even if the owner switches meanwhile.
     const ctx = getCtx(b.chatId, b.threadId);
@@ -6983,8 +7014,19 @@ async function flushBatch(key) {
     const hasAudio = msgs.some((m) => m.voice || m.audio);
     const items = [];
     items.push(...await Promise.all(msgs.map((m) => describeBatchMessage(m, voiceAllowed))));
+    const parallel = msgs.find((m) => !isForeign(m) && PARALLEL_CAPTION.test(m.caption || ''));
+    if (parallel) { const item = items[msgs.indexOf(parallel)]; item.text = item.text.replace(PARALLEL_CAPTION, '').trim(); }
     const { prompt, count, instruction } = buildBatchPrompt(items);
     if (count === 0 && !instruction) return;
+    const foreign = msgs.some(isForeign);
+    const failed = items.flatMap((i) => i.failed);
+    const nothingLeft = failed.length >= count && !instruction && !foreign;
+    if (failed.length) {
+      const list = failed.join('; ');
+      void tgSend(b.chatId, b.threadId, nothingLeft ? t('❌ Could not download the files: {list}', { list })
+        : t('⚠️ Could not download: {list}. Everything else went to the agent as one request.', { list })).catch(() => {});
+    }
+    if (nothingLeft) return;
     const images = items.flatMap((i) => i.photoPaths);
     const sealedAudio = hasAudio && !voiceAllowed();
     if (sealedAudio) await tgSend(b.chatId, b.threadId, t('🔒 Voice is off for private work: speech recognition and synthesis use cloud services. Send the request as text.')).catch(() => {});
@@ -6996,13 +7038,13 @@ async function flushBatch(key) {
       displayTitle: t('📨 Batch ×{count}{instruction}', { count, instruction: instruction ? `: ${instruction}` : '' }).slice(0, 120),
       isForumChat: b.isForumChat,
       userMsgId: msgs.at(-1).message_id,
-      ...(msgs.some((m) => isForwarded(m) || m.via_bot) ? { foreign: true } : {}), // not only the owner's own words
+      ...(foreign ? { foreign: true } : {}), // not only the owner's own words
       // What he wrote or said himself among the forwarded ones.
-      ownerWords: msgs.flatMap((m, i) => isForwarded(m) || m.via_bot ? [] : [
-        ownerWord(m.message_id, ownTextOf(m), 'text', { at: saidAt(m) }),
+      ownerWords: msgs.flatMap((m, i) => isForeign(m) ? [] : [
+        ...(ownerSays(m, ctx).ownerWords || []),
         ownerWord(m.message_id, items[i].spoken, 'voice', { at: saidAt(m) })]).filter(Boolean),
       ...(hasAudio && !sealedAudio ? { hasVoice: true } : {}),
-      ...b.replyOpts,
+      ...(parallel ? parallelOpts(ctx, parallel) : b.replyOpts),
     });
   } catch (err) {
     await tgSend(b.chatId, b.threadId, t('❌ Could not assemble the batch: {message}', { message: err.message }));
@@ -7011,6 +7053,11 @@ async function flushBatch(key) {
 
 function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
   let b = batches.get(ctx.key);
+  const target = replyOpts?.jobKeyOverride;
+  if (b && !b.manual && target) {
+    if (!b.replyOpts?.jobKeyOverride) b.replyOpts = replyOpts; // the comment names the session, the files do not
+    else if (b.replyOpts.jobKeyOverride !== target) { flushBatch(ctx.key); b = null; } // answers to two sessions
+  }
   if (!b) {
     b = { msgs: [], timer: null, manual, replyOpts, isForumChat, chatId: ctx.chatId, threadId: ctx.threadId };
     batches.set(ctx.key, b);
@@ -7020,12 +7067,125 @@ function addToBatch(ctx, msg, { isForumChat, replyOpts, manual = false }) {
   if ((msg.voice || msg.audio) && !batchVoiceAllowed(ctx, b.replyOpts)) b.voiceSealed = true;
   clearTimeout(b.timer);
   if (b.manual) return b;
+  b.hold = b.msgs.every((m) => !isForeign(m) && !isAttachment(m) && !m.voice);
   if (b.msgs.length >= BATCH_MAX_MESSAGES) flushBatch(ctx.key);
-  else b.timer = setTimeout(() => flushBatch(ctx.key), BATCH_IDLE_MS);
+  else b.timer = setTimeout(() => flushBatch(ctx.key), b.hold ? TEXT_HOLD_MS : isForeign(msg) ? BATCH_IDLE_MS : FILES_IDLE_MS);
   return b;
 }
 
-const photoAlbums = new Map();
+// The owner moved on (a command, a voice note): what he sent before goes first, to the chat he sent it to.
+function releaseOwn(key) {
+  const b = batches.get(key);
+  if (b && !b.manual && !b.msgs.some(isForeign)) void flushBatch(key);
+}
+
+// Before the process exits: collected messages exist only in memory until they are in the saved queue.
+async function settleBatches(ms) {
+  for (const [key, b] of [...batches]) if (!b.manual) void flushBatch(key);
+  await Promise.race([Promise.all(flushing), new Promise((r) => setTimeout(r, ms))]);
+}
+const batchesPending = () => flushing.size > 0 || [...batches.values()].some((b) => !b.manual);
+
+// "/bg text" in a caption: a parallel chat next to the main one.
+const PARALLEL_CAPTION = /^\s*\/(?:bg|p)(?=\s|$)\s*/i;
+const parallelOpts = (ctx, msg) => ({
+  jobKeyOverride: `par:${ctx.chatId}:${ctx.threadId}:${taskSeq}`,
+  explicitConvId: null,
+  parallelInTopic: true,
+  preserveMainConv: true,
+  replyToMsgId: msg.message_id,
+});
+const captionOpts = (ctx, msg, replyOpts) => {
+  const caption = (msg.caption || '').trim();
+  return PARALLEL_CAPTION.test(caption) ? { caption: caption.replace(PARALLEL_CAPTION, '').trim(), extra: parallelOpts(ctx, msg) } : { caption, extra: replyOpts };
+};
+
+async function sendOwnText(ctx, msg, isForumChat) {
+  const text = (msg.text || '').trim();
+  await enqueueTask(ctx, { prompt: text, displayTitle: text, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...ownerSays(msg, ctx), ...resolveReplyTaskOpts(msg, ctx) });
+}
+
+// Voice / audio: admit the task (and offer busy actions) before touching the file.
+async function sendOwnAudio(ctx, msg, { isForumChat, replyOpts }) {
+  const media = msg.voice || msg.audio;
+  const ext = msg.voice ? '.ogg' : (path.extname(msg.audio.file_name || '') || '.mp3');
+  const { caption, extra } = captionOpts(ctx, msg, replyOpts);
+  const displayTitle = t('🎤 Voice{caption}', { caption: caption ? `: ${caption}` : '' });
+  await enqueueTask(ctx, {
+    prompt: displayTitle, displayTitle, caption, voiceSenderId: msg.from?.id,
+    telegramVoice: { fileId: media.file_id, ext, voice: Boolean(msg.voice) },
+    // An audio file may be anybody's recording: only a voice note is the owner speaking.
+    ...ownerVoiceNote(msg, ctx),
+    isForumChat, userMsgId: msg.message_id, ...extra,
+  });
+}
+
+// A single photo, video, document or audio file with nothing around it.
+async function sendOwnFile(ctx, msg, { isForumChat, replyOpts }) {
+  const { chatId, threadId } = ctx;
+  if (msg.audio) return sendOwnAudio(ctx, msg, { isForumChat, replyOpts });
+  const { caption, extra } = captionOpts(ctx, msg, replyOpts);
+  const common = { isForumChat, userMsgId: msg.message_id, ...ownerSays(msg, ctx), ...extra };
+  if (msg.photo?.length) {
+    try {
+      const file = await downloadTelegramFile(msg.photo.at(-1).file_id, '.jpg');
+      await enqueueTask(ctx, {
+        prompt: caption
+          ? t('The user sent an image ({path}) with the request:\n{caption}\n\nLook at the image and carry out the request.', { path: file, caption })
+          : t('The user sent an image ({path}). Look at it and describe what is in it / how you can help.', { path: file }),
+        imagePath: file,
+        displayTitle: `🖼 ${caption || t('Photo ×{length}', { length: 1 })}`,
+        ...common,
+      });
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not download the photo: {message}', { message: err.message }));
+    }
+    return;
+  }
+  // Video (regular video, round video note, GIF animation). Telegram lets bots download only up to 20 MB.
+  const video = telegramVideo(msg);
+  if (video) {
+    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) {
+      await tgSend(chatId, threadId, t('🎬 The video is {mb} MB, but Telegram lets bots download at most 20 MB. Send a link to a cloud folder (Google Drive, Yandex Disk) or a shorter/compressed clip.', { mb: fileSizeMb(video.media.file_size) }));
+      return;
+    }
+    try {
+      const filePath = await downloadTelegramFile(video.media.file_id, video.ext, video.media.file_name || '');
+      const prompt = caption
+        ? t('The user sent a video ({filePath}) with the request:\n{caption}\n\nWatch the video and carry out the request.', { filePath, caption })
+        : t('The user sent a video ({filePath}). Watch it and briefly answer what is in it / how you can help.', { filePath });
+      await enqueueTask(ctx, {
+        prompt,
+        displayTitle: `🎬 ${caption || video.media.file_name || t('Video')}`,
+        ...common,
+      });
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not download the video: {message}', { message: err.message }));
+    }
+    return;
+  }
+  // Document
+  if (msg.document) {
+    try {
+      const filePath = await downloadTelegramFile(
+        msg.document.file_id,
+        path.extname(msg.document.file_name || '') || '.bin',
+        msg.document.file_name || ''
+      );
+      const prompt = caption
+        ? t('The user sent a file ({filePath}) with the request:\n{caption}\n\nStudy the file and carry out the request.', { filePath, caption })
+        : t('The user sent a file ({filePath}). Study its contents and briefly answer what is in it / how you can help.', { filePath });
+      await enqueueTask(ctx, {
+        prompt,
+        displayTitle: `📎 ${msg.document.file_name || t('File')}`,
+        ...common,
+      });
+    } catch (err) {
+      await tgSend(chatId, threadId, t('❌ Could not download the file: {message}', { message: err.message }));
+    }
+    return;
+  }
+}
 
 async function handleMessage(msg) {
   if (msg.from?.is_bot) return;
@@ -7060,6 +7220,7 @@ async function handleMessage(msg) {
   }
 
   if (await promptDesk.reply(msg)) return; // the owner's own words for a question or a refusal
+  if (/^(?:[/!]|>> )/.test(rawText) || msg.voice) releaseOwn(ctx.key);
 
   if (cmd === '/stop') {
     const loopStopped = stopLoop(getJobKey(ctx));
@@ -7657,21 +7818,6 @@ async function handleMessage(msg) {
 
   // Reply-to-message session routing (continue any parallel/older chat in this topic by replying to its message)
   const replyOpts = resolveReplyTaskOpts(msg, ctx) || {};
-  const mediaParallelOpts = (cap) => {
-    if (/^\/(?:bg|p)(?:\s|$)/i.test(cap)) {
-      return {
-        cleanCaption: cap.replace(/^\/(?:bg|p)\s*/i, '').trim(),
-        extra: {
-          jobKeyOverride: `par:${chatId}:${threadId}:${taskSeq}`,
-          explicitConvId: null,
-          parallelInTopic: true,
-          preserveMainConv: true,
-          replyToMsgId: msg.message_id,
-        },
-      };
-    }
-    return { cleanCaption: cap, extra: replyOpts };
-  };
 
   // Explicit steer: /steer <text> or >> <text>
   if (cmd === '/steer' && cmdArg) {
@@ -7708,133 +7854,22 @@ async function handleMessage(msg) {
   {
     const open = batches.get(ctx.key);
     const plain = !rawText.startsWith('/') && !rawText.startsWith('!');
-    if (plain && (isForwarded(msg) || open)) {
+    if (plain && (open || isAttachment(msg) || rawText)) {
       const b = addToBatch(ctx, msg, { isForumChat, replyOpts });
-      // A plain (non-forwarded) message right after forwards is the user's instruction: send immediately.
-      if (!b.manual && !isForwarded(msg)) await flushBatch(ctx.key);
+      // His words right after marked forwards are the instruction: send at once. Next to his own files more may follow, and
+      // a comment written before the forwards can be handled after the first of them.
+      const others = b.msgs.filter((m) => m !== msg);
+      const closing = others.length > 0 && others.every((m) => m.message_id < msg.message_id) && others.some(isForeign) && !others.some((m) => !isForeign(m) && isAttachment(m));
+      if (!b.manual && !isAttachment(msg) && closing) await flushBatch(ctx.key);
       return;
     }
   }
 
-  // Voice / audio: admit the task (and offer busy actions) before touching the file.
-  if (msg.voice || msg.audio) {
-    const media = msg.voice || msg.audio;
-    const ext = msg.voice ? '.ogg' : (path.extname(msg.audio.file_name || '') || '.mp3');
-    const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
-    const displayTitle = t('🎤 Voice{caption}', { caption: caption ? `: ${caption}` : '' });
-    await enqueueTask(ctx, {
-      prompt: displayTitle, displayTitle, caption, voiceSenderId: msg.from?.id,
-      telegramVoice: { fileId: media.file_id, ext, voice: Boolean(msg.voice) },
-      // An audio file may be anybody's recording: only a voice note is the owner speaking.
-      ...ownerVoiceNote(msg, ctx),
-      isForumChat, userMsgId: msg.message_id, ...extra,
-    });
-    return;
-  }
-
-  // Photo
-  if (Array.isArray(msg.photo) && msg.photo.length > 0) {
-    const handlePhotos = async (messages) => {
-      try {
-        const imagePaths = [];
-        for (const photoMessage of messages) {
-          imagePaths.push(await downloadTelegramFile(photoMessage.photo.at(-1).file_id, '.jpg'));
-        }
-        const captionMessage = messages.find((message) => message.caption) || messages[0];
-        const { cleanCaption: caption, extra } = mediaParallelOpts((captionMessage.caption || '').trim());
-        const prompt = imagePaths.length === 1
-          ? caption
-            ? t('The user sent an image ({path}) with the request:\n{caption}\n\nLook at the image and carry out the request.', { path: imagePaths[0], caption })
-            : t('The user sent an image ({path}). Look at it and describe what is in it / how you can help.', { path: imagePaths[0] })
-          : t('The user sent {length} images ({list}). Look at all the images and {action}', { length: imagePaths.length, list: imagePaths.map((file, i) => `${i + 1}: ${file}`).join(', '), action: caption ? t('carry out the request:\n{caption}', { caption }) : t('describe them / how you can help.') });
-        await enqueueTask(ctx, {
-          prompt,
-          imagePath: imagePaths.length === 1 ? imagePaths[0] : imagePaths,
-          displayTitle: `🖼 ${caption || t('Photo ×{length}', { length: imagePaths.length })}`,
-          isForumChat,
-          userMsgId: captionMessage.message_id,
-          ...ownerSays(captionMessage, ctx),
-          ...extra,
-        });
-      } catch (err) {
-        await tgSend(chatId, threadId, t('❌ Could not download the photo: {message}', { message: err.message }));
-      }
-    };
-    if (msg.media_group_id) {
-      const albumKey = `${chatId}:${threadId}:${msg.media_group_id}`;
-      let album = photoAlbums.get(albumKey);
-      if (!album) {
-        album = { messages: [], timer: null, deliver: handlePhotos };
-        photoAlbums.set(albumKey, album);
-      }
-      album.messages.push(msg);
-      clearTimeout(album.timer);
-      album.timer = setTimeout(() => {
-        photoAlbums.delete(albumKey);
-        album.deliver(album.messages).catch((err) => console.error('Photo album failed:', err));
-      }, 800);
-    } else {
-      await handlePhotos([msg]);
-    }
-    return;
-  }
-
-  // Video (regular video, round video note, GIF animation). Telegram lets bots download only up to 20 MB.
-  const video = telegramVideo(msg);
-  if (video) {
-    if (video.media.file_size > TELEGRAM_BOT_DOWNLOAD_LIMIT) {
-      await tgSend(chatId, threadId, t('🎬 The video is {mb} MB, but Telegram lets bots download at most 20 MB. Send a link to a cloud folder (Google Drive, Yandex Disk) or a shorter/compressed clip.', { mb: fileSizeMb(video.media.file_size) }));
-      return;
-    }
-    try {
-      const filePath = await downloadTelegramFile(video.media.file_id, video.ext, video.media.file_name || '');
-      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
-      const prompt = caption
-        ? t('The user sent a video ({filePath}) with the request:\n{caption}\n\nWatch the video and carry out the request.', { filePath, caption })
-        : t('The user sent a video ({filePath}). Watch it and briefly answer what is in it / how you can help.', { filePath });
-      await enqueueTask(ctx, {
-        prompt,
-        displayTitle: `🎬 ${caption || video.media.file_name || t('Video')}`,
-        isForumChat,
-        userMsgId: msg.message_id,
-        ...ownerSays(msg, ctx),
-        ...extra,
-      });
-    } catch (err) {
-      await tgSend(chatId, threadId, t('❌ Could not download the video: {message}', { message: err.message }));
-    }
-    return;
-  }
-
-  // Document
-  if (msg.document) {
-    try {
-      const filePath = await downloadTelegramFile(
-        msg.document.file_id,
-        path.extname(msg.document.file_name || '') || '.bin',
-        msg.document.file_name || ''
-      );
-      const { cleanCaption: caption, extra } = mediaParallelOpts((msg.caption || '').trim());
-      const prompt = caption
-        ? t('The user sent a file ({filePath}) with the request:\n{caption}\n\nStudy the file and carry out the request.', { filePath, caption })
-        : t('The user sent a file ({filePath}). Study its contents and briefly answer what is in it / how you can help.', { filePath });
-      await enqueueTask(ctx, {
-        prompt,
-        displayTitle: `📎 ${msg.document.file_name || t('File')}`,
-        isForumChat,
-        userMsgId: msg.message_id,
-        ...ownerSays(msg, ctx),
-        ...extra,
-      });
-    } catch (err) {
-      await tgSend(chatId, threadId, t('❌ Could not download the file: {message}', { message: err.message }));
-    }
-    return;
-  }
+  if (msg.voice) return sendOwnAudio(ctx, msg, { isForumChat, replyOpts });
 
   // Plain text (also forwards agent slash commands like /plan, /compact, /goal, /boost, /btw)
   if (rawText) {
-    await enqueueTask(ctx, { prompt: rawText, displayTitle: rawText, isForumChat, userMsgId: msg.message_id, ownerQuote: ownerQuoteOf(msg, ctx), ...ownerSays(msg, ctx), ...replyOpts });
+    await sendOwnText(ctx, msg, isForumChat);
   }
 }
 
@@ -8465,6 +8500,11 @@ function startDrainForRestart() {
   drainSnapshot = [...activeJobs.values()];
   for (const timer of loopTimers.values()) clearTimeout(timer);
   loopTimers.clear();
+  if (batchesPending()) settleBatches(10_000).then(drainNow, drainNow);
+  else drainNow();
+}
+
+function drainNow() {
   maybeFinishDrain();
   const interrupt = () => { forceFinishDrain().catch(() => suspendForRestart()); };
   if (DRAIN_TIMEOUT_MS === 0) interrupt();
@@ -8479,13 +8519,19 @@ function suspendForRestart() {
   for (const job of activeJobs.values()) signalJob(job, 'SIGTERM');
   process.exit(0);
 }
-process.on('SIGTERM', suspendForRestart);
-process.on('SIGINT', suspendForRestart);
+// A stop keeps what was being collected: it goes to the saved queue and runs after the start.
+function stopNow() {
+  if (!batchesPending()) return suspendForRestart();
+  drainingForRestart = true;
+  settleBatches(3000).then(suspendForRestart, suspendForRestart);
+}
+process.on('SIGTERM', stopNow);
+process.on('SIGINT', stopNow);
 process.on('SIGUSR1', startDrainForRestart);
 
 if (WORKER_MODE) {
   // Only the gateway polls Telegram. Each worker receives updates for its own private chat.
-  if (CLIENT) process.on('disconnect', suspendForRestart);
+  if (CLIENT) process.on('disconnect', stopNow);
   process.on('message', (message) => {
     if (handleGatewayResponse(message)) return;
     if (CLIENT && message?.type === 'readiness' && typeof message.nonce === 'string') {

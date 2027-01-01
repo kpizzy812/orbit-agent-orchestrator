@@ -8,6 +8,7 @@ export default {
   '(no text)': '(без текста)',
   'The user forwarded a batch of {count} messages. This is ONE request; the messages are in chronological order:': 'Пользователь переслал пачку из {count} сообщений — это ОДИН запрос, сообщения в хронологическом порядке:',
   "The user's request for this batch:": 'Запрос пользователя к этой пачке:',
+  'The user sent {count} attachments together. This is ONE request; they are in chronological order:': 'Пользователь прислал вместе вложения ({count}) — это ОДИН запрос, они в хронологическом порядке:',
   'Study the whole batch (including attachments at the given paths) and briefly say what is in it and how you can help.': 'Изучи всё содержимое пачки (включая вложения по указанным путям) и кратко ответь, что тут и чем помочь.',
   // history
   'history.voiceTitlePrefix': 'Пользователь отправил голосовое сообщение',

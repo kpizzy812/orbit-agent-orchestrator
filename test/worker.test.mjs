@@ -359,7 +359,7 @@ console.log(JSON.stringify({ type: 'turn.completed' }));
   assert.equal(imagePaths.length, 2);
   assert.notEqual(imagePaths[0], imagePaths[1]);
   assert.match(prompt, /Compare both pictures/);
-  assert.match(prompt, /2 images/);
+  assert.match(prompt, /2 attachments/);
   assert.deepEqual(imagePaths.map((file) => fs.readFileSync(file, 'utf8')), ['first photo', 'second photo']);
   await new Promise((resolve) => setTimeout(resolve, 900));
   assert.equal(fs.readFileSync(captured, 'utf8').trim().split('\n').length, 1);

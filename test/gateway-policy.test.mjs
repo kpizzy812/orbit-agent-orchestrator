@@ -68,6 +68,9 @@ test('a video upload keeps its measures, thumbnail and silence; unknown fields a
   assert.equal(form.get('video').name, 'reel.mp4');
   assert.equal(await form.get('thumbnail').text(), 'jpeg');
   assert.deepEqual([...uploadForm('sendPhoto', { chat_id: 1, filename: 'a.jpg', bytes: b64('x'), width: 5, thumbnail: b64('x') }).keys()], ['chat_id', 'photo']);
+  const file = uploadForm('sendDocument', { chat_id: 1, filename: 'a.mp4', bytes: b64('x'), width: 5, disable_content_type_detection: true, thumbnail: b64('jpeg') });
+  assert.deepEqual([...file.keys()].sort(), ['chat_id', 'disable_content_type_detection', 'document', 'thumbnail']);
+  assert.equal(uploadForm('sendDocument', { chat_id: 1, filename: 'a.mp4', bytes: b64('x') }).has('disable_content_type_detection'), false);
   assert.equal(uploadForm('sendVideo', { chat_id: 1, filename: 'a.mp4', bytes: b64('x'), width: 'wide' }).get('width'), null);
   assert.throws(() => uploadForm('sendVideo', { chat_id: 1, filename: 'a.mp4', bytes: '' }), /45 MB/);
 });

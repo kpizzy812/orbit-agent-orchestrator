@@ -52,6 +52,9 @@ export function uploadForm(method, data) {
   if (method === 'sendVideo') {
     for (const key of ['width', 'height', 'duration']) if (Number.isSafeInteger(data[key]) && data[key] > 0) form.append(key, String(data[key]));
     if (data.supports_streaming === true) form.append('supports_streaming', 'true');
+  }
+  if (method === 'sendDocument' && data.disable_content_type_detection === true) form.append('disable_content_type_detection', 'true');
+  if (method === 'sendVideo' || method === 'sendDocument') {
     if (typeof data.thumbnail === 'string' && data.thumbnail.length <= 280 * 1024) form.append('thumbnail', new Blob([Buffer.from(data.thumbnail, 'base64')], { type: 'image/jpeg' }), 'thumb.jpg');
   }
   if (method === 'sendVoice') {

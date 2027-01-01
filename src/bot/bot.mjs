@@ -291,19 +291,20 @@ process.once('exit', warmAgy.shutdown);
 const execFileAsync = promisify(execFile);
 
 // exact: one attempt with an honest outcome (no second try as a file), for callers that must not send twice.
-async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, video, caption, html, meta, thumb, silent, exact }) {
+async function uploadArtifact({ chatId, threadId }, { name, bytes, photo, voice, video, document, caption, html, meta, thumb, silent, exact }) {
   caption = maskSecrets(caption);
-  const about = { ...(silent ? { disable_notification: true } : {}), ...(video && meta ? { width: meta.width, height: meta.height, duration: Math.round(meta.duration), supports_streaming: true } : {}) };
+  const about = { ...(silent ? { disable_notification: true } : {}), ...(video && meta ? { width: meta.width, height: meta.height, duration: Math.round(meta.duration), supports_streaming: true } : {}),
+    ...(document ? { disable_content_type_detection: true } : {}) }; // or Telegram makes a video of an mp4 document
   const method = voice ? 'sendVoice' : video ? 'sendVideo' : photo ? 'sendPhoto' : 'sendDocument';
   const send = async (method) => {
-    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, ...(html ? { parse_mode: 'HTML' } : {}), ...about, ...(video && thumb ? { thumbnail: thumb.toString('base64') } : {}), filename: name, bytes: bytes.toString('base64') });
+    if (WORKER_MODE) return gatewayCall(method, { chat_id: chatId, ...threadExtra(threadId), caption, ...(html ? { parse_mode: 'HTML' } : {}), ...about, ...((video || document) && thumb ? { thumbnail: thumb.toString('base64') } : {}), filename: name, bytes: bytes.toString('base64') });
     const form = new FormData();
     form.append('chat_id', String(chatId));
     if (isTopicCtx(threadId)) form.append('message_thread_id', String(threadId));
     if (caption) form.append('caption', caption);
     if (html) form.append('parse_mode', 'HTML');
     for (const [key, value] of Object.entries(about)) form.append(key, String(value));
-    if (video && thumb) form.append('thumbnail', new Blob([thumb], { type: 'image/jpeg' }), 'thumb.jpg');
+    if ((video || document) && thumb) form.append('thumbnail', new Blob([thumb], { type: 'image/jpeg' }), 'thumb.jpg');
     form.append(method === 'sendVoice' ? 'voice' : method === 'sendVideo' ? 'video' : photo ? 'photo' : 'document', new Blob([bytes]), name);
     const response = await fetch(`${API_BASE}/${method}`, { method: 'POST', body: form, signal: AbortSignal.timeout(bytes.length > LARGE_UPLOAD ? 180_000 : 60_000), redirect: 'error' });
     return response.json();
@@ -2212,7 +2213,7 @@ function openContent() {
   try {
     return createContent({ dir: DATA_DIR, tmpDir: TMP_DIR, owner: OWNER_ID, tz: QUOTA_TZ, tg, link: topicDeepLink,
       check: (file) => readArtifact(restrictArtifactScope(scope, privacy.sealedDirs(PROJECTS_DIR, worktreesRoot())), file, { limit: 4 * 1024 ** 3, read: false }),
-      upload: (where, file, { onStart }) => withRetry(() => tgScheduler.run(file.video ? 'sendVideo' : 'sendPhoto', { chat_id: where.chatId }, {},
+      upload: (where, file, { onStart }) => withRetry(() => tgScheduler.run(file.video ? 'sendVideo' : file.document ? 'sendDocument' : 'sendPhoto', { chat_id: where.chatId }, {},
         () => { onStart(); return uploadArtifact(where, { ...file, silent: true, exact: true }); })),
       forumChat: () => (orchestra.enabled() && state.orchestra.chatId < 0 ? state.orchestra.chatId : null),
       notify: (id, text) => orchestra.notice(id, text), stopping: () => drainingForRestart });

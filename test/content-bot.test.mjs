@@ -63,10 +63,12 @@ console.log(JSON.stringify({ type: 'result', is_error: false, result: 'LOUD ANSW
   assert.equal(row.list.result?.packs.length, 1);
   const topic = calls.find(c => c.method === 'createForumTopic');
   assert.equal(topic.body.chat_id, FORUM);
-  const sent = calls.filter(c => /^send(?:Video|Message)$/.test(c.method) && c.body.message_thread_id === topic.id);
-  assert.deepEqual(sent.map(c => c.method), ['sendMessage', 'sendVideo', 'sendMessage', 'sendMessage']);
+  const sent = calls.filter(c => /^send(?:Video|Document|Message)$/.test(c.method) && c.body.message_thread_id === topic.id);
+  assert.deepEqual(sent.map(c => c.method), ['sendMessage', 'sendVideo', 'sendMessage', 'sendDocument', 'sendMessage']);
   assert.ok(sent.every(c => c.body.disable_notification === true));
-  assert.equal(Buffer.from(sent[1].body.bytes, 'base64').toString(), 'small clip');
+  for (const i of [1, 3]) assert.equal(Buffer.from(sent[i].body.bytes, 'base64').toString(), 'small clip');
+  assert.equal(sent[3].body.disable_content_type_detection, true, 'the file stays a file');
+  assert.equal(sent[1].body.disable_content_type_detection, undefined);
 
   const press = from => child.send({ type: 'update', update: { callback_query: { id: `q${from}`, from: { id: from }, data: card.body.reply_markup.inline_keyboard[0][0].callback_data,
     message: { message_id: card.id, message_thread_id: topic.id, chat: { id: FORUM, type: 'supergroup', is_forum: true } } } } });

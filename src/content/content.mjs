@@ -1,4 +1,4 @@
-// The "Content" topic: finished reels wait there as packs (videos, covers, texts, a card with buttons) and the owner
+// The "Content" topic: finished reels wait there as packs (videos, covers, texts, files to publish, a card with buttons) and the owner
 // marks where each one is out. The pack that is out everywhere folds into one line. A pinned summary is edited in place.
 //
 // Delivery is a comparison of what a pack should show with the messages it has, one step at a time: every step is written
@@ -16,7 +16,14 @@ const RETRY_MS = 60_000, KEEP_DONE = 200, KEEP_EVENTS = 200;
 const TEXT_LIMIT = 3000;
 const TEXTS = ['description_ru', 'comment_ru', 'description_en', 'comment_en'];
 const FILES = ['video_ru', 'cover_ru', 'video_en', 'cover_en'];
-const FIELDS = ['project', 'title', 'date', 'platforms', ...FILES, ...TEXTS];
+// What the owner downloads and publishes: the original as a document. By default it is the video of the same language;
+// file_ru and file_en name another source when the video in the pack is itself a smaller copy.
+const ORIGINALS = ['file_ru', 'file_en'];
+const SOURCES = [...FILES, ...ORIGINALS];
+const MEDIA = ['video', 'photo', 'file'];
+const videoOf = key => key.replace('file', 'video');
+const sourceOf = (p, key) => (key.startsWith('file') ? p[videoOf(key)] && (p[key] || p[videoOf(key)]) : p[key]);
+const FIELDS = ['project', 'title', 'date', 'platforms', ...SOURCES, ...TEXTS];
 const LABELS = { description_ru: () => t('Description RU'), comment_ru: () => t('Pinned comment RU'), description_en: () => t('Description EN'), comment_en: () => t('Pinned comment EN') };
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
 const need = (ok, message) => { if (!ok) throw new Error(message); };
@@ -37,6 +44,8 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
   try { S = { ...S, ...JSON.parse(fs.readFileSync(file, 'utf8')) }; }
   catch (error) { if (error.code !== 'ENOENT') throw new Error(`Cannot read content.json (${error.code || 'damaged'}).`); }
   const store = createStateStore(file, () => S);
+  // Copies a stopped process left behind.
+  try { for (const name of fs.readdirSync(tmpDir)) if (/^content-\w{6}$/.test(name)) fs.rmSync(path.join(tmpDir, name), { recursive: true, force: true }); } catch { /* no folder yet */ }
   const save = () => { store.save(); store.flushSync(); };
   const find = id => S.packs.find(p => p.id === id && p.status !== 'removing');
 
@@ -144,9 +153,12 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
   }
 
   // ---- what a pack should consist of, in the order of the topic ----
+  // The files stand right above the card: a pack sent before they existed gets them without moving anything but its card.
   const wanted = p => [...FILES.filter(k => p[k]).map(k => ({ key: k, kind: k.startsWith('video') ? 'video' : 'photo', sig: p[k].sig })),
-    ...TEXTS.filter(k => p[k]).map(k => ({ key: k, kind: 'text', sig: hash(p[k]) })), { key: 'card', kind: 'card' }];
+    ...TEXTS.filter(k => p[k]).map(k => ({ key: k, kind: 'text', sig: hash(p[k]) })),
+    ...ORIGINALS.filter(k => sourceOf(p, k)).map(k => ({ key: k, kind: 'file', sig: sourceOf(p, k).sig })), { key: 'card', kind: 'card' }];
   const card = p => cardView(p, tz, UNDO_MS / 1000);
+  // `before`: what takes the place of a deleted message. It is made ready first, so a broken file takes nothing away.
   function nextStep(p) {
     const want = wanted(p), extra = Object.keys(p.msgs).find(k => !want.some(w => w.key === k));
     if (extra) return { act: 'delete', key: extra };
@@ -155,40 +167,42 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       if (!have) {
         // Whatever stands below the missing message is sent again after it: the card stays last.
         const below = want.slice(i + 1).findLast(x => p.msgs[x.key]);
-        return below ? { act: 'delete', key: below.key } : { act: 'send', ...w };
+        return below ? { act: 'delete', key: below.key, before: w } : { act: 'send', ...w };
       }
       if (w.kind === 'card') { if (have.sig !== hash(card(p))) return { act: 'draw' }; }
-      else if (have.sig !== w.sig) return w.kind === 'text' && have.id ? { act: 'edit', ...w } : { act: 'delete', key: w.key };
+      else if (have.sig !== w.sig) return w.kind === 'text' && have.id ? { act: 'edit', ...w } : { act: 'delete', key: w.key, before: w };
     }
     return null;
   }
   const textBody = (p, key) => `<b>${LABELS[key]()}</b>\n<pre>${esc(p[key])}</pre>`; // a tap on <pre> copies exactly the text
-  async function sendMedia(p, step) {
-    const source = p[step.key], lang = step.key.slice(-2).toUpperCase(), where = { chatId: S.topic.chatId, threadId: S.topic.threadId };
-    const work = fs.mkdtempSync(path.join(tmpDir, 'content-'));
-    try {
-      let bytes, name, caption, extra = {};
-      try {
-        const current = check(source.path);
-        need(current.sig === source.sig, t('The file has changed since the pack was added: {name}. Call edit with the same path to take the new version.', { name: path.basename(source.path) }));
-        name = path.basename(current.path);
-        if (step.kind === 'photo') { bytes = fs.readFileSync(current.path); caption = `🖼 ${lang}`; }
-        else {
-          const cover = p[`cover_${lang.toLowerCase()}`];
-          const ready = await prepare(current.path, { size: current.size, dir: work, cover: cover?.path });
-          bytes = fs.readFileSync(ready.path);
-          if (ready.compressed) name = `${path.parse(name).name}.mp4`;
-          source.compressed = ready.compressed ? bytes.length : 0;
-          caption = ready.compressed ? `🎬 ${lang} · ${t('compressed copy {copy} MB, the original is {size} MB', { copy: megabytes(bytes.length), size: megabytes(current.size) })}` : `🎬 ${lang}`;
-          extra = { video: true, meta: ready.meta, thumb: ready.thumb };
-        }
-      } catch (error) { throw Object.assign(error, { notSent: true }); }
-      return await once(p, step.key, async opts => {
-        const answer = await upload(where, { name, bytes, caption, photo: step.kind === 'photo', ...extra }, opts);
-        if (answer?.ok === false) throw Object.assign(new Error(answer.description || 'Telegram refused the file'), { tgData: answer });
-        return messageId(answer?.result);
-      });
-    } finally { fs.rmSync(work, { recursive: true, force: true }); }
+  function checked(source) {
+    const current = check(source.path);
+    need(current.sig === source.sig, t('The file has changed since the pack was added: {name}. Call edit with the same path to take the new version.', { name: path.basename(source.path) }));
+    return current;
+  }
+  async function makeReady(p, { key, kind, sig }, kit) {
+    const current = checked(sourceOf(p, key)), dir = path.join(kit.dir, String(kit.ready.size));
+    if (kind === 'photo') return kit.ready.set(sig, { path: current.path });
+    fs.mkdirSync(dir, { recursive: true });
+    kit.ready.set(sig, await prepare(current.path, { size: current.size, dir, cover: p[`cover_${key.slice(-2)}`]?.path }));
+  }
+  function mediaCaption({ key, kind }, ready, copy, size) {
+    const lang = key.slice(-2).toUpperCase(), sizes = { copy: megabytes(copy), size: megabytes(size) };
+    if (kind === 'photo') return `🖼 ${lang}`;
+    if (kind === 'video') return `🎬 ${lang} · ${t('to watch here')}`;
+    return `📎 ${lang} · ${!ready.compressed ? t('to publish, full quality') : ready.near ? t('to publish, almost the original, {copy} MB of {size}', sizes) : t('to publish, a compressed copy of a long video, {copy} MB of {size}', sizes)}`;
+  }
+  async function sendMedia(p, step, kit) {
+    const source = sourceOf(p, step.key), where = { chatId: S.topic.chatId, threadId: S.topic.threadId };
+    const current = checked(source), ready = kit.ready.get(step.sig), bytes = fs.readFileSync(ready.path);
+    const name = ready.compressed ? `${path.parse(current.path).name}.mp4` : path.basename(current.path);
+    if (step.kind !== 'photo') source.compressed = ready.compressed ? bytes.length : 0;
+    const extra = { photo: { photo: true }, video: { video: true, meta: ready.meta, thumb: ready.thumb }, file: { document: true, thumb: ready.thumb } }[step.kind];
+    return once(p, step.key, async opts => {
+      const answer = await upload(where, { name, bytes, caption: mediaCaption(step, ready, bytes.length, current.size), ...extra }, opts);
+      if (answer?.ok === false) throw Object.assign(new Error(answer.description || 'Telegram refused the file'), { tgData: answer });
+      return messageId(answer?.result);
+    });
   }
   async function drop(p, key) {
     const id = p.msgs[key]?.id;
@@ -196,7 +210,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     delete p.msgs[key];
     save();
   }
-  async function perform(p, step) {
+  async function perform(p, step, kit) {
     if (step.act === 'delete') return drop(p, step.key);
     if (step.act === 'draw') return draw(p);
     if (step.act === 'edit') {
@@ -212,7 +226,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       const view = card(p);
       p.msgs.card = { id: await once(p, 'card', async opts => messageId(await say(view.text, { reply_markup: view.reply_markup }, opts))), sig: hash(view) };
     } else {
-      const id = step.kind === 'text' ? await once(p, step.key, async opts => messageId(await say(textBody(p, step.key), {}, opts))) : await sendMedia(p, step);
+      const id = step.kind === 'text' ? await once(p, step.key, async opts => messageId(await say(textBody(p, step.key), {}, opts))) : await sendMedia(p, step, kit);
       p.msgs[step.key] = { id, sig: step.sig };
     }
     save();
@@ -266,6 +280,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     save();
   }
   async function deliver(p) {
+    const kit = { dir: fs.mkdtempSync(path.join(tmpDir, 'content-')), ready: new Map() }; // one copy serves the video and the file
     try {
       // Only a crash leaves this mark on a pack that is being sent.
       if (p.sending || lost()) throw Object.assign(new Error(t('The bot stopped while sending "{step}": the message may be in the topic or not. Look there and call resume with arrived true or false; it is not sent again by itself.', { step: S.sending || p.sending })), { unsure: true });
@@ -274,13 +289,16 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       while (p.status === 'sending' && !stopping()) {
         const step = nextStep(p);
         if (!step) { p.status = 'ready'; p.error = null; settle(p); save(); break; }
-        await perform(p, step);
+        // A copy takes minutes: whatever changed meanwhile is compared anew before anything is deleted or sent.
+        const media = step.act === 'delete' ? step.before : step;
+        if (MEDIA.includes(media?.kind) && !kit.ready.has(media.sig)) { await makeReady(p, media, kit); continue; }
+        await perform(p, step, kit);
       }
     } catch (error) {
       if (threadGone(error) && !p.renewed) { p.renewed = true; topicLost(); return; }
       if (error.tgData?.error_code === 429) { p.retryAt = now() + Math.max(RETRY_MS, (Number(error.tgData.parameters?.retry_after) || 0) * 1000); save(); return; }
       if (p.status === 'sending') stuck(p, error);
-    }
+    } finally { fs.rmSync(kit.dir, { recursive: true, force: true }); }
     delete p.renewed;
   }
   // Only messages recorded in this pack are ever deleted.
@@ -393,10 +411,10 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       if (key === 'platforms') { out[key] = platformList(value); continue; }
       need(typeof value === 'string', `${key}: string`);
       const text = value.trim();
-      if (FILES.includes(key)) {
+      if (SOURCES.includes(key)) {
         if (!text) { out[key] = null; continue; }
-        const kind = key.startsWith('video') ? /\.(?:mp4|mov|m4v)$/i : /\.(?:jpe?g|png|webp)$/i;
-        need(kind.test(text), t('{key}: expected {kinds}.', { key, kinds: key.startsWith('video') ? 'mp4, mov, m4v' : 'jpg, png, webp' }));
+        const kind = !key.startsWith('cover') ? /\.(?:mp4|mov|m4v)$/i : /\.(?:jpe?g|png|webp)$/i;
+        need(kind.test(text), t('{key}: expected {kinds}.', { key, kinds: !key.startsWith('cover') ? 'mp4, mov, m4v' : 'jpg, png, webp' }));
         try { out[key] = check(text); } catch (error) { throw new Error(`${key}: ${error.code === 'ENOENT' ? t('no such file') : error.message}`); }
         need(!key.startsWith('cover') || out[key].size <= 9 * 1024 * 1024, t('{key}: a cover may be up to 9 MB.', { key }));
       } else if (TEXTS.includes(key)) {
@@ -412,11 +430,17 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     }
     return out;
   }
+  const missing = p => ORIGINALS.filter(k => sourceOf(p, k) && !p.msgs[k]);
   const view = (p, full = false) => ({ id: p.id, project: p.project, title: p.title, ...(p.date ? { date: p.date } : {}), status: p.status, ...(p.error ? { error: p.error } : {}),
     ...(p.status === 'unsure' && p.sending ? { unconfirmed: p.sending } : {}), platforms: p.platforms.map(x => ({ name: x.label, publishedAt: p.marks[x.id] ? new Date(p.marks[x.id]).toISOString() : null })),
     ...(p.skippedAt ? { notPublishing: true } : {}), ...(p.doneAt ? { doneAt: new Date(p.doneAt).toISOString() } : {}),
-    ...(FILES.some(k => p[k]?.compressed) ? { compressed: FILES.filter(k => p[k]?.compressed) } : {}),
-    ...(full ? { files: Object.fromEntries(FILES.filter(k => p[k]).map(k => [k, p[k].path])), texts: Object.fromEntries(TEXTS.filter(k => p[k]).map(k => [k, p[k]])) } : {}) });
+    ...(SOURCES.some(k => p[k]?.compressed) ? { compressed: SOURCES.filter(k => p[k]?.compressed) } : {}),
+    ...(p.status !== 'done' && missing(p).length ? { filesMissing: missing(p) } : {}),
+    ...(full ? { files: Object.fromEntries(SOURCES.filter(k => p[k]).map(k => [k, p[k].path])), texts: Object.fromEntries(TEXTS.filter(k => p[k]).map(k => [k, p[k]])) } : {}) });
+  function needVideos(p) {
+    need(p.video_ru || p.video_en, t('Pass video_ru or video_en.'));
+    for (const key of ORIGINALS) need(!p[key] || p[videoOf(key)], t('{key} needs the video of the same language.', { key }));
+  }
   const lost = () => Boolean(S.sending) && !flights.size;
   const same = (a, b) => a.trim().toLowerCase() === b.trim().toLowerCase();
 
@@ -432,7 +456,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       need(forumChat(), t('The content topic needs a forum group with the orchestrator: turn it on there with /orchestrator on.'));
       const fields = readFields(args);
       need(fields.title, t('Pass title.'));
-      need(fields.video_ru || fields.video_en, t('Pass video_ru or video_en.'));
+      needVideos(fields);
       const project = fields.project || '', video = [fields.video_ru?.path, fields.video_en?.path].filter(Boolean);
       const twin = S.packs.find(p => p.status !== 'removing' && ((p.project === project && same(p.title, fields.title)) || video.includes(p.video_ru?.path) || video.includes(p.video_en?.path)));
       if (twin) {
@@ -443,7 +467,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       const langs = ['ru', 'en'].filter(x => fields[`video_${x}`]);
       const p = { id: randomBytes(4).toString('hex'), seq: ++S.seq, createdAt: now(), project, title: fields.title, date: fields.date || null,
         platforms: fields.platforms || platformList([...langs.map(x => (x === 'ru' ? t('Insta RU') : t('Insta EN'))), ...langs.map(x => `TikTok ${x.toUpperCase()}`)]),
-        ...Object.fromEntries([...FILES, ...TEXTS].map(k => [k, fields[k] || null])), msgs: {}, marks: {}, sending: null, status: 'sending' };
+        ...Object.fromEntries([...SOURCES, ...TEXTS].map(k => [k, fields[k] || null])), msgs: {}, marks: {}, sending: null, status: 'sending' };
       S.packs.push(p);
       save();
       void pump();
@@ -464,15 +488,20 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       void pump();
       return { resumed: true };
     }
+    if (op === 'files' && !id) return addFiles(S.packs.filter(p => p.status === 'ready'));
     const p = find(id);
     need(p, t('No pack with this id.'));
+    if (op === 'files') {
+      need(['sending', 'ready', 'error'].includes(p.status), t('The pack is folded, about to fold or waits for resume.'));
+      return addFiles([p]);
+    }
     if (op === 'edit') {
       need(['sending', 'ready', 'error', 'unsure'].includes(p.status), t('The pack is folded or about to fold; it can no longer be changed.'));
       const fields = readFields(args);
       need(Object.keys(fields).length, t('Nothing to change.'));
       need(fields.title !== '', t('Pass title.'));
       const next = { ...p, ...fields };
-      need(next.video_ru || next.video_en, t('Pass video_ru or video_en.'));
+      needVideos(next);
       Object.assign(p, fields);
       for (const key of Object.keys(p.marks)) if (!p.platforms.some(x => x.id === key)) delete p.marks[key];
       if (p.status !== 'unsure') { p.status = 'sending'; p.error = null; }
@@ -487,7 +516,7 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
       void pump();
       return { removing: true, id: p.id };
     }
-    need(op === 'resume', t('Pass op: list, add, edit, remove or resume.'));
+    need(op === 'resume', t('Pass op: list, add, edit, files, remove or resume.'));
     need(['error', 'unsure'].includes(p.status), t('This pack does not wait for anything.'));
     if (p.sending) {
       need(typeof args.arrived === 'boolean', t('Pass arrived: true if the message is in the topic, false if it is not.'));
@@ -500,6 +529,14 @@ export function createContent({ dir, tmpDir, owner, tg, upload, check, forumChat
     save();
     void pump();
     return { resumed: true, pack: view(p) };
+  }
+  // For packs sent before the files existed: only what is missing is sent, and the card moves below it.
+  function addFiles(packs) {
+    const queued = packs.filter(p => missing(p).length);
+    for (const p of queued) { p.status = 'sending'; p.error = null; }
+    save();
+    void pump();
+    return { queued: queued.map(p => ({ id: p.id, title: p.title })) };
   }
   const linkedId = message => Number(/(\d+)(?:\?.*)?$/.exec(String(message ?? '').trim())?.[1]) || null;
 

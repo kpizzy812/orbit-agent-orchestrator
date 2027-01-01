@@ -16,13 +16,22 @@ export function redact(text) {
   return out.replace(URL_LOGIN, `$1${HIDDEN}@`).replace(NAMED, HIDDEN);
 }
 
+/** What in this text has the shape of a token or a private key. */
+export const secretShapes = text => SHAPES.flatMap(re => String(text).match(re) || []);
+
 // The installation's own secrets by exact value, whatever text surrounds them: the last check before a message leaves for
 // Telegram, where a chat may have other members. Exact values only, so ordinary code and logs are never changed.
 const SECRET_KEY = /TOKEN|SECRET|PASSWORD|PASSWD|API_?KEY|PRIVATE_KEY|API_HASH|SESSION_KEY/i;
 const NOT_VALUE = /(?:_FILE|_DIR|_PATH|_URL|_ENV|_ID|_MODEL)$/i;
-export function createSecretMask(env = {}) {
-  const values = [...new Set(Object.entries(env).filter(([key, value]) => SECRET_KEY.test(key) && !NOT_VALUE.test(key) &&
+const secretValues = env => [...new Set(Object.entries(env).filter(([key, value]) => SECRET_KEY.test(key) && !NOT_VALUE.test(key) &&
     typeof value === 'string' && value.trim().length >= 12).map(([, value]) => value.trim()))].sort((a, b) => b.length - a.length);
+/** Whether a text holds one of these secrets, without copying it (a file may be large). */
+export function createSecretFinder(env = {}) {
+  const values = secretValues(env);
+  return text => values.some(value => text.includes(value));
+}
+export function createSecretMask(env = {}) {
+  const values = secretValues(env);
   const hide = text => values.reduce((out, value) => out.split(value).join(HIDDEN), text);
   // Strings anywhere in an outgoing request body (text, caption, rich blocks, button labels); the same object when nothing matched.
   function mask(value) {

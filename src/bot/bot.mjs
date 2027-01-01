@@ -80,7 +80,7 @@ import { parseHosts } from '../remote/hosts.mjs';
 import { looksHeavy } from '../orchestra/heavy.mjs';
 import { createRemoteHosts } from '../remote/remote-hosts.mjs';
 import { isStaleResumeError, codexRolloutExists, freshThreadPrompt } from '../agents/stale-resume.mjs';
-import { createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
+import { codexCodeModelOnly, createAgentRegistry, findBinary, isClaudeConfigured, prewarmModels, readAllowRules, SEARCH_PATH } from '../agents/agents.mjs';
 import { prepareSandboxState, sandboxPlan } from '../toolkit/jail.mjs';
 import { createVastSession, VALID_PRESETS, vastAgentEnv, vastEndpoint, vastSettingsEnv } from '../vast/vast-session.mjs';
 import { createPrivacy } from '../private/privacy.mjs';
@@ -121,7 +121,8 @@ import { worktreeList, branchName, localBranches, registeredWorktree, selectBran
 import { packedJournal, restoreJournal } from '../agents/journals.mjs';
 import { expireArchives, folderSize, inspectWorktree, prepareWorktree, reclaimWorktree, reclaimedWorktree, restoreWorktree, scratchBudget, scratchNotice, scratchSize, sweepWorktrees, tidyWorktree, worktreeBrief, worktreeSettled } from '../agents/worktree-gc.mjs';
 import { git as safeGit, strictRepoConfig } from '../agents/safe-git.mjs';
-import { BOT_ONLY_ENV, createSecretMask, redact } from '../redact.mjs';
+import { commitTarget, commitWork } from '../agents/agent-commit.mjs';
+import { BOT_ONLY_ENV, createSecretFinder, createSecretMask, redact } from '../redact.mjs';
 import {
   listExternalAgyChats,
   loadTranscript,
@@ -156,6 +157,7 @@ const ENV = { ...personalEnv, ...process.env };
 strictRepoConfig(ENV.VAST_JAIL === '1');
 // Every outgoing Telegram text passes through this: an agent that printed .env must not post its values into a chat.
 const maskSecrets = createSecretMask(ENV);
+const leaks = createSecretFinder(ENV);
 // Pass neither the credential path nor the Core origin to spawned processes.
 for (const key of ['ORBIT_CORE_METRICS_URL', 'ORBIT_CORE_METRICS_TOKEN_FILE']) delete process.env[key];
 // The default SOUL locale is read from process.env when the orchestrator starts.
@@ -357,10 +359,16 @@ function startAgentFileSocket() {
       try {
         if (overflow) return;
         const req = JSON.parse(raw);
-        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post' && !req.cloudContract) throw Error('Request too large.');
+        if (raw.length > 20000 && req.orchestra?.action !== 'publish_post' && !req.cloudContract && !req.commit) throw Error('Request too large.');
         const supplied = Buffer.from(String(req.token || ''));
         const route = agentFileRoutes.get(String(req.token || ''));
         if (!route || supplied.length !== route.token.length || !timingSafeEqual(supplied, Buffer.from(route.token))) throw new Error('No active Telegram route for this agent task.');
+        if (req.commit) { // a local commit on the task's own branch; the folder and the branch come from the route, not from the request
+          const result = await commitWork(route.commit, req.commit, { hasSecret: leaks, active: () => agentFileRoutes.get(route.token) === route });
+          console.log(JSON.stringify({ event: 'agent.commit', project: route.projectKey, branch: result.branch, commit: result.commit, files: result.files }));
+          conn.end(JSON.stringify({ ok: true, result }));
+          return;
+        }
         if ((route.heartbeat || route.backlogRun) && !req.orchestra) throw Error('Background backlog routes do not permit this operation.');
         if (route.shortcutId && (!req.orchestra || !jarvis.waiting(route.shortcutId))) throw Error('Siri session unavailable');
         if (req.orchestra) {
@@ -673,7 +681,9 @@ function getCtxWorkdir(ctx) {
   const base = getProjectDir(ctx.projectKey);
   const saved = ctx.isTopic ? ctx.raw.workdir : state.workspaceDirs[`${ctx.key}:${ctx.projectKey}`];
   // A topic may have lost its choice while the session still belongs to a folder.
-  const wanted = saved || (ctx.convId && state.history[`${ctx.projectKey}:${ctx.agentId}`]?.find((c) => c.id === ctx.convId)?.workdir);
+  const session = ctx.convId && state.history[`${ctx.projectKey}:${ctx.agentId}`]?.find((c) => c.id === ctx.convId)?.workdir;
+  // A Codex session works in a copy of its own also when the chat has the main folder selected (placeCodexTask).
+  const wanted = ctx.agentId === 'codex' && session && saved && registeredWorktree(base, saved) === registeredWorktree(base, base) ? session : saved || session;
   // A removed worktree stays the answer: it is put back before anything runs there, so the session keeps its dialog.
   return registeredWorktree(base, wanted) || (reclaimedInfo(base, ctx.projectKey, wanted) ? wanted : base);
 }
@@ -1848,6 +1858,14 @@ const usageHooks = {
       return spare ? [line, t('New tasks are switched to the reserve. {line}', { line: limitText(spare) })].filter(Boolean).join('\n') : line;
     } catch { return ''; }
   },
+  // What is left of the week, as a fraction: the best of the accounts ordinary work may use; null when a reading is missing.
+  // Use only grows inside a window, so an old reading still says "at most this much" until its reset.
+  weekLeft: () => {
+    usageLogins.refresh();
+    const left = (w) => (Number.isFinite(w?.used) && w.resetsAt > Date.now() ? Math.max(0, 1 - w.used) : null);
+    const claude = claudePool.enabled.map((s) => (claudePool.exhaustedUntil(s.id) ? 0 : left((usageFor(state, claudePool.multi ? s.id : null) || usageFor(state, s.id))?.week)));
+    return { claude: claude.length && claude.every(Number.isFinite) ? Math.max(...claude) : null, codex: CLIENT ? null : left(codexMeter.peek()?.week) };
+  },
   // { type, family } -> forecast (never throws); the delegate tool decides what to do with it
   forecast: (task) => { try { return { f: usageService.forecast(task), text: null }; } catch { return null; } },
   plan: (tasks) => { try { return usageService.plan(tasks); } catch { return null; } },
@@ -2155,7 +2173,7 @@ const orchestra = connectOrchestra({
   ticketEnv: ENV, // the worker's settings file, not only process.env: the ticket token lives there
   content: (args) => { if (!content) throw new Error(t('The content topic is not available in this installation.')); return content.tool(args); },
   metrics: coreMetrics, inactiveHours: Number.isInteger(inactiveHours) && inactiveHours >= 1 && inactiveHours <= 168 ? inactiveHours : 12,
-  usage: usageHooks,
+  usage: usageHooks, codeModelOnly: (project) => codexCodeModelOnly(project, ENV),
   client: clientMode(),
   deliverChallenge:({scope,shortcutId},text)=> shortcutId ? jarvis.challenge(shortcutId,text) : rtc?.challenge(scope,text),
   notifyVoice:text=>rtc?.notify(text), posts, voiceQueue, state, dir: DATA_DIR, owner: OWNER_ID, save: () => saveStateNow(),
@@ -3140,6 +3158,36 @@ async function taskWorkspace(task, base, starting, ownsStart) {
   }
   if (!ownsStart()) return null;
   return registeredWorktree(base, task.workdir) || base;
+}
+
+// Codex works in a sandbox of its own folder and commits through the bot, only in a copy and branch of its own (agent-commit.mjs).
+const codexSandboxed = (agent) => agent.id === 'codex' && !agent.claudeFramework;
+// Is a session in this folder the one the chat continues? The copy made for a Codex session is, though nobody selected it.
+function contextHolds(ctx, agent, base, cwd) {
+  const dir = getCtxWorkdir(ctx);
+  return dir === cwd || (codexSandboxed(agent) && !ctx.convId && dir === registeredWorktree(base, base) && managedWorktree(cwd));
+}
+// The main copy of the project if the project is one; null for the projects folder, a plain folder or a repository without commits.
+function sharedCheckout(base) {
+  if (base === PROJECTS_DIR) return null;
+  const main = worktreeList(base)[0]?.dir;
+  return main && main === fs.realpathSync(base) && headCommit(base) ? main : null;
+}
+// A new Codex task never starts in the shared folder of the project; a message to an older session goes where that session works.
+function placeCodexTask(task, agent, base, ctx) {
+  if (!codexSandboxed(agent) || task.needsWorktree || task.freshRetry || task.orchestra?.leader) return;
+  const shared = sharedCheckout(base);
+  if (!shared) return;
+  const own = (dir) => Boolean(dir) && (registeredWorktree(base, dir) || (reclaimedInfo(base, task.projectKey, dir) ? dir : shared)) !== shared;
+  const resumed = task.explicitConvId;
+  if (own(task.workdir)) { // a second new session beside a running one gets a copy made from that one's branch
+    if (!resumed && !task.orchestra?.backlogRun && findOtherJobInSameCwd(task.jobKey, task.workdir)) task.needsWorktree = true;
+    return;
+  }
+  const known = resumed ? state.history[`${task.projectKey}:${agent.id}`]?.find((c) => c.id === resumed)?.workdir
+    : !task.orchestra && !task.preserveMainConv && !task.jobKeyOverride && ctx.projectKey === task.projectKey && ctx.agentId === agent.id ? getCtxWorkdir(ctx) : null;
+  if (own(known)) task.workdir = known;
+  else if (!resumed) task.needsWorktree = true;
 }
 
 const sweepSafely = () => sweepManagedWorktrees().catch((err) => console.error('Worktree sweep failed:', err.message));
@@ -4463,7 +4511,7 @@ async function runTaskBody(task) {
   if (clientNeedsProject(projectKey)) return dropTask(task, 'route');
   const base = clientMode() ? path.join(PROJECTS_DIR, projectKey) : getProjectDir(projectKey);
   let cwd;
-  try { cwd = await taskWorkspace(task, base, starting, ownsStart); }
+  try { placeCodexTask(task, agent, base, ctx); cwd = await taskWorkspace(task, base, starting, ownsStart); }
   catch (err) {
     if (!ownsStart()) return;
     skipUnstartedTask(jobKey);
@@ -4523,6 +4571,7 @@ async function runTaskBody(task) {
 
   // Parallel same-folder worktree safety guard
   const ownsCwd = ctx.isTopic && ctx.raw.ownedWorktrees?.some((item) => item.dir === cwd);
+  const ownBranch = codexSandboxed(agent) && !task.orchestra?.leader ? commitTarget(base, cwd) : null;
 
   const sibling = findOtherJobInSameCwd(jobKey, cwd);
   const siblingWarn = sibling
@@ -4828,6 +4877,8 @@ async function runTaskBody(task) {
     leaderSystem = meta?.leader && usesClaudeFramework ? orchestra.stableContext?.() || '' : '';
     prompt = `${orchestra.context(task, prompt, fallback, convId, { system: Boolean(leaderSystem) })}\n\n${prompt}`;
     if (fallback && !meta?.shortcutId) prompt = `${t('To attach a file to this Telegram topic, pass JSON {"action":"send_files","files":[{"path":"/absolute/path"}]} on stdin to {command}. Only files with returned Telegram message IDs were confirmed.', { command: fallback })}\n\n${prompt}`;
+    if (fallback && ownBranch) prompt = `${t('Commit every 20-30 minutes and at the end: pass JSON {"action":"commit","message":"what changed","files":["path/to/file"]} on stdin to {command}. The bot checks for secrets and commits these files to your branch {branch}, locally; git add and git commit do not work in your sandbox.', { command: fallback, branch: ownBranch.branch })}\n\n${prompt}`;
+    else if (fallback && codexSandboxed(agent) && !meta?.leader && fs.realpathSync(cwd) === sharedCheckout(base)) prompt = `${t('This session works in the shared project folder, where commits are not available to you: do not edit files here. If changes are needed, say that the task must be started as a new session; it gets its own working copy and branch.')}\n\n${prompt}`;
     if (projectKey !== '_root' && base !== PROJECTS_DIR && listProjects().includes(projectKey)) {
       const hidden = new Set(privacy.list().filter(({ project }) => !privacy.visibleTo({ viewerAgent: agent.id, project })).map(({ project }) => project.toLowerCase()));
       prompt = appendDelegationProjectContext(prompt, { projectDir: base,
@@ -4969,7 +5020,7 @@ async function runTaskBody(task) {
   const fileToken = turnNonce ? `${secret}.${turnNonce}` : secret;
   const fileReceipts = [];
   // A task saved before the mandate existed keeps its own old one; an ordinary session belongs to the present connection.
-  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, convId, ownerAsked: ownerTurn(task), ownerWords: ownerTurn(task) ? [...(task.orchestra?.ownerWords || []), ...(task.ownerWords || [])] : [], foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
+  agentFileRoutes.set(fileToken, { generation: state.orchestra.generation, ...task.orchestra, mandate: task.orchestra ? mandateOf(task.orchestra) : currentMandate(state.orchestra), receipts: fileReceipts, workId: task.workId, shortcutText:meta?.shortcutId ? task.prompt : undefined, approvedTask:task.orchestra?.ownerApproval ? task : null, token: fileToken, chatId, threadId, jobKey, projectKey, agentId: agent.id, workdir: cwd, commit: ownBranch, convId, ownerAsked: ownerTurn(task), ownerWords: ownerTurn(task) ? [...(task.orchestra?.ownerWords || []), ...(task.ownerWords || [])] : [], foreign: Boolean(task.foreign), artifacts, artifactScope: fileScope });
   if (agent.supportsAudio && meta?.leader) hearOwner(agentFileRoutes.get(fileToken), task, agent, projectKey);
   const jailed = agent.id === 'vast' && ENV.VAST_JAIL === '1' ? vastSandboxCommand(cwd, agent.resolvedBin) : null;
   // Client children must stay in the worker's group so the gateway can revoke that tenant atomically.
@@ -5128,7 +5179,7 @@ async function runTaskBody(task) {
       }
       if (isTopicCtx(threadId) && !state.contexts[makeCtxKey(chatId, threadId)]) return;
       const currentCtx = getCtx(chatId, threadId);
-      const stillSelected = currentCtx.projectKey === projectKey && currentCtx.agentId === agent.id && getCtxWorkdir(currentCtx) === cwd;
+      const stillSelected = currentCtx.projectKey === projectKey && currentCtx.agentId === agent.id && contextHolds(currentCtx, agent, base, cwd);
       if (!task.orchestra?.leader) recordConversation(currentCtx, id, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd, { id: task.id, text: task.prompt });
       if (statusMsgId) recordMsgRoutes(chatId, [statusMsgId], id, projectKey, agent.id, cwd, jobKey);
     },
@@ -5494,7 +5545,7 @@ async function runTaskBody(task) {
 
   const latestCtx = getCtx(chatId, threadId);
   if (acc.convId) {
-    const stillSelected = latestCtx.projectKey === projectKey && latestCtx.agentId === agent.id && getCtxWorkdir(latestCtx) === cwd;
+    const stillSelected = latestCtx.projectKey === projectKey && latestCtx.agentId === agent.id && contextHolds(latestCtx, agent, base, cwd);
     if (!task.orchestra?.leader) recordConversation(latestCtx, acc.convId, displayTitle, stillSelected && !jobObj.resetConvOnExit && !preserveMainConv, projectKey, agent.id, cwd, { id: task.id, text: task.prompt });
   }
   if (acc.usage) {

@@ -12,6 +12,9 @@ import { TOOLKIT_SERVERS, bridgeServerName } from '../brand.mjs';
 export const CODEX_CODE_MODEL = 'gpt-6.2-sol';
 export const CODEX_VISUAL_MODEL = 'gpt-6.3-astra';
 export const CODEX_CODE_EFFORT = 'high';
+// Projects where Codex never gets the visual model by itself: ORBIT_CODEX_CODE_MODEL_ONLY=project-a,project-b.
+// A model the owner or the orchestrator names is kept.
+export const codexCodeModelOnly = (project, env = process.env) => String(env.ORBIT_CODEX_CODE_MODEL_ONLY || '').split(',').map(s => s.trim()).filter(Boolean).includes(project);
 
 // A fresh unconfigured run gets the Orbit defaults. A resume keeps the CLI session's
 // model/effort; null is an explicit request to leave that option to the CLI.

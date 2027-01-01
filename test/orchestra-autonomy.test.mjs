@@ -170,3 +170,21 @@ test('critic verifies local file, HEAD and a real delivery receipt independently
   assert.equal(hidden.status, 'mismatch'); // unreported dirty workspace
   assert.equal((await critique({ answer: 'I sent it', cwd: dir })).status, 'unverified');
 });
+
+test('a backlog item without a named agent goes to Codex first only while little of the Claude week is left', async t => {
+  const dir = fixture(t), picked = [];
+  for (const [claude, agent, expected] of [[0.1, undefined, 'codex'], [0.5, undefined, 'claude'], [0.1, 'claude', 'claude']]) {
+    const state = { onboarding: { step: 'done' }, jobs: {} };
+    const bus = createOrchestra({ state, dir: join(dir, '..'), owner: 25, now: () => 20 * minute, save() {}, agents: () => ['claude', 'codex'], projects: () => ['app'], getProjectDir: () => dir,
+      notifyApproval: async () => ({ message_id: 1 }), sessions: () => [], usage: { mode: 'off', weekLeft: () => ({ claude, codex: 0.9 }) },
+      memory: { context: () => '', tool: () => ({ items: [] }), finish() {} }, scheduler: { list: () => [], tick() {}, observe() {} },
+      async submit(dest) { picked.push(dest.agent); return { queued: false, taskId: 1 }; } });
+    bus.configure({ chatId: 25, threadId: 0, agent: 'claude' });
+    const route = { leader: true, generation: state.orchestra.generation };
+    bus.autonomy.toggle(true);
+    const { id } = await bus.tool(route, { action: 'backlog_add', project: 'app', title: `Item ${claude} ${agent}`, brief: 'Add a local test', impact: 5, ...(agent ? { agent } : {}) });
+    await bus.tool({ ...route, ownerAsked: true }, { action: 'backlog_update', id, triage: 'accepted' });
+    await bus.tool(route, { action: 'backlog_next' });
+    assert.equal(picked.at(-1), expected);
+  }
+});

@@ -73,6 +73,40 @@ if (codex) {
   assert.ok(args.includes('model_reasoning_effort="high"'));
 });
 
+test('little of the Claude week left: unnamed work goes to Codex, a named agent or model is kept, a code-only project never gets the visual model by itself', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-low-'));
+  const state = { onboarding:{ step:'done' }, contexts:{}, jobs:{}, history:{} };
+  const registry = createAgentRegistry({ CODEX_BIN:'/bin/true' });
+  const ids = { getExact:id => registry.getExact(id), list:() => ['claude','agy','codex'].map(id => ({ id, resolvedBin:'/bin/true' })) };
+  const ctx = { chatId:42, threadId:0, models:{ codex:'gpt-6.3-astra' }, efforts:{}, convId:null };
+  const launches = [];
+  let week = { claude:0.1, codex:0.9 }, limited = false;
+  const api = connectOrchestra({ state, dir, owner:42, registry:ids, save() {}, getCtx:() => ctx, getProjectDir:() => dir, listProjects:() => ['demo','plain'], activeJobs:new Map(),
+    providerLimited:id => id === 'codex' && limited, codeModelOnly:project => project === 'plain', usage:{ mode:'off', weekLeft:() => week },
+    enqueueTask(context, data) {
+      const task = { ...data, agentId:data.agentIdOverride, projectKey:data.projectKeyOverride };
+      launches.push({ agent:task.agentId, ...api.launch(task, ids.getExact(task.agentId), context) });
+      return { queued:false };
+    } });
+  t.after(() => { api.close(); fs.rmSync(dir, { recursive:true, force:true }); });
+  api.configure({ chatId:42, threadId:0, agent:'agy' });
+  const route = { generation:state.orchestra.generation, leader:true };
+  const delegate = async extra => { await api.tool(route, { action:'delegate', project:'demo', text:'Fix the form', ...extra }); return launches.at(-1); };
+  const prompt = () => api.context({ id:1, prompt:'plan the work', agentId:'agy', projectKey:'_root', orchestra:{ generation:state.orchestra.generation, leader:true } }, 'plan the work', null, null);
+  assert.equal((await delegate()).agent, 'codex');
+  assert.equal((await delegate({ agent:'claude' })).agent, 'claude');
+  assert.match(prompt(), /Only 10% of the Claude week is left/);
+  for (const [next, off] of [[{ claude:0.2, codex:0.9 }, false], [{ claude:null, codex:0.9 }, false], [{ claude:0.1, codex:0.05 }, false], [{ claude:0.1, codex:0.9 }, true]]) {
+    week = next; limited = off;
+    assert.doesNotMatch(prompt(), /Claude week is left/);
+  }
+  limited = false;
+  assert.equal((await delegate({ project:'plain', visual:true })).model, 'gpt-6.2-sol');
+  assert.equal((await delegate({ project:'plain' })).model, 'gpt-6.2-sol');
+  assert.equal((await delegate({ project:'plain', agent:'codex', model:'gpt-6.3-astra' })).model, 'gpt-6.3-astra');
+  assert.equal((await delegate({ visual:true })).model, 'gpt-6.3-astra');
+});
+
 test('automatic delegation reaches the selected worker CLI with task-appropriate defaults', async t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orch-route-'));
   const state = { onboarding:{ step:'done' }, contexts:{}, jobs:{}, history:{} };

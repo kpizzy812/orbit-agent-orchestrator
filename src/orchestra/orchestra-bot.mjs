@@ -14,7 +14,7 @@ import { createTickets, loadTicketConfig } from './tickets.mjs';
 import { join } from 'node:path';
 import { createTopicWorktree, diskLowText, diskRoom, registeredWorktree, worktreeList } from '../agents/git-workspaces.mjs';
 import { cleanBranch } from './result-critic.mjs';
-import { codexLaunchDefaults } from '../agents/agents.mjs';
+import { CODEX_CODE_MODEL, codexLaunchDefaults } from '../agents/agents.mjs';
 import { turnEffort } from '../voice/voice-turn.mjs';
 import { relayTitle } from '../miniapp/session-list.mjs';
 import { openPrivacy } from '../private/privacy.mjs';
@@ -47,7 +47,7 @@ async function defaultFormatOwnerReset(epochMs) {
 export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, posts, notifyVoice, deliverChallenge, voiceQueue, save, getCtx, getJobKey, getProjectDir,
   registry, trusted, client = false, listProjects, activeJobs, enqueueTask, stopJob, handoffLeader = null, createProjectTopic, topicDeepLink, tgSend, editApproval, stripApproval = null, cardSleep = undefined, editLimitNotice = null, now, voiceButton = () => null, usage = null, metrics = null, inactiveHours = 12,
   formatReset = defaultFormatOwnerReset, providerLimited = () => false, accounts = null, limitCooldownMs = 5 * 60_000, sleepingTasks = undefined,
-  hostSlots = undefined, isolate = null, uploadPhoto = null, shiftHealth = undefined, restoreWorkdir = async () => {}, content = null, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
+  hostSlots = undefined, isolate = null, uploadPhoto = null, shiftHealth = undefined, restoreWorkdir = async () => {}, content = null, codeModelOnly = () => false, workspaceRoom = diskRoom, privacy = openPrivacy, log = entry => console.error(JSON.stringify(entry)) }) {
   // A large project takes minutes to copy, and the leader must not wait for it (nor for the copies of other tasks before it):
   // the task is accepted at once and makes its own worktree when it starts. Background and ticket runs need the folder first.
   const laterWorktree = isolate ? () => false : base => worktreeList(base).length > 0;
@@ -122,7 +122,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   // The titles of the standing project topics, also names of their projects; a title made from a task is not one.
   const topicNames = () => Object.values(state.contexts || {}).filter(c => c.projectKey && c.projectKey !== '_root' && !c.isTemp && !c.closed && !c.deleted && c.title && !c.title.includes('\u00b7'))
     .map(c => ({ key: c.projectKey, name: c.title.replace(/^[^\p{L}\p{N}_]+/u, '') }));
-  const bus = createOrchestra({ shiftHost, content, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
+  const bus = createOrchestra({ codeModelOnly, shiftHost, content, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
     feedHost: { headOf, shared, send: uploadPhoto || tgSend ? sendFeed : null },
     notifyDelegation, commitExists, inspectBranch, showApprovals: () => digest.sendDigest('asked'), topicNames,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
@@ -810,7 +810,8 @@ Leader: {state} · queue: {queue} · peers: {peers} · timers: {timers}`, { agen
     const meta = task.orchestra;
     // Voice and workers bypass leader preferences. turnEffort still applies the existing per-turn rules.
     const lead = meta?.leader && !meta.voice && task.agentId === s.agent && meta.generation === s.generation ? leaderPick() : {};
-    const model = meta?.model || resolvePick(lead.model, ctx.models?.[agent.id]);
+    const codeOnly = agent.id === 'codex' && meta && !meta.leader && !meta.voice && !convId && codeModelOnly(task.projectKey);
+    const model = meta?.model || (codeOnly ? CODEX_CODE_MODEL : resolvePick(lead.model, ctx.models?.[agent.id]));
     const effort = turnEffort(agent, task, resolvePick(lead.effort, ctx.efforts?.[agent.id]));
     if (agent.id !== 'codex' || meta?.voice) return { model, effort };
     return codexLaunchDefaults({ convId, model: model ?? lead.model, effort: effort ?? lead.effort });

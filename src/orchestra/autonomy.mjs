@@ -47,7 +47,7 @@ const shortstat = (cwd, base, commit) => new Promise(done => {
 // config(): the installation file ({ goals, night, intake, schedule }, see goals.readInstallConfig); forecast(agent,
 // text, project) -> 'fits' | 'tight' | 'no' | null; digest(text) sends a plain digest when there is no review card.
 export function createAutonomy({ s, state, now, save, visible, projects, sessions, agents, canRun, leaderIdle, dispatch, plan, holder, requestBatch, alert,
-  config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {}, onOutcomes = null,
+  config = () => ({}), forecast = () => null, diskLow = () => null, digest: sendDigest = null, usageLine = () => '', pendingApprovals = () => 0, onAccepted = () => {}, onOutcomes = null, codexFirst = () => false,
   // Track D's approvals list as a section of the morning message: { open() -> { id } | null, bind(id, host), drop(id) }.
   morningSection = null,
   // Projects whose results the owner sees in the acceptance feed (feed.mjs) instead of the review card.
@@ -114,6 +114,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       .filter(k => k !== '*' && visible(k)).slice(0, 50);
     return { default: resolveGoal('*', { state: store.read().goals || {}, file: fileGoals() }), projects: Object.fromEntries(keys.map(k => [k, goalOf(k)])) };
   };
+  const ordered = list => (codexFirst() && list.includes('codex') ? ['codex', ...list.filter(x => x !== 'codex')] : list);
   function destination(item, list) {
     if (holder({ project: item.project })) return null;
     if (list.some(x => x.project === item.project && (x.running || x.queued))) return null;
@@ -121,7 +122,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
       const target = list.find(x => x.id === item.session && x.project === item.project && x.workdir && x.id !== 'orchestrator');
       return target && (!item.agent || item.agent === target.agent) && canRun(target) && !holder(target) ? target : null;
     }
-    const agent = (item.agent ? [item.agent] : agents()).find(agent => canRun({ project: item.project, agent }));
+    const agent = (item.agent ? [item.agent] : ordered(agents())).find(agent => canRun({ project: item.project, agent }));
     return agent ? { id: null, project: item.project, agent } : null;
   }
   // Night budget: runs per night, the last-hour tail, and the subscription forecast per executor.
@@ -158,7 +159,7 @@ export function createAutonomy({ s, state, now, save, visible, projects, session
     const target = item.session ? list.find(x => x.id === item.session && x.project === item.project && x.workdir && x.id !== 'orchestrator') : null;
     if (item.session && (!target || target.running || target.queued || holder(target) || (item.agent && item.agent !== target.agent))) return { reason: 'its session is busy' };
     const { seat } = plan;
-    const wanted = target ? [target.agent] : item.agent ? [item.agent] : [...new Set(['claude', ...agents()])].filter(x => agents().includes(x));
+    const wanted = target ? [target.agent] : item.agent ? [item.agent] : ordered([...new Set(['claude', ...agents()])].filter(x => agents().includes(x)));
     for (const agent of wanted) {
       const paced = agent === 'claude' && (seat.account || seat.wait);
       if (paced ? !seat.account || !canRun({ project: item.project, agent, reserve: seat.reserve }) : !plan.others || !canRun({ project: item.project, agent })) continue;

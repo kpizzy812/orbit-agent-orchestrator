@@ -209,6 +209,7 @@ Everything lives in `.env` (see the commented [`.env.example`](.env.example)); `
 | `PROJECTS_DIR` | absolute path that contains your project folders |
 | `DEFAULT_AGENT` | `codex`, `claude`, `gemini` or `agy` |
 | `CLAUDE_EXTRA_ARGS`, `GEMINI_EXTRA_ARGS`, `CODEX_EXTRA_ARGS` | extra CLI flags, e.g. permission modes |
+| `ORBIT_CODEX_CODE_MODEL_ONLY` | projects (comma-separated) where Codex gets its visual model only when you name it |
 | `TMA_URL`, `TMA_HOST`, `TMA_PORT` | optional Mini App (binds `127.0.0.1` by default) |
 | `ORBIT_UPDATE_CHECK` | `off` disables the update check (default: on) |
 | `ORBIT_CLI_UPDATE` | Claude Code CLI: a native install is updated at service start (rolled back if the new version does not start); `notify` only tells you, `off` disables the check |

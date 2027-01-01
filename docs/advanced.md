@@ -209,6 +209,18 @@ other dot folders) are not taken. It is not a symlink on purpose: `npm ci` in a 
 workspace links would lead to the main copy's sources. Otherwise nothing is installed; the agent is told the install command that
 uses the package manager's shared cache. For a worktree made by hand: `node scripts/worktree-deps.mjs <folder>`.
 
+**Codex.** A new Codex task always gets its own worktree and branch, also in a chat where the main folder is selected: its sandbox
+(`workspace-write`) is the working folder, and git's folder stays read-only in it. So the bot makes the commit, outside the sandbox:
+`{"action":"commit","message":"...","files":["src/a.mjs"]}` on stdin of `node scripts/orchestra-call.mjs`. The agent is told the command in every turn.
+- The folder and the branch are fixed when the task starts; the request carries a message and up to 1000 files, nothing else. Deleted files are listed too.
+- Refused: the shared project folder, another copy, the main branch, a path outside the copy or through a symbolic link, git's own files, a nested
+  repository, ignored files, files under a git filter (LFS, git-crypt), files over 95 MB, and anything that looks like a secret.
+- No hook, filter, signing program or owner config runs, and nothing is fetched or pushed. A project's own `pre-commit` and `commit-msg` checks are
+  therefore skipped; the answer names them (`hooksNotRun`), and the agent should run the same checks itself.
+- The command needs the bot's socket: `CODEX_EXTRA_ARGS=-c 'sandbox_workspace_write.network_access=true'`. Without network access in the sandbox Codex asks its reviewer for every call.
+  With it the sandbox does not stop `git push` by itself: pushes are governed by the approval rules, not by this command.
+- Codex sessions that began in the shared folder stay there; they are told not to edit it.
+
 **Sparse checkout.** A project with heavy folders in git can leave them out of new worktrees: put
 `{"worktree": {"sparseExclude": ["assets", "public/models"]}}` into `.orbit-project.json` in its main folder (plain paths, no
 patterns). The main copy keeps every file. Agents are told what is missing and how to get it

@@ -3,7 +3,7 @@ import { sameSeat } from './leader-account.mjs';
 import { cancelReason, currentMandate, endedBy, endMandate, inForce, newTerm, sameTerm } from './mandate.mjs';
 import { redact } from '../redact.mjs';
 import { createSoul, isSoulMode, normalizeSoulMode } from './soul.mjs';
-import { CODEX_VISUAL_MODEL, validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
+import { CODEX_CODE_MODEL, CODEX_VISUAL_MODEL, validateDelegateEffort, validateDelegateModel } from '../agents/agents.mjs';
 import { sentenceEnd, speechText } from '../miniapp/web/speech.js';
 import { createApprovals } from './orchestra-approvals.mjs';
 import { createWordApprovals } from './word-approvals.mjs';
@@ -77,6 +77,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // mergedCommit(project, commit): whether the default branch holds it (null: unknown).
   inspectBranch = null, mergedCommit = null, showApprovals = null, topicNames = () => [],
   sleepingTasks = () => [],
+  // Projects where Codex gets the visual model only when it is named.
+  codeModelOnly = () => false,
   // The acceptance feed (feed.mjs): { headOf(workdir), send(card) }.
   feedHost = {},
   // Watch ids of the delegated tasks that run or wait right now (null: unknown, nothing is ever declared lost).
@@ -287,6 +289,15 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   // Projects the leader may know about: a cloud leader does not see sealed (private) projects at all.
   const leaderProjects = () => projects().filter(key => privacy.visibleTo({ viewerAgent: s.agent, project: key }));
   const backgroundBudget = () => (s.spend || []).filter(at => at > now() - 3_600_000).length < BACKGROUND_LIMIT;
+  // Little is left of the Claude week and Codex is free: work without a named agent goes to Codex first.
+  const CLAUDE_LOW = 0.2;
+  function claudeLow() {
+    if (!readyProvider('codex')) return null;
+    try {
+      const { claude, codex } = usage?.weekLeft?.() || {};
+      return Number.isFinite(claude) && claude < CLAUDE_LOW && !(Number.isFinite(codex) && codex <= claude) ? claude : null;
+    } catch { return null; }
+  }
   const readyProvider = agent => agents().includes(agent) && (agent !== 'vast' || state.vastSession?.phase === 'ready') &&
     !quotaHeldUntil(state, agent, now()) && !providerLimited(agent, now());
   // Installation goals and policies: <dir>/autonomy.json (or ORBIT_AUTONOMY_CONFIG inside it); reloaded on request.
@@ -300,7 +311,7 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
   reloadAutonomyConfig();
   const autonomy = createAutonomy({ s, state, now, save, onOutcomes: marks => usage?.outcomes?.(marks), repoDir: key => { try { return getProjectDir?.(key) || null; } catch { return null; } },
     visible: key => typeof key === 'string' && key !== '_root' && leaderProjects().includes(key),
-    projects: leaderProjects, sessions: () => visible({ leader: true }), agents,
+    projects: leaderProjects, sessions: () => visible({ leader: true }), agents, codexFirst: () => claudeLow() !== null,
     // reserve: the owner allowed the shift the second account, so the limit of the ordinary ones does not count.
     canRun: ({project, agent, reserve = false}) => enabled() && backgroundBudget() && (reserve ? agents().includes(agent) : readyProvider(agent)) &&
       privacy.checkDispatch({ leaderAgent: s.agent, project, agent }).ok,
@@ -701,7 +712,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         requireThat((route.voiceWorkers || ['agy','codex']).includes(dest.agent) && !/claude|sonnet|haiku|opus|fable/i.test(args.model || dest.model || ''), t('For voice, pick Antigravity or Codex.'));
       }
       const replyTo = action === 'delegate' || (args.reply === true && (!notice || s.peers !== 'off')) ? from : null;
-      const model = args.model ?? (action === 'delegate' && dest.agent === 'codex' && args.visual === true ? CODEX_VISUAL_MODEL : undefined);
+      const codeOnly = action === 'delegate' && dest.agent === 'codex' && codeModelOnly(dest.project);
+      const model = args.model ?? (codeOnly ? CODEX_CODE_MODEL : action === 'delegate' && dest.agent === 'codex' && args.visual === true ? CODEX_VISUAL_MODEL : undefined);
       const meta = { chain, from, replyTo, automatic:true,
         // The worker may run in another project or topic. Pin its one-shot reply
         // to the originating leader route, not the selection at completion.
@@ -879,6 +891,8 @@ export function createOrchestra({ state, dir, owner, posts, notifyVoice, voiceQu
         const scopeLine = scopes.leaderLine();
         if (scopeLine) add('scopes', scopeLine, undefined, { live: true });
         add('routing', t(RULES.routing));
+        const low = meta.voice ? null : claudeLow();
+        if (low !== null) add('codexFirst', t('Only {left}% of the Claude week is left and Codex is free: give ordinary code tasks to Codex (omit agent). It has its own working copy and branch and commits by itself. Keep Claude for what the owner asked Claude to do.', { left: Math.round(low * 100) }), undefined, { live: true });
         add('parallel', t(RULES.parallel));
         add('heavy', t(RULES.heavy));
         add('giveResult', t(RULES.giveResult));

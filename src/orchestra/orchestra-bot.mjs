@@ -9,6 +9,7 @@ import { safeReason } from './orchestra-approvals.mjs';
 import { git as safeGit } from '../agents/safe-git.mjs';
 import { sharedCommits } from './feed.mjs';
 import { deliverCard } from './approval-card.mjs';
+import { inDefaultBranch } from './work-marks.mjs';
 import { createApprovalDigest } from './approval-digest.mjs';
 import { createTickets, loadTicketConfig } from './tickets.mjs';
 import { join } from 'node:path';
@@ -124,7 +125,7 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
     .map(c => ({ key: c.projectKey, name: c.title.replace(/^[^\p{L}\p{N}_]+/u, '') }));
   const bus = createOrchestra({ shiftHost, content, state, dir, owner, posts, notifyVoice, voiceQueue, now, notifyApproval, updateCard, deliverChallenge, save, memory, scheduler, sessions, agents, explainAgent, resolveModel, projects:listProjects, accounts, getProjectDir, submit, liveWatches, sleepingTasks, privacy, usage,
     feedHost: { headOf, shared, send: uploadPhoto || tgSend ? sendFeed : null },
-    notifyDelegation, commitExists, inspectBranch, showApprovals: () => digest.sendDigest('asked'), topicNames,
+    notifyDelegation, commitExists, inspectBranch, mergedCommit, showApprovals: () => digest.sendDigest('asked'), topicNames,
     diskLow: () => { const room = workspaceRoom(); return room.ok ? null : diskLowText(room); },
     providerLimited: (id, at) => quotaHeldUntil(state, id, at) > 0 || providerLimited(id, at), leaderIdle: () => !jobBusy(leadKey), notifyAutonomy, notifyRuling: (ruling, where) => notifyRuling(ruling, where), notifyDigest,
     // One morning message: track D's approvals list rides on the autonomy digest (the digest object is created below).
@@ -714,11 +715,11 @@ export function connectOrchestra({ ticketEnv = process.env, state, dir, owner, p
   // A morning digest without ready branches (with branches it rides on the review card, see approvalCard).
   // With a track D section (night.section) the waiting approvals are part of this one message.
   async function notifyDigest(night) {
-    if (!bus.enabled() || !bus.autonomy.on() || !connected()) return false;
+    if (!bus.enabled() || !(night.day || bus.autonomy.on()) || !connected()) return false;
     const section = night.section ? digest.sectionView(night.section) : null;
     const head = clampLines(digestLines(night, 3800 - (section ? section.text.length + 2 : 0)), 3900 - (section ? section.text.length + 2 : 0)).join('\n');
     const headButtons = [...(night.proposals ? [[{ text: t('💡 Proposals ({count})', { count: night.proposals }), callback_data: 'orch:pp:0' }]] : []),
-      ...(night.shift ? [] : [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]])];
+      ...(night.shift || night.day ? [] : [[{ text: t('⏸ Pause nights'), callback_data: 'orch:np' }]])];
     const sent = await tgSend(s.chatId, s.threadId, [head, section?.text].filter(Boolean).join('\n\n'),
       { parse_mode: 'HTML', reply_markup: { inline_keyboard: [...(section?.buttons || []), ...headButtons] } }).catch(() => null);
     if (sent?.message_id && section) await digest.bindSection(night.section, { chatId: s.chatId, threadId: s.threadId, messageId: sent.message_id, head, headButtons });
@@ -1228,10 +1229,11 @@ Applies to the leader's next text run (including /o and timers); a reply already
       try { head = String(await run(['rev-parse', '--verify', '--quiet', '--end-of-options', `${ref}^{commit}`])).trim(); break; } catch {}
     }
     if (!head) return { head: null, merged: false };
-    for (const base of ['refs/remotes/origin/main', 'refs/heads/main', 'refs/remotes/origin/master', 'refs/heads/master']) {
-      try { await run(['merge-base', '--is-ancestor', head, base]); return { head, merged: true }; } catch {}
-    }
-    return { head, merged: false };
+    return { head, merged: await inDefaultBranch(run, head) === true };
+  }
+  async function mergedCommit(project, commit) {
+    const dir = getProjectDir(project);
+    return dir ? inDefaultBranch(args => safeGit(dir, args, { timeout: 10_000 }), commit) : null;
   }
   async function notifyApproval(a) {
     const view = approvalCard(a);
@@ -1673,7 +1675,7 @@ Applies to the leader's next text run (including /o and timers); a reply already
         if (!here(ctx) && !privateChat) return send(t('Open autonomy controls in the orchestrator topic or in the private chat.'));
         const [, sub = 'status', ...rest] = arg.split(/\s+/);
         const a = bus.autonomy;
-        const usage = '/orchestrator autonomy on|off|status|log [project]|goals|goal <project|*> <type> [target] [weight]|night [HH:MM-HH:MM] [Area/City]|always|manual|proposals|accept <id>|dismiss <id>|reload';
+        const usage = '/orchestrator autonomy on|off|status|log [project]|goals|goal <project|*> <type> [target] [weight]|night [HH:MM-HH:MM] [Area/City]|always|manual|proposals|accept <id>|dismiss <id>|cleanup [undo]|summary [HH:MM|on|off]|reload';
         const byPrefix = prefix => {
           const hits = a.find(prefix).filter(x => ['todo', 'blocked'].includes(x.status));
           return hits.length === 1 ? hits[0] : null;
@@ -1703,6 +1705,14 @@ Applies to the leader's next text run (including /o and timers); a reply already
           if (!row) return send(t('Item not found: give the first characters of its ID from /orchestrator autonomy proposals.'));
           const updated = sub === 'accept' ? a.accept(row.id) : a.dismiss(row.id);
           return send(sub === 'accept' ? t('Accepted: {title}. It is now runnable; set its impact with the orchestrator if needed.', { title: updated.title }) : t('Dismissed: {title}', { title: updated.title }));
+        } else if (sub === 'summary') {
+          if (rest.length > 1) return send(usage);
+          return send(bus.day.command(rest[0]));
+        } else if (sub === 'cleanup') {
+          if (rest.length > 1 || (rest[0] && rest[0] !== 'undo')) return send(usage);
+          if (rest[0]) return send(t('Proposals returned to the list: {count}', { count: a.restoreCleanup() }));
+          const { count, file } = a.cleanup();
+          return send(count ? t('Removed old proposals: {count}. The full list is saved in {file}. To bring them back: /orchestrator autonomy cleanup undo', { count, file }) : t('There is nothing to remove.'));
         } else if (sub === 'reload') {
           const issues = bus.reloadAutonomyConfig();
           return send(issues.length ? t('Config issues: {issues}', { issues: issues.slice(0, 5).join('; ') }) : t('Autonomy config reloaded.'));

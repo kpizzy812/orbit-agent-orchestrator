@@ -7,9 +7,9 @@ import { OUTCOMES } from '../orchestra/outcome.mjs';
 
 export { OUTCOMES };
 
-export function outcomeLine({ outcome, run = null, session = null, by, at = Date.now() }) {
-  if (!OUTCOMES.includes(outcome) || (!run && !session)) return null;
-  return { v: LEDGER_VERSION, kind: 'outcome', at, outcome, by, ...(run ? { run: String(run).slice(0, 40) } : {}), ...(session ? { session: String(session).slice(0, 64) } : {}) };
+export function outcomeLine({ outcome, run = null, session = null, task = null, by, at = Date.now() }) {
+  if (!OUTCOMES.includes(outcome) || (!run && !session && !task)) return null;
+  return { v: LEDGER_VERSION, kind: 'outcome', at, outcome, by, ...(run ? { run: String(run).slice(0, 40) } : {}), ...(session ? { session: String(session).slice(0, 64) } : {}), ...(task ? { task: String(task).slice(0, 24) } : {}) };
 }
 
 // The difference between two states of the backlog, as marks for the runs it is about.
@@ -41,6 +41,11 @@ export function resolveOutcomes(works, records, shared = []) {
   const byRun = new Map();
   for (const w of works.values()) for (const id of w.runIds) byRun.set(id, w);
   for (const m of marks) { const w = m.run && byRun.get(m.run); if (w) out.set(w.key, m.outcome); }
+  const byTask = new Map();
+  for (const w of works.values()) for (const id of w.taskIds) byTask.set(id, w);
+  // One finished run, named by its task (a merged branch, the owner's word): a later mark on its session still wins.
+  const taskAt = new Map();
+  for (const m of marks) { const w = m.task && byTask.get(m.task); if (w) { out.set(w.key, m.outcome); taskAt.set(w.key, m.at); } }
   // A mark on a session covers what it did since the previous mark; a second mark with no work in between corrects the first.
   for (const [session, list] of bySession) {
     const own = marks.filter((m) => m.session === session);
@@ -49,13 +54,11 @@ export function resolveOutcomes(works, records, shared = []) {
     for (const m of own) {
       const fresh = list.filter((w) => w.start > from && w.start <= m.at && out.get(w.key) !== 'rework');
       if (fresh.length) covered = fresh;
-      for (const w of covered) out.set(w.key, m.outcome);
+      for (const w of covered) if (!(taskAt.get(w.key) > m.at)) out.set(w.key, m.outcome);
       from = m.at;
     }
   }
   // By the task; lines written before it was kept are found by the session: the last work started before the decision.
-  const byTask = new Map();
-  for (const w of works.values()) for (const id of w.taskIds) byTask.set(id, w);
   for (const m of shared) {
     const w = byTask.get(String(m.taskId)) ||
       (bySession.get(m.session) || []).filter((x) => x.start <= m.at).sort((a, b) => b.start - a.start)[0];

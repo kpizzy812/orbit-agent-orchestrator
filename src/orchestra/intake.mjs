@@ -133,6 +133,12 @@ export function sameMatter(a, b) {
 
 // Structured follow-ups a worker may append (backlog runs are asked to): ORBIT_FOLLOWUP {"title","brief","kind"}.
 export const followupInstruction = 'If something is left for later, append up to two lines ORBIT_FOLLOWUP {"title":"one complete sentence, clear without this report","brief":"what and why","recommend":"what you advise","kind":"next|not_done|decision|blocked"}. They become proposals for the owner, not tasks.';
+// The same line while report intake is off (the default): only what the owner himself has to answer.
+export const questionInstruction = 'If the owner has to choose something, append one line ORBIT_FOLLOWUP {"title":"one complete question, clear without this report","brief":"what and why","recommend":"what you advise","kind":"decision"}. Leave risks, remarks and next steps in the report.';
+const QUESTION = /\?(?=\s|$)|^(?:should|shall|may|can|do|does|is|are|which|what|whether|who|when|how)\b.*\bor\b/iu;
+// Merging, releasing and looking at a result go through approvals and the orchestrator, not through the backlog.
+const HANDOVER = /\b(?:merg(?:e|ed|ing)|push|deploy|release|publish|ship|roll ?out)\b/iu;
+const isQuestion = x => x.kind === 'decision' && !HANDOVER.test(x.text) && !data('orchestra.intakeHandover', NEVER).test(x.text) && (QUESTION.test(x.text) || data('orchestra.intakeQuestion', NEVER).test(x.text));
 const KINDS = new Set(['next', 'not_done', 'decision', 'blocked']);
 export function followups(text) {
   const out = [];
@@ -150,10 +156,10 @@ export function followups(text) {
   return out;
 }
 
-// At most two signals per report: explicit follow-ups first, then report headings.
-export function reportSignals(text, limit = 2) {
+// At most two signals per report: explicit follow-ups first, then report headings. questions: only what asks the owner something.
+export function reportSignals(text, limit = 2, { questions = false } = {}) {
   const seen = [];
-  return [...followups(text), ...parseReport(text)].filter(x => {
+  return [...followups(text), ...parseReport(text)].filter(x => !questions || isQuestion(x)).filter(x => {
     const key = fingerprint(x.text);
     if (!key.length || seen.some(old => sameMatter(old, key))) return false;
     seen.push(key);

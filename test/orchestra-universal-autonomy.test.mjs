@@ -166,7 +166,7 @@ function harness(dir, { config = {}, verdict = null, agent = 'agy' } = {}) {
   const bus = createOrchestra({ state, dir: join(dir, '..'), owner: 25, now: () => clock, save() {}, agents: () => [agent], projects: () => ['app', 'other'],
     getProjectDir: () => dir, notifyApproval: async row => { cards.push(row); return { message_id: cards.length }; }, sessions: () => [],
     notifyAutonomy: async rows => { alerts.push(rows.map(x => x.id)); return true; }, notifyDigest: async d => { digests.push(d); return true; },
-    autonomyConfig: config, usage: verdict ? { mode: 'advise', forecast: () => ({ f: { known: true, verdict } }), classify: () => 'code', line: () => 'usage 40%' } : null,
+    autonomyConfig: { intake: { reports: true }, ...config }, usage: verdict ? { mode: 'advise', forecast: () => ({ f: { known: true, verdict } }), classify: () => 'code', line: () => 'usage 40%' } : null,
     memory: { context: () => '', tool: () => ({ items: [] }), finish() {} },
     scheduler: { list: () => [], tick() {}, observe() {} }, leaderIdle: () => false,
     async submit(dest, text, meta) {

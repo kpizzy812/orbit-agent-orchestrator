@@ -101,6 +101,15 @@ export function readInstallConfig(path, { read = p => readFileSync(p, 'utf8') } 
       }
     }
   }
+  if (parsed.summary !== undefined) {
+    const d = parsed.summary;
+    if (!object(d)) issues.push('summary must be an object.');
+    else {
+      if (d.at !== undefined && !validTime(d.at)) issues.push('summary.at must be HH:MM.');
+      if (d.tz !== undefined && !validZone(d.tz)) issues.push('summary.tz is not a known time zone.');
+      config.summary = { ...(validTime(d.at) ? { at: String(d.at).trim().padStart(5, '0') } : {}), ...(validZone(d.tz) ? { tz: d.tz } : {}), ...(d.off === true ? { off: true } : {}) };
+    }
+  }
   if (parsed.schedule !== undefined) {
     if (['always', 'night', 'manual'].includes(parsed.schedule)) config.schedule = parsed.schedule;
     else issues.push('schedule must be always, night or manual.');

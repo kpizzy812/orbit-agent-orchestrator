@@ -46,16 +46,26 @@ Goals come from the owner (`/orchestrator autonomy goal`, or the `orchestra_goal
 {
   "goals": { "default": { "type": "velocity" }, "projects": { "my-project": { "type": "revenue", "metric": "MRR", "unit": "USD", "target": 500, "weight": 3 } } },
   "night": { "from": "23:00", "to": "08:00", "tz": "Europe/Berlin", "maxRuns": 6, "minScore": 0 },
-  "intake": { "reports": true, "checks": true },
+  "intake": { "reports": false, "checks": true },
+  "summary": { "at": "21:00", "tz": "Europe/Berlin" },
   "schedule": "night"
 }
 ```
 
 Invalid fields are dropped one by one and listed in `/orchestrator autonomy goals`. `ORBIT_AUTONOMY_CONFIG` may point to another file only inside the same data dir.
 
+## Daily summary
+
+Once a day, at 21:00 in your time zone (`QUOTA_DISPLAY_TZ` or `OWNER_TZ`, UTC+3 without them), one message of up to 500 characters: what is ready, what broke, what waits for your choice. It leaves out results the orchestrator already told you about and backlog results an earlier digest covered. A day without news sends nothing; during a night shift its own summary comes instead. `/orchestrator autonomy summary HH:MM|on|off` changes it.
+
+## What became of a work
+
+A delegated report ends with a ready `orchestra_usage` call for the orchestrator. Two cases are marked without it: the reported commit reached the default branch (accepted), and your short verdict, such as "good" or "redo it", written in the session's own topic or as a Telegram reply to the orchestrator's message about that report. When two sessions reported the same commit, when a message quotes no single report, or when the session is working again, nothing is marked.
+
 ## Automatic intake and safety
 
-- Reports: a delegated or backlog result's "Not done", "Needs decision", "Next steps", "Blocked" sections and explicit `ORBIT_FOLLOWUP {"title","brief","kind"}` lines become **proposals** (at most two per report, de-duplicated, five per project per day, expire after seven days). A proposal never runs until the owner accepts it (`/orchestrator autonomy accept <id>` or a direct turn); the heartbeat planner cannot accept it. A turn started by one of the orchestrator's own timers may read the backlog and add proposals, nothing more.
+- By default the backlog holds only what you or the orchestrator added, and real questions for you: a "Needs decision" line that asks something, or `ORBIT_FOLLOWUP` of the kind `decision`. Risks, remarks and next steps stay in the report; merging and releasing go through approvals. An unanswered question leaves the list after seven days. `/orchestrator autonomy cleanup` cancels the open proposals collected before, after saving the full list under `<DATA_DIR>/backlog-cleanup/`; `cleanup undo` brings them back. Questions for you are not touched.
+- With `"intake": { "reports": true }`: a delegated or backlog result's "Not done", "Needs decision", "Next steps", "Blocked" sections and explicit `ORBIT_FOLLOWUP {"title","brief","kind"}` lines become **proposals** (at most two per report, de-duplicated, five per project per day, expire after seven days). A proposal never runs until the owner accepts it (`/orchestrator autonomy accept <id>` or a direct turn); the heartbeat planner cannot accept it. A turn started by one of the orchestrator's own timers may read the backlog and add proposals, nothing more.
 - Failed checks: when the critic rejects a backlog result's evidence (`mismatch`/`unverified`), the same item is retried once with the critic's notes. Lost or unconfirmed runs are never retried automatically.
 - Guard: items that would move money, delete data, change credentials, message other people, or deploy/publish are never run by ORBIT. A leader add is rejected; an intake signal or a claim-time hit becomes an owner item listed under "needs your decision".
 

@@ -1861,6 +1861,9 @@ const usageHooks = {
   outcomes: (marks) => { if (USAGE_LEDGER_ON) for (const m of marks) usageLedger.append(outcomeLine({ ...m, by: 'backlog' })); },
   markSession: (session, outcome) => USAGE_LEDGER_ON && usageLedger.all().some((r) => r.kind === 'run' && r.session === session) &&
     usageLedger.append(outcomeLine({ session, outcome, by: 'orchestrator' })),
+  // One finished run by its task id, from a decision that names it (work-marks.mjs). by: 'merge' or 'owner'.
+  markTask: (task, outcome, by) => USAGE_LEDGER_ON && usageLedger.all().some((r) => r.kind === 'run' && r.task === String(task)) &&
+    usageLedger.append(outcomeLine({ task, outcome, by })),
 };
 function handoffLeader(opts) {
   return switchLeaderJob({
